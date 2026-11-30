@@ -30,19 +30,31 @@
     }
   ],
   "data": [
-    {"op": "read", "revoked_errno": 5},
-    {"op": "sendfile", "revoked_errno": 5},
-    {"op": "splice", "revoked_errno": 5}
+    {
+      "op": "read",
+      "revoked_errno": 13,
+      "revoked_errno_by_path": {"direct": 13, "fill": 13, "fill_eio": 5}
+    },
+    {
+      "op": "sendfile",
+      "revoked_errno": 13,
+      "revoked_errno_by_path": {"direct": 13, "fill": 13, "fill_eio": 5}
+    },
+    {
+      "op": "splice",
+      "revoked_errno": 13,
+      "revoked_errno_by_path": {"direct": 13, "fill": 13, "fill_eio": 5}
+    }
   ],
   "native_read": [
     {"strict": true, "lock_owner": true, "live": true, "errno": 0, "fill": false},
-    {"strict": true, "lock_owner": true, "live": false, "errno": 5, "fill": false},
+    {"strict": true, "lock_owner": true, "live": false, "errno": 13, "fill": false},
     {"strict": true, "lock_owner": false, "live": true, "errno": 0, "fill": true},
-    {"strict": true, "lock_owner": false, "live": false, "errno": 5, "fill": false},
+    {"strict": true, "lock_owner": false, "live": false, "errno": 13, "fill": false},
     {"strict": false, "lock_owner": true, "live": true, "errno": 0, "fill": false},
-    {"strict": false, "lock_owner": true, "live": false, "errno": 5, "fill": false},
+    {"strict": false, "lock_owner": true, "live": false, "errno": 13, "fill": false},
     {"strict": false, "lock_owner": false, "live": true, "errno": 0, "fill": false},
-    {"strict": false, "lock_owner": false, "live": false, "errno": 5, "fill": false}
+    {"strict": false, "lock_owner": false, "live": false, "errno": 13, "fill": false}
   ],
   "page_sweep": [
     [
@@ -1391,21 +1403,27 @@
   ],
   "release": [
     {"admitted": true, "lease_usable": true, "live": true, "identity_matches": true, "errno": 0},
-    {"admitted": true, "lease_usable": true, "live": true, "identity_matches": false, "errno": 5},
-    {"admitted": true, "lease_usable": true, "live": false, "identity_matches": true, "errno": 5},
-    {"admitted": true, "lease_usable": true, "live": false, "identity_matches": false, "errno": 5},
+    {"admitted": true, "lease_usable": true, "live": true, "identity_matches": false, "errno": 13},
+    {"admitted": true, "lease_usable": true, "live": false, "identity_matches": true, "errno": 13},
+    {"admitted": true, "lease_usable": true, "live": false, "identity_matches": false, "errno": 13},
     {"admitted": true, "lease_usable": false, "live": true, "identity_matches": true, "errno": 0},
-    {"admitted": true, "lease_usable": false, "live": true, "identity_matches": false, "errno": 5},
-    {"admitted": true, "lease_usable": false, "live": false, "identity_matches": true, "errno": 5},
-    {"admitted": true, "lease_usable": false, "live": false, "identity_matches": false, "errno": 5},
-    {"admitted": false, "lease_usable": true, "live": true, "identity_matches": true, "errno": 5},
-    {"admitted": false, "lease_usable": true, "live": true, "identity_matches": false, "errno": 5},
-    {"admitted": false, "lease_usable": true, "live": false, "identity_matches": true, "errno": 5},
-    {"admitted": false, "lease_usable": true, "live": false, "identity_matches": false, "errno": 5},
-    {"admitted": false, "lease_usable": false, "live": true, "identity_matches": true, "errno": 5},
-    {"admitted": false, "lease_usable": false, "live": true, "identity_matches": false, "errno": 5},
-    {"admitted": false, "lease_usable": false, "live": false, "identity_matches": true, "errno": 5},
-    {"admitted": false, "lease_usable": false, "live": false, "identity_matches": false, "errno": 5}
+    {"admitted": true, "lease_usable": false, "live": true, "identity_matches": false, "errno": 13},
+    {"admitted": true, "lease_usable": false, "live": false, "identity_matches": true, "errno": 13},
+    {"admitted": true, "lease_usable": false, "live": false, "identity_matches": false, "errno": 13},
+    {"admitted": false, "lease_usable": true, "live": true, "identity_matches": true, "errno": 13},
+    {"admitted": false, "lease_usable": true, "live": true, "identity_matches": false, "errno": 13},
+    {"admitted": false, "lease_usable": true, "live": false, "identity_matches": true, "errno": 13},
+    {"admitted": false, "lease_usable": true, "live": false, "identity_matches": false, "errno": 13},
+    {"admitted": false, "lease_usable": false, "live": true, "identity_matches": true, "errno": 13},
+    {"admitted": false, "lease_usable": false, "live": true, "identity_matches": false, "errno": 13},
+    {"admitted": false, "lease_usable": false, "live": false, "identity_matches": true, "errno": 13},
+    {
+      "admitted": false,
+      "lease_usable": false,
+      "live": false,
+      "identity_matches": false,
+      "errno": 13
+    }
   ],
   "cache_guard": [
     {
@@ -1788,5 +1806,31 @@
       "receipt_exists": false,
       "outcome": "denied"
     }
+  ],
+  "checked_range": [
+    {"within_cap": true, "verified": true, "same_extent": true, "live": true, "errno": 0},
+    {"within_cap": true, "verified": true, "same_extent": true, "live": false, "errno": 13},
+    {"within_cap": true, "verified": true, "same_extent": false, "live": true, "errno": 5},
+    {"within_cap": true, "verified": true, "same_extent": false, "live": false, "errno": 13},
+    {"within_cap": true, "verified": false, "same_extent": true, "live": true, "errno": 5},
+    {"within_cap": true, "verified": false, "same_extent": true, "live": false, "errno": 13},
+    {"within_cap": true, "verified": false, "same_extent": false, "live": true, "errno": 5},
+    {"within_cap": true, "verified": false, "same_extent": false, "live": false, "errno": 13},
+    {"within_cap": false, "verified": true, "same_extent": true, "live": true, "errno": 12},
+    {"within_cap": false, "verified": true, "same_extent": true, "live": false, "errno": 12},
+    {"within_cap": false, "verified": true, "same_extent": false, "live": true, "errno": 12},
+    {"within_cap": false, "verified": true, "same_extent": false, "live": false, "errno": 12},
+    {"within_cap": false, "verified": false, "same_extent": true, "live": true, "errno": 12},
+    {"within_cap": false, "verified": false, "same_extent": true, "live": false, "errno": 12},
+    {"within_cap": false, "verified": false, "same_extent": false, "live": true, "errno": 12},
+    {"within_cap": false, "verified": false, "same_extent": false, "live": false, "errno": 12}
+  ],
+  "spool_admission": [
+    {"used": 0, "additional": 1, "cap": 0, "admitted": false, "next": 0},
+    {"used": 0, "additional": 1, "cap": 1, "admitted": true, "next": 1},
+    {"used": 3, "additional": 2, "cap": 5, "admitted": true, "next": 5},
+    {"used": 3, "additional": 3, "cap": 5, "admitted": false, "next": 3},
+    {"used": 5, "additional": 1, "cap": 4, "admitted": false, "next": 5},
+    {"used": 1, "additional": 2, "cap": 7, "admitted": true, "next": 3}
   ]
 }

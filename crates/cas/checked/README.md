@@ -14,8 +14,9 @@ absence.
   different types. A fact checks the byte name, not the codec or permission.
 - An Iroh [Bao](https://github.com/n0-computer/bao-tree) response opens both
   the requested interval and the right edge before returning a checked
-  range. A proof stream reports a miss at open; a miss after opening is an
-  incomplete stream. Completion requires ordered coverage and successful EOF.
+  range with an authenticated whole-object length. A proof stream reports
+  a miss at open. A miss after opening leaves the stream incomplete.
+  Completion requires ordered coverage and a successful EOF.
 - A flat file name identifies the bytes; a manifest name identifies the
   encoded layout. A layout is associated with a flat name only after
   reconstructing and hashing its full byte stream.

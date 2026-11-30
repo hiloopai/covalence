@@ -136,6 +136,12 @@ daemon keeps v1 INFO byte-for-byte for representable workspaces and returns
   to receive the mounted root via `SCM_RIGHTS`. Never treat the caller's
   directory FD as a privileged path. A retry can register a new FD for the
   same approved slot and obtain a new ticket without creating a workspace.
+  A changed slot on the same request ID returns `EALREADY`. An unapproved
+  directory, wrong parent root, or unauthorized tree CID returns `EACCES`.
+  Redemption requires the issuing endpoint, its parent root FD and the
+  authorized sender UID. A consumed ticket returns `ETIMEDOUT` under a
+  live grant. A revoked grant or different sender UID returns `EACCES`
+  without delivering a descriptor.
 * RELEASE_CHILD_V2 (number 8): send a v2 frame on the parent root ioctl or
   socket, with a zero request ID and the 16-byte child ID at offset 32.
   Success echoes the header with an empty payload. Legacy socket verb 4

@@ -116,6 +116,17 @@ pub struct EagerSession {
 }
 
 impl<FS: Filesystem> Session<FS> {
+    /// Mount directly on Linux without invoking a mount helper.
+    ///
+    /// An `EPERM` mount error or an option that needs a helper returns `EOPNOTSUPP`.
+    pub fn new_direct(
+        filesystem: FS,
+        mountpoint: impl AsRef<Path>,
+        options: &crate::Config,
+    ) -> io::Result<Self> {
+        Self::new_inner(filesystem, mountpoint.as_ref(), options, true)
+    }
+
     /// Return whether the session owns a mount created by a successful direct mount syscall.
     ///
     /// Helper mounts (including fallback after `EPERM`) and borrowed devices return false.
@@ -127,16 +138,16 @@ impl<FS: Filesystem> Session<FS> {
             .is_some_and(|mount| mount.eager_path().is_ok())
     }
 
-    /// Serve a root-owned direct Linux mount with an interruptible reader.
+    /// Serve a directly mounted Linux filesystem with an interruptible reader.
     ///
-    /// Requires effective UID zero, a private mountpoint under trusted ancestors,
+    /// Requires mount and unmount authority in the same mount namespace,
+    /// a private mountpoint under trusted ancestors,
     /// no concurrent changes to the mount topology at that path, shared device FD,
     /// readable `/proc/self/fdinfo` mount IDs, and no `AutoUnmount`.
     /// Helper mounts and sessions made with `from_fd` are not supported.
     pub fn spawn_eager(self) -> io::Result<EagerSession> {
         let threads = self.config.n_threads.unwrap_or(1);
-        if !nix::unistd::geteuid().is_root()
-            || threads == 0
+        if threads == 0
             || self.config.clone_fd
             || self
                 .config

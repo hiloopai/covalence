@@ -367,9 +367,7 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
     let peer = fs::read_to_string(fixture.dir.join("peer-path")).unwrap();
     assert_eq!(
         PathBuf::from(peer.trim()),
-        fixture
-            .dir
-            .join("target/glu/storage-interop/debug/examples/storage_peer")
+        fixture.dir.join("target/debug/examples/storage_peer")
     );
     // Python runs in its test environment; the JavaScript tests last, from
     // the checkout.

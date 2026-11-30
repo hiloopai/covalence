@@ -67,11 +67,12 @@ impl MountImpl {
         mountpoint: &Path,
         options: &[MountOption],
         acl: SessionACL,
+        require_direct: bool,
     ) -> io::Result<(Arc<DevFuse>, MountImpl)> {
         let mountpoint = mountpoint
             .canonicalize()
             .map_err(|err| crate::mnt::context(format_args!("{}", mountpoint.display()), err))?;
-        let (file, method) = fuse_mount_pure(mountpoint.as_os_str(), options, acl)?;
+        let (file, method) = fuse_mount_pure(mountpoint.as_os_str(), options, acl, require_direct)?;
         let file = Arc::new(file);
         Ok((
             file,
@@ -101,9 +102,8 @@ impl MountImpl {
 
     fn umount_now(&self) -> io::Result<()> {
         if let Err(err) = crate::mnt::libc_umount(&self.mountpoint) {
-            if err == nix::errno::Errno::EPERM {
-                // Linux always returns EPERM for non-root users.  We have to let the
-                // library go through the setuid-root "fusermount -u" to unmount.
+            if err == nix::errno::Errno::EPERM && matches!(self.method, MountMethod::Helper(_)) {
+                // The helper may hold the unmount authority when the daemon lacks it.
                 fuse_unmount_pure(&self.mountpoint)?;
                 return Ok(());
             } else {
@@ -118,8 +118,12 @@ fn fuse_mount_pure(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
+    require_direct: bool,
 ) -> Result<(DevFuse, MountMethod), io::Error> {
     let helper = || {
+        if require_direct {
+            return Err(nix::errno::Errno::EOPNOTSUPP.into());
+        }
         fuse_mount_fusermount(mountpoint, options, acl)
             .map(|(file, socket)| (file, MountMethod::Helper(socket)))
     };

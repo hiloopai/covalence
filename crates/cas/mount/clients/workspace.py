@@ -15,13 +15,18 @@ def request_id():
     return struct.pack("<Q", int(time.time())) + os.urandom(8)
 
 
-def _rpc(path, cmd, body, fds, *, size, right=False):
+def _rpc(path, cmd, body, fds, *, size, right=False, daemon_uid=0):
     owned = array.array("i")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
             peer.settimeout(30)
             peer.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             peer.connect(os.fspath(path))
+            _, uid, _ = struct.unpack(
+                "iII", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            if uid != daemon_uid:
+                raise OSError(errno.EACCES, "unexpected broker UID")
             data = struct.pack("<I", cmd) + body
             control = (
                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))]
@@ -36,8 +41,8 @@ def _rpc(path, cmd, body, fds, *, size, right=False):
             if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
                 owned.frombytes(payload)
             elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
-                uid = struct.unpack("3i", payload)[1]
-        if uid != 0:
+                uid = struct.unpack("iII", payload)[1]
+        if uid != daemon_uid:
             raise OSError(errno.EACCES, "response was not issued by the broker")
         if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(raw) < 4:
             raise OSError(errno.EPROTO, "truncated reply")
@@ -55,12 +60,16 @@ def _rpc(path, cmd, body, fds, *, size, right=False):
 
 
 class Mount:
-    """A root capability borrowed by the client (the caller owns root_fd)."""
+    """A root capability borrowed by the client (the caller owns root_fd).
 
-    def __init__(self, path, root_fd, transport):
+    Set daemon_uid to the configured service UID for a non-root broker.
+    """
+
+    def __init__(self, path, root_fd, transport, *, daemon_uid=0):
         if platform.machine() != "x86_64" or transport not in ("ioctl", "socket"):
             raise OSError(errno.EOPNOTSUPP, "unsupported platform or transport")
         self.path, self.root_fd, self.transport = path, root_fd, transport
+        self.daemon_uid = daemon_uid
 
     def control(self, nr, frame):
         """Submit a fixed frame over the selected transport; raise OSError on denial."""
@@ -68,7 +77,9 @@ class Mount:
             raise ValueError("frame must be 512 bytes")
         cmd = 0xC200C700 + nr
         if self.transport == "socket":
-            return _rpc(self.path, cmd, frame, [self.root_fd], size=512)
+            return _rpc(
+                self.path, cmd, frame, [self.root_fd], size=512, daemon_uid=self.daemon_uid
+            )
         body = bytearray(frame)
         fcntl.ioctl(self.root_fd, cmd, body, True)
         return bytes(body)
@@ -124,10 +135,12 @@ def fork(mount, pinned_tree_or_receipt, target_dir_fd, request_id):
     version, _, caps = mount.info()
     if version != 2 or not caps & 1:
         raise OSError(errno.EOPNOTSUPP, "no durable fork")
-    frame[32:40] = _rpc(mount.path, 2, b"", [mount.root_fd, target_dir_fd], size=8)
+    frame[32:40] = _rpc(
+        mount.path, 2, b"", [mount.root_fd, target_dir_fd], size=8, daemon_uid=mount.daemon_uid
+    )
     out = mount.control(6, frame)
     if out[:32] != frame[:32] or not any(out[32:48]):
         raise OSError(errno.EPROTO, "invalid fork result")
     return out[32:48], _rpc(
-        mount.path, 3, out[48:56], [mount.root_fd], size=0, right=True
+        mount.path, 3, out[48:56], [mount.root_fd], size=0, right=True, daemon_uid=mount.daemon_uid
     )

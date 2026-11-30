@@ -184,9 +184,17 @@ impl<FS: Filesystem> Session<FS> {
         mountpoint: P,
         options: &Config,
     ) -> io::Result<Session<FS>> {
+        Self::new_inner(filesystem, mountpoint.as_ref(), options, false)
+    }
+
+    fn new_inner(
+        filesystem: FS,
+        mountpoint: &Path,
+        options: &Config,
+        require_direct: bool,
+    ) -> io::Result<Session<FS>> {
         check_option_conflicts(options)?;
 
-        let mountpoint = mountpoint.as_ref();
         info!("Mounting {}", mountpoint.display());
         // If AutoUnmount is requested, but not AllowRoot or AllowOther, return an error
         // because fusermount needs allow_root or allow_other to handle the auto_unmount option
@@ -198,7 +206,12 @@ impl<FS: Filesystem> Session<FS> {
                 format!("auto_unmount requires acl != Owner, got: {:?}", options.acl),
             ));
         }
-        let (file, mount) = Mount::new(mountpoint, &options.mount_options, options.acl)?;
+        let (file, mount) = Mount::new(
+            mountpoint,
+            &options.mount_options,
+            options.acl,
+            require_direct,
+        )?;
 
         let ch = Channel::new(file);
 

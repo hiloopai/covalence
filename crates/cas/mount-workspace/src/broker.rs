@@ -14,7 +14,7 @@ use std::{
     fs::{self, File},
     io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -76,17 +76,47 @@ pub(crate) fn recover_socket(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Broker paths are configured by the worker; nobody served by the broker may
-/// replace a path component. Reject symlinks rather than following them.
+// Walk top down so each directory is protected before inspecting its children.
+// Root and the daemon can provision directories. Clients cannot replace them.
 pub(crate) fn trusted(path: &Path) -> io::Result<()> {
-    if !path.is_absolute() || path.canonicalize()? != path {
+    if !path.is_absolute() {
         return Err(denied());
     }
-    for p in path.ancestors() {
-        let m = fs::symlink_metadata(p)?;
-        if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+    let uid = rustix::process::geteuid().as_raw();
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, Component::RootDir | Component::Normal(_)) {
             return Err(denied());
         }
+        current.push(component);
+        let m = current.symlink_metadata()?;
+        if !m.is_dir() || (m.uid() != 0 && m.uid() != uid) || m.mode() & 0o022 != 0 {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn socket_directory(path: &Path) -> io::Result<()> {
+    trusted(path)?;
+    if path.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw() {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(crate) fn private_state(path: &Path) -> io::Result<()> {
+    trusted(path)?;
+    let m = path.symlink_metadata()?;
+    if m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o077 != 0 {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(crate) fn client_uid(uid: u32) -> io::Result<()> {
+    if uid == 0 || uid == u32::MAX || uid == rustix::process::geteuid().as_raw() {
+        return Err(denied());
     }
     Ok(())
 }
@@ -135,9 +165,11 @@ impl Broker {
         recover_socket(&root.join("parent.sock"))?;
         Ok(broker)
     }
-    /// Pin the empty, root-owned slots under `root/slots` and lock placement.
+    /// Pin the empty, trusted slots under `root/slots` and lock placement.
+    ///
+    /// The daemon must own `root`, where it binds child control sockets.
     pub fn open(root: &Path) -> io::Result<Arc<Self>> {
-        trusted(root)?;
+        socket_directory(root)?;
         let lock = File::open(root)?;
         lock.try_lock().map_err(io::Error::from)?;
         let dir = root.join("slots");
@@ -219,6 +251,9 @@ pub struct ForkSession {
 impl ForkSession {
     /// Open a worker-private replay journal and install its initial ordinary UID
     /// only if no policy exists. Reopening never resets revocation.
+    ///
+    /// The state directory is private to the daemon UID. The client UID must
+    /// differ from both the daemon UID and root.
     pub fn open(
         broker: &Arc<Broker>,
         state: &Path,
@@ -227,12 +262,9 @@ impl ForkSession {
         uid: u32,
         gid: u32,
     ) -> io::Result<Self> {
-        trusted(state)?;
-        if state.metadata()?.mode() & 0o077 != 0
-            || uid == 0
-            || root.0 == [0; 16]
-            || tenant.0 == [0; 16]
-        {
+        private_state(state)?;
+        client_uid(uid)?;
+        if root.0 == [0; 16] || tenant.0 == [0; 16] {
             return Err(denied());
         }
         let auth = Authority::open(state, tenant, root)?;
@@ -705,6 +737,22 @@ impl ForkSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_rejects_ambiguous_paths_and_privileged_or_shared_uids() {
+        for path in ["relative", "/../", "/proc/self", "/proc/self/.."] {
+            assert_eq!(
+                trusted(Path::new(path)).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        }
+        for uid in [0, u32::MAX, rustix::process::geteuid().as_raw()] {
+            assert_eq!(
+                client_uid(uid).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        }
+    }
 
     #[test]
     fn graceful_release_trace() {

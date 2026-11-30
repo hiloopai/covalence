@@ -42,9 +42,11 @@ use covalence_lib_sqlite::rusqlite::functions::{Context, FunctionFlags};
 use covalence_lib_sqlite::rusqlite::{self, TransactionBehavior, blob::Blob, params};
 use covalence_lib_sqlite::{Connection, OptionalExtension};
 
+mod arena;
+
 /// A store in SQLite.
 ///
-/// The database has three tables:
+/// The main block tables are:
 ///
 /// - `blobs`: one row per block, its bytes inline in `data` when `storage` is
 ///   empty. Reading a row with other `storage` fails with a backend error.
@@ -79,6 +81,11 @@ use covalence_lib_sqlite::{Connection, OptionalExtension};
 ///   [`SqliteCas::verify`]: it never decides what a read checks.
 /// - [`Cas::info`] is `{"name": "sqlite", "id": <hex id or null>}`;
 ///   [`Cas::stats`] counts `blocks` and the `bytes` of inline data.
+///
+/// Arena metadata, write claims and checked closure pins persist across
+/// reopens. Reader guards use persistent claims so other connections honor
+/// them. A process that exits without releasing a guard leaves its claim
+/// in the database. See [`Cas::hold`] for guard semantics.
 ///
 /// Concurrent puts may share a transaction; each returns after commit or rollback.
 /// File-backed reads share a bounded pool of read-only connections, which
@@ -213,6 +220,9 @@ impl SqliteCas {
     /// A store in the database file at `path`, created if missing, with the
     /// policy recorded there, or the default. Fails with a backend error,
     /// [`UnknownHashes`], if the recorded policy is not one this store knows.
+    ///
+    /// An existing database with an initialized arena schema can be opened
+    /// while another connection is writing.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::new(open_file(path.as_ref())?, None)
     }
@@ -230,7 +240,8 @@ impl SqliteCas {
             "CREATE TABLE IF NOT EXISTS blobs (
                 blobid INTEGER PRIMARY KEY,
                 storage TEXT NOT NULL DEFAULT '',
-                data BLOB
+                data BLOB,
+                arena_root INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS hashes (
                 digest BLOB NOT NULL,
@@ -244,6 +255,7 @@ impl SqliteCas {
             );",
         )
         .map_err(backend)?;
+        arena::initialize(&mut db)?;
         let policy = match policy {
             Some(policy) => {
                 let [hashes, on_demand] = policy.codes();
@@ -563,7 +575,11 @@ impl SqliteCas {
         len: u64,
     ) -> Result<Option<Bytes>, Error> {
         let db = self.reader();
-        let Some(blob) = Self::open_blob(&db, hash, digest)? else {
+        // Keep the hash lookup and rowid open on the same snapshot.
+        // Collection can delete a rowid and a concurrent writer can reuse it.
+        let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
+            .map_err(backend)?;
+        let Some(blob) = Self::open_blob(&tx, hash, digest)? else {
             return Ok(None);
         };
         let size = blob.len() as u64;
@@ -634,6 +650,10 @@ impl SqliteCas {
 
 impl BlockWrite {
     fn store(&self, tx: &Connection) -> rusqlite::Result<()> {
+        self.store_block(tx, true).map(|_| ())
+    }
+
+    fn store_block(&self, tx: &Connection, durable: bool) -> rusqlite::Result<i64> {
         let blake3 = self.blake3.digest();
         let found = tx
             .prepare_cached("SELECT blobid FROM hashes WHERE digest = ?1 AND hashfn = ?2")?
@@ -642,10 +662,18 @@ impl BlockWrite {
             })
             .optional()?;
         let blobid: i64 = match found {
-            Some(blobid) => blobid,
+            Some(blobid) => {
+                if durable {
+                    tx.prepare_cached(
+                        "UPDATE blobs SET arena_root = 1 WHERE blobid = ?1 AND arena_root = 0",
+                    )?
+                    .execute([blobid])?;
+                }
+                blobid
+            }
             None => {
-                tx.prepare_cached("INSERT INTO blobs (data) VALUES (?1)")?
-                    .execute([self.data.as_ref()])?;
+                tx.prepare_cached("INSERT INTO blobs (data, arena_root) VALUES (?1, ?2)")?
+                    .execute(params![self.data.as_ref(), durable])?;
                 let blobid = tx.last_insert_rowid();
                 add_row(tx, blake3, Multicodec::BLAKE3, blobid)?;
                 blobid
@@ -654,7 +682,7 @@ impl BlockWrite {
         if let Some(sha256) = &self.sha256 {
             add_row(tx, sha256, Multicodec::SHA2_256, blobid)?;
         }
-        Ok(())
+        Ok(blobid)
     }
 }
 
@@ -1010,6 +1038,10 @@ impl AsyncPut<Sha256> for SqliteCas {
 }
 
 impl Cas for SqliteCas {
+    fn arena_storage(&self) -> Option<&dyn covalence_cas_trait::ArenaStorage> {
+        Some(self)
+    }
+
     /// Check the hash index and block storage without reading the payload.
     ///
     /// - BLAKE3 and indexed SHA-256 CIDs match regardless of codec.

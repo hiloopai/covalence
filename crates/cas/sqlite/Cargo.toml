@@ -20,6 +20,7 @@ covalence-lib-error.workspace = true
 covalence-lib-sqlite.workspace = true
 
 [dev-dependencies]
+covalence-cas-memory.workspace = true
 covalence-lib-rand.workspace = true
 covalence-lib-sqlite = { workspace = true, features = ["hooks"] }
 anyhow = "1"

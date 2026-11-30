@@ -687,7 +687,7 @@ impl Workspace {
         lock: File,
     ) -> Result<Self, Error> {
         let state = journal::read_state(&db)?;
-        let spool = Spool::open(&dir.join("spool"))?;
+        let spool = Spool::open(&dir.join("spool"), store.spool_bytes)?;
         let tree = Tree::open(store.cas.clone(), meta.profile, meta.origin);
         let empty_dir = Tree::empty(store.cas.clone(), meta.profile)?.root();
         Ok(Workspace {

@@ -244,7 +244,7 @@ fn pytest_command(python: &Path, cwd: &Path, suite: &str) -> Command {
 }
 
 fn test_storage_interop(python: &Path, cwd: &Path) -> Result<(), Error> {
-    let target = artifacts().join("storage-interop");
+    let target = target_dir();
     cargo([
         OsStr::new("build"),
         OsStr::new("--locked"),

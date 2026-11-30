@@ -18,7 +18,7 @@ covalence-cas-mount = { path = "../mount", features = ["local-basis"] }
 covalence-cas-trait = { path = "../trait" }
 covalence-cas-workspace = { path = "../workspace" }
 libc = "0.2"
-rustix = { version = "1.1", features = ["net"] }
+rustix = { version = "1.1", features = ["net", "process"] }
 blake3.workspace = true
 covalence-lib-sqlite.workspace = true
 

@@ -7,7 +7,7 @@ fn replays_lean_inode_lifecycle() {
         "/../../../prototypes/cas-provider-laws/vectors/inode-lifecycle.json"
     )))
     .unwrap();
-    let mut table = Inodes::new();
+    let mut table = Inodes::new(1 << 20, 128 << 20);
     table.limit_paths = 2; // One reusable slot plus the permanent root.
     for (i, row) in trace.iter().enumerate() {
         let number = |field: &str| row[field].as_u64().unwrap();
@@ -74,7 +74,7 @@ fn replays_lean_inode_lifecycle() {
 
 #[test]
 fn exhausted_generations_retire_the_slot_without_wrapping() {
-    let mut table = Inodes::new();
+    let mut table = Inodes::new(1 << 20, 128 << 20);
     let path = Path::parse("old").unwrap();
     let (ino, _) = table.lookup(path.clone()).unwrap();
     table.slots[1].generation = u64::MAX - 1;

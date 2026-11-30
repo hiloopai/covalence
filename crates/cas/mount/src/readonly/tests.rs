@@ -237,6 +237,7 @@ fn failed_block_reads_never_prove_absence_or_survive_revocation() {
         (Fault::Fail(libc::EACCES), libc::EACCES),
     ] {
         probe.fail(tree.root().into(), fault);
+        check_errno(mount.read_info(), expected);
         check_errno(mount.lookup(1, b"missing"), expected);
         check_errno(mount.getattr(link.ino), expected);
         check_errno(mount.readdir(1, None, 1), expected);
@@ -387,8 +388,10 @@ fn revoking_only_the_root_grant_denies_the_live_control_engine() {
     frame[2..4].copy_from_slice(&(FRAME_SIZE as u16).to_le_bytes());
     let info = || engine.dispatch(12, 23, GET_INFO, &frame);
     let initial = info().unwrap();
+    assert_eq!(mount.read_info().unwrap().origin, root);
     granted.store(false, Ordering::SeqCst);
     check_errno(mount.info(), libc::EACCES);
+    check_errno(mount.read_info(), libc::EACCES);
     assert_eq!(info(), Err(libc::EACCES));
     granted.store(true, Ordering::SeqCst);
     assert_eq!(info().unwrap(), initial);
@@ -563,4 +566,110 @@ fn all_mutations_fail_before_fetching_blocks() {
         durability: Durability::Local,
     })));
     assert!(probe.0.lock().unwrap().gets.is_empty());
+}
+
+#[test]
+fn online_checked_range_matches_revocation_vectors() {
+    use covalence_cas_checked::IrohProof;
+    use covalence_lib_cid::range::IrohOutboard;
+    use std::ops::Range;
+
+    struct OnlineProvider {
+        cas: Arc<dyn Cas>,
+        corrupt: Arc<AtomicBool>,
+    }
+
+    impl Provider for OnlineProvider {
+        fn read(&self, query: &Query<'_>) -> Result<Option<Evidence>, CheckedError> {
+            Ok(self
+                .cas
+                .get_unchecked(&query.key())?
+                .map(|bytes| Evidence::Vouched(Vouched(bytes))))
+        }
+
+        fn prove(
+            &self,
+            query: &Query<'_>,
+            range: Range<u64>,
+        ) -> Result<Option<IrohProof>, CheckedError> {
+            let Some(bytes) = self.cas.get_unchecked(&query.key())? else {
+                return Ok(None);
+            };
+            let fact = Fact::<Blake3>::of(bytes);
+            let outboard = IrohOutboard::new(fact, LIMIT).map_err(|_| CheckedError::Corrupt)?;
+            let mut proof = outboard
+                .prove(range, query.max_bytes())
+                .map_err(|_| CheckedError::Corrupt)?;
+            if self.corrupt.load(Ordering::SeqCst) {
+                let mut damaged = proof.bytes.to_vec();
+                *damaged.last_mut().unwrap() ^= 1;
+                proof.bytes = damaged.into();
+            }
+            Ok(Some(proof))
+        }
+    }
+
+    let path = Path::parse("file").unwrap();
+    let valid = tree().write(&path, b"01234567", false).unwrap();
+    let content = valid.content(&path).unwrap();
+    let mismatched = valid
+        .insert(
+            &path,
+            Entry::file(Content {
+                size: content.size - 1,
+                ..content
+            }),
+        )
+        .unwrap();
+
+    let limits = Limits {
+        inode_slots: 16,
+        inode_path_bytes: 1024,
+        read_bytes: 4,
+        proof_bytes: LIMIT,
+        record_bytes: LIMIT,
+    };
+
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../prototypes/cas-provider-laws/vectors/revocation-delivery.json"
+    ))
+    .unwrap();
+    for row in vectors["checked_range"].as_array().unwrap() {
+        let within_cap = row["within_cap"].as_bool().unwrap();
+        let verified = row["verified"].as_bool().unwrap();
+        let same_extent = row["same_extent"].as_bool().unwrap();
+        let live = row["live"].as_bool().unwrap();
+        let expected_errno = row["errno"].as_i64().unwrap() as i32;
+
+        let tree_for_row = if same_extent { &valid } else { &mismatched };
+        let granted = Arc::new(AtomicBool::new(true));
+        let corrupt = Arc::new(AtomicBool::new(false));
+        let policy = {
+            let granted = granted.clone();
+            Arc::new(move |_: &Scope, op: Operation, _: &Cid32| {
+                if op == Operation::Read && granted.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(CheckedError::Denied)
+                }
+            })
+        };
+        let provider = Arc::new(OnlineProvider {
+            cas: tree_for_row.cas().clone(),
+            corrupt: corrupt.clone(),
+        });
+        let view = View::new(scope("reader"), policy, provider);
+        let mount = ReadOnly::online(tree_for_row.root().into(), view, LIMIT, limits).unwrap();
+        let (ino, _) = mount.acquire_lookup(path.clone()).unwrap();
+
+        corrupt.store(!verified, Ordering::SeqCst);
+        granted.store(live, Ordering::SeqCst);
+        let size = if within_cap { 4 } else { 5 };
+        let result = mount.read(ino, 0, size);
+        if expected_errno == 0 {
+            assert_eq!(result.unwrap(), b"0123", "{row}");
+        } else {
+            check_errno(result, expected_errno);
+        }
+    }
 }

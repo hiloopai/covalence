@@ -1,6 +1,13 @@
-use std::ops::Range;
+use std::{
+    io::{self, Write},
+    ops::Range,
+};
 
-use bao_tree::io::{BaoContentItem, sync::DecodeResponseIter};
+use bao_tree::io::{
+    BaoContentItem,
+    outboard::PreOrderMemOutboard,
+    sync::{DecodeResponseIter, encode_ranges_validated},
+};
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
@@ -21,6 +28,120 @@ pub enum Error {
     /// The wire evidence does not authenticate the requested bytes and extent.
     #[snafu(display("invalid range proof"))]
     Proof,
+}
+
+/// Untrusted Iroh proof bytes and the claimed length supplied by a provider.
+#[derive(Clone, Debug)]
+pub struct IrohProof {
+    /// Unauthenticated object length.
+    pub len: u64,
+    /// The headerless Bao response for the requested interval and right edge.
+    pub bytes: Bytes,
+}
+
+/// In-memory Iroh outboard over a whole checked flat BLAKE3 block.
+pub struct IrohOutboard {
+    fact: Fact<Blake3>,
+    outboard: PreOrderMemOutboard,
+}
+
+impl IrohOutboard {
+    /// Build the outboard if its hash pairs fit the configured byte bound.
+    pub fn new(fact: Fact<Blake3>, max_outboard_bytes: usize) -> Result<Self, Error> {
+        let groups = fact.bytes().len().div_ceil(16 * 1024);
+        if groups.saturating_sub(1) > max_outboard_bytes / 64 {
+            return Err(Error::Budget);
+        }
+        let outboard = PreOrderMemOutboard::create(fact.bytes(), BlockSize::from_chunk_log(4));
+        if outboard.root.as_bytes() != fact.claim().digest() {
+            return Err(Error::Proof);
+        }
+        Ok(Self { fact, outboard })
+    }
+
+    /// The whole BLAKE3 fact from which this outboard was built.
+    pub fn fact(&self) -> &Fact<Blake3> {
+        &self.fact
+    }
+
+    /// Produce a bounded proof for the range, including the authenticated right edge.
+    ///
+    /// For a request beyond EOF, produce only the right edge so the client
+    /// can authenticate the extent before rejecting the request.
+    pub fn prove(&self, range: Range<u64>, max_bytes: usize) -> Result<IrohProof, Error> {
+        let len = self.fact.bytes().len() as u64;
+        if range.start > range.end {
+            return Err(Error::Bounds);
+        }
+        let end = ChunkNum(len.saturating_sub(1) / 1024);
+        let mut ranges = ChunkRanges::from(end..);
+        if !range.is_empty() && range.end <= len {
+            ranges |=
+                ChunkRanges::from(ChunkNum(range.start / 1024)..ChunkNum(range.end.div_ceil(1024)));
+        }
+        let mut spool = ProofWriter::new(max_bytes);
+        let result = encode_ranges_validated(
+            self.fact.bytes().as_ref(),
+            &self.outboard,
+            &ranges,
+            &mut spool,
+        );
+        if spool.exceeded {
+            return Err(Error::Budget);
+        }
+        result.map_err(|_| Error::Proof)?;
+        Ok(IrohProof {
+            len,
+            bytes: spool.bytes.into(),
+        })
+    }
+}
+
+struct ProofWriter {
+    limit: usize,
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+impl ProofWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: Vec::new(),
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for ProofWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(total) = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .filter(|&n| n <= self.limit)
+        else {
+            self.exceeded = true;
+            return Err(io::ErrorKind::StorageFull.into());
+        };
+        if total > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(total)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The exact byte length authenticated for a particular CID.

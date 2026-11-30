@@ -41,6 +41,7 @@ pub(crate) struct StoreInner {
     pub(crate) local: Arc<SqliteCas>,
     /// Whether reads fall through to an upstream store.
     pub(crate) upstream: bool,
+    pub(crate) spool_bytes: Option<u64>,
     /// A second connection to `blocks.sqlite`, whose fully synced commits
     /// sync the write-ahead log every block was written to.
     barrier: Mutex<Connection>,
@@ -145,6 +146,27 @@ impl Store {
         upstream: Option<Arc<dyn Cas>>,
         faults: Faults,
     ) -> Result<Store, Error> {
+        Self::open_with_limits(dir, upstream, faults, None)
+    }
+
+    /// Open a store with a per-workspace byte limit across all spool layers.
+    ///
+    /// Existing data remains readable when it exceeds the limit. New spool
+    /// writes fail with storage-full until the workspace has capacity.
+    pub fn open_bounded(
+        dir: impl AsRef<Path>,
+        upstream: Option<Arc<dyn Cas>>,
+        spool_bytes: u64,
+    ) -> Result<Store, Error> {
+        Self::open_with_limits(dir, upstream, Faults::from_env(), Some(spool_bytes))
+    }
+
+    fn open_with_limits(
+        dir: impl AsRef<Path>,
+        upstream: Option<Arc<dyn Cas>>,
+        faults: Faults,
+        spool_bytes: Option<u64>,
+    ) -> Result<Store, Error> {
         let dir = dir.as_ref().to_owned();
         crate::fsx::create_dir_durably(&dir.join("workspaces"))?;
         let path = dir.join("blocks.sqlite");
@@ -169,6 +191,7 @@ impl Store {
                 cas,
                 local,
                 upstream: has_upstream,
+                spool_bytes,
                 barrier: Mutex::new(barrier),
                 faults,
             }),

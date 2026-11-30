@@ -81,8 +81,10 @@ impl Provider for Faults {
             ))),
             Case::OtherCodec => {
                 let answer = self.base.read(query)?.unwrap();
-                let Evidence::Unchecked(Unchecked(bytes)) = answer else {
-                    panic!("wrong fixture level")
+                let bytes = match answer {
+                    Evidence::Fact(fact) => fact.bytes().clone(),
+                    Evidence::Unchecked(Unchecked(bytes)) => bytes,
+                    Evidence::Vouched(_) => panic!("wrong fixture level"),
                 };
                 let fact = Fact::new(query.key(), bytes)
                     .unwrap()
@@ -95,6 +97,39 @@ impl Provider for Faults {
             Case::Io => Err(io::Error::other("provider broke").into()),
         }
     }
+}
+
+#[test]
+fn local_retained_facts_keep_the_requested_codec_byte_limit_and_grant() {
+    let store = MemoryCas::default().into_dyn();
+    let bytes = Bytes::from_static(&[0xf6]);
+    let key = store.put(bytes.clone()).unwrap();
+    let drisl = Cid::new(Format::DRISL_BLAKE3, key.digest()).unwrap();
+    let provider = Legacy::local(store);
+    let revoked = Arc::new(AtomicBool::new(false));
+    let view = View::new(
+        scope("first", Instant::now() + Duration::from_secs(60)),
+        Arc::new({
+            let revoked = revoked.clone();
+            move |scope: &Scope, op, key: &Cid| {
+                if revoked.load(Ordering::Relaxed) {
+                    return Err(Error::Denied);
+                }
+                allow(scope, op, key)
+            }
+        }),
+        Arc::new(ReadWith(move |query: &Query<'_>| {
+            let evidence = provider.read(query)?;
+            assert!(
+                matches!(&evidence, Some(Evidence::Fact(fact)) if *fact.claim() == query.key())
+            );
+            Ok(evidence)
+        })),
+    );
+    assert_eq!(view.get(drisl, 1).unwrap().unwrap().bytes(), &bytes);
+    assert!(matches!(view.get(drisl, 0), Err(Error::Budget)));
+    revoked.store(true, Ordering::Relaxed);
+    assert!(matches!(view.get(drisl, 1), Err(Error::Denied)));
 }
 
 struct Cold {

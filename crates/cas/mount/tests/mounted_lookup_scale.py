@@ -1,5 +1,6 @@
 """Run the V2 distinct-name scan against one real FUSE mount as an ordinary UID."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -50,10 +51,36 @@ def check_decodes(profdata, profile, lookups):
         raise RuntimeError(f'expected 1..{lookups // 8} Prolly node decodes, got {calls}')
 
 
-def main(binary, scan, profdata=None):
+def scan_names(cmd, uid, timeout, trim):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, user=uid, group=uid, extra_groups=[], stdout=subprocess.PIPE,
+                          text=True) as worker:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    worker.wait(timeout=min(remaining, 5) if trim else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    if not trim or time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(cmd, timeout) from None
+                    # The full V2 run uses a disposable VM and drops reclaimable slab.
+                    Path('/proc/sys/vm/drop_caches').write_text('2\n')
+            output = worker.stdout.read()
+            if worker.returncode:
+                raise subprocess.CalledProcessError(worker.returncode, cmd, output)
+            return json.loads(output)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+
+def main(binary, scan, profdata, lookups, timeout, trim):
     uid = 65534
-    fixture_size = 100_000
-    count = 2_000 if profdata else fixture_size
+    fixture_size = max(100_000, lookups)
+    count = 2_000 if profdata else lookups
     with tempfile.TemporaryDirectory(prefix='casfs-scale-') as tmp:
         root = Path(tmp)
         root.chmod(0o755)
@@ -61,8 +88,12 @@ def main(binary, scan, profdata=None):
         mount.mkdir()
         socket = root / 'control.sock'
         profile = root / 'fixture.profraw'
-        env = dict(os.environ, LLVM_PROFILE_FILE=str(profile)) if profdata else None
-        with subprocess.Popen([binary, mount, socket, str(uid), str(fixture_size)], env=env) as daemon:
+        env = dict(os.environ, CASFS_FORGET_STATS='1')
+        if profdata:
+            env['LLVM_PROFILE_FILE'] = str(profile)
+        log = root / 'daemon.log'
+        with log.open('w') as stderr, subprocess.Popen(
+                [binary, mount, socket, str(uid), str(fixture_size)], env=env, stderr=stderr) as daemon:
             try:
                 deadline = time.monotonic() + 15
                 while not socket.is_socket() or subprocess.run(
@@ -72,25 +103,51 @@ def main(binary, scan, profdata=None):
                     time.sleep(0.05)
                 if not profdata:
                     check_wide_lookup(mount, uid)
+                    for case, client in [('source-cookies', uid), ('source-read', uid),
+                                         ('source-readonly', uid), ('source-permissions', uid),
+                                         ('source-foreign', uid - 1)]:
+                        subprocess.run([sys.executable, '-I', '-B', scan, case, mount],
+                                       user=client, group=client, extra_groups=[], timeout=15, check=True)
                 started = time.monotonic()
-                output = subprocess.check_output(
+                output = scan_names(
                     [sys.executable, '-I', '-B', scan, 'lookup-churn', mount, '--lookups', str(count)],
-                    user=uid, group=uid, extra_groups=[], timeout=120 if profdata else 35, text=True)
-                if json.loads(output) != {'lookups': count}:
+                    uid, timeout, trim)
+                if output != {'lookups': count}:
                     raise RuntimeError(f'incomplete scan: {output}')
                 print(f'{count:,} distinct positive stats, with first FD held: {time.monotonic()-started:.3f} s')
             finally:
+                if daemon.poll() is None:
+                    status = Path(f'/proc/{daemon.pid}/status').read_text()
+                    for line in status.splitlines():
+                        if line.startswith(('VmRSS:', 'VmHWM:')):
+                            print(line, flush=True)
                 daemon.terminate()
                 try:
                     daemon.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     daemon.kill()
                     raise
+                print(log.read_text(), end='', flush=True)
             if daemon.returncode != 0:
                 raise RuntimeError(f'daemon teardown failed: {daemon.returncode}')
+        if trim:
+            summary, = (line for line in log.read_text().splitlines() if line.startswith('casfs forget_calls='))
+            stats = {key: int(value) for key, value in (word.split('=') for word in summary.split()[1:])}
+            assert stats['batch_forget_calls'] > 0, stats
+            assert stats['forgotten_nlookup'] >= stats['released_nlookup'] >= stats['reclaimed_by_forget'] > 0, stats
+            assert 1 <= stats['live_inodes'] <= stats['peak_live_inodes'] <= stats['highest_inode'] < count // 2, stats
         if profdata:
             check_decodes(profdata, profile, count)
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary')
+    parser.add_argument('scan')
+    parser.add_argument('profdata', nargs='?')
+    parser.add_argument('--lookups', type=int, default=100_000)
+    parser.add_argument('--timeout', type=int)
+    parser.add_argument('--trim', action='store_true', help='drop reclaimable slab on a disposable VM')
+    args = parser.parse_args()
+    main(args.binary, args.scan, args.profdata, args.lookups,
+         args.timeout or (120 if args.profdata else 35), args.trim)

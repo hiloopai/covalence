@@ -530,3 +530,26 @@ fn has_and_missing_default_to_unchecked_reads() {
     assert_eq!(store.missing(&keys).unwrap(), [four, three]);
     assert_eq!(store.missing(&[]).unwrap(), []);
 }
+
+#[test]
+fn noncollecting_arenas_forward_and_keep_parent_identity() {
+    use covalence_cas_trait::{ArenaOptions, Op, Reclaimed};
+
+    let root = Map::default().into_dyn();
+    let parent = root.arena(ArenaOptions::default()).unwrap();
+    let child = parent.arena(ArenaOptions::default()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&parent.parent().unwrap(), &root));
+    assert!(std::sync::Arc::ptr_eq(&child.parent().unwrap(), &parent));
+    assert!(!child.collects_arenas());
+    let cid = pollster::block_on(child.aput("forwarded".into())).unwrap();
+    assert_eq!(
+        pollster::block_on(child.aclose()).unwrap(),
+        Reclaimed::default()
+    );
+    assert_eq!(root.get(&cid).unwrap().unwrap(), "forwarded");
+    assert!(matches!(
+        child.delete(&cid),
+        Err(Error::Unsupported { op: Op::Delete })
+    ));
+    assert!(matches!(child.gc(), Err(Error::Unsupported { op: Op::Gc })));
+}

@@ -55,6 +55,12 @@
 //! `wasm32`, where stores backed by JavaScript are neither (see
 //! [`MaybeSend`]).
 //!
+//! Storage arenas track write lifetimes and keep reads store-wide. Open an
+//! arena on a shared store with [`ArenaScope::create`] or the equivalent
+//! `store.arena(options)` method. Memory and SQLite can collect blocks
+//! after scopes release their claims. Other stores can forward arena I/O.
+//! Pinning follows DRISL links and verifies the bytes of every block.
+//!
 //! A store needs only `get_unchecked`, `aget_unchecked`, `put` and `aput`;
 //! the defaults supply the rest. Here a store answers with corrupted bytes:
 //! `get` passes them on, as it does by default, but `get_fact` catches them.
@@ -123,6 +129,14 @@ use covalence_lib_error::{
     snafu::{Snafu, ensure},
 };
 
+mod arena;
+pub use arena::{
+    ArenaError, ArenaId, ArenaInfo, ArenaOptions, ArenaReader, ArenaScope, Reclaimed,
+    RetentionPolicy,
+};
+#[doc(hidden)]
+pub use arena::{ArenaStorage, storage as arena_storage};
+
 /// The future an async store method returns: `Send`, except on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub type CasFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
@@ -165,6 +179,9 @@ where
     }
 
     fn relabel(&self, fact: Fact<Self>) -> Result<Fact<Self>, covalence_lib_cid::Error> {
+        if fact.claim().codec() == self.codec() {
+            return Ok(fact);
+        }
         fact.with_codec(self.codec())
     }
 }
@@ -213,6 +230,15 @@ pub trait Get<K: Key = Cid> {
     /// [`Get::get_unchecked`] by default.
     fn get_fact_unchecked(&self, key: &K) -> Result<Option<Fact<K>>, Error> {
         to_fact(key, self.get_unchecked(key)?)
+    }
+
+    /// Return an already verified whole fact that fits within `max_bytes`.
+    ///
+    /// The default returns `None`. `None` only means this fast path could not
+    /// answer; use a bounded byte read to distinguish absence from other cases.
+    /// The returned fact may use another codec for the same multihash.
+    fn get_retained_fact(&self, _key: &K, _max_bytes: usize) -> Result<Option<Fact<K>>, Error> {
+        Ok(None)
     }
 }
 
@@ -406,6 +432,113 @@ impl<K: Key, T: AsyncGet<K> + ?Sized> AsyncGetExt<K> for T {}
 /// local cache), but `get_fact` and `aget_fact` are correct either way. Do not
 /// call the sync methods on an async runtime thread: they may block.
 pub trait Cas: Get + Put + AsyncGet + AsyncPut {
+    /// The storage authority for collecting arena views.
+    #[doc(hidden)]
+    fn arena_storage(&self) -> Option<&dyn ArenaStorage> {
+        None
+    }
+
+    /// Whether this store implements arena collection.
+    fn collects_arenas(&self) -> bool {
+        self.arena_storage().is_some()
+    }
+
+    /// This collecting arena's ID, or `None` for a store or forwarding view.
+    fn arena_id(&self) -> Option<ArenaId> {
+        None
+    }
+
+    /// The handle this arena was opened on, if any.
+    fn parent(&self) -> Option<Arc<dyn Cas>> {
+        None
+    }
+
+    /// The options and lifecycle state of this collecting scope.
+    fn arena_info(&self) -> Result<ArenaInfo, Error> {
+        self.arena_storage()
+            .ok_or_else(|| Op::ArenaInfo.unsupported())?
+            .describe(self.arena_id().unwrap_or(ArenaId::ROOT))
+    }
+
+    /// Close this arena and apply its close policy.
+    ///
+    /// Close is explicit and idempotent. A collecting scope must have no
+    /// open children. Its pins and reader guards survive. Reads still see
+    /// the store, and new writes fail. For the root and forwarding views
+    /// close does nothing.
+    fn close(&self) -> Result<Reclaimed, Error> {
+        match (self.arena_id(), self.arena_storage()) {
+            (Some(id), Some(storage)) => storage.close_scope(id),
+            _ => Ok(Reclaimed::default()),
+        }
+    }
+
+    /// Close this arena asynchronously. Local stores may block.
+    fn aclose(&self) -> CasFuture<'_, Reclaimed> {
+        ready(self.close())
+    }
+
+    /// Release this scope's ordinary claim on a block, if present.
+    ///
+    /// Does not release pins or reader guards. Collect with [`Cas::gc`].
+    fn delete(&self, key: &Cid) -> Result<bool, Error> {
+        match (self.arena_id(), self.arena_storage()) {
+            (Some(id), Some(storage)) => storage.delete_in(id, key),
+            _ => Err(Op::Delete.unsupported()),
+        }
+    }
+
+    /// Apply this scope's sweep policy and reclaim unclaimed physical blocks.
+    ///
+    /// Policies in other scopes are left alone. Sweeping the root only
+    /// reclaims already unclaimed blocks. Returned counts describe payloads,
+    /// regardless of when storage pages or allocator memory are reused.
+    fn gc(&self) -> Result<Reclaimed, Error> {
+        self.arena_storage()
+            .ok_or_else(|| Op::Gc.unsupported())?
+            .sweep(self.arena_id().unwrap_or(ArenaId::ROOT))
+    }
+
+    /// Pin a checked root and its transitive DRISL links in this scope.
+    ///
+    /// Repeated pins of the same CID in the same scope are idempotent.
+    /// Other codecs are leaves. A missing, corrupt or invalid block fails
+    /// the entire operation. Walks allow up to 1,048,576 distinct CIDs and
+    /// 1 GiB of checked payload, counting codec and hash aliases separately.
+    fn pin(&self, root: &Cid) -> Result<(), Error> {
+        self.arena_storage()
+            .ok_or_else(|| Op::Pin.unsupported())?
+            .pin_root(self.arena_id().unwrap_or(ArenaId::ROOT), root, false)
+    }
+
+    /// Release this scope's pin on a root, even after close.
+    fn unpin(&self, root: &Cid) -> Result<bool, Error> {
+        self.arena_storage()
+            .ok_or_else(|| Op::Unpin.unsupported())?
+            .unpin_root(self.arena_id().unwrap_or(ArenaId::ROOT), root)
+    }
+
+    /// Atomically pin a checked root closure in this scope's parent.
+    ///
+    /// Both scopes must be open. The parent's pin survives closure or
+    /// collection of the source scope. Release it with [`Cas::unpin`]
+    /// on the parent. Uses the same walk and limits as [`Cas::pin`].
+    fn promote(&self, root: &Cid) -> Result<(), Error> {
+        match (self.arena_id(), self.arena_storage()) {
+            (Some(id), Some(storage)) => storage.pin_root(id, root, true),
+            _ => Err(Op::Promote.unsupported()),
+        }
+    }
+
+    /// Protect a checked root closure for the lifetime of a reader guard.
+    ///
+    /// Acquire the guard before other threads release claims on the root.
+    /// Uses the same walk and limits as [`Cas::pin`].
+    fn hold(&self, root: &Cid) -> Result<ArenaReader<'_>, Error> {
+        let storage = self.arena_storage().ok_or_else(|| Op::Hold.unsupported())?;
+        ArenaReader::new(storage, self.arena_id().unwrap_or(ArenaId::ROOT), root)
+    }
+
     /// Whether the store holds bytes for `key`, unchecked, as
     /// [`Get::get_unchecked`] would find them. Reads them by default; stores
     /// override it to avoid that.
@@ -453,17 +586,7 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     /// bytes in an earlier pass over them. This method does not compute an
     /// unknown CID.
     fn put_from(&self, cid: Blake3, reader: &mut dyn Read, len: u64) -> Result<Cid, Error> {
-        let mut bytes = Vec::new();
-        let read = reader
-            .take(len)
-            .read_to_end(&mut bytes)
-            .map_err(|source| Error::Io { source })?;
-        if (read as u64) < len {
-            return Err(Error::Io {
-                source: io::ErrorKind::UnexpectedEof.into(),
-            });
-        }
-        self.put_fact(Fact::new(cid, bytes.into())?.widen())
+        put_from(self, cid, reader, len)
     }
 
     /// Write the bytes under `key` to `writer`, checked as
@@ -537,6 +660,25 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     }
 }
 
+fn put_from(
+    store: &(impl Put + ?Sized),
+    cid: Blake3,
+    reader: &mut dyn Read,
+    len: u64,
+) -> Result<Cid, Error> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .take(len)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io { source })?;
+    if (read as u64) < len {
+        return Err(Error::Io {
+            source: io::ErrorKind::UnexpectedEof.into(),
+        });
+    }
+    store.put_fact(Fact::new(cid, bytes.into())?.widen())
+}
+
 /// Up to `len` bytes of `bytes` from `start`, clipped at the end.
 fn slice(bytes: &Bytes, start: u64, len: u64) -> Bytes {
     let size = bytes.len() as u64;
@@ -583,6 +725,9 @@ impl Get for Arc<dyn Cas> {
     }
     fn get_fact_unchecked(&self, key: &Cid) -> Result<Option<Fact>, Error> {
         (**self).get_fact_unchecked(key)
+    }
+    fn get_retained_fact(&self, key: &Cid, max_bytes: usize) -> Result<Option<Fact>, Error> {
+        (**self).get_retained_fact(key, max_bytes)
     }
 }
 
@@ -642,6 +787,45 @@ impl AsyncPut for Arc<dyn Cas> {
 }
 
 impl Cas for Arc<dyn Cas> {
+    fn arena_storage(&self) -> Option<&dyn ArenaStorage> {
+        (**self).arena_storage()
+    }
+    fn arena_id(&self) -> Option<ArenaId> {
+        (**self).arena_id()
+    }
+    fn parent(&self) -> Option<Arc<dyn Cas>> {
+        (**self).parent()
+    }
+    fn collects_arenas(&self) -> bool {
+        (**self).collects_arenas()
+    }
+    fn arena_info(&self) -> Result<ArenaInfo, Error> {
+        (**self).arena_info()
+    }
+    fn close(&self) -> Result<Reclaimed, Error> {
+        (**self).close()
+    }
+    fn delete(&self, key: &Cid) -> Result<bool, Error> {
+        (**self).delete(key)
+    }
+    fn gc(&self) -> Result<Reclaimed, Error> {
+        (**self).gc()
+    }
+    fn pin(&self, root: &Cid) -> Result<(), Error> {
+        (**self).pin(root)
+    }
+    fn unpin(&self, root: &Cid) -> Result<bool, Error> {
+        (**self).unpin(root)
+    }
+    fn promote(&self, root: &Cid) -> Result<(), Error> {
+        (**self).promote(root)
+    }
+    fn hold(&self, root: &Cid) -> Result<ArenaReader<'_>, Error> {
+        (**self).hold(root)
+    }
+    fn aclose(&self) -> CasFuture<'_, Reclaimed> {
+        (**self).aclose()
+    }
     fn has(&self, key: &Cid) -> Result<bool, Error> {
         (**self).has(key)
     }
@@ -687,6 +871,20 @@ pub enum Op {
     Get,
     /// A write.
     Put,
+    /// A scope query or reopen.
+    ArenaInfo,
+    /// A scoped claim release.
+    Delete,
+    /// A garbage collection sweep.
+    Gc,
+    /// A root pin.
+    Pin,
+    /// A root pin release.
+    Unpin,
+    /// Promotion to a parent scope.
+    Promote,
+    /// A reader guard acquisition.
+    Hold,
 }
 
 impl Op {
@@ -724,6 +922,12 @@ pub enum Error {
     Unsupported {
         /// The operation.
         op: Op,
+    },
+    /// An arena operation failed.
+    #[snafu(display("{source}"))]
+    Arena {
+        /// The arena failure.
+        source: Box<ArenaError>,
     },
     /// A failure in the storage under a store.
     #[snafu(display("backend: {source}"))]

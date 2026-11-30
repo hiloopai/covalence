@@ -37,7 +37,7 @@ fn index(ino: Inode) -> Option<usize> {
 }
 
 impl Inodes {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(limit_paths: usize, limit_bytes: usize) -> Self {
         Self {
             slots: vec![Slot {
                 generation: 1,
@@ -50,8 +50,8 @@ impl Inodes {
             numbers: HashMap::from([(Path::root(), 0)]),
             free: None,
             key_bytes: 0,
-            limit_paths: 1 << 20,
-            limit_bytes: 128 << 20,
+            limit_paths,
+            limit_bytes,
         }
     }
 

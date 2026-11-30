@@ -86,7 +86,11 @@ static uid_t socket_owner(const char *path) {
     slash[slash == parent] = '\0';
     struct stat st;
     if (lstat(parent, &st)) system_error("stat socket directory");
-    if (!S_ISDIR(st.st_mode) || (st.st_mode & 022) || (st.st_uid != 0 && st.st_uid != geteuid()))
+    const char *configured = getenv("CASFS_DAEMON_UID");
+    uint64_t owner = configured ? number(configured) : geteuid();
+    if (owner >= UINT32_MAX) invalid("invalid CASFS_DAEMON_UID");
+    if (!S_ISDIR(st.st_mode) || (st.st_mode & 022) ||
+        (st.st_uid != owner && (configured || st.st_uid != 0)))
         invalid("untrusted socket directory");
     return st.st_uid;
 }

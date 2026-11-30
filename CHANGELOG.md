@@ -35,6 +35,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   ioctl and Unix socket interfaces support snapshots and fork handoffs with
   live authorization. Revocable native mounts guard data replies and
   invalidate filled pages after revocation. See the [mount documentation].
+- The Linux workspace fork broker can run under a dedicated non-root UID with
+  `CAP_SYS_ADMIN`. A daemon-owned group socket admits the configured client,
+  and the replay journal stays in daemon-private state.
+- Immutable Linux source mounts can report kernel `FORGET` traffic and inode
+  reclamation at shutdown with `CASFS_FORGET_STATS=1`.
 - `cov tree hash` and `covalence.tree.hash` hash a Unix directory without a
   destination store. The optional `sqlite-copy` feature enables verified,
   retryable copies into local SQLite.
@@ -75,6 +80,14 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Prolly maps support streaming differences through `Map::diff_iter`,
   bounded read-through traversal, and ordered indexing in Python through
   `Cas.put_map` and `Cas.map_get`.
+- The experimental Rust Prolly byte map supports atomic snapshot pins,
+  historical reads, and verified promotion. Its SQLite store can compress
+  changed nodes with bounded deltas and compact them without changing root CIDs.
+- Rust CAS handles can open nested storage arenas with store-wide reads and
+  per-arena write claims. Memory and SQLite stores support checked root pins,
+  reader guards, promotion to a parent, and policy-driven collection with
+  physical block and payload byte counts. SQLite records arena state across
+  reopens.
 - SQLite CAS supports atomic `SqliteCas::put_batch` for up to 128 blocks and
   16 MiB, alongside the unbounded `Put::put_many` trait method. Pooled readers
   can opt in to memory mapping with `SqliteCas::set_mmap_size`.
@@ -96,6 +109,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   `Cas.put_value` require strict DRISL by default. For values with BLAKE3
   links, use `View::stage_bdasl` in Rust or pass `profile="bdasl"` in Python.
   The encoded bytes and CIDs are compatible with existing reads.
+- Immutable mount lookups share path resolution work, and the scoped local
+  provider can reuse verified in-memory blocks without hashing them again.
 - File-backed SQLite CAS stores pool WAL readers and can combine concurrent
   writes into one commit. Pooled reads use system calls by default.
 - Rust callers can construct a BDASL CID from an existing digest in a
@@ -123,6 +138,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   succeeds. Directory streams can resume from a previously returned position.
 - Immutable mounts reclaim inactive inode identities and reuse decoded
   directory blocks while retaining per-read authorization.
+- Linux mounts return `EACCES` for denied data replies from `read`,
+  `sendfile` and `splice`. Linux 6.19 through 7.3.5 reports `EIO` when a
+  request fails while filling the page cache.
 
 [mount documentation]: crates/cas/mount/README.md
 

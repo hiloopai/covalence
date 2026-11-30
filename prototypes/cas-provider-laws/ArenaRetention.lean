@@ -178,6 +178,21 @@ theorem live_last_copy_refused (s : State) (block place : Nat)
     removeCopy s block place = (s, false) := by
   simp [removeCopy, last, live]
 
+/-- A checked destination keeps the last copy after the source is released. -/
+theorem handoff_preserves_last_copy (s : State) (source dest : Guard) (block place : Nat)
+    (distinct : dest.kind ≠ source.kind ∨ dest.id ≠ source.id)
+    (complete : dest.closure.all (fun b => !(s.copies b).isEmpty) = true)
+    (inClosure : block ∈ dest.closure) (last : s.copies block = [place]) :
+    let after := release (admit s dest) source.kind source.id
+    removeCopy after block place = (after, false) := by
+  have admitted : dest ∈ (admit s dest).guards := by
+    simp [admit, complete]
+  have member := release_keeps_other_guard (admit s dest) source.kind source.id dest distinct admitted
+  have live : covered (release (admit s dest) source.kind source.id) block = true :=
+    List.any_eq_true.mpr ⟨dest, member, List.contains_iff_mem.mpr inClosure⟩
+  apply live_last_copy_refused _ _ _ live
+  simpa [release, admit, complete] using last
+
 theorem move_preserves_snapshot_access (s : State) (block old new : Nat)
     (safe : Safe s) : Safe (removeCopy (copy s block new) block old).1 :=
   remove_safe _ _ _ (copy_safe s block new safe)

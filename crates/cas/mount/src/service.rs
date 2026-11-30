@@ -12,7 +12,7 @@ use fuser::{Config, MountOption, SessionACL};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use crate::backend::{Backend, KernelCache};
-use crate::control::{Engine, FRAME_SIZE};
+use crate::control::{CAP_FORK, Engine, FRAME_SIZE};
 use crate::fs::MountFs;
 use crate::socket::Server;
 
@@ -48,9 +48,10 @@ pub fn stop_fd() -> io::Result<nix::sys::signalfd::SignalFd> {
 /// identifying itself as gVisor is refused before mounting.
 ///
 /// Shutdown releases the listener and registered descriptors before unmounting.
-/// A root-owned direct mount uses a non-lazy unmount, then wakes and joins its reader.
-/// A busy mount returns `EBUSY` even if cleanup detaches it. A non-root mount
-/// or any helper-mounted session retains upstream cleanup and its connection check.
+/// A direct mount uses a non-lazy unmount, then wakes and joins its reader.
+/// A busy mount returns `EBUSY` even if cleanup detaches it. A helper-mounted
+/// session retains upstream cleanup and its connection check.
+/// A backend advertising durable forks requires direct mount and unmount authority.
 pub fn serve(
     backend: Arc<dyn Backend>,
     mount: &Path,
@@ -116,6 +117,7 @@ type Ready = std::sync::mpsc::SyncSender<(fuser::EagerMount, (u64, u64))>;
 impl ChildMount {
     /// Start a private service and wait for a usable root or startup error.
     ///
+    /// Requires direct Linux mount and unmount authority (`CAP_SYS_ADMIN`).
     /// A child may lose its broker grant independently of its writer fence.
     /// Returns `Unsupported` before mounting if its backend requests kernel caching.
     pub fn start(
@@ -220,6 +222,7 @@ fn serve_inner(
     (ready, pinned_abi): (Option<Ready>, Option<fuser::Version>),
 ) -> io::Result<()> {
     let info = backend.info()?;
+    let direct_required = ready.is_some() || backend.durable_controls().0 & CAP_FORK != 0;
     let worker = info.profile == crate::backend::WORKER_PROFILE;
     if worker && policy != KernelCache::Off {
         return Err(io::ErrorKind::Unsupported.into());
@@ -293,30 +296,32 @@ fn serve_inner(
         fence,
     );
     let native_write_flags = fs.native_write_flags.clone();
+    fs.service_uid = Some(rustix::process::geteuid().as_raw());
     fs.cache = cache.clone();
     fs.kernel_mode_readers = worker;
     fs.pinned_abi = pinned_abi;
+    fs.forget_summary = std::env::var_os("CASFS_FORGET_STATS").is_some_and(|value| value == "1");
     // Allocate fallible control resources before a session can serve. Fills
     // wait for the page sweeper, which starts below; they are refused if it never does.
     let (failed, failure) = std::os::unix::net::UnixStream::pair()?;
-    let session = fuser::Session::new(fs, mount, &config)?;
+    let session = if direct_required {
+        fuser::Session::new_direct(fs, mount, &config)?
+    } else {
+        fuser::Session::new(fs, mount, &config)?
+    };
     cache.attach(session.notifier())?;
     if let Some(file) = fuse_abort_file(mount) {
         cache.set_abort_file(file);
     }
     let mut child = None;
-    let finish: Box<dyn FnOnce() -> io::Result<()>> =
-        if rustix::process::geteuid().is_root() && session.is_direct_mount() {
-            let session = session.spawn_eager()?;
-            child = ready.map(|tx| (tx, session.mount().clone()));
-            Box::new(move || session.umount_and_join())
-        } else {
-            if ready.is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-            }
-            let session = session.spawn()?;
-            Box::new(move || session.umount_and_join())
-        };
+    let finish: Box<dyn FnOnce() -> io::Result<()>> = if session.is_direct_mount() {
+        let session = session.spawn_eager()?;
+        child = ready.map(|tx| (tx, session.mount().clone()));
+        Box::new(move || session.umount_and_join())
+    } else {
+        let session = session.spawn()?;
+        Box::new(move || session.umount_and_join())
+    };
     let stopping = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         use std::sync::mpsc::{RecvTimeoutError, channel};

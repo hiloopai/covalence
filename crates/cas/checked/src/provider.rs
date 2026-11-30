@@ -243,6 +243,15 @@ impl Provider for Legacy {
         let limit = (query.max_bytes() as u64)
             .checked_add(1)
             .ok_or(Error::Budget)?;
+        if let Some(fact) = self.store.get_retained_fact(&key, query.max_bytes())? {
+            if !fact.claim().same_multihash(&key) {
+                return Err(Error::Corrupt);
+            }
+            if fact.bytes().len() > query.max_bytes() {
+                return Err(Error::Budget);
+            }
+            return Ok(Some(Evidence::Fact(fact.with_codec(key.codec())?)));
+        }
         let Some(bytes) = self.store.get_range_unchecked(&key, 0, limit)? else {
             return Ok(None);
         };

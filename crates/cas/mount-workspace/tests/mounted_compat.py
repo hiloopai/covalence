@@ -361,12 +361,72 @@ def source_read(root):
     expect_errno(errno.ENOENT, (root / "missing").stat)
 
 
+def source_permissions(root):
+    target = root / "hello"
+    os.chdir(root)
+    require(os.access(target, os.R_OK | os.X_OK), "source-access", "owner lost read or execute access")
+    expect_errno(errno.ENOEXEC, lambda: subprocess.run([target], check=True))
+    plain = root / "g0000/n0000"
+    require(not os.access(plain, os.X_OK), "source-access", "non-executable file passed X_OK")
+    expect_errno(errno.EACCES, lambda: subprocess.run([plain], check=True))
+
+
+def source_foreign(root):
+    target = root / "hello"
+    expect_errno(errno.EACCES, target.stat)
+    expect_errno(errno.EACCES, target.read_bytes)
+
+
 def source_readonly(root):
     def create():
         with fd(root / "new", os.O_WRONLY | os.O_CREAT | os.O_EXCL):
             pass
     expect_errno(errno.EROFS, create)
     expect_errno(errno.EROFS, (root / "hello").unlink)
+
+
+def verify_libc_cookies(directory, entries):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.opendir.argtypes = (ctypes.c_char_p,)
+    libc.opendir.restype = ctypes.c_void_p
+    libc.readdir64.argtypes = (ctypes.c_void_p,)
+    libc.readdir64.restype = ctypes.c_void_p
+    libc.telldir.argtypes = (ctypes.c_void_p,)
+    libc.telldir.restype = ctypes.c_long
+    libc.seekdir.argtypes = (ctypes.c_void_p, ctypes.c_long)
+    libc.seekdir.restype = None
+    libc.closedir.argtypes = (ctypes.c_void_p,)
+    stream = libc.opendir(os.fsencode(directory))
+    require(stream, "opendir", str(directory))
+
+    def names():
+        for _ in range(len(entries) + 1):
+            ctypes.set_errno(0)
+            record = libc.readdir64(stream)
+            if not record:
+                code = ctypes.get_errno()
+                if code:
+                    raise OSError(code, os.strerror(code))
+                return
+            yield ctypes.string_at(record + 19)  # d_name in Linux struct dirent64
+        raise ContractError("libc-readdir", "too many directory entries")
+
+    try:
+        listing = names()
+        head = [next(listing) for _ in range(12)]
+        cookie = libc.telldir(stream)
+        require(cookie != -1, "telldir", str(directory))
+        tail = list(listing)
+        require(len(head) + len(tail) == len(entries) and set(head + tail) == entries,
+                "libc-readdir", "wrong initial directory listing")
+        libc.seekdir(stream, cookie)
+        require(list(names()) == tail, "seekdir", "saved cookie resumed at a different suffix")
+    finally:
+        libc.closedir(stream)
+
+
+def source_cookies(root):
+    verify_libc_cookies(root / "g0000", {b".", b".."} | {f"n{i:04}".encode() for i in range(1000)})
 
 
 def lookups(root, count):
@@ -427,7 +487,9 @@ WORKER = {
     "umask-exec": umask_exec, "unlink-recreate": unlink_recreate, "rename-open-target": rename_open_target,
     "concurrent-append": append, "directory-cookies": cookies,
 }
-SOURCE_CASES = {"source-read": source_read, "source-readonly": source_readonly}
+SOURCE_CASES = {"source-read": source_read, "source-readonly": source_readonly,
+                "source-permissions": source_permissions,
+                "source-cookies": source_cookies, "source-foreign": source_foreign}
 CASES = {**WORKER, **SOURCE_CASES, "directory-fsync": dirsync,
          "directory-fsync-noop": lambda root: dirsync(root, sync_parent=lambda _: None),
          "directory-fsync-readback": dirsync_readback,

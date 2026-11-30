@@ -395,6 +395,12 @@ pub trait Backend: Send + Sync + 'static {
     fn forget(&self, ino: Inode, nlookup: u64);
     /// Read verified attributes by stable inode, including unlinked open files.
     fn getattr(&self, ino: Inode) -> io::Result<Node>;
+    /// Read attributes and, when available from the same observation, link status.
+    ///
+    /// `None` asks the mount to query link status separately.
+    fn getattr_with_link(&self, ino: Inode) -> io::Result<(Node, Option<bool>)> {
+        Ok((self.getattr(ino)?, None))
+    }
     /// Return the inode's current namespace parent without taking a reference.
     ///
     /// The root is its own parent. Return `None` only for a verified detached

@@ -1,92 +1,47 @@
 use std::io::{self, Write};
 use std::ops::Range;
 
-use bao_tree::io::{outboard::PreOrderMemOutboard, sync::encode_ranges_validated};
-use bao_tree::{BlockSize, ChunkNum, ChunkRanges};
 use covalence_lib_cid::range::{CheckedRange, Extent};
 use covalence_lib_cid::{Blake3, Cid, Fact};
-use covalence_lib_data::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{Error, Evidence, Operation, Provider, Query};
 
-/// Untrusted Iroh proof bytes and the claimed length supplied by a provider.
-#[derive(Clone, Debug)]
-pub struct IrohProof {
-    /// Unauthenticated object length.
-    pub len: u64,
-    /// The headerless Bao response for the requested interval and right edge.
-    pub bytes: Bytes,
-}
+pub use covalence_lib_cid::range::IrohProof;
 
-/// In-memory Iroh outboard over a whole checked flat BLAKE3 block.
-pub struct IrohOutboard {
-    fact: Fact<Blake3>,
-    outboard: PreOrderMemOutboard,
-}
+/// In-memory Iroh outboard that implements the checked provider interface.
+pub struct IrohOutboard(covalence_lib_cid::range::IrohOutboard);
 
 impl IrohOutboard {
-    /// Build the outboard if its hash pairs fit the configured byte bound.
+    /// Build an outboard if its hash pairs fit the configured byte limit.
     pub fn new(fact: Fact<Blake3>, max_outboard_bytes: usize) -> Result<Self, Error> {
-        let groups = fact.bytes().len().div_ceil(16 * 1024);
-        if groups.saturating_sub(1) > max_outboard_bytes / 64 {
-            return Err(Error::Budget);
-        }
-        let outboard = PreOrderMemOutboard::create(fact.bytes(), BlockSize::from_chunk_log(4));
-        if outboard.root.as_bytes() != fact.claim().digest() {
-            return Err(Error::Corrupt);
-        }
-        Ok(Self { fact, outboard })
+        Ok(Self(covalence_lib_cid::range::IrohOutboard::new(
+            fact,
+            max_outboard_bytes,
+        )?))
     }
 
-    /// Produce a bounded proof for the range, including the authenticated right edge.
-    ///
-    /// For a request beyond EOF, produce only the right edge so the client
-    /// can authenticate the extent before rejecting the request.
+    /// Produce a bounded proof for the range and the authenticated right edge.
     pub fn prove(&self, range: Range<u64>, max_bytes: usize) -> Result<IrohProof, Error> {
-        let len = self.fact.bytes().len() as u64;
-        if range.start > range.end {
-            return Err(Error::Bounds);
-        }
-        let end = ChunkNum(len.saturating_sub(1) / 1024);
-        let mut ranges = ChunkRanges::from(end..);
-        if !range.is_empty() && range.end <= len {
-            ranges |=
-                ChunkRanges::from(ChunkNum(range.start / 1024)..ChunkNum(range.end.div_ceil(1024)));
-        }
-        let mut spool = Spool::new(max_bytes);
-        let result = encode_ranges_validated(
-            self.fact.bytes().as_ref(),
-            &self.outboard,
-            &ranges,
-            &mut spool,
-        );
-        if spool.exceeded() {
-            return Err(Error::Budget);
-        }
-        result.map_err(|_| Error::Corrupt)?;
-        Ok(IrohProof {
-            len,
-            bytes: spool.bytes.into(),
-        })
+        Ok(self.0.prove(range, max_bytes)?)
     }
 }
 
 impl Provider for IrohOutboard {
     fn read(&self, query: &Query<'_>) -> Result<Option<Evidence>, Error> {
         query.authorize_for(Operation::Read)?;
-        if query.key() != (*self.fact.claim()).into() {
+        if query.key() != (*self.0.fact().claim()).into() {
             return Ok(None);
         }
-        if self.fact.bytes().len() > query.max_bytes() {
+        if self.0.fact().bytes().len() > query.max_bytes() {
             return Err(Error::Budget);
         }
-        Ok(Some(Evidence::Fact(self.fact.clone().widen())))
+        Ok(Some(Evidence::Fact(self.0.fact().clone().widen())))
     }
 
     fn prove(&self, query: &Query<'_>, range: Range<u64>) -> Result<Option<IrohProof>, Error> {
         query.authorize_for(Operation::Read)?;
-        if query.key() != (*self.fact.claim()).into() {
+        if query.key() != (*self.0.fact().claim()).into() {
             return Ok(None);
         }
         self.prove(range, query.max_bytes()).map(Some)

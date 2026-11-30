@@ -1,4 +1,5 @@
 import CheckedExport
+import RangeWire
 import ObjectIndex
 import BoardContract
 import ArenaPublication
@@ -53,7 +54,7 @@ def models : List (String × (Nat → ModelCheck.Json) × Nat) :=
    ("arena-retention", ArenaRetention.document, 0),
    ("wiki-catalogue", WikiCatalogue.document, 0),
    ("prover-arena", ProverArena.document, 0),
-   ("checked-export", CheckedExport.document, 0),
+   ("checked-export", CheckedExport.document, 0), ("range-wire", RangeWire.document, 0),
    ("snapshot", CasSnapshot.Vectors.document, 10), ("dual-cursor", CasDualCursor.Vectors.document, 0),
    ("ordered-read", OrderedRead.Vectors.document, 0), ("history-text", HistoryText.document, 0),
    ("history-input", HistoryInput.document, 0),

@@ -23,62 +23,87 @@
 //! assert_eq!(store.len(), 1);
 //! # Ok::<(), covalence_cas_trait::Error>(())
 //! ```
+//!
+//! A child arena can hand off a root before releasing its writes.
+//!
+//! ```
+//! use covalence_cas_memory::MemoryCas;
+//! use covalence_cas_trait::{ArenaOptions, Cas, RetentionPolicy};
+//! let store = MemoryCas::default().into_dyn();
+//! let arena = store.arena(ArenaOptions {
+//!     policy: RetentionPolicy::PinOnly,
+//!     ..ArenaOptions::default()
+//! })?;
+//! let key = arena.put("keep".into())?;
+//! arena.promote(&key)?;
+//! assert_eq!(arena.close()?.blocks, 0);
+//! assert_eq!(store.get(&key)?.unwrap(), "keep");
+//! store.unpin(&key)?;
+//! assert_eq!(store.gc()?.bytes, 4);
+//! # Ok::<(), covalence_cas_trait::Error>(())
+//! ```
 #![deny(missing_docs)]
 
 use std::sync::RwLock;
 
-use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, map, ready};
+use covalence_cas_trait::{
+    ArenaStorage, AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, map, ready,
+};
 use covalence_lib_cid::{Blake3, Cid, Fact};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::{Bytes, HashTable};
 
+mod arena;
+
 /// An in-memory store of BLAKE3 facts; see the [crate] docs.
 ///
 /// [`Cas::info`] is `{"name": "memory"}`, and [`Cas::stats`] counts `blocks`
-/// and their `bytes`.
-///
-/// # Panics
-///
-/// Putting a new block panics if the store already holds 2³² blocks.
+/// and their `bytes`. Unscoped writes are durable unless released by an
+/// explicit `retain` call.
 #[derive(Default)]
 pub struct MemoryCas(RwLock<Table>);
 
-/// Facts in insertion order, indexed by key.
 #[derive(Default)]
 struct Table {
-    facts: Vec<Fact<Blake3>>,
-    index: HashTable<u32>,
+    blocks: HashTable<Block>,
+    arenas: arena::Arenas,
 }
 
-/// A table hash for `key`: its digest is already uniform.
+struct Block {
+    fact: Fact<Blake3>,
+    durable: bool,
+}
+
+/// A BLAKE3 digest already has uniformly distributed bits.
 fn hash(key: &Blake3) -> u64 {
     u64::from_le_bytes(key.digest()[..8].try_into().unwrap())
 }
 
-impl Table {
-    fn find(&self, key: &Blake3) -> Option<&Fact<Blake3>> {
-        let facts = &self.facts;
-        let i = self
-            .index
-            .find(hash(key), |&i| facts[i as usize].claim() == key)?;
-        Some(&facts[*i as usize])
-    }
+fn find<'a>(blocks: &'a HashTable<Block>, key: &Blake3) -> Option<&'a Block> {
+    blocks.find(hash(key), |block| block.fact.claim() == key)
+}
 
-    fn insert(&mut self, fact: Fact<Blake3>) {
-        if self.find(fact.claim()).is_some() {
-            return;
+impl Table {
+    fn insert(&mut self, fact: Fact<Blake3>, durable: bool) {
+        let key = fact.claim();
+        if let Some(block) = self
+            .blocks
+            .find_mut(hash(key), |block| block.fact.claim() == key)
+        {
+            block.durable |= durable;
+        } else {
+            self.blocks
+                .insert_unique(hash(key), Block { fact, durable }, |block| {
+                    hash(block.fact.claim())
+                });
         }
-        let Table { facts, index } = self;
-        let i = u32::try_from(facts.len()).expect("fewer than 2^32 blocks");
-        index.insert_unique(hash(fact.claim()), i, |&i| hash(facts[i as usize].claim()));
-        facts.push(fact);
     }
 }
 
 impl MemoryCas {
     /// The number of stored blocks.
     pub fn len(&self) -> usize {
-        self.0.read().unwrap().facts.len()
+        self.0.read().unwrap().blocks.len()
     }
 
     /// Whether the store is empty.
@@ -89,11 +114,22 @@ impl MemoryCas {
 
 impl Get<Blake3> for MemoryCas {
     fn get_unchecked(&self, key: &Blake3) -> Result<Option<Bytes>, Error> {
-        Ok(self.0.read().unwrap().find(key).map(|f| f.bytes().clone()))
+        Ok(find(&self.0.read().unwrap().blocks, key).map(|block| block.fact.bytes().clone()))
     }
 
     fn get_fact_unchecked(&self, key: &Blake3) -> Result<Option<Fact<Blake3>>, Error> {
-        Ok(self.0.read().unwrap().find(key).cloned())
+        Ok(find(&self.0.read().unwrap().blocks, key).map(|block| block.fact.clone()))
+    }
+
+    fn get_retained_fact(
+        &self,
+        key: &Blake3,
+        max_bytes: usize,
+    ) -> Result<Option<Fact<Blake3>>, Error> {
+        let table = self.0.read().unwrap();
+        Ok(find(&table.blocks, key)
+            .filter(|block| block.fact.bytes().len() <= max_bytes)
+            .map(|block| block.fact.clone()))
     }
 }
 
@@ -108,6 +144,13 @@ impl Get for MemoryCas {
             return Ok(None);
         };
         Ok(self.get_fact_unchecked(&key)?.map(Fact::widen))
+    }
+
+    fn get_retained_fact(&self, key: &Cid, max_bytes: usize) -> Result<Option<Fact>, Error> {
+        let Some(key) = key.raw_blake3() else {
+            return Ok(None);
+        };
+        Ok(self.get_retained_fact(&key, max_bytes)?.map(Fact::widen))
     }
 }
 
@@ -129,7 +172,7 @@ impl Put<Blake3> for MemoryCas {
     /// Stores `fact` without hashing.
     fn put_fact(&self, fact: Fact<Blake3>) -> Result<Blake3, Error> {
         let key = *fact.claim();
-        self.0.write().unwrap().insert(fact);
+        self.0.write().unwrap().insert(fact, true);
         Ok(key)
     }
 }
@@ -159,16 +202,39 @@ impl AsyncPut for MemoryCas {
 }
 
 impl Cas for MemoryCas {
+    fn arena_storage(&self) -> Option<&dyn ArenaStorage> {
+        Some(self)
+    }
+
     fn info(&self) -> Result<Value, Error> {
         Ok(map([("name", Value::String("memory".into()))]))
     }
 
     fn stats(&self) -> Result<Value, Error> {
         let table = self.0.read().unwrap();
-        let bytes = table.facts.iter().map(|f| f.bytes().len()).sum::<usize>();
+        let bytes = table
+            .blocks
+            .iter()
+            .map(|b| b.fact.bytes().len())
+            .sum::<usize>();
         Ok(map([
-            ("blocks", Value::Integer(table.facts.len() as i64)),
+            ("blocks", Value::Integer(table.blocks.len() as i64)),
             ("bytes", Value::Integer(bytes as i64)),
         ]))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MemoryCas {
+    /// Replace the unscoped live set and return the count of blocks removed.
+    ///
+    /// The caller supplies every unscoped root and in-flight write it needs.
+    /// Ordinary arena claims, pins and reader guards still protect their blocks.
+    pub fn retain(&self, live: &std::collections::HashSet<Blake3>) -> usize {
+        let mut table = self.0.write().unwrap();
+        for block in &mut table.blocks {
+            block.durable = live.contains(block.fact.claim());
+        }
+        table.collect().blocks as usize
     }
 }

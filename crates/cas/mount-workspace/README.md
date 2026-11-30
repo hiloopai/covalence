@@ -12,6 +12,69 @@ creation builds the acceptance scenario in a temporary in-memory CAS, copies
 **only the origin's reachable blocks** into the local store and creates a new
 workspace there. Recovery does not run the seeder.
 
+## Run the fork broker as a dedicated user
+
+The broker requires native Linux, read/write access to `/dev/fuse`, and
+effective `CAP_SYS_ADMIN` in the user namespace that owns its mount namespace.
+The daemon must retain that authority to unmount children. It uses direct
+FUSE mounts with `allow_other`, `default_permissions`, `nodev` and `nosuid`.
+When the mount syscall returns `EPERM`, broker startup returns
+`EOPNOTSUPP`. The direct path bypasses both `fusermount3` and its
+`user_allow_other` setting.
+
+For a systemd service using a dedicated `casfs` account, set these directives
+under `[Service]`. Set the same real and effective UID and GID, and let the
+daemon's private mount namespace disappear on worker loss.
+
+```ini
+User=casfs
+Group=casfs
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=yes
+PrivateMounts=yes
+PrivateUsers=no
+PrivateDevices=no
+UMask=0077
+```
+
+Any additional sandbox settings must allow opening `/dev/fuse`, reading
+`/proc/self/fdinfo` and `/proc/self/mountinfo`, and calling `mount(2)` and
+`umount2(2)`. If the unit restricts device access, allow `/dev/fuse rw`.
+
+Provision the state and runtime directories before starting the service.
+
+- Use a mode-0700 directory owned by `casfs` for `STATE`. Keep the block
+  store, replay journal and any provider credentials there or under equally
+  private directories. Run the local `policy STATE TENANT WORKSPACE_ID UID
+  EPOCH` command as `casfs`. The client UID must differ from both `casfs`
+  and root.
+- Own the broker directory and any separate parent socket directory as
+  `casfs`. For example, use mode 2750 and group `casfs-clients` on the
+  broker directory, then grant the client membership in that group. The
+  resulting sockets are mode 0660 and inherit the directory group. Use mode
+  0750 and that group on `slots/` and its empty slot directories so the
+  client can open a slot descriptor. If the daemon runs as root, sockets
+  remain mode 0600 and are owned by the selected client UID.
+- Use absolute paths without symlinks or `..`. Each directory in the mount,
+  slot, socket and state paths must be owned by the daemon or root, with no
+  group or other write bit. The client needs search access through the
+  runtime directories. The client receives the mounted root via the socket
+  and can use its descriptor across mount namespaces.
+
+Start the local broker with `casfs-workspace create-empty STATE WORKSPACE_ID
+BROKER/parent BROKER/parent.sock UID GID TENANT BROKER`. Pass the absolute
+paths and the intended client's numeric UID and GID. Use `open-existing`
+with the same state directory and workspace ID on restart.
+
+Group membership grants socket connection access. The kernel supplies the
+connecting UID and each packet's sender UID. Control ioctls carry the kernel's
+request UID. Both transports admit only the configured UID and check live authority
+before delivering a mounted root. Configure the clients to expect the numeric
+`casfs` UID with `CASFS_DAEMON_UID` for the C tools or the `daemon_uid`
+argument for the Python SDK. See the [fork and release
+rules](../mount/docs/control-abi.md#version-2-durable-local-controls).
+
 `create-empty-worker` selects `vc.cov.fs.x3.worker.c20.f10` (control code 4)
 on native Linux. Supply a daemon-private state directory: the mount checks
 do not protect direct access to the backing database. `open-existing` reads
@@ -29,6 +92,10 @@ world-writable directory. Chown to another identity, special permission bits,
 and device creation are refused. The mount uses `nosuid,nodev`, direct I/O and
 zero kernel attribute TTL. This local profile is unavailable with kernel
 caching or a broker domain. As on ext4, chmod does not revoke already open FDs.
+
+The x2 timestamp and x3 worker profiles both support `utimensat` and
+`futimens`. Linux handles POSIX and open-file-description advisory byte-range
+locks locally within each mount.
 
 Two optional flags after `GID` cache observations in the local daemon:
 
@@ -119,9 +186,9 @@ records; do not rely on it to reject an ID recycled across the two types.
 ## Local v2 worker
 
 Provision one private `STATE` (0700), an empty mountpoint, and a broker
-directory with up to 64 empty subdirectories under `slots/`. Use root-owned
-directories under trusted ancestors, not writable by any client. Run the
-service in an exclusive, non-propagating mount namespace; release worker
+directory with up to 64 empty subdirectories under `slots/`. Use
+[daemon-controlled directories](#run-the-fork-broker-as-a-dedicated-user).
+Run the service in an exclusive, non-propagating mount namespace. Release worker
 processes, descriptors and namespace references when fencing a dead worker.
 The local broker and FUSE callbacks currently share a privileged process.
 

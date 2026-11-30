@@ -40,11 +40,13 @@ pub fn run_driver(
         && op == "policy"
     {
         let state = Path::new(state);
-        crate::broker::trusted(state)?;
+        crate::broker::private_state(state)?;
         let uid = if uid == "deny" {
             None
         } else {
-            Some(uid.to_str().ok_or("invalid UID")?.parse()?)
+            let uid = uid.to_str().ok_or("invalid UID")?.parse()?;
+            crate::broker::client_uid(uid)?;
+            Some(uid)
         };
         crate::replay::Authority::open(state, parse_id(tenant)?, parse_id(root)?)?
             .policy(uid, epoch.to_str().ok_or("invalid epoch")?.parse()?)?;
@@ -117,13 +119,10 @@ pub fn run_driver(
     let config = match extra {
         [] => None,
         [tenant, broker] => {
-            use std::os::unix::fs::MetadataExt;
-            crate::broker::trusted(state)?;
-            if state.metadata()?.mode() & 0o077 != 0 || uid == 0 {
-                return Err("private state and ordinary client UID required".into());
-            }
+            crate::broker::private_state(state)?;
+            crate::broker::client_uid(uid)?;
             crate::broker::trusted(Path::new(mount))?;
-            crate::broker::trusted(Path::new(socket).parent().ok_or("socket parent")?)?;
+            crate::broker::socket_directory(Path::new(socket).parent().ok_or("socket parent")?)?;
             let auth = crate::replay::Authority::open(state, parse_id(tenant)?, id)?;
             auth.authorize(uid)?;
             Some((auth, Path::new(broker)))

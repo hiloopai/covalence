@@ -51,11 +51,14 @@ reads at or beyond EOF check that the directory entry's size matches the
 linked raw block or file index root. Checking an index root does not fetch
 its chunks; a nonempty range read checks only the index paths and chunks it
 touches. Missing or inconsistent evidence returns `EIO`. The mount checks the
-live grant after preparing read bytes. A denied file-data reply returns `EIO`,
-including during `sendfile` and `splice`. A syscall can return a prefix from
-earlier replies if a later reply fails. Denied metadata access returns
-`EACCES`. The local workspace driver reports `ESTALE` when its persisted
-writer fence no longer matches.
+live grant after preparing read bytes. A denied file-data reply returns
+`EACCES`, like denied metadata access, including during `sendfile` and
+`splice`. The kernel reports a failed page-cache fill itself: before Linux
+7.3.6 and 7.4, `sendfile` and `splice` of a direct-I/O file fill the page cache
+unless the descriptor has `O_DIRECT`, and Linux 6.19 through 7.3.5 return
+`EIO` for any failed fill. A syscall can return a prefix from earlier replies
+if a later reply fails. The local workspace driver reports `ESTALE` when its
+persisted writer fence no longer matches.
 
 On native Linux, a mount with a revocable read grant and kernel caching off
 serves memory-mapped files and readahead through the page cache under the
@@ -102,16 +105,32 @@ The immutable mount caches decoded directory nodes. Its 16 MiB byte limit
 counts their **encoded** sizes. In a fill test, 309 distinct 1,023-entry
 leaves occupied 16 MiB encoded and increased process RSS by 95.4 MiB
 (about 6×). This was one mount with that leaf shape, not a limit on RSS.
-The mounted lookup benchmark uses `Legacy::local`, which re-hashes each
-block with BLAKE3 on every checked read, including decoder-cache hits.
+The mounted lookup benchmark uses `Legacy::local` over `MemoryCas`. The
+memory store can return the immutable fact it verified at insertion. The
+provider checks the requested digest, codec and byte limit, and the view
+checks the live grant on each read. Other stores can supply bounded bytes for
+the view to verify.
+
+Ordinary read admission checks the pinned root block. Each operation checks
+the blocks on the path it uses. Startup and control operations also check the
+root's first directory entry.
+
+Set `CASFS_FORGET_STATS=1` on a source mount to log a summary to stderr at
+shutdown. It counts single and batch messages from Linux, the references
+carried and released, and identities removed by `FORGET` or by closing an
+already forgotten handle. Live and peak identity counts include the permanent
+root. `highest_inode` records the highest assigned inode observed in a lookup
+reply. The summary is taken before releasing the remaining references at unmount.
 
 Linux builds use `fuser` from upstream revision
 `893dfeb4854828ad7ea1d68c934fa6a6964061f7` with local support for timed
-negative lookup replies and eager shutdown of sessions mounted directly by
-root. After a successful eager unmount, shutdown wakes and joins the FUSE
+negative lookup replies, exposing batched forget records, and eager shutdown
+of sessions mounted directly by the daemon. Direct mount and unmount require
+`CAP_SYS_ADMIN` in the user namespace that owns the mount namespace. After a
+successful eager unmount, shutdown wakes and joins the FUSE
 readers rather than waiting for the device to signal disconnection. A busy
-unmount is still an error. If direct mounting was denied and the helper mounted
-the filesystem instead, shutdown retains upstream helper cleanup and its connection
-check. See the [source pin](../../../vendor/fuser/SOURCE.toml).
+unmount is still an error. The fork broker requires direct mounts. For other
+services, a helper mount retains upstream cleanup and its connection check.
+See the [source pin](../../../vendor/fuser/SOURCE.toml).
 Distribute its
 [MIT notice](notices/fuser-MIT.txt) with binaries that include it.

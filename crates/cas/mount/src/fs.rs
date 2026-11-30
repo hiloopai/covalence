@@ -4,8 +4,11 @@
 //! project to 0755 when owner-execute is set and 0644 otherwise;
 //! directories report 0755 and symlinks 0777. Access time does not change on reads.
 //! Regular files use direct I/O unless a local immutable backend grants read caching.
-//! A backend access denial during a data read is `EIO`, including reads issued
-//! by `sendfile` and `splice`; lookup and control denials remain `EACCES`.
+//! A backend access denial is `EACCES` for data reads too, including reads
+//! issued by `sendfile` and `splice`. Linux reports a failed page-cache fill
+//! as it chooses: 6.19 through 7.3.5 drop the reply's errno and return `EIO`,
+//! and before 7.3.6 and 7.4 they fill the page cache for `sendfile` and
+//! `splice` on a direct-I/O file unless the descriptor has `O_DIRECT`.
 //! Linux can return a completed prefix if a later FUSE read in one syscall fails.
 //! The mount does not negotiate kernel writeback,
 //! shared writable mappings or ID-mapped requests. Visible `O_SYNC` and
@@ -42,8 +45,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     AccessFlags, BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner, OpenFlags, Owner,
-    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    ForgetOne, Generation, INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner, OpenFlags,
+    Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
     ReplyIoctl, ReplyOpen, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 
@@ -191,10 +194,29 @@ struct State {
     handles: HashMap<FileHandle, Handle>,
     next: u64,
     stale_handles: bool,
+    forget_summary: bool,
+    forget_stats: ForgetStats,
+}
+
+#[derive(Default)]
+struct ForgetStats {
+    forget_calls: u64,
+    batch_forget_calls: u64,
+    forgotten_nlookup: u64,
+    released_nlookup: u64,
+    reclaimed_by_forget: u64,
+    reclaimed_on_release: u64,
+    peak_live: usize,
+    highest_inode: Inode,
 }
 
 impl State {
+    fn live_inodes(&self) -> usize {
+        self.known.len() + usize::from(!self.known.contains_key(&ROOT))
+    }
+
     fn remember(&mut self, parent: Inode, name: &OsStr, node: Node) -> Result<()> {
+        let count = self.known.len();
         let known = self.known.entry(node.ino).or_insert(Known {
             edge: None,
             lookups: 0,
@@ -202,16 +224,24 @@ impl State {
         });
         known.lookups = known.lookups.checked_add(1).ok_or(Errno::EOVERFLOW)?;
         known.edge = Some((parent, name.as_bytes().to_vec()));
+        if self.forget_summary && self.known.len() != count {
+            self.forget_stats.peak_live = self.forget_stats.peak_live.max(self.live_inodes());
+            self.forget_stats.highest_inode = self.forget_stats.highest_inode.max(node.ino);
+        }
         Ok(())
     }
 
     fn forget(&mut self, backend: &dyn Backend, ino: Inode, count: u64) {
+        self.forget_stats.forgotten_nlookup =
+            self.forget_stats.forgotten_nlookup.saturating_add(count);
         if let Some(known) = self.known.get_mut(&ino) {
             let released = count.min(known.lookups);
             backend.forget(ino, released);
             known.lookups -= released;
+            self.forget_stats.released_nlookup += released;
             if known.lookups == 0 && known.opens == 0 {
                 self.known.remove(&ino);
+                self.forget_stats.reclaimed_by_forget += u64::from(ino != ROOT);
             }
         }
     }
@@ -276,6 +306,7 @@ impl State {
             known.opens -= 1;
             if known.opens == 0 && known.lookups == 0 {
                 self.known.remove(&ino);
+                self.forget_stats.reclaimed_on_release += u64::from(ino != ROOT);
             }
         }
         Ok(())
@@ -284,6 +315,7 @@ impl State {
 
 /// A single-principal Linux filesystem with mount-local handle and lookup lifetimes.
 pub struct MountFs {
+    pub(crate) service_uid: Option<u32>,
     // Set only by the service which installs Linux default_permissions and zero TTL.
     pub(crate) kernel_mode_readers: bool,
     pub(crate) cache: Arc<kernel::Cache>,
@@ -304,6 +336,7 @@ pub struct MountFs {
     pub(crate) assume_native: Option<bool>,
     pub(crate) native_write_flags: Arc<AtomicBool>,
     pub(crate) pinned_abi: Option<fuser::Version>,
+    pub(crate) forget_summary: bool,
 }
 
 impl Drop for MountFs {
@@ -315,6 +348,23 @@ impl Drop for MountFs {
             .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
+        if state.forget_summary {
+            use std::io::Write as _;
+            let stats = &state.forget_stats;
+            let _ = writeln!(
+                io::stderr().lock(),
+                "casfs forget_calls={} batch_forget_calls={} forgotten_nlookup={} released_nlookup={} reclaimed_by_forget={} reclaimed_on_release={} live_inodes={} peak_live_inodes={} highest_inode={}",
+                stats.forget_calls,
+                stats.batch_forget_calls,
+                stats.forgotten_nlookup,
+                stats.released_nlookup,
+                stats.reclaimed_by_forget,
+                stats.reclaimed_on_release,
+                state.live_inodes(),
+                stats.peak_live.max(1),
+                stats.highest_inode.max(ROOT),
+            );
+        }
         for (ino, known) in state.known.drain() {
             if known.lookups > 0 {
                 self.backend.forget(ino, known.lookups);
@@ -338,6 +388,7 @@ impl MountFs {
     ) -> Self {
         let session = hot_ops::session();
         Self {
+            service_uid: None,
             cache: Arc::new(kernel::Cache::new(crate::backend::KernelCache::Off)),
             kernel_mode_readers: false,
             backend,
@@ -354,6 +405,7 @@ impl MountFs {
             assume_native: None,
             native_write_flags: Arc::default(),
             pinned_abi: None,
+            forget_summary: false,
         }
     }
 
@@ -412,7 +464,14 @@ impl MountFs {
         ino: Inode,
         admission: Admission,
     ) -> Result<()> {
-        if ino == ROOT && req.uid() == Some(0) && admission != Admission::Write {
+        // The service opens the root to bind its socket and hand off a real
+        // directory FD. Content operations and ioctls still check the caller.
+        if ino == ROOT
+            && admission != Admission::Write
+            && req
+                .uid()
+                .is_some_and(|uid| uid == 0 || Some(uid) == self.service_uid)
+        {
             self.check_scope(admission)
         } else {
             self.check_as(req, admission)
@@ -685,10 +744,12 @@ impl Filesystem for MountFs {
         ) {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
-        self.state
+        let state = self
+            .state
             .get_mut()
-            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?
-            .stale_handles = bound.profile == SOURCE_PROFILE && !bound.writable;
+            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+        state.stale_handles = bound.profile == SOURCE_PROFILE && !bound.writable;
+        state.forget_summary = state.stale_handles && self.forget_summary;
         self.guard_page_fills = self.cache.guards_page_fills(
             self.backend.grant_can_be_revoked(),
             self.assume_native
@@ -735,7 +796,17 @@ impl Filesystem for MountFs {
     #[tracing::instrument(parent = &self.session, target = "covalence_cas", name = "cas.fuse.forget", skip_all)]
     fn forget(&self, _: &Request, ino: INodeNo, count: u64) {
         if let Ok(mut state) = self.state() {
+            state.forget_stats.forget_calls += 1;
             state.forget(self.backend.as_ref(), ino.0, count);
+        }
+    }
+
+    fn batch_forget(&self, _: &Request, nodes: &[ForgetOne]) {
+        if let Ok(mut state) = self.state() {
+            state.forget_stats.batch_forget_calls += 1;
+            for node in nodes {
+                state.forget(self.backend.as_ref(), node.nodeid().0, node.nlookup());
+            }
         }
     }
 
@@ -749,8 +820,12 @@ impl Filesystem for MountFs {
             if let Some(fh) = fh {
                 state.handle(ino.0, fh)?;
             }
-            let node = self.backend.getattr(ino.0)?;
-            self.attr(node, self.is_linked(&state, ino.0)?)
+            let (node, linked) = self.backend.getattr_with_link(ino.0)?;
+            let linked = match linked {
+                Some(linked) => linked,
+                None => self.is_linked(&state, ino.0)?,
+            };
+            self.attr(node, linked)
         })();
         match result {
             Ok(attr) => reply.attr(&fill.ttl(start, ino.0), &attr),
@@ -1099,10 +1174,7 @@ impl Filesystem for MountFs {
         })();
         let read = || {
             let _pin = self.file(ino.0, fh, true, false)?;
-            let data = self
-                .backend
-                .read(ino.0, offset, size)
-                .map_err(|error| data_read_error(error.into()))?;
+            let data = self.backend.read(ino.0, offset, size)?;
             if data.len() > size as usize {
                 return Err(Errno::EIO);
             }
@@ -1110,12 +1182,10 @@ impl Filesystem for MountFs {
         };
         match admitted {
             Err(error) => reply.error(error),
-            Ok(false) => {
-                match read().and_then(|data| self.release_data(data).map_err(data_read_error)) {
-                    Ok(data) => reply.data(&data),
-                    Err(error) => reply.error(error),
-                }
-            }
+            Ok(false) => match read().and_then(|data| self.release_data(data)) {
+                Ok(data) => reply.data(&data),
+                Err(error) => reply.error(error),
+            },
             Ok(true) => {
                 // A page-cache fill. The sweeper can end it early with `EIO`
                 // when fills close, so the reply is shared with it.
@@ -1133,7 +1203,7 @@ impl Filesystem for MountFs {
                 let released = fill
                     .admit_page(ino.0, offset, size, cancel)
                     .and_then(|flight| {
-                        let data = self.release_data(read()?).map_err(data_read_error)?;
+                        let data = self.release_data(read()?)?;
                         Ok((data, flight.publish()?))
                     });
                 if let Some(reply) = take_reply(&slot) {
@@ -1390,14 +1460,6 @@ impl Filesystem for MountFs {
     }
 }
 
-fn data_read_error(error: Errno) -> Errno {
-    if error == Errno::EACCES {
-        Errno::EIO
-    } else {
-        error
-    }
-}
-
 /// Take a fill's reply unless the page sweep already ended the fill.
 fn take_reply(slot: &Mutex<Option<ReplyData>>) -> Option<ReplyData> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -1414,7 +1476,7 @@ fn admit_data_read(
     lock_owner: Option<LockOwner>,
     check_scope: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
-    check_scope().map_err(data_read_error)?;
+    check_scope()?;
     Ok(guard_page_fills && lock_owner.is_none())
 }
 
@@ -1584,7 +1646,7 @@ mod tests {
             assert_eq!(
                 reply,
                 if revoke {
-                    Err(libc::EIO)
+                    Err(libc::EACCES)
                 } else {
                     Ok(bytes.to_vec())
                 }
@@ -1599,7 +1661,7 @@ mod tests {
         for marked in [false, true] {
             assert_eq!(
                 peer.call(15, ino, &read_in(fh, 4096, marked)),
-                Err(libc::EIO)
+                Err(libc::EACCES)
             );
         }
         assert_eq!(cache.sweep_pages().unwrap(), 0);
@@ -1623,11 +1685,9 @@ mod tests {
             });
             assert_eq!(
                 result,
-                if row["errno"].as_i64().unwrap() == 0 {
-                    Ok(row["fill"].as_bool().unwrap())
-                } else {
-                    assert_eq!(row["errno"].as_i64().unwrap(), i64::from(libc::EIO));
-                    Err(Errno::EIO)
+                match row["errno"].as_i64().unwrap() {
+                    0 => Ok(row["fill"].as_bool().unwrap()),
+                    errno => Err(Errno::from_i32(errno as i32)),
                 },
                 "{row}"
             );
@@ -1658,15 +1718,13 @@ mod tests {
             let result = admission.and_then(|_| {
                 let prepared = vec![1];
                 backend.set_authorized(row["live"].as_bool().unwrap());
-                fs.release_data(prepared).map_err(data_read_error)
+                fs.release_data(prepared)
             });
             assert_eq!(
                 result,
-                if row["errno"].as_i64().unwrap() == 0 {
-                    Ok(vec![1])
-                } else {
-                    assert_eq!(row["errno"].as_i64().unwrap(), i64::from(libc::EIO));
-                    Err(Errno::EIO)
+                match row["errno"].as_i64().unwrap() {
+                    0 => Ok(vec![1]),
+                    errno => Err(Errno::from_i32(errno as i32)),
                 },
                 "{row}",
             );

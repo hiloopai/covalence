@@ -16,7 +16,7 @@ use covalence_cas_workspace::{
 use covalence_lib_sqlite::Connection;
 
 const ID: WorkspaceId = WorkspaceId([108; 16]);
-const PROFILES: [Profile; 2] = [Profile::CANDIDATE, Profile::TIMESTAMPS];
+const PROFILES: [Profile; 3] = [Profile::CANDIDATE, Profile::TIMESTAMPS, Profile::WORKER];
 
 /// Fail unless `$result` is an error matching `$pattern`.
 macro_rules! assert_err {

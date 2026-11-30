@@ -1,4 +1,6 @@
 import CheckedExport
+import RangeWire
+import Reclamation
 import MirroredProvider
 import DrislAdmission
 import ObjectIndex
@@ -71,6 +73,10 @@ elab "#assert_standard_axioms " ns:ident : command => do
   logInfo m!"{ns.getId}: {checked} theorems, axioms used: {used.reverse}"
 
 #assert_standard_axioms CheckedExport
+#assert_standard_axioms RangeBlake3
+#assert_standard_axioms RangeProof
+#assert_standard_axioms RangeWire
+#assert_standard_axioms Reclamation
 #assert_standard_axioms MirroredProvider
 #assert_standard_axioms DrislAdmission
 #assert_standard_axioms CacheCompaction

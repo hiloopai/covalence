@@ -38,11 +38,18 @@ non-root UID, running the check as root also tests the server's UID check.
 
 Use one Linux `AF_UNIX/SOCK_SEQPACKET` connection per request. Integers in
 the payload are little-endian; descriptor numbers are **never** payload data.
-The server enables `SO_PASSCRED` before listening and checks the sender's UID
-on every packet. The C caller checks the reply's sender UID against the
-trusted socket directory's owner (root or the caller). The endpoint is mode
-0600, owned by the authorized UID. A root daemon can use a root-owned mode-0711
-parent so this UID can traverse the path but cannot replace the endpoint.
+The server checks the connecting UID with `SO_PEERCRED` and the sender's UID
+on every packet with `SO_PASSCRED`. `casctl` checks the listener and the reply's sender UID
+against the trusted socket directory's owner. The C clients accept root or
+the caller's UID by default. Set `CASFS_DAEMON_UID` to the configured
+numeric service UID for a separate non-root daemon. In `workspace.py`, pass
+the same UID as `Mount(..., daemon_uid=uid)`.
+
+A root daemon's endpoint is mode 0600 and owned by the authorized UID.
+A root-owned mode-0711 parent allows the client to traverse without changing
+the directory. A non-root daemon serving a separate UID owns the mode-0660
+endpoint, and the client needs access through its group. See the
+[non-root broker setup](../../mount-workspace/README.md#run-the-fork-broker-as-a-dedicated-user).
 
 | Command | Bytes after the four-byte command | `SCM_RIGHTS` in request | Success |
 | --- | --- | --- | --- |

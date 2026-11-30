@@ -30,8 +30,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      # Codec matrices share dependencies; full debug types exhaust runner disk.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Limit disk use across the workspace build and codec test matrix.
+      CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -70,13 +70,17 @@ jobs:
           stage=$(mktemp -d /tmp/covalence-replay.XXXXXX)
           chmod 755 "$stage"
           fixture=crates/cas/mount-workspace/tests/mounted_fork.py
-          cp --parents "$fixture" crates/cas/mount/clients/{workspace,socket_checks}.py "$stage"
+          nonroot=crates/cas/mount-workspace/tests/mounted_nonroot_broker.py
+          cp --parents "$fixture" "$nonroot" crates/cas/mount/clients/{workspace,socket_checks}.py "$stage"
+          cc -std=c11 -O2 -Wall -Wextra -Werror crates/cas/mount/clients/casctl.c -o "$stage/casctl"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I crates/cas/mount/include crates/cas/mount/clients/independent/casfs-client.c -o "$stage/independent"
           sudo unshare -m --propagation private python3 "$stage/$fixture" target/debug/casfs-workspace socket prototypes/cas-provider-laws/vectors/broker-replay.json
           sudo unshare -m --propagation private python3 "$stage/$fixture" target/debug/casfs-workspace socket concurrent-forks
           for transport in ioctl socket; do
             for scenario in busy-release revoked-redeem; do
               sudo unshare -m --propagation private python3 "$stage/$fixture" target/debug/casfs-workspace "$transport" "$scenario"
             done
+            sudo unshare -m --propagation private python3 -B "$stage/$nonroot" target/debug/casfs-workspace "$transport" "$stage"
           done
       - name: Check new file and directory timestamps through FUSE
         run: |
@@ -88,6 +92,12 @@ jobs:
           sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_cookie_cache.py target/debug/casfs-workspace
       - name: Check private, group and public file reads across chmod
         run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_worker_modes.py target/debug/casfs-workspace
+      - name: Check V2 syscalls on timestamp and worker mounts
+        run: |
+          stage=$(mktemp -d /tmp/covalence-v2.XXXXXX)
+          chmod 755 "$stage"
+          cp crates/cas/mount-workspace/tests/{mounted_v2,mounted_timestamps,mounted_compat}.py "$stage/"
+          sudo unshare -m --propagation private python3 -B "$stage/mounted_v2.py" target/debug/casfs-workspace
       - name: Check split reads and data syscall errno across revocation
         run: |
           cargo build --locked -p covalence-cas-mount --example casfs-fixture-revocation
@@ -113,7 +123,7 @@ jobs:
         run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_admission.py target/debug/casfs-workspace
   mounted-lookup-scale:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -128,6 +138,14 @@ jobs:
           cp crates/cas/mount-workspace/tests/mounted_compat.py "$stage/"
           sudo unshare -m --propagation private python3 -B crates/cas/mount/tests/mounted_lookup_scale.py \
             target/release/examples/casfs-fixture-source "$stage/mounted_compat.py"
+      - name: Verify kernel FORGET during a 2,000,000-name scan
+        run: |
+          stage=$(mktemp -d /tmp/covalence-forget.XXXXXX)
+          chmod 755 "$stage"
+          cp crates/cas/mount-workspace/tests/mounted_compat.py "$stage/"
+          sudo unshare -m --propagation private python3 -B crates/cas/mount/tests/mounted_lookup_scale.py \
+            target/release/examples/casfs-fixture-source "$stage/mounted_compat.py" \
+            --lookups 2000000 --timeout 540 --trim
       - name: Bound decoder calls on the same lookup fixture
         env:
           RUSTFLAGS: -C instrument-coverage

@@ -34,14 +34,31 @@ static int connect_peer(const char *path, uid_t *expected) {
     if (slash) *slash = 0;
     struct stat parent;
     if (stat(slash ? (*addr.sun_path ? addr.sun_path : "/") : ".", &parent) < 0) fail("socket directory");
+    const char *configured = getenv("CASFS_DAEMON_UID");
+    uid_t owner = geteuid();
+    if (configured) {
+        char *end;
+        errno = 0;
+        unsigned long uid = strtoul(configured, &end, 10);
+        if (configured[0] < '0' || configured[0] > '9' || *end || errno || uid >= UINT32_MAX) {
+            errno = EINVAL; fail("CASFS_DAEMON_UID");
+        }
+        owner = (uid_t)uid;
+    }
     if (!S_ISDIR(parent.st_mode) || (parent.st_mode & 022) ||
-        (parent.st_uid != 0 && parent.st_uid != geteuid())) { errno = EACCES; fail("untrusted socket directory"); }
+        (parent.st_uid != owner && (configured || parent.st_uid != 0))) {
+        errno = EACCES; fail("untrusted socket directory");
+    }
     *expected = parent.st_uid;
     if (slash) *slash = '/';
     int peer = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     int one = 1;
     if (peer == -1 || setsockopt(peer, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) == -1 ||
         connect(peer, (struct sockaddr *)&addr, sizeof addr) == -1) fail(path);
+    struct ucred cred;
+    socklen_t len = sizeof cred;
+    if (getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &len) == -1) fail("SO_PEERCRED");
+    if (len != sizeof cred || cred.uid != *expected) { errno = EACCES; fail("untrusted listener UID"); }
     return peer;
 }
 

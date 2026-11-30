@@ -182,14 +182,19 @@ impl Mount {
         mountpoint: &Path,
         options: &[MountOption],
         acl: SessionACL,
+        require_direct: bool,
     ) -> io::Result<(Arc<DevFuse>, Mount)> {
         // Checked here, rather than in Session, so that every formatting of an option
         // value below can rely on it
         check_option_values(options)?;
+        if require_direct && !cfg!(all(target_os = "linux", fuser_mount_impl = "pure-rust")) {
+            return Err(nix::errno::Errno::EOPNOTSUPP.into());
+        }
 
         #[cfg(fuser_mount_impl = "pure-rust")]
         let (dev_fuse, mount_impl) = {
-            let (dev_fuse, mount) = fuse_pure::MountImpl::new(mountpoint, options, acl)?;
+            let (dev_fuse, mount) =
+                fuse_pure::MountImpl::new(mountpoint, options, acl, require_direct)?;
             (dev_fuse, MountImpl::Pure(mount))
         };
         #[cfg(fuser_mount_impl = "libfuse2")]
@@ -518,8 +523,13 @@ mod test {
     #[test]
     #[cfg(fuser_mount_impl = "pure-rust")]
     fn missing_mountpoint_is_named() {
-        let err =
-            Mount::new(Path::new("/nonexistent/mountpoint"), &[], SessionACL::Owner).unwrap_err();
+        let err = Mount::new(
+            Path::new("/nonexistent/mountpoint"),
+            &[],
+            SessionACL::Owner,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
     }
@@ -560,7 +570,7 @@ mod test {
     fn mount_option_rejected_by_libfuse() {
         let tmp = tempfile::tempdir().unwrap();
         let options = [MountOption::CUSTOM("max_read=not_a_number".to_owned())];
-        let err = Mount::new(tmp.path(), &options, SessionACL::default()).unwrap_err();
+        let err = Mount::new(tmp.path(), &options, SessionACL::default(), false).unwrap_err();
         assert_eq!(err.raw_os_error(), None, "{err}");
         assert!(err.to_string().contains("fuse_session_new"), "{err}");
     }
@@ -594,7 +604,8 @@ mod test {
 
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let options = [MountOption::FSName("fuser,ro".to_owned())];
-        let (_file, mount) = Mount::new(tmp.path(), &options, SessionACL::default()).unwrap();
+        let (_file, mount) =
+            Mount::new(tmp.path(), &options, SessionACL::default(), false).unwrap();
 
         let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
         let fields: Vec<&str> = mounts
@@ -618,7 +629,7 @@ mod test {
     fn mount_option_with_nul() {
         let tmp = tempfile::tempdir().unwrap();
         let options = [MountOption::FSName("no\0name".to_owned())];
-        let err = Mount::new(tmp.path(), &options, SessionACL::default()).unwrap_err();
+        let err = Mount::new(tmp.path(), &options, SessionACL::default(), false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -653,7 +664,7 @@ mod test {
         // want to try and clean up the directory if it's a mountpoint otherwise we'll
         // deadlock.
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
-        let (file, mount) = Mount::new(tmp.path(), &[], SessionACL::default()).unwrap();
+        let (file, mount) = Mount::new(tmp.path(), &[], SessionACL::default(), false).unwrap();
         assert!(is_mounted(&file));
 
         external_unmount(tmp.path());
@@ -681,7 +692,8 @@ mod test {
         // The mount table lists the canonical path
         let mountpoint = tmp.path().canonicalize().unwrap();
         let options = [MountOption::AutoUnmount];
-        let (file, mount) = Mount::new(&mountpoint, &options, SessionACL::default()).unwrap();
+        let (file, mount) =
+            Mount::new(&mountpoint, &options, SessionACL::default(), false).unwrap();
         assert!(is_mounted(&file));
 
         mount.umount().expect("unmount must succeed");
@@ -704,7 +716,7 @@ mod test {
         use std::mem::ManuallyDrop;
 
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
-        let (file_a, mount_a) = Mount::new(tmp.path(), &[], SessionACL::default()).unwrap();
+        let (file_a, mount_a) = Mount::new(tmp.path(), &[], SessionACL::default(), false).unwrap();
         assert!(is_mounted(&file_a));
 
         external_unmount(tmp.path());
@@ -713,7 +725,7 @@ mod test {
         // Mount an unrelated replacement filesystem at the same path. Nothing serves
         // it, so any teardown path that touches the mountpoint via the filesystem
         // would block
-        let (file_b, mount_b) = Mount::new(tmp.path(), &[], SessionACL::default()).unwrap();
+        let (file_b, mount_b) = Mount::new(tmp.path(), &[], SessionACL::default(), false).unwrap();
         assert!(is_mounted(&file_b));
 
         mount_a
@@ -771,7 +783,7 @@ mod test {
         // want to try and clean up the directory if it's a mountpoint otherwise we'll
         // deadlock.
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
-        let (file, mount) = Mount::new(tmp.path(), &[], SessionACL::default()).unwrap();
+        let (file, mount) = Mount::new(tmp.path(), &[], SessionACL::default(), false).unwrap();
         let mnt = cmd_mount();
         eprintln!("Our mountpoint: {:?}\nfuse mounts:\n{}", tmp.path(), mnt,);
         assert!(mnt.contains(&*tmp.path().to_string_lossy()));

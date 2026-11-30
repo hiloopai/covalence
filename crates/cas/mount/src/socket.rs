@@ -12,11 +12,11 @@ use crate::control::{Engine, REGISTER_BATCH, REGISTER_DIRECTORY};
 
 use rustix::fs::{FileType, chown, fstat};
 use rustix::io::Errno;
-use rustix::net::sockopt::{Timeout, set_socket_passcred, set_socket_timeout};
+use rustix::net::sockopt::{Timeout, set_socket_passcred, set_socket_timeout, socket_peercred};
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
-    accept_with, bind, listen, recvmsg, sendmsg, socket_with,
+    accept_with, bind, listen, recv, recvmsg, sendmsg, socket_with,
 };
 
 /// Maximum request or reply body, excluding the four-byte command or errno.
@@ -50,18 +50,23 @@ impl AsFd for Server<'_> {
 }
 
 impl<'engine> Server<'engine> {
-    /// Bind a mode-0600 socket owned by the authorized UID.
+    /// Bind a control socket for one authorized UID.
     ///
     /// Supply the already-mounted root and the same engine used by its ioctls.
     /// The caller owns the socket pathname and must remove it after shutdown. Existing names
     /// are never unlinked. Use a daemon-owned directory reached through trusted
-    /// ancestors. For a separate client UID, grant traversal but not write access.
+    /// ancestors. For a separate client UID, grant directory traversal without
+    /// directory write access. A root daemon gives the client a mode-0600
+    /// socket. A non-root daemon serving a different UID keeps ownership and
+    /// uses mode 0660 and the group's normal filesystem inheritance.
+    /// The kernel authenticates the connection UID and each message's sender UID.
     pub fn bind(path: &Path, root: File, engine: &'engine Engine) -> io::Result<Self> {
         let uid = engine.uid;
+        let daemon = rustix::process::geteuid();
         let parent = path.parent().ok_or(Errno::INVAL)?;
         let meta = fs::symlink_metadata(parent)?;
         if !meta.is_dir()
-            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.uid() != daemon.as_raw()
             || meta.mode() & 0o022 != 0
             || uid == u32::MAX
         {
@@ -77,8 +82,14 @@ impl<'engine> Server<'engine> {
         set_socket_passcred(&listener, true)?;
         bind(&listener, &SocketAddrUnix::new(path)?)?;
         let setup = || -> io::Result<()> {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-            if uid != meta.uid() {
+            let separate = uid != daemon.as_raw();
+            let mode = if separate && !daemon.is_root() {
+                0o660
+            } else {
+                0o600
+            };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            if separate && daemon.is_root() {
                 chown(path, Some(rustix::process::Uid::from_raw(uid)), None)?;
             }
             Ok(listen(&listener, 16)?)
@@ -145,6 +156,12 @@ impl<'engine> Server<'engine> {
 
     #[tracing::instrument(target = "covalence_cas", name = "cas.control.socket", skip_all)]
     fn request(&self, peer: BorrowedFd<'_>) -> io::Result<(Vec<u8>, Option<File>)> {
+        if socket_peercred(peer)?.uid.as_raw() != self.engine.uid {
+            // Use the receive timeout and discard one packet without accepting
+            // rights. A close with unread input can hide EACCES behind ECONNRESET.
+            let _ = recv(peer, &mut [0u8][..], RecvFlags::empty());
+            return Err(Errno::ACCESS.into());
+        }
         let mut space =
             [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2), ScmCredentials(1))];
         let mut ancillary = RecvAncillaryBuffer::new(&mut space);
@@ -234,5 +251,52 @@ impl<'engine> Server<'engine> {
         }
         .map_err(io::Error::from_raw_os_error)?;
         Ok((body, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::Memory;
+    use std::sync::Arc;
+
+    #[test]
+    fn bind_keeps_nonroot_socket_owned_by_daemon_and_uses_inherited_group() {
+        let daemon = rustix::process::geteuid();
+        let uid = if daemon.is_root() { daemon.as_raw() } else { 0 };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control");
+        let engine = Engine::new(uid, 1, Arc::new(Memory::new(true)));
+        let root = || File::open(dir.path()).unwrap();
+        let parent_group = dir.path().metadata().unwrap().gid();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o2750)).unwrap();
+        let _server = Server::bind(&path, root(), &engine).unwrap();
+        let meta = path.symlink_metadata().unwrap();
+        assert_eq!(meta.uid(), daemon.as_raw());
+        assert_eq!(meta.gid(), parent_group);
+        assert_eq!(
+            meta.mode() & 0o777,
+            if daemon.is_root() { 0o600 } else { 0o660 }
+        );
+        assert_eq!(
+            Server::bind(&path, root(), &engine)
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EADDRINUSE)
+        );
+
+        let other = dir.path().join("other");
+        for mode in [0o770, 0o707] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                Server::bind(&other, root(), &engine)
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            assert!(!other.exists());
+        }
     }
 }

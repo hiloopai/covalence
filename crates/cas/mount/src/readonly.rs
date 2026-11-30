@@ -7,10 +7,10 @@
 
 use std::error::Error as StdError;
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use covalence_cas_checked::{Error as CheckedError, View};
-use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Op, Put, ready};
+use covalence_cas_checked::{Error as CheckedError, RangeLimits, View};
+use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, ready};
 use covalence_cas_vfs::{Content, Entry, Path, Profile, Tree, file};
 use covalence_lib_cid::{Cid32, Fact, Format};
 use covalence_lib_data::Bytes;
@@ -23,8 +23,9 @@ mod inodes;
 use inodes::Inodes;
 
 struct Source {
-    view: View,
+    view: Arc<View>,
     max_block_bytes: usize,
+    max_record_bytes: usize,
 }
 
 impl Get for Source {
@@ -35,14 +36,14 @@ impl Get for Source {
     }
 
     fn get_fact_unchecked(&self, key: &Cid32) -> Result<Option<Fact<Cid32>>, Error> {
-        self.view
-            .get(*key, self.max_block_bytes)
-            .map_err(|error| Error::Io {
-                source: errno(match error {
-                    CheckedError::Denied => libc::EACCES,
-                    _ => libc::EIO,
-                }),
-            })
+        let limit = if key.format() == Format::DRISL_BLAKE3 {
+            self.max_record_bytes
+        } else {
+            self.max_block_bytes
+        };
+        self.view.get(*key, limit).map_err(|error| Error::Io {
+            source: checked_error(error),
+        })
     }
 }
 
@@ -70,13 +71,23 @@ fn errno(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
-fn read_error(error: covalence_cas_vfs::Error) -> io::Error {
+fn checked_error(error: CheckedError) -> io::Error {
+    match error {
+        CheckedError::Denied => errno(libc::EACCES),
+        CheckedError::Overloaded => errno(libc::EAGAIN),
+        CheckedError::Io { source } => source,
+        _ => io::Error::other(error),
+    }
+}
+
+fn read_error(error: impl StdError + 'static) -> io::Error {
     let mut cause: Option<&(dyn StdError + 'static)> = Some(&error);
     while let Some(source) = cause {
         if let Some(error) = source.downcast_ref::<io::Error>()
-            && error.kind() == io::ErrorKind::PermissionDenied
+            && let Some(code @ (libc::EACCES | libc::EAGAIN | libc::ENOMEM | libc::ENOSPC)) =
+                error.raw_os_error()
         {
-            return errno(libc::EACCES);
+            return errno(code);
         }
         cause = source.source();
     }
@@ -96,10 +107,26 @@ fn node((ino, generation): (Inode, u64), (kind, size): (Kind, u64)) -> Node {
     }
 }
 
+/// Resource policy for an online immutable mount.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Inode slots, including the permanently pinned root.
+    pub inode_slots: usize,
+    /// Bytes of encoded paths retained by the inode table.
+    pub inode_path_bytes: usize,
+    /// Bytes delivered per FUSE read.
+    pub read_bytes: usize,
+    /// Maximum bytes of encoded input for one metadata node.
+    pub record_bytes: usize,
+    /// Maximum range proof bytes, including the returned data.
+    pub proof_bytes: usize,
+}
+
 /// A pinned, immutable tree read through a scoped block provider.
 pub struct ReadOnly {
     tree: Tree,
     local_grant: bool,
+    ranges: Option<(Arc<View>, Limits)>,
     inodes: Mutex<Inodes>,
 }
 
@@ -118,12 +145,42 @@ impl ReadOnly {
     /// size, and 4,096 directory validation markers. These are not RSS limits.
     /// Plain directory listings do not acquire identities or lookup references.
     pub fn new(root: Cid32, view: View, max_block_bytes: usize) -> io::Result<Self> {
+        Self::open(root, view, max_block_bytes, None)
+    }
+
+    /// Open an online mount with bounded inode metadata, read buffers, and authenticated range reads.
+    /// Whole chunks use checked facts. A partial chunk requires a verified proof.
+    pub fn online(
+        root: Cid32,
+        view: View,
+        max_block_bytes: usize,
+        limits: Limits,
+    ) -> io::Result<Self> {
+        if limits.inode_slots == 0
+            || limits.read_bytes == 0
+            || limits.proof_bytes == 0
+            || limits.record_bytes == 0
+        {
+            return Err(errno(libc::EINVAL));
+        }
+        Self::open(root, view, max_block_bytes, Some(limits))
+    }
+
+    fn open(
+        root: Cid32,
+        view: View,
+        max_block_bytes: usize,
+        limits: Option<Limits>,
+    ) -> io::Result<Self> {
         if root.format() != Format::DRISL_BLAKE3 {
             return Err(errno(libc::EINVAL));
         }
+        let view = Arc::new(view);
         let source = Source {
-            view,
+            view: view.clone(),
             max_block_bytes,
+            max_record_bytes: limits
+                .map_or(max_block_bytes, |l| l.record_bytes.min(max_block_bytes)),
         }
         .into_dyn();
         let mount = Self {
@@ -133,7 +190,11 @@ impl ReadOnly {
                 root.cast().map_err(|_| errno(libc::EINVAL))?,
             ),
             local_grant: false,
-            inodes: Mutex::new(Inodes::new()),
+            ranges: limits.map(|limits| (view, limits)),
+            inodes: Mutex::new(Inodes::new(
+                limits.map_or(1 << 20, |l| l.inode_slots),
+                limits.map_or(128 << 20, |l| l.inode_path_bytes),
+            )),
         };
         mount.check_root()?;
         Ok(mount)
@@ -150,11 +211,66 @@ impl ReadOnly {
     ) -> io::Result<Self> {
         let mount = Self {
             tree: Tree::open_read_through(source, Profile::CANDIDATE, root),
-            inodes: Mutex::new(Inodes::new()),
+            ranges: None,
+            inodes: Mutex::new(Inodes::new(1 << 20, 128 << 20)),
             local_grant: true,
         };
         mount.check_root()?;
         Ok(mount)
+    }
+
+    fn read_online(
+        &self,
+        view: &View,
+        limits: Limits,
+        content: Content,
+        offset: u64,
+        size: u32,
+    ) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(u64::from(size).min(content.size - offset) as usize)
+            .map_err(|_| errno(libc::ENOMEM))?;
+        file::locate(
+            self.tree.cas().as_ref(),
+            Profile::CANDIDATE,
+            content,
+            offset,
+            size.into(),
+            &mut |extent| {
+                let error = |cause| covalence_cas_trait::Error::Io { source: cause };
+                let key = extent.chunk.into();
+                if extent.range.start == 0 && extent.range.end == extent.chunk_len {
+                    let fact = self
+                        .tree
+                        .cas()
+                        .get_fact(&key)?
+                        .ok_or_else(|| error(errno(libc::EIO)))?;
+                    if fact.bytes().len() as u64 != extent.chunk_len {
+                        return Err(error(errno(libc::EIO)).into());
+                    }
+                    out.extend_from_slice(fact.bytes());
+                } else {
+                    let proof = view
+                        .get_range(
+                            key,
+                            extent.range,
+                            RangeLimits {
+                                proof_bytes: limits.proof_bytes,
+                                fallback_bytes: None,
+                            },
+                        )
+                        .map_err(|cause| error(checked_error(cause)))?
+                        .ok_or_else(|| error(errno(libc::EIO)))?;
+                    if proof.extent().len() != extent.chunk_len {
+                        return Err(error(errno(libc::EIO)).into());
+                    }
+                    out.extend_from_slice(proof.bytes());
+                }
+                Ok(())
+            },
+        )
+        .map_err(read_error)?;
+        Ok(out)
     }
 
     fn extent(&self, declared: Content) -> io::Result<u64> {
@@ -180,6 +296,16 @@ impl ReadOnly {
     fn check_root(&self) -> io::Result<()> {
         self.tree.list(&Path::root(), None, 1).map_err(read_error)?;
         Ok(())
+    }
+
+    fn binding(&self) -> Info {
+        Info {
+            workspace_id: 0,
+            profile: SOURCE_PROFILE,
+            origin: self.tree.root().into(),
+            revision: 0,
+            writable: false,
+        }
     }
 
     fn path(&self, ino: Inode) -> io::Result<(Path, u64)> {
@@ -227,13 +353,19 @@ impl Backend for ReadOnly {
 
     fn info(&self) -> io::Result<Info> {
         self.check_root()?;
-        Ok(Info {
-            workspace_id: 0,
-            profile: SOURCE_PROFILE,
-            origin: self.tree.root().into(),
-            revision: 0,
-            writable: false,
-        })
+        Ok(self.binding())
+    }
+
+    fn read_info(&self) -> io::Result<Info> {
+        // The mount already validated this immutable root. Check its live
+        // grant here; the operation checks every block of its own path.
+        let binding = self.binding();
+        self.tree
+            .cas()
+            .get_fact(&binding.origin)
+            .map_err(read_error)?
+            .ok_or_else(|| errno(libc::EIO))?;
+        Ok(binding)
     }
 
     fn lookup(&self, parent: Inode, name: &[u8]) -> io::Result<Node> {
@@ -245,20 +377,19 @@ impl Backend for ReadOnly {
                 libc::EINVAL
             })
         })?;
-        let tree = &self.tree;
-        let parent_entry = tree
-            .lookup(&parent)
-            .map_err(read_error)?
-            .ok_or_else(|| errno(libc::EIO))?;
-        let root = parent_entry
-            .as_directory()
-            .ok_or_else(|| errno(libc::ENOTDIR))?;
-        let child = Path::from_names([name]).map_err(read_error)?;
-        let entry = tree
-            .at(root)
-            .lookup(&child)
-            .map_err(read_error)?
-            .ok_or_else(|| errno(libc::ENOENT))?;
+        let Some(entry) = self.tree.lookup(&path).map_err(read_error)? else {
+            // A miss can also mean an ancestor was missing or not a directory.
+            let parent = self
+                .tree
+                .lookup(&parent)
+                .map_err(read_error)?
+                .ok_or_else(|| errno(libc::EIO))?;
+            return Err(errno(if parent.is_directory() {
+                libc::ENOENT
+            } else {
+                libc::ENOTDIR
+            }));
+        };
         let attributes = self.attributes(entry)?;
         Ok(node(self.acquire_lookup(path)?, attributes))
     }
@@ -275,6 +406,11 @@ impl Backend for ReadOnly {
             (ino, generation),
             self.attributes(self.entry_at(&path)?)?,
         ))
+    }
+
+    fn getattr_with_link(&self, ino: Inode) -> io::Result<(Node, Option<bool>)> {
+        // A verified path in the pinned tree is always linked.
+        Ok((self.getattr(ino)?, Some(true)))
     }
 
     fn parent(&self, ino: Inode) -> io::Result<Option<Inode>> {
@@ -359,6 +495,13 @@ impl Backend for ReadOnly {
     }
 
     fn read(&self, ino: Inode, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+        if self
+            .ranges
+            .as_ref()
+            .is_some_and(|(_, limits)| size as usize > limits.read_bytes)
+        {
+            return Err(errno(libc::ENOMEM));
+        }
         let content = match self.entry(ino)? {
             Entry::File { content, .. } => content,
             Entry::Directory { .. } => return Err(errno(libc::EISDIR)),
@@ -367,6 +510,9 @@ impl Backend for ReadOnly {
         if size == 0 || offset >= content.size {
             self.extent(content)?;
             return Ok(Vec::new());
+        }
+        if let Some((view, limits)) = &self.ranges {
+            return self.read_online(view, *limits, content, offset, size);
         }
         let bytes = file::read(
             self.tree.cas().as_ref(),

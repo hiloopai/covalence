@@ -17,7 +17,9 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$dir/../../include" "$dir/casfs-client
 
 Every online command accepts `socket SOCKET` or `ioctl MOUNT SOCKET`. Even
 on the ioctl path, descriptor registration, ticket redemption and child
-release use the socket. `info` and `map` fall back to v1 only on `ENOTTY`.
+release use the socket. For a separate non-root daemon, set
+`CASFS_DAEMON_UID` to the configured numeric service UID. `info` and `map`
+fall back to v1 only on `ENOTTY`.
 Results are `key=value` lines unless documented as binary. Remote failures
 print `errno=N`, have empty stdout, and exit 1; usage and malformed replies
 exit 2.

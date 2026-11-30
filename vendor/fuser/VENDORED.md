@@ -17,10 +17,10 @@ diff -ru --exclude=SOURCE.toml --exclude=VENDORED.md "$dest" vendor/fuser
 
 Keep local source patches as separate commits after the import. Review the resulting diff against this baseline; remove the patch and local source when an upstream pin supplies the required behavior. Ship the MIT notice with binaries incorporating fuser.
 
-The Linux pure-Rust mount has one opt-in addition: a root-owned, single-reader
-session created by a successful direct mount syscall can unmount eagerly, wake
-its reader and wait for destruction. A helper mount retains upstream cleanup,
-even if the daemon runs as root and tried a direct mount first. The patch uses
+The Linux pure-Rust mount can require a direct mount syscall. A directly
+mounted session can unmount eagerly, wake its readers and wait for destruction
+with mount and unmount authority in its namespace. A helper mount retains
+upstream cleanup. The patch uses
 the existing request dispatcher; it does not change the FUSE protocol or the
 default background session. The direct dependency in the mount crate is
 intentional: a workspace-root Cargo patch would be ignored by a downstream

@@ -10,8 +10,10 @@ invalidates it at the next page sweep, regardless of fork support or write
 access. A late invalidation alone never stops the mount; only after an
 observed grant change does it fail closed, invalidating before it aborts. The
 abort itself evicts nothing. The Linux lock-owner marker identifies direct
-requests. Socket delivery, metadata locks and the kernel's application of an
-invalidation are implementation premises. -/
+requests. A revoked data reply is `EACCES`, like a metadata or control denial.
+The syscall error of a failed page-cache fill is the kernel's: Linux 6.19
+through 7.3.5 report it as `EIO`. Socket delivery, metadata locks and the
+kernel's application of an invalidation are implementation premises. -/
 
 namespace RevocationDelivery
 
@@ -19,12 +21,13 @@ inductive DataOp where
   | read | sendfile | splice
   deriving DecidableEq
 
-/-- A live release is the only way for tentative verified bytes to escape. -/
+/-- A live release is the only way for tentative verified bytes to escape. A
+refusal is the denied-access error, whichever syscall issued the read. -/
 def dataReply (_op : DataOp) (live : Bool) (prepared : List UInt8) : Except Nat (List UInt8) :=
-  if live then .ok prepared else .error 5 -- Linux EIO
+  if live then .ok prepared else .error 13 -- Linux EACCES
 
 theorem revoked_data_errno (op : DataOp) (prepared : List UInt8) :
-    dataReply op false prepared = .error 5 := rfl
+    dataReply op false prepared = .error 13 := rfl
 
 /-- Admission can use a lease. Release needs a fresh check of the grant and
 its pinned identity, even while that lease remains usable. -/
@@ -41,7 +44,7 @@ theorem release_requires_current_grant (op : DataOp)
 
 theorem warm_lease_cannot_release_after_removal (op : DataOp) (identityMatches : Bool)
     (prepared : List UInt8) :
-    release op true true false identityMatches prepared = .error 5 := rfl
+    release op true true false identityMatches prepared = .error 13 := rfl
 
 /-- Strict admission is selected by the native cache and authority policy.
 Write access and fork support do not affect that decision. -/
@@ -60,7 +63,7 @@ theorem native_unmarked_live_released (prepared : List UInt8) :
     nativeRead true false true prepared = .ok prepared := rfl
 
 theorem native_revoked_denied (strict lockOwner : Bool) (prepared : List UInt8) :
-    nativeRead strict lockOwner false prepared = .error 5 := rfl
+    nativeRead strict lockOwner false prepared = .error 13 := rfl
 
 /-- A successful cache-fill reply can warm a page. Direct replies leave the cache alone. -/
 def cacheAfter (warm lockOwner : Bool) (reply : Except Nat (List UInt8)) : Bool :=
@@ -88,6 +91,36 @@ theorem revocable_mount_warm_page_recorded (writable fork lockOwner live : Bool)
 theorem native_revoked_cache_stays_cold (strict lockOwner : Bool) (prepared : List UInt8) :
     cacheAfter false lockOwner (nativeRead strict lockOwner false prepared) = false := by
   cases lockOwner <;> rfl
+
+/-- How the kernel carries a data syscall to the daemon, a premise of the model.
+`direct`: one request per reply, with the reply's errno (direct I/O, a descriptor
+with `O_DIRECT`, `sendfile` and `splice` of a direct-I/O file from Linux 7.3.6
+and 7.4, gVisor). `fill`: a page-cache fill that returns the reply's errno
+(`sendfile` and `splice` of a plain descriptor before 6.19). `fillEio`: a fill
+whose failure Linux reports as `EIO` whatever the reply (6.19 through 7.3.5). -/
+inductive KernelPath where
+  | direct | fill | fillEio
+  deriving DecidableEq
+
+/-- The syscall's outcome for one reply on a path. -/
+def transfer (path : KernelPath) (reply : Except Nat (List UInt8)) : Except Nat (List UInt8) :=
+  match path, reply with
+  | .fillEio, .error _ => .error 5 -- Linux EIO
+  | _, r => r
+
+/-- After revocation no path delivers a byte; only a direct request or a fill
+that keeps the reply's errno reports the denial as `EACCES`. -/
+theorem revoked_transfer_refused (path : KernelPath) (op : DataOp) (prepared : List UInt8) :
+    transfer path (dataReply op false prepared) =
+      .error (if path = .fillEio then 5 else 13) := by
+  cases path <;> rfl
+
+theorem revoked_direct_denied (op : DataOp) (prepared : List UInt8) :
+    transfer .direct (dataReply op false prepared) = .error 13 := rfl
+
+theorem live_transfer_delivers (path : KernelPath) (op : DataOp) (prepared : List UInt8) :
+    transfer path (dataReply op true prepared) = .ok prepared := by
+  cases path <;> rfl
 
 /-! ## Page sweep
 
@@ -144,7 +177,9 @@ inductive PageOp where
   | admit (ino : Nat)
   /-- The fill of `ino` passed its final live check and replies. -/
   | publish (ino : Nat)
-  /-- The backend read or the final live check of the fill of `ino` failed. -/
+  /-- The backend read of the fill of `ino` failed, so it replies `EIO`. A fill
+  whose final live check fails is abandoned the same way and replies with
+  `dataReply`'s `EACCES`; the sweep is the same. -/
   | abandon (ino : Nat)
   /-- A live check observed a grant change. -/
   | observe
@@ -728,7 +763,7 @@ theorem split_at_revoke (b : UInt8) (bs suffix : List UInt8) :
       .ok (b :: bs) := rfl
 
 theorem no_release_after_revoke (first second : List UInt8) :
-    splitRead (dataReply .read false first) (dataReply .read false second) = .error 5 := rfl
+    splitRead (dataReply .read false first) (dataReply .read false second) = .error 13 := rfl
 
 /-- The result is (ticket still outstanding, descriptor released). -/
 def redeem (outstanding childLive parentLive : Bool) : Bool × Bool :=
@@ -832,10 +867,17 @@ def ticketRows : List Json :=
       Json.obj [("outstanding", .bool outstanding), ("child_live", .bool childLive),
         ("parent_live", .bool parentLive), ("remains", .bool remains), ("released", .bool released)]
 
+def errnoOf (r : Except Nat (List UInt8)) : Nat :=
+  match r with | .error e => e | .ok _ => 0
+
 def dataRows : List Json :=
   [("read", DataOp.read), ("sendfile", DataOp.sendfile), ("splice", DataOp.splice)].map
     fun (name, op) => Json.obj [("op", .str name),
-      ("revoked_errno", .num (match dataReply op false [1] with | .error e => e | .ok _ => 0))]
+      ("revoked_errno", .num (errnoOf (dataReply op false [1]))),
+      ("revoked_errno_by_path", .obj
+        [("direct", .num (errnoOf (transfer .direct (dataReply op false [1])))),
+         ("fill", .num (errnoOf (transfer .fill (dataReply op false [1])))),
+         ("fill_eio", .num (errnoOf (transfer .fillEio (dataReply op false [1]))))])]
 
 def nativeReadRows : List Json :=
   [true, false].flatMap fun strict =>
@@ -974,6 +1016,89 @@ def forkReservationRows : List Json :=
           Json.obj [("read", .bool read), ("write", .bool write), ("receipt_path", .str name),
             ("receipt_exists", .bool receiptExists), ("outcome", .str outcome)]
 
+/-! ## Online resource and peer admission
+
+The model admits a single read output, a control request, or a serialized spool
+append. The Bao verifier supplies the integrity and extent decisions. A spool
+measurement is the sum of existing layers under the workspace lock. -/
+
+def checkedRangeReply (requested cap : Nat) (verified sameExtent live : Bool)
+    (bytes : List UInt8) : Except Nat (List UInt8) :=
+  if requested > cap then .error 12 -- Linux ENOMEM
+  else if !live then dataReply .read false bytes -- Linux EACCES
+  else if !verified || !sameExtent then .error 5 -- Linux EIO
+  else dataReply .read true bytes
+
+theorem checked_range_bounded_and_verified (requested cap : Nat)
+    (verified sameExtent live : Bool) (bytes out : List UInt8)
+    (h : checkedRangeReply requested cap verified sameExtent live bytes = .ok out) :
+    requested ≤ cap ∧ verified = true ∧ sameExtent = true ∧ live = true ∧ out = bytes := by
+  unfold checkedRangeReply dataReply at h
+  split at h
+  · simp at h
+  · split at h
+    · simp at h
+    · split at h <;> simp_all [Nat.not_lt]
+
+theorem checked_range_over_cap_returns_enomem (requested cap : Nat)
+    (verified sameExtent live : Bool) (bytes : List UInt8)
+    (hover : cap < requested) :
+    checkedRangeReply requested cap verified sameExtent live bytes = .error 12 := by
+  simp [checkedRangeReply, hover]
+
+theorem checked_range_denied_returns_eacces (requested cap : Nat)
+    (verified sameExtent : Bool) (bytes : List UInt8)
+    (hcap : requested ≤ cap) :
+    checkedRangeReply requested cap verified sameExtent false bytes = .error 13 := by
+  simp [checkedRangeReply, dataReply, Nat.not_lt_of_ge hcap]
+
+theorem checked_range_integrity_or_extent_returns_eio (requested cap : Nat)
+    (verified sameExtent : Bool) (bytes : List UInt8)
+    (hcap : requested ≤ cap) (hbad : verified = false ∨ sameExtent = false) :
+    checkedRangeReply requested cap verified sameExtent true bytes = .error 5 := by
+  unfold checkedRangeReply
+  simp [Nat.not_lt_of_ge hcap]
+  rcases hbad with rfl | rfl <;> simp
+
+def checkedRangeRows : List Json :=
+  [(true, 4, 4), (false, 5, 4)].flatMap fun (withinCap, requested, cap) =>
+    [true, false].flatMap fun verified =>
+      [true, false].flatMap fun sameExtent =>
+        [true, false].map fun live =>
+          let errno := errnoOf (checkedRangeReply requested cap verified sameExtent live [1])
+          Json.obj [("within_cap", .bool withinCap), ("verified", .bool verified),
+            ("same_extent", .bool sameExtent), ("live", .bool live),
+            ("errno", .num errno)]
+
+def peerMayReceive (owner connectionUid packetUid : Nat) (rootMatches : Bool) : Bool :=
+  (owner == connectionUid) && (owner == packetUid) && rootMatches
+
+theorem peer_requires_both_uids_and_root (owner connectionUid packetUid : Nat)
+    (rootMatches : Bool) (h : peerMayReceive owner connectionUid packetUid rootMatches = true) :
+    owner = connectionUid ∧ owner = packetUid ∧ rootMatches = true := by
+  simpa [peerMayReceive, and_assoc] using h
+
+def spoolAppend (used additional cap : Nat) : Option Nat :=
+  if used + additional ≤ cap then some (used + additional) else none
+
+theorem spool_admitted_within_cap (used additional cap next : Nat)
+    (h : spoolAppend used additional cap = some next) :
+    next = used + additional ∧ next ≤ cap := by
+  unfold spoolAppend at h
+  split at h <;> simp_all
+
+theorem spool_excess_preserves_usage (used additional cap : Nat)
+    (h : cap < used + additional) :
+    (spoolAppend used additional cap).getD used = used := by
+  simp [spoolAppend, Nat.not_le_of_lt h]
+
+def spoolRows : List Json :=
+  [(0, 1, 0), (0, 1, 1), (3, 2, 5), (3, 3, 5), (5, 1, 4), (1, 2, 7)].map
+    fun (used, additional, cap) =>
+      Json.obj [("used", .num used), ("additional", .num additional), ("cap", .num cap),
+        ("admitted", .bool (spoolAppend used additional cap).isSome),
+        ("next", .num ((spoolAppend used additional cap).getD used))]
+
 def document (_depth : Nat) : Json :=
   .obj [("ticket", .arr ticketRows), ("data", .arr dataRows),
     ("native_read", .arr nativeReadRows), ("page_sweep", .arr sweepRows),
@@ -984,6 +1109,8 @@ def document (_depth : Nat) : Json :=
     ("page_residency_abort", delayedJson abortTicks abortFills [0, 150, 199, 200, 300]),
     ("receipt", .arr receiptRows),
     ("release", .arr releaseRows), ("cache_guard", .arr cacheGuardRows),
-    ("workspace_head", .arr workspaceHeadRows), ("fork_reservation", .arr forkReservationRows)]
+    ("workspace_head", .arr workspaceHeadRows), ("fork_reservation", .arr forkReservationRows),
+    ("checked_range", .arr checkedRangeRows),
+    ("spool_admission", .arr spoolRows)]
 
 end RevocationDelivery

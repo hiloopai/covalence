@@ -69,7 +69,7 @@ impl Wire {
         let unsafe_flags = InitFlags::FUSE_WRITEBACK_CACHE
             | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP
             | InitFlags::FUSE_ALLOW_IDMAP;
-        let mut offered = unsafe_flags | InitFlags::FUSE_INIT_EXT;
+        let mut offered = unsafe_flags | InitFlags::FUSE_INIT_EXT | InitFlags::FUSE_POSIX_LOCKS;
         if directory_ioctl {
             offered |= InitFlags::FUSE_HAS_IOCTL_DIR;
         }
@@ -80,6 +80,7 @@ impl Wire {
             u64::from(word(&negotiated, 12)) | u64::from(word(&negotiated, 32)) << 32,
         );
         assert!(!negotiated.intersects(unsafe_flags));
+        assert!(!negotiated.contains(InitFlags::FUSE_POSIX_LOCKS));
         assert_eq!(
             negotiated.contains(InitFlags::FUSE_HAS_IOCTL_DIR),
             directory_ioctl
@@ -488,7 +489,7 @@ fn immutable_data_is_direct_and_access_is_rechecked_on_every_read() {
     assert_eq!(wire.call(5, link, OWNER, &[]).unwrap(), b"run");
     assert_eq!(wire.call(14, link, OWNER, &[0; 8]), Err(libc::ELOOP));
     memory.set_authorized(false);
-    assert_eq!(wire.call(15, ino, OWNER, &packet), Err(libc::EIO));
+    assert_eq!(wire.call(15, ino, OWNER, &packet), Err(libc::EACCES));
     assert_eq!(wire.call(1, ROOT, OWNER, b"run\0"), Err(libc::EACCES));
     wire.finish();
 }
@@ -583,7 +584,7 @@ fn read_permit_never_releases_file_data_or_opens_new_handles() {
     assert_eq!(wire.call(15, ino, OWNER, &request).unwrap(), b"data");
     probe.deny_fresh.store(true, Ordering::SeqCst);
     assert!(probe.read_info().is_ok());
-    assert_eq!(wire.call(15, ino, OWNER, &request), Err(libc::EIO));
+    assert_eq!(wire.call(15, ino, OWNER, &request), Err(libc::EACCES));
     assert!(
         !wire
             .call(28, ROOT, OWNER, &io_request(dh, 0, 4096))

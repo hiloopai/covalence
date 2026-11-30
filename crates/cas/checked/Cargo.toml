@@ -27,6 +27,7 @@ tokio = { version = "1", features = ["io-util"] }
 zstd.workspace = true
 
 [dev-dependencies]
+bao = "=0.13.1"
 covalence-cas-checked-test-vectors = { path = "test-vectors" }
 covalence-cas-memory.workspace = true
 covalence-cas-sqlite.workspace = true
