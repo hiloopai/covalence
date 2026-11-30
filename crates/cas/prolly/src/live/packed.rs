@@ -9,7 +9,10 @@ use covalence_lib_cid::{Bdasl, Blake3, Cid, Format};
 use covalence_lib_data::Bytes;
 use covalence_lib_sqlite::{Connection, ResultCode, Transaction};
 
-use crate::node::Node;
+use crate::{
+    LexiconLayout,
+    node::{Node, decode},
+};
 
 use super::Error;
 
@@ -425,7 +428,7 @@ fn resolve(
 fn node_anchor(bytes: &[u8]) -> Option<Blake3> {
     // A stable leading key identifies likely predecessors. Branches use the
     // first two child keys to distinguish levels sharing the same first key.
-    let node = Node::decode(bytes)?;
+    let node = decode::<LexiconLayout>(bytes)?;
     let anchor = match node {
         Node::Leaf(entries) => [&[0], &entries.first()?.0[..]].concat(),
         Node::Branch(children) => {

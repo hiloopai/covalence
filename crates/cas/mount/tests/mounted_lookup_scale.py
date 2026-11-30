@@ -41,8 +41,9 @@ def check_decodes(profdata, profile, lookups):
                            text=True, capture_output=True, check=True).stdout
     # The first coverage counter is the function entry count. Require exactly
     # the Prolly decoder (not the file-index decoder or a closure within it).
-    [record] = [r for r in names.split('\n\n')
-                if r.startswith('<covalence_cas_prolly::node::Node>::decode\n')]
+    decoder = ('covalence_cas_prolly::node::decode'
+               '::<covalence_cas_prolly::layout::LexiconLayout>')
+    [record] = [r for r in names.split('\n\n') if r.startswith(decoder + '\n')]
     calls = int(record.split('# Counter Values:\n')[1].splitlines()[0])
     print(f'{calls} Prolly node decodes / {lookups} distinct path lookups', flush=True)
     # Includes cold fills, fixture construction and teardown. The two groups

@@ -13,9 +13,9 @@ use covalence_lib_error::snafu::{OptionExt, ensure};
 use hashlink::LruCache;
 
 use crate::{
-    Error, MalformedSnafu, MissingSnafu,
+    Error, Layout, MalformedSnafu, MissingSnafu, NodeOf,
     build::is_chunk,
-    node::{Node, names_node},
+    node::{decode, names_node},
 };
 
 /// The most encoded bytes a [`Cache`] keeps.
@@ -33,26 +33,34 @@ const MAX_NODES: usize = 4096;
 /// found to end it: the level, and whether the node was closed (not the last
 /// of its level). Checks that depend on the node's place in a tree are not
 /// cached; the caller makes them at every load.
-#[derive(Default)]
-pub(crate) struct Cache {
-    nodes: Mutex<Nodes>,
+pub(crate) struct Cache<L: Layout> {
+    nodes: Mutex<Nodes<L>>,
     read_through: bool,
 }
 
-struct Nodes {
-    lru: LruCache<Cid<Bdasl>, Kept>,
+impl<L: Layout> Default for Cache<L> {
+    fn default() -> Self {
+        Self {
+            nodes: Mutex::default(),
+            read_through: false,
+        }
+    }
+}
+
+struct Nodes<L: Layout> {
+    lru: LruCache<Cid<Bdasl>, Kept<L>>,
     bytes: usize,
 }
 
-impl Default for Nodes {
+impl<L: Layout> Default for Nodes<L> {
     fn default() -> Self {
         let lru = LruCache::new_unbounded();
         Self { lru, bytes: 0 }
     }
 }
 
-struct Kept {
-    node: Arc<Node>,
+struct Kept<L: Layout> {
+    node: Arc<NodeOf<L>>,
     size: usize,
     // The allowed levels are 0 through 64. Bitsets also prevent concurrent
     // misses for the same level from accumulating duplicate records.
@@ -60,7 +68,7 @@ struct Kept {
     closed_ends: u128,
 }
 
-impl Cache {
+impl<L: Layout> Cache<L> {
     pub(crate) fn read_through() -> Self {
         Self {
             read_through: true,
@@ -68,12 +76,12 @@ impl Cache {
         }
     }
 
-    fn nodes(&self) -> MutexGuard<'_, Nodes> {
+    fn nodes(&self) -> MutexGuard<'_, Nodes<L>> {
         self.nodes.lock().unwrap()
     }
 
-    /// The node at `cid`, checked as [`Node::decode`] checks it.
-    pub(crate) fn load(&self, cas: &dyn Cas, cid: Cid<Bdasl>) -> Result<Arc<Node>, Error> {
+    /// The node at `cid`, checked as [`decode`] checks it.
+    pub(crate) fn load(&self, cas: &dyn Cas, cid: Cid<Bdasl>) -> Result<Arc<NodeOf<L>>, Error> {
         ensure!(names_node(cid), MalformedSnafu { cid });
         // The store may enforce live authorization. In read-through mode the
         // cache skips decoding, never the checked read (not even on a miss).
@@ -89,7 +97,7 @@ impl Cache {
             Some(fact) => fact,
             None => cas.get_fact(&cid.into())?.context(MissingSnafu { cid })?,
         };
-        let node = Arc::new(Node::decode(fact.bytes()).context(MalformedSnafu { cid })?);
+        let node = Arc::new(decode::<L>(fact.bytes()).context(MalformedSnafu { cid })?);
         let size = fact.bytes().len();
         if size <= BUDGET {
             self.nodes()
@@ -103,7 +111,7 @@ impl Cache {
     pub(crate) fn is_chunk(
         &self,
         cid: Cid<Bdasl>,
-        node: &Node,
+        node: &NodeOf<L>,
         level: usize,
         closed: bool,
     ) -> bool {
@@ -130,8 +138,8 @@ impl Cache {
     }
 }
 
-impl Nodes {
-    fn keep(&mut self, cid: Cid<Bdasl>, node: Arc<Node>, size: usize, limit_nodes: bool) {
+impl<L: Layout> Nodes<L> {
+    fn keep(&mut self, cid: Cid<Bdasl>, node: Arc<NodeOf<L>>, size: usize, limit_nodes: bool) {
         let kept = Kept {
             node,
             size,
@@ -160,9 +168,10 @@ mod tests {
     #[test]
     fn read_through_reuses_decode_and_bounds_both_dimensions() {
         let store = MemoryCas::default().into_dyn();
-        let (empty, bytes) = Node::Leaf(Vec::new()).encode().unwrap();
-        store.put(bytes).unwrap();
-        let cache = Cache::read_through();
+        use crate::{LexiconLayout, LexiconTree};
+
+        let empty = LexiconTree::empty(store.clone()).unwrap().root();
+        let cache = Cache::<LexiconLayout>::read_through();
         let decoded = cache.load(&*store, empty).unwrap();
         assert!(Arc::ptr_eq(&decoded, &cache.load(&*store, empty).unwrap()));
 

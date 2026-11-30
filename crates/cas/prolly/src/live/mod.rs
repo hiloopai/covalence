@@ -41,7 +41,11 @@ use covalence_lib_error::snafu::Snafu;
 pub use packed::{Compaction, PackStats};
 pub use promotion::{PromotionReceipt, PromotionTarget};
 
-use crate::{Edit, Map, cache::Cache, node::Node};
+use crate::{
+    Edit, LexiconLayout, Map,
+    cache::Cache,
+    node::{Node, decode},
+};
 use packed::{Pack, PendingBlock};
 
 /// An operation on the live byte map.
@@ -275,7 +279,7 @@ struct Inner {
     reader: Arc<ReadCas>,
     roots: Mutex<Roots>,
     writer: Mutex<()>,
-    writer_cache: Arc<Cache>,
+    writer_cache: Arc<Cache<LexiconLayout>>,
 }
 
 /// A single-writer byte map with immutable, reference-counted snapshot pins.
@@ -600,7 +604,7 @@ impl<'a> Closure<'a> {
             if Blake3::try_from(cid).is_ok() {
                 return Ok(Some((cid, bytes)));
             }
-            let node = Node::decode(&bytes).ok_or(Error::InvalidBlock { cid })?;
+            let node = decode::<LexiconLayout>(&bytes).ok_or(Error::InvalidBlock { cid })?;
             self.stack.push((cid, Some(bytes)));
             match node {
                 Node::Leaf(entries) => {

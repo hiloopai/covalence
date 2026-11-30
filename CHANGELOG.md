@@ -25,7 +25,6 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - Rust callers can use `covalence_cas_memory::Table` directly to store and
   look up verified blocks by raw BLAKE3 CID without locking.
-
 - Rust and Python expose strict, BDASL and lenient DRISL decoding. Lenient is
   the compatibility default for this release. Its deprecation is planned for
   the next minor version, when default decoding will tighten. Select `bdasl`
@@ -91,6 +90,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python can import bounded OpenStreetMap full-history PBFs and query object
   versions and bounding boxes at a UTC timestamp. Queries expose tombstones,
   missing version ranges and unresolved references.
+- Rust Prolly trees support typed keys and values through a node layout.
+  `LexiconTree` selects the original layout used by Lake and the kernel checker,
+  preserving their stored nodes and root CIDs. `Map` remains an alias.
 - Prolly maps support streaming differences through `Map::diff_iter`,
   bounded read-through traversal, and ordered indexing in Python through
   `Cas.put_map` and `Cas.map_get`.
@@ -123,7 +125,6 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - **Breaking:** The complete-pack import benchmark now uses gitoxide for
   every run. Drop `--reader` from the Python harness and the reader argument
   from direct invocations of the Rust example.
-
 - The DASL documentation now specifies the DRISL nesting limit of 126 levels
   and the `TooDeep` error at 127.
 - **Breaking:** Checked staging and Python
@@ -136,6 +137,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   attributes within bounded caches. Each cache hit rechecks its backing facts
   through the scoped store, which can reuse verified in-memory blocks without
   hashing them again.
+- **Breaking:** Prolly `Edit` and `Change` now take key and value types.
+  If Rust cannot infer them, annotate with the bare type name to use byte
+  keys and DASL values.
 - File-backed SQLite CAS stores pool WAL readers and can combine concurrent
   writes into one commit. Pooled reads use system calls by default.
 - Rust callers can construct a BDASL CID from an existing digest in a
