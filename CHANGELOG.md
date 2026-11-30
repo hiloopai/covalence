@@ -64,6 +64,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- The DASL documentation now specifies the DRISL nesting limit of 126 levels
+  and the `TooDeep` error at 127.
 - File-backed SQLite CAS stores pool WAL readers and can combine concurrent
   writes into one commit. Pooled reads use system calls by default.
 

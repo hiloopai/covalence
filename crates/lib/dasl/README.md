@@ -27,11 +27,17 @@ DASL values and their DRISL encoding.
   `covalence-lib-cid`.
 - Integers are i64. `decode` rejects DRISL integers outside that range.
 - Floats give `Error::Float`, following the ATProto data model.
-- Nesting is limited to `MAX_DEPTH` (126). Dropping a much deeper hand-built
-  value can still overflow the stack.
+- Dropping a hand-built value nested far beyond `MAX_DEPTH` can overflow the
+  stack.
 - There is no size limit. Callers bound input size.
 
 ## Encoding and decoding
+
+The Covalence DASL wire contract accepts a maximum nesting depth of 126 for
+DRISL. Count each list or map on the deepest path through the value, including
+empty lists and maps. A scalar has depth 0, and `[]` and `{}` have depth 1.
+An otherwise valid value at depth 126 decodes successfully. At depth 127,
+both decoding and encoding return `Error::TooDeep`.
 
 - `Value::encode_to` streams DRISL to any `io::Write`, such as a hasher, after
   checking the whole value. `Value::encode` collects it into a `Vec`.

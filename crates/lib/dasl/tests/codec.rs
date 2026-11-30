@@ -207,6 +207,22 @@ fn depth_limit() {
 }
 
 #[test]
+fn drisl_nesting_boundary() {
+    // The Lean vectors end each chain in an empty list or map, which counts
+    // as a level. Each outer list has one item and each outer map has key "a".
+    for (outer, inner) in [(&[0x81][..], 0x80), (&[0xa1, 0x61, b'a'][..], 0xa0)] {
+        let mut depth_126 = outer.repeat(125);
+        depth_126.push(inner);
+        let decoded = Value::decode(&depth_126).unwrap();
+        assert_eq!(decoded.encode().unwrap(), depth_126);
+
+        let mut depth_127 = outer.repeat(126);
+        depth_127.push(inner);
+        assert!(matches!(Value::decode(&depth_127), Err(Error::TooDeep)));
+    }
+}
+
+#[test]
 fn max_depth_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(2 << 20)
