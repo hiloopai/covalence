@@ -36,6 +36,12 @@ __all__ = [
 
 __version__: str
 
+def _history_delta(base: bytes, target: bytes) -> tuple[int, int, bytes]:
+    """Split target bytes into an unchanged prefix, unchanged suffix and replacement."""
+def _history_patch(base: bytes, prefix: int, suffix: int, middle: bytes) -> bytes:
+    """Apply a history delta, rejecting ranges that overlap or exceed the base."""
+
+
 @final
 class TreeSnapshot:
     """A captured directory with its original consistency and readable tree."""
@@ -583,6 +589,10 @@ class Cas:
         """Store a Prolly map of strictly increasing byte keys and return its root CID."""
     def map_get(self, root: Cid, key: bytes) -> Value | None:
         """Read a checked path in a Prolly map, returning None for an absent key."""
+    def _history_rows(self, root: Cid) -> list[tuple[bytes, Value]]:
+        """Read all checked history map rows in key order."""
+    def _history_lookup(self, root: Cid, key: bytes) -> tuple[Value | None, int, int]:
+        """Read one checked map path and return its value, block count and byte count."""
     def put(self, data: _BytesLike) -> Cid:
         """Store `data` and return its raw BLAKE3 CID.
 

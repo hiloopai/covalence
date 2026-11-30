@@ -61,6 +61,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python can verify and retrieve pinned MediaWiki history, Common Crawl
   captures and regional OpenStreetMap cuts. The experimental wiki crate
   builds catalogues from a pinned library commit.
+- Python can index successive pinned Wikipedia releases and reuse unchanged
+  revisions. Release manifests link to the previous release and support
+  checked reads through bounded text deltas.
+- Python can import bounded OpenStreetMap full-history PBFs and query object
+  versions and bounding boxes at a UTC timestamp. Queries expose tombstones,
+  missing version ranges and unresolved references.
 - Prolly maps support streaming differences through `Map::diff_iter`,
   bounded read-through traversal, and ordered indexing in Python through
   `Cas.put_map` and `Cas.map_get`.

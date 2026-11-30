@@ -102,7 +102,7 @@ class Manifest:
     def _validate(self):
         from .wikipedia import Wikipedia
         from .commoncrawl import CommonCrawl
-        from .osm import Osm
+        from .osm import Osm, OsmHistory
 
         if _string(self.schema) != 'covalence.history/v1':
             raise ValueError('unsupported history manifest')
@@ -115,7 +115,7 @@ class Manifest:
             raise ValueError('expected a raw BLAKE3 root')
         _string(self.input_schema)
         translation = _string(self.translation)
-        for adapter in (Wikipedia, CommonCrawl, Osm):
+        for adapter in (Wikipedia, CommonCrawl, Osm, OsmHistory):
             if translation == adapter.translation:
                 adapter._validate_projection(self.input_schema, self.derived)
 

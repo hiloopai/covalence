@@ -56,7 +56,7 @@ def _xml_chunks(data: bytes):
         raise ValueError('incomplete bzip2 part')
 
 
-def _text(cas: Cas, attrs: dict, text: str) -> Cid | str:
+def _text(attrs: dict, text: str) -> bytes | str:
     if 'deleted' in attrs:
         return 'suppressed'
     data = text.encode('utf-8')
@@ -65,7 +65,7 @@ def _text(cas: Cas, attrs: dict, text: str) -> Cid | str:
         return 'absent'
     # Export length describes upstream storage, not necessarily the UTF-8
     # encoding of XML character data (e.g. after XML end-of-line handling).
-    return cas.put(data)
+    return data
 
 
 class _Index:
@@ -125,7 +125,7 @@ class _Index:
                 if local in self.rev:
                     raise ValueError(f'duplicate revision field: {local}')
                 if local == 'text':
-                    self.rev[local] = _text(self.cas, self.attrs, text)
+                    self.rev[local] = _text(self.attrs, text)
                 elif local == 'timestamp':
                     self.rev[local] = _timestamp(text)
                 else:
@@ -134,7 +134,9 @@ class _Index:
             if self.page is None:
                 raise ValueError('revision before page ID')
             rid, stamp = self.rev['id'], self.rev['timestamp']
-            record = Value([self.rev.get('parentid'), stamp, self.offset, self.rev.get('text', 'absent')])
+            parent = self.rev.get('parentid')
+            text = self.store_text(rid, parent, stamp, self.rev.get('text', 'absent'))
+            record = Value([parent, stamp, self.offset, text])
             self.rows.append((_key(self.page) + _key(rid), record))
             self.timeline.append((stamp, rid))
             self.revisions += 1
@@ -143,6 +145,21 @@ class _Index:
                 raise ValueError('missing page ID')
             self.rows.append((_key(self.page), Value([self.page_offset, sorted(self.timeline)])))
             self.pages += 1
+
+
+    def store_text(self, rid, parent, stamp, text):
+        return self.cas.put(text) if isinstance(text, bytes) else text
+
+
+def _project(index, data):
+    try:
+        for chunk in _xml_chunks(data):
+            index.parser.Parse(chunk, False)
+        index.parser.Parse(b'', True)
+    finally:
+        del index.parser  # callbacks hold index, including staged rows and store
+    index.rows.sort(key=lambda row: row[0])
+    return index.cas.put_map(index.rows)  # rejects duplicate page or revision keys
 
 
 class Wikipedia:
@@ -164,14 +181,7 @@ class Wikipedia:
     def derive(self, cas: Cas, data: bytes) -> Projection:
         """Parse the XML incrementally; keep index rows, not historical text, in memory."""
         index = _Index(cas)
-        try:
-            for chunk in _xml_chunks(data):
-                index.parser.Parse(chunk, False)
-            index.parser.Parse(b'', True)
-        finally:
-            del index.parser  # callbacks hold index, including staged rows and store
-        index.rows.sort(key=lambda row: row[0])
-        root = cas.put_map(index.rows)  # duplicate page or (page, revision) fails here
+        root = _project(index, data)
         return Projection({'history': str(root)}, {'boundary': 'end-of-part', 'pages': index.pages,
                                                    'revisions': index.revisions})
 

@@ -79,6 +79,37 @@ count replay, Gregorian field bounds, and completion across bzip2 members. Its
 the decoder, importer and query API. JSON tokenization, bzip2 and XML decoding
 are library assumptions, not proved parsers.
 
+## Wikipedia release manifest v2
+
+`covalence.history.wikipedia_release.ingest` indexes a pinned export-0.11
+part and stores a DRISL release manifest in the CAS. Keep its CID to reopen it
+with `Release.open`. Pass that CID as `previous` when importing the next
+release into the same store. The manifest links the prior manifest and the
+current Prolly index. It records the current source pin, page and revision
+counts, and checkpoint interval. The source archive stays with the caller.
+Use the v1 loader above when the original compressed part must be stored.
+
+- Revisions with the same page ID, revision ID, parent, timestamp, text state
+  and text digest reuse the previous text reference. Current offsets always
+  describe the current part. Queries use the selected release's index, so a
+  missing or suppressed revision in that release cannot fall back to text
+  from an older release. Open the older manifest explicitly to query it.
+- Full text blocks use raw CIDs. A delta is a DRISL block containing a link to
+  a full or delta base, a byte count to keep from each end of the base, and the
+  replacement bytes between them. The index records the reconstructed text
+  digest and chain length. The writer prefers an available parent, then the
+  preceding available occurrence when it is the immediately preceding
+  revision in the XML. It stores full text if the encoded delta would be as
+  large as the text or the next hop would reach the checkpoint interval.
+- The default checkpoint interval is 16, with a maximum of 15 delta hops.
+  The initial interval can be 1–32 and applies to all linked releases.
+  Interval 1 stores full text. Readers check every block and the final text
+  digest, and reject missing blocks or chains of the wrong length.
+- If import stops early, replay the same pinned compressed part with the
+  same previous manifest and settings. Import starts again at byte zero,
+  reusing committed blocks. It returns a manifest only after the entire
+  part and index are complete.
+
 ## Common Crawl and OpenStreetMap parts
 
 `history.commoncrawl.CommonCrawl` takes one complete compressed CDXJ block, a
@@ -101,8 +132,49 @@ source never delivered. `bbox` scans the retained geometry at an exact published
 cut, using inclusive integer longitude/latitude in ten-millionths of a degree.
 A way matches when it has a live node in the box; a segment crossing alone does
 not qualify. Missing way-node references are listed. Relations are searchable
-by ID but have no spatial projection. Adjacent identical manifests are
-idempotent; a conflicting sequence, gap, mixed feed or non-cut time is an error.
+by ID but have no spatial projection. Replay of an identical manifest for an
+already seen sequence is idempotent. A missing baseline or an invalid chain
+raises `SequenceError` with the expected and received sequence numbers. Queries
+outside the exact published cuts raise `ValueError`.
 
 Both readers assume manifests have already passed `verify` against independent
 source pins and adapters. Stores and manifests are the same as for Wikipedia.
+
+## OpenStreetMap full-history archives
+
+`OsmHistory` accepts one bounded [OSM history PBF](https://wiki.openstreetmap.org/wiki/PBF_Format)
+with the history flag and zlib blobs. It uses `osmium-tool` on `PATH` and
+accepts up to 64 MiB of expanded PBF frames. Supply the source's UTC cutoff
+as `through`. The cursor records the cutoff, distinct objects and version
+count, and the `history` root links the point index and ordered history shards.
+Replaying the same checked source and cutoff reuses identical blocks.
+
+```python
+from covalence.history import load, verify
+from covalence.history.osm import Archive, OsmHistory
+
+adapter = OsmHistory(through="2024-05-31T23:59:59Z")
+manifest = load(cas, source, adapter, data)
+verify(cas, source, adapter, manifest)
+archive = Archive(cas, manifest)
+state = archive.object_at("node", 123, "2024-05-01T00:00:00Z")
+area = archive.bbox("2024-05-01T00:00:00Z", (74138600, 437328500, 74140500, 437331500))
+```
+
+- `object_version` reads an exact version number. `object_at` selects the
+  latest eligible version at the inclusive UTC timestamp, breaking ties by
+  greatest version number. A query after `through` fails.
+- `visible` and `deleted` carry the observed version. `absent` means there is
+  no eligible version in the archive. A missing version between observed
+  versions, or before the first observed version if it exceeds one, produces
+  `version-gap`. A time strictly between the two observations around a gap,
+  or before a missing prefix's first observation, produces the same status.
+  Gap endpoints carry observed state. The archive gives no exact edit time
+  for an omitted version and may omit versions for reasons such as a redaction
+  or a regional extraction cut.
+- `snapshot` returns all live nodes, ways and relations plus gaps. `bbox` uses
+  the same vertex and E7 bounds rule as the regional reader and includes way
+  vertices in reference order. Both report unresolved references across the
+  full snapshot, including relation members. `Snapshot.require_references()`
+  raises `MissingReferenceError` with the referring object, target and target
+  state when a complete reference graph is required.

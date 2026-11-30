@@ -14,7 +14,7 @@
           python = pkgs.python313.withPackages (ps: [ ps.pytest ps.mypy ]);
         in {
           default = assert pkgs.rustc.version == toolchain; pkgs.mkShell {
-            packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer git direnv python maturin lld nodejs ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer git direnv python maturin lld nodejs osmium-tool ];
             PYO3_PYTHON = "${python}/bin/python3";
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
             shellHook = ''

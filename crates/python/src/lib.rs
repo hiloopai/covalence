@@ -1,6 +1,7 @@
 mod config;
 mod digest;
 mod errors;
+mod history;
 mod maps;
 mod streams;
 #[cfg(unix)]
@@ -1000,6 +1001,29 @@ impl PyCas {
             .map_err(maps::error)
     }
 
+    /// Read all checked history map rows in key order.
+    fn _history_rows<'py>(
+        &self,
+        py: Python<'py>,
+        root: &PyCid,
+    ) -> PyResult<Vec<(Bound<'py, PyBytes>, PyValue)>> {
+        self.history_rows(py, root).map(|rows| {
+            rows.into_iter()
+                .map(|(key, inner)| (PyBytes::new(py, &key), PyValue { inner }))
+                .collect()
+        })
+    }
+
+    /// Read one checked map path and return its value, block count and byte count.
+    fn _history_lookup(
+        &self,
+        py: Python<'_>,
+        root: &PyCid,
+        key: &[u8],
+    ) -> PyResult<(Option<PyValue>, u64, u64)> {
+        self.history_lookup(py, root, key)
+    }
+
     /// A new, empty store in memory.
     #[staticmethod]
     fn memory() -> Self {
@@ -1599,6 +1623,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlobFact>()?;
     config::add(m)?;
     digest::add(m)?;
+    history::add(m)?;
     errors::add(m)
 }
 
