@@ -1,0 +1,26 @@
+[package]
+name = "covalence-cas-car"
+description = "Bounded IPLD CAR archive I/O for content-addressed stores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cid = "0.11"
+futures = "0.3"
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+iroh-car = "0.5.1"
+tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+
+[lints]
+workspace = true

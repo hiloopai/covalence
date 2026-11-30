@@ -124,6 +124,7 @@ Stores:
 
 Formats:
 
+- [`crates/cas/car`](crates/cas/car/README.md): CARv1 and CARv2 archive I/O.
 - `crates/lib/git`: strict Git object parsing.
 - `crates/git/object`: the Git object model: formats, IDs and read access by ID.
 - `crates/git/pack`: Git packfiles and pack indexes, read in place.

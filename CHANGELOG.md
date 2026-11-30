@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust can read CARv1 archives and read and write indexed CARv2 archives,
+  including verified import and export through a content-addressed store.
+
 - The redb CAS cache stores BLAKE3 blocks locally with atomic batch writes,
   configurable durability and explicit removal and compaction.
 
