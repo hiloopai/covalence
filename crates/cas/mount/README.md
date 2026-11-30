@@ -116,10 +116,22 @@ Ordinary read admission checks the pinned root block. Each operation checks
 the blocks on the path it uses. Startup and control operations also check the
 root's first directory entry.
 
+Live inodes can retain resolved attributes and up to eight backing CIDs.
+The mount rechecks these facts in order before using those attributes or
+searching a resolved directory. Records share a 12 MiB budget and are
+released with their inode. Deeper paths and inodes without a record use the
+normal tree traversal.
+
+The private, scoped read-only source checks the request UID in the daemon
+and answers `access(2)` with the projected permissions. A lookup from the
+root checks the root's first directory entry before resolving the name.
+The kernel checks the executable bit for `execve(2)`.
+
 Set `CASFS_FORGET_STATS=1` on a source mount to log a summary to stderr at
 shutdown. It counts single and batch messages from Linux, the references
 carried and released, and identities removed by `FORGET` or by closing an
-already forgotten handle. Live and peak identity counts include the permanent
+already forgotten handle. It also counts admitted LOOKUP and GETATTR requests.
+Live and peak identity counts include the permanent
 root. `highest_inode` records the highest assigned inode observed in a lookup
 reply. The summary is taken before releasing the remaining references at unmount.
 

@@ -201,6 +201,9 @@ struct State {
 
 #[derive(Default)]
 struct ForgetStats {
+    lookup_calls: u64,
+    getattr_calls: u64,
+    root_getattr_calls: u64,
     forget_calls: u64,
     batch_forget_calls: u64,
     forgotten_nlookup: u64,
@@ -224,7 +227,9 @@ impl State {
             opens: 0,
         });
         known.lookups = known.lookups.checked_add(1).ok_or(Errno::EOVERFLOW)?;
-        known.edge = Some((parent, name.as_bytes().to_vec()));
+        if !matches!(&known.edge, Some((p, n)) if *p == parent && n == name.as_bytes()) {
+            known.edge = Some((parent, name.as_bytes().to_vec()));
+        }
         if self.forget_summary && self.known.len() != count {
             self.forget_stats.peak_live = self.forget_stats.peak_live.max(self.live_inodes());
             self.forget_stats.highest_inode = self.forget_stats.highest_inode.max(node.ino);
@@ -319,6 +324,7 @@ pub struct MountFs {
     pub(crate) service_uid: Option<u32>,
     // Set only by the service which installs Linux default_permissions and zero TTL.
     pub(crate) kernel_mode_readers: bool,
+    pub(crate) userspace_permissions: bool,
     pub(crate) cache: Arc<kernel::Cache>,
     // A request arrives on a FUSE worker, not the thread that entered the mount session.
     session: tracing::Span,
@@ -352,6 +358,13 @@ impl Drop for MountFs {
         if state.forget_summary {
             use std::io::Write as _;
             let stats = &state.forget_stats;
+            let _ = writeln!(
+                io::stderr().lock(),
+                "casfs lookup_calls={} getattr_calls={} root_getattr_calls={}",
+                stats.lookup_calls,
+                stats.getattr_calls,
+                stats.root_getattr_calls,
+            );
             let _ = writeln!(
                 io::stderr().lock(),
                 "casfs forget_calls={} batch_forget_calls={} forgotten_nlookup={} released_nlookup={} reclaimed_by_forget={} reclaimed_on_release={} live_inodes={} peak_live_inodes={} highest_inode={}",
@@ -392,6 +405,7 @@ impl MountFs {
             service_uid: None,
             cache: Arc::new(kernel::Cache::new(crate::backend::KernelCache::Off)),
             kernel_mode_readers: false,
+            userspace_permissions: false,
             backend,
             hot: (!session.is_disabled()).then(Box::default),
             session,
@@ -784,9 +798,19 @@ impl Filesystem for MountFs {
         let start = Instant::now();
         let ttl = |ino| fill.ttl(start, ino);
         let result = (|| {
-            self.check_as(req, Admission::OrdinaryRead)?;
+            // The kernel's permission GETATTR used to validate the root listing
+            // before searching it. Preserve this check for a top-level lookup.
+            let admission = if self.userspace_permissions && parent.0 == ROOT {
+                Admission::Fresh
+            } else {
+                Admission::OrdinaryRead
+            };
+            self.check_as(req, admission)?;
             component(name.as_bytes())?;
             let mut state = self.state()?;
+            if state.forget_summary {
+                state.forget_stats.lookup_calls += 1;
+            }
             match self.backend.lookup(parent.0, name.as_bytes()) {
                 Ok(node) => self.entry(&mut state, parent.0, name, node).map(Some),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -830,7 +854,11 @@ impl Filesystem for MountFs {
         let start = Instant::now();
         let result = (|| {
             self.check_directory_access(req, ino.0, Admission::OrdinaryRead)?;
-            let state = self.state()?;
+            let mut state = self.state()?;
+            if state.forget_summary {
+                state.forget_stats.getattr_calls += 1;
+                state.forget_stats.root_getattr_calls += u64::from(ino.0 == ROOT);
+            }
             if let Some(fh) = fh {
                 state.handle(ino.0, fh)?;
             }

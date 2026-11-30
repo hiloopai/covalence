@@ -9,10 +9,10 @@ use std::{
 };
 
 use covalence_cas_prolly::{self as prolly, Map};
-use covalence_cas_trait::Cas;
+use covalence_cas_trait::{Cas, GetExt};
 use covalence_lib_cid::{Bdasl, Cid, Format};
 use covalence_lib_dasl::Value;
-use covalence_lib_data::Bytes;
+use covalence_lib_data::{ArrayVec, Bytes};
 use covalence_lib_error::snafu::{OptionExt, ensure};
 
 use crate::{
@@ -91,6 +91,7 @@ pub struct Tree {
     /// handle derived from it, so they share one cache of checked nodes.
     map: Map,
     leaf_checks: Option<Arc<LeafChecks>>,
+    lookups: Option<Arc<Lookups>>,
 }
 
 const LEAF_CHECK_SLOTS: usize = 4096;
@@ -118,6 +119,34 @@ impl LeafChecks {
     }
 }
 
+const LOOKUP_SLOTS: usize = 4096;
+const LOOKUP_BLOCKS: usize = 4;
+
+type ReadPath = ArrayVec<Cid<Bdasl>, LOOKUP_BLOCKS>;
+
+/// Successful directory lookups, keyed by directory CID and name. A hit
+/// re-reads every block in the map lookup before returning the decoded entry.
+struct Lookup {
+    root: Cid<Bdasl>,
+    name: Bytes,
+    blocks: ReadPath,
+    entry: Stored,
+}
+
+struct Lookups {
+    hash: RandomState,
+    slots: Mutex<Box<[Option<Box<Lookup>>]>>,
+}
+
+impl Default for Lookups {
+    fn default() -> Self {
+        Self {
+            hash: RandomState::new(),
+            slots: Mutex::new((0..LOOKUP_SLOTS).map(|_| None).collect()),
+        }
+    }
+}
+
 impl fmt::Debug for Tree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Tree({}, {})", self.profile, self.root())
@@ -137,6 +166,7 @@ impl Tree {
             profile,
             map,
             leaf_checks: None,
+            lookups: None,
         }
     }
 
@@ -145,7 +175,9 @@ impl Tree {
     /// Use this form for stores with live authorization or availability checks.
     /// Like [`Self::open`], this does no I/O. Trees derived from this one share
     /// the [`Map::open_read_through`] cache and at most 4,096 directory leaf
-    /// validation markers for this profile.
+    /// validation markers for this profile. The tree retains up to 4,096 file
+    /// and directory lookups that each read at most four map blocks. A cache
+    /// hit re-reads the same blocks in order before using the decoded entry.
     pub fn open_read_through(cas: Arc<dyn Cas>, profile: Profile, root: Cid<Bdasl>) -> Self {
         let map = Map::open_read_through(cas.clone(), root);
         Tree {
@@ -153,6 +185,7 @@ impl Tree {
             profile,
             map,
             leaf_checks: Some(Arc::default()),
+            lookups: Some(Arc::default()),
         }
     }
 
@@ -189,6 +222,7 @@ impl Tree {
             profile,
             map,
             leaf_checks: None,
+            lookups: None,
         };
         if profile.has_timestamps() {
             tree.with_directory_metadata(InodeMetadata::directory(profile, InodeTimes::default()))
@@ -248,6 +282,7 @@ impl Tree {
             profile: self.profile,
             map: self.map.at(root),
             leaf_checks: self.leaf_checks.clone(),
+            lookups: self.lookups.clone(),
         }
     }
 
@@ -256,36 +291,139 @@ impl Tree {
     }
 
     /// The entry under `name`, after checking the visited directory leaf.
-    pub(crate) fn child(&self, map: &Map, name: &[u8]) -> Result<Option<Stored>, Error> {
-        map.with_identified_leaf(name, |cid, entries| {
-            let slot = self
-                .leaf_checks
-                .as_ref()
-                .map(|checks| (checks, checks.index(cid)));
-            if let Some((checks, i)) = slot
-                && checks.slots.lock().unwrap()[i] == Some(cid)
-            {
-                return entries
-                    .binary_search_by(|(key, _)| key.as_ref().cmp(name))
-                    .ok()
-                    .map(|index| {
-                        let (key, value) = &entries[index];
-                        decode_entry(self.profile, map.root(), key, value)
-                    })
-                    .transpose();
+    pub(crate) fn child(&self, root: Cid<Bdasl>, name: &[u8]) -> Result<Option<Stored>, Error> {
+        self.child_with_reads(root, name, |_| {})
+    }
+
+    fn child_with_reads(
+        &self,
+        root: Cid<Bdasl>,
+        name: &[u8],
+        mut visit: impl FnMut(Cid<Bdasl>),
+    ) -> Result<Option<Stored>, Error> {
+        let Some(cache) = &self.lookups else {
+            return self
+                .map
+                .at(root)
+                .with_leaf_reads(name, visit, |cid, entries| {
+                    self.child_in_leaf(root, name, cid, entries)
+                })?;
+        };
+        let index = cache.hash.hash_one((root, name)) as usize % LOOKUP_SLOTS;
+        let hit = cache.slots.lock().unwrap()[index]
+            .as_ref()
+            .filter(|lookup| lookup.root == root && lookup.name.as_ref() == name)
+            .map(|lookup| (lookup.blocks.clone(), lookup.entry.clone()));
+        if let Some((blocks, entry)) = hit {
+            for cid in blocks {
+                self.cas
+                    .get_fact(&cid.into())
+                    .map_err(prolly::Error::from)?
+                    .ok_or(prolly::Error::Missing { cid })?;
+                visit(cid);
             }
-            let mut found = None;
-            for (key, value) in entries {
-                let entry = decode_entry(self.profile, map.root(), key, value)?;
-                if key.as_ref() == name {
-                    found = Some(entry);
-                }
+            return Ok(Some(entry));
+        }
+        let mut blocks = ReadPath::new();
+        let mut fits = true;
+        let entry = self.map.at(root).with_leaf_reads(
+            name,
+            |cid| {
+                visit(cid);
+                fits &= blocks.try_push(cid).is_ok();
+            },
+            |cid, entries| self.child_in_leaf(root, name, cid, entries),
+        )??;
+        if fits
+            && let Some(entry @ Stored::Entry(Entry::Directory { .. } | Entry::File { .. }, _)) =
+                &entry
+        {
+            cache.slots.lock().unwrap()[index] = Some(Box::new(Lookup {
+                root,
+                name: Bytes::copy_from_slice(name),
+                blocks,
+                entry: entry.clone(),
+            }));
+        }
+        Ok(entry)
+    }
+
+    /// Look up a name in a directory and report the map CIDs checked along the way.
+    ///
+    /// The directory root is supplied by the caller, for example from a previous
+    /// lookup. This checks the search from that root, including on a miss. It
+    /// reports CIDs in check order and can report a partial path on error. It
+    /// checks the entry and any directory metadata required by the profile.
+    /// It returns symbolic links as entries and leaves file extent checks to
+    /// the caller. Invalid names fail with [`Error::MalformedEntry`].
+    pub fn lookup_child_with_reads(
+        &self,
+        directory: Cid<Bdasl>,
+        name: &[u8],
+        mut visit: impl FnMut(Cid<Bdasl>),
+    ) -> Result<Option<Entry>, Error> {
+        self.check_root()?;
+        check_name(directory, name)?;
+        if self.profile.has_timestamps() {
+            self.directory_times_with_reads(&self.map.at(directory), &mut visit)?;
+        }
+        Ok(match self.child_with_reads(directory, name, visit)? {
+            Some(Stored::Entry(entry, _)) => Some(entry),
+            _ => None,
+        })
+    }
+
+    /// Check the leftmost map path and first stored record of the root directory.
+    ///
+    /// Reports the CIDs in check order. An empty map still checks its root.
+    /// For a timestamp profile, the first stored record is the directory metadata.
+    pub fn check_first_record(&self, visit: impl FnMut(Cid<Bdasl>)) -> Result<(), Error> {
+        self.check_root()?;
+        if self.profile.has_timestamps() {
+            return self.directory_times_with_reads(&self.map, visit).map(drop);
+        }
+        self.map.with_leaf_reads(b"", visit, |_, entries| {
+            if let Some((name, value)) = entries.first() {
+                decode_entry(self.profile, self.root(), name, value)?;
             }
-            if let Some((checks, i)) = slot {
-                checks.slots.lock().unwrap()[i] = Some(cid);
-            }
-            Ok(found)
+            Ok(())
         })?
+    }
+
+    fn child_in_leaf(
+        &self,
+        root: Cid<Bdasl>,
+        name: &[u8],
+        cid: Cid<Bdasl>,
+        entries: &[(Bytes, Value)],
+    ) -> Result<Option<Stored>, Error> {
+        let slot = self
+            .leaf_checks
+            .as_ref()
+            .map(|checks| (checks, checks.index(cid)));
+        if let Some((checks, i)) = slot
+            && checks.slots.lock().unwrap()[i] == Some(cid)
+        {
+            return entries
+                .binary_search_by(|(key, _)| key.as_ref().cmp(name))
+                .ok()
+                .map(|index| {
+                    let (key, value) = &entries[index];
+                    decode_entry(self.profile, root, key, value)
+                })
+                .transpose();
+        }
+        let mut found = None;
+        for (key, value) in entries {
+            let entry = decode_entry(self.profile, root, key, value)?;
+            if key.as_ref() == name {
+                found = Some(entry);
+            }
+        }
+        if let Some((checks, i)) = slot {
+            checks.slots.lock().unwrap()[i] = Some(cid);
+        }
+        Ok(found)
     }
 
     /// The entry at `path`, or `None` if nothing is there: a directory on
@@ -315,9 +453,10 @@ impl Tree {
             let Entry::Directory { root } = found.0 else {
                 return Ok(None);
             };
-            let map = self.map.at(root);
-            self.directory_times_at(&map)?;
-            match self.child(&map, name)? {
+            if self.profile.has_timestamps() {
+                self.directory_times_at(&self.map.at(root))?;
+            }
+            match self.child(root, name)? {
                 Some(Stored::Entry(entry, times)) => found = (entry, times),
                 _ => return Ok(None),
             }
@@ -326,13 +465,25 @@ impl Tree {
     }
 
     pub(crate) fn directory_times_at(&self, map: &Map) -> Result<InodeMetadata, Error> {
+        self.directory_times_with_reads(map, |_| {})
+    }
+
+    fn directory_times_with_reads(
+        &self,
+        map: &Map,
+        visit: impl FnMut(Cid<Bdasl>),
+    ) -> Result<InodeMetadata, Error> {
         if !self.profile.has_timestamps() {
             return Ok(InodeMetadata::default());
         }
-        if let Some(value) = map.get(DIR_TIMES_KEY)?
-            && let Stored::DirectoryTimes(times) =
-                decode_entry(self.profile, map.root(), DIR_TIMES_KEY, &value)?
-        {
+        let metadata = map.with_leaf_reads(DIR_TIMES_KEY, visit, |_, entries| {
+            entries
+                .first()
+                .filter(|(key, _)| key.as_ref() == DIR_TIMES_KEY)
+                .map(|(key, value)| decode_entry(self.profile, map.root(), key, value))
+                .transpose()
+        })??;
+        if let Some(Stored::DirectoryTimes(times)) = metadata {
             return Ok(times);
         }
         MalformedSnafu {

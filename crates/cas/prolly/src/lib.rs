@@ -339,7 +339,20 @@ impl Map {
         key: &[u8],
         inspect: impl FnOnce(Cid<Bdasl>, &[(Bytes, Value)]) -> T,
     ) -> Result<T, Error> {
-        let (cid, leaf) = self.walk(|children| child_for(children, key).unwrap_or(0))?;
+        self.with_leaf_reads(key, |_| {}, inspect)
+    }
+
+    /// Inspect a checked leaf and report the CIDs visited on its path, in read order.
+    ///
+    /// Like [`Self::with_identified_leaf`], this checks the position of each
+    /// node. `visit` may see a partial path if a later read or check fails.
+    pub fn with_leaf_reads<T>(
+        &self,
+        key: &[u8],
+        visit: impl FnMut(Cid<Bdasl>),
+        inspect: impl FnOnce(Cid<Bdasl>, &[(Bytes, Value)]) -> T,
+    ) -> Result<T, Error> {
+        let (cid, leaf) = self.walk(|children| child_for(children, key).unwrap_or(0), visit)?;
         Ok(inspect(cid, leaf.entries()))
     }
 
@@ -409,16 +422,19 @@ impl Map {
     /// The entry at position `index` in key order, or `None` if there are
     /// not that many.
     pub fn nth(&self, mut index: u64) -> Result<Option<(Bytes, Value)>, Error> {
-        let (_, leaf) = self.walk(|children| {
-            // Skip whole children until `index` falls inside one, or the
-            // last.
-            let mut i = 0;
-            while i + 1 < children.len() && index >= children[i].count {
-                index -= children[i].count;
-                i += 1;
-            }
-            i
-        })?;
+        let (_, leaf) = self.walk(
+            |children| {
+                // Skip whole children until `index` falls inside one, or the
+                // last.
+                let mut i = 0;
+                while i + 1 < children.len() && index >= children[i].count {
+                    index -= children[i].count;
+                    i += 1;
+                }
+                i
+            },
+            |_| {},
+        )?;
         let i = usize::try_from(index).ok();
         Ok(i.and_then(|i| leaf.entries().get(i).cloned()))
     }
@@ -427,11 +443,14 @@ impl Map {
     /// it would be inserted.
     pub fn rank(&self, key: &[u8]) -> Result<u64, Error> {
         let mut before = 0;
-        let (_, leaf) = self.walk(|children| {
-            let i = child_for(children, key).unwrap_or(0);
-            before += children[..i].iter().map(|child| child.count).sum::<u64>();
-            i
-        })?;
+        let (_, leaf) = self.walk(
+            |children| {
+                let i = child_for(children, key).unwrap_or(0);
+                before += children[..i].iter().map(|child| child.count).sum::<u64>();
+                i
+            },
+            |_| {},
+        )?;
         Ok(before + leaf.entries().partition_point(|(k, _)| k[..] < *key) as u64)
     }
 
@@ -440,16 +459,19 @@ impl Map {
     fn walk(
         &self,
         mut pick: impl FnMut(&[Child]) -> usize,
+        mut visit: impl FnMut(Cid<Bdasl>),
     ) -> Result<(Cid<Bdasl>, Arc<Node>), Error> {
         let mut tree = self.loader();
         let mut cid = self.root;
         let (mut node, mut upper, mut depth) = (tree.root(self.root)?, None, 0);
+        visit(cid);
         while let Node::Branch(children) = &*node {
             let i = pick(children);
             upper = upper_of(children, i, &upper);
             depth += 1;
             cid = children[i].cid;
             node = tree.child(&children[i], &upper, depth)?;
+            visit(cid);
         }
         Ok((cid, node))
     }

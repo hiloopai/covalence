@@ -299,6 +299,147 @@ fn warmed_shared_subtree_rechecks_each_mounts_grant() {
 }
 
 #[test]
+fn warmed_lookup_rechecks_intermediate_map_blocks_and_file_extent() {
+    let base = tree();
+    let empty = file::store(base.cas().as_ref(), Profile::CANDIDATE, &[]).unwrap();
+    let entries = (0..1000).map(|i| {
+        let path = Path::parse(format!("dir/{i:04}")).unwrap();
+        (path, Entry::file(empty))
+    });
+    let tree = Tree::build(base.cas().clone(), Profile::CANDIDATE, entries).unwrap();
+    let probe = Probe::default();
+    let mount = probe.mount(&tree).unwrap();
+    let dir = mount.lookup(1, b"dir").unwrap();
+    let reads = || std::mem::take(&mut probe.0.lock().unwrap().gets);
+    reads();
+    let file = mount.lookup(dir.ino, b"0499").unwrap();
+    assert!(
+        mount
+            .inodes
+            .lock()
+            .unwrap()
+            .identity(file.ino)
+            .unwrap()
+            .0
+            .resolved
+            .is_some()
+    );
+    let first = reads();
+    check_errno(mount.lookup(1, b"dir\x000499"), libc::EINVAL);
+    assert!(
+        first.len() >= 4,
+        "expected a branched directory and file extent"
+    );
+    assert_eq!(first[0], tree.root().into());
+    assert_eq!(first.last(), Some(&empty.link.cid().into()));
+    assert_eq!(mount.lookup(dir.ino, b"0499").unwrap(), file);
+    assert_eq!(reads(), first);
+
+    for cid in first {
+        probe.fail(cid, Fault::Fail(libc::EACCES));
+        check_errno(mount.lookup(dir.ino, b"0499"), libc::EACCES);
+        check_errno(mount.getattr(file.ino), libc::EACCES);
+        probe.fail(cid, Fault::Fail(libc::ENOENT));
+        check_errno(mount.lookup(dir.ino, b"0499"), libc::EIO);
+        check_errno(mount.getattr(file.ino), libc::EIO);
+        probe.fail(cid, Fault::WrongFact);
+        check_errno(mount.getattr(file.ino), libc::EIO);
+    }
+    probe.0.lock().unwrap().fault = None;
+    mount.forget(file.ino, 2);
+    check_errno(mount.getattr(file.ino), libc::ESTALE);
+    let again = mount.lookup(dir.ino, b"0499").unwrap();
+    assert_eq!(
+        (again.ino, again.generation),
+        (file.ino, file.generation + 1)
+    );
+}
+
+#[test]
+fn held_attributes_survive_parent_slot_reuse_and_recheck_the_original_path() {
+    let tree = tree()
+        .write(&Path::parse("parent/file").unwrap(), b"original", false)
+        .unwrap()
+        .make_directory(&Path::parse("other").unwrap())
+        .unwrap();
+    let probe = Probe::default();
+    let mount = probe.mount(&tree).unwrap();
+    let parent = mount.lookup(1, b"parent").unwrap();
+    let file = mount.lookup(parent.ino, b"file").unwrap();
+    mount.open(file.ino, false).unwrap();
+    mount.forget(file.ino, 1);
+    mount.forget(parent.ino, 1);
+    let other = mount.lookup(1, b"other").unwrap();
+    assert_eq!(
+        (other.ino, other.generation),
+        (parent.ino, parent.generation + 1)
+    );
+    assert_eq!(mount.getattr(file.ino).unwrap(), file);
+
+    let extent = Cid32::from(Blake3::of(b"original"));
+    probe.fail(extent, Fault::Fail(libc::EACCES));
+    check_errno(mount.getattr(file.ino), libc::EACCES);
+    check_errno(mount.lookup(file.ino, b"below-file"), libc::ENOTDIR);
+    mount.close(file.ino);
+    check_errno(mount.getattr(file.ino), libc::ESTALE);
+}
+
+#[test]
+fn long_lookup_paths_fall_back_to_checked_traversal() {
+    let path = Path::parse("a/b/c/d/e/f/g/h/i/j/file").unwrap();
+    let tree = tree().write(&path, b"data", false).unwrap();
+    let probe = Probe::default();
+    let mount = probe.mount(&tree).unwrap();
+    let file = path
+        .names()
+        .fold(mount.getattr(1).unwrap(), |parent, name| {
+            mount.lookup(parent.ino, name).unwrap()
+        });
+    assert!(
+        mount
+            .inodes
+            .lock()
+            .unwrap()
+            .identity(file.ino)
+            .unwrap()
+            .0
+            .resolved
+            .is_none()
+    );
+    assert_eq!(mount.getattr(file.ino).unwrap(), file);
+    probe.fail(tree.root().into(), Fault::Fail(libc::EACCES));
+    check_errno(mount.getattr(file.ino), libc::EACCES);
+}
+
+#[test]
+fn root_metadata_rechecks_its_leftmost_leaf_after_admission() {
+    let base = tree();
+    let content = file::store(base.cas().as_ref(), Profile::CANDIDATE, &[]).unwrap();
+    let tree = Tree::build(
+        base.cas().clone(),
+        Profile::CANDIDATE,
+        (0..1000).map(|i| {
+            (
+                Path::parse(format!("n{i:04}")).unwrap(),
+                Entry::file(content),
+            )
+        }),
+    )
+    .unwrap();
+    let probe = Probe::default();
+    let mount = probe.mount(&tree).unwrap();
+    let reads = mount.root_reads.get().unwrap();
+    assert!(reads.len() > 1);
+    let leaf = *reads.last().unwrap();
+    mount.read_info().unwrap();
+    probe.fail(leaf, Fault::Fail(libc::EACCES));
+    check_errno(mount.info(), libc::EACCES);
+    check_errno(mount.getattr(1), libc::EACCES);
+    probe.fail(tree.root().into(), Fault::Fail(libc::EACCES));
+    check_errno(mount.lookup(1, b"n0999"), libc::EACCES);
+}
+
+#[test]
 fn a_matching_cid_does_not_prove_a_directory() {
     let bogus = Fact::<Blake3>::of("not a directory".into())
         .widen::<covalence_lib_cid::Packed32>()
@@ -330,7 +471,7 @@ fn stat_and_read_require_matching_flat_and_manifest_extents() {
                 .insert(&path, Entry::file(Content { size, ..content }))
                 .unwrap();
             let mount = Probe::default().mount(&bad).unwrap();
-            let (ino, _) = mount.acquire_lookup(path.clone()).unwrap();
+            let (ino, _) = mount.acquire_lookup(path.clone(), None).unwrap();
             check_extent_error(&mount, ino, size, libc::EIO);
         }
         let probe = Probe::default();
@@ -355,7 +496,7 @@ fn stat_and_eof_cannot_bypass_the_block_budget() {
     let provider = Arc::new(Remote(Probe::default(), valid.cas().clone()));
     let view = View::new(scope("reader"), Arc::new(allow), provider);
     let mount = ReadOnly::new(valid.root().into(), view, 1024).unwrap();
-    let (ino, _) = mount.acquire_lookup(path).unwrap();
+    let (ino, _) = mount.acquire_lookup(path, None).unwrap();
     check_extent_error(&mount, ino, 4096, libc::EIO);
 }
 
@@ -660,7 +801,7 @@ fn online_checked_range_matches_revocation_vectors() {
         });
         let view = View::new(scope("reader"), policy, provider);
         let mount = ReadOnly::online(tree_for_row.root().into(), view, LIMIT, limits).unwrap();
-        let (ino, _) = mount.acquire_lookup(path.clone()).unwrap();
+        let (ino, _) = mount.acquire_lookup(path.clone(), None).unwrap();
 
         corrupt.store(!verified, Ordering::SeqCst);
         granted.store(live, Ordering::SeqCst);

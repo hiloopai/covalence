@@ -94,11 +94,12 @@ def source_fd(path, flags):
 
 
 def client(base, expected, mode):
+    path = base / "mount/data"
     if mode == "writable":
-        os.close(os.open(base / "mount/data", os.O_RDWR))
+        os.close(os.open(path, os.O_RDWR))
     with (
-        source_fd(base / "mount/data", os.O_RDONLY) as fd,
-        source_fd(base / "mount/data", os.O_RDONLY | os.O_DIRECT) as direct,
+        source_fd(path, os.O_RDONLY) as fd,
+        source_fd(path, os.O_RDONLY | os.O_DIRECT) as direct,
         os.fdopen(os.memfd_create("sendfile"), "wb", buffering=0) as target,
     ):
         out = target.fileno()
@@ -123,6 +124,8 @@ def client(base, expected, mode):
             assert mapped[MIB - 4096:] == b"\x01" * 4096
 
             if mode == "readonly":
+                assert path.stat().st_size == os.fstat(fd).st_size == 8 * MIB
+                assert os.access(path, os.R_OK)
                 # The controller revokes inside a later callback of one read
                 # syscall, after earlier replies have completed in the kernel.
                 prefix = os.read(fd, 8 * MIB)
@@ -130,6 +133,11 @@ def client(base, expected, mode):
                 assert prefix == b"".join(bytes([i]) * MIB for i in range(1, 5))[: len(prefix)]
                 assert os.lseek(fd, 0, os.SEEK_CUR) == len(prefix)
                 denied(lambda: os.read(fd, 4096), expected["read"]["direct"])
+                denied(path.stat, errno.EACCES)
+                denied(lambda: os.fstat(fd), errno.EACCES)
+                denied(lambda: os.open(path, os.O_RDONLY), errno.EACCES)
+                assert libc.access(os.fsencode(path), os.R_OK) == -1
+                assert ctypes.get_errno() == errno.EACCES
                 print(f"verified {len(prefix)}-byte prefix")
             else:
                 (base / "signals/revoke").touch()

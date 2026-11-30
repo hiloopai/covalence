@@ -112,8 +112,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   `Cas.put_value` require strict DRISL by default. For values with BLAKE3
   links, use `View::stage_bdasl` in Rust or pass `profile="bdasl"` in Python.
   The encoded bytes and CIDs are compatible with existing reads.
-- Immutable mount lookups share path resolution work, and the scoped local
-  provider can reuse verified in-memory blocks without hashing them again.
+- Private scoped read-only FUSE mounts check projected permissions in the
+  daemon, avoiding kernel permission refreshes during directory traversal.
+- Immutable mounts reuse decoded file and directory lookups and resolved inode
+  attributes within bounded caches. Each cache hit rechecks its backing facts
+  through the scoped store, which can reuse verified in-memory blocks without
+  hashing them again.
 - File-backed SQLite CAS stores pool WAL readers and can combine concurrent
   writes into one commit. Pooled reads use system calls by default.
 - Rust callers can construct a BDASL CID from an existing digest in a

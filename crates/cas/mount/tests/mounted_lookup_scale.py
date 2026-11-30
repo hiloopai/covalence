@@ -92,6 +92,7 @@ def main(binary, scan, profdata, lookups, timeout, trim):
         if profdata:
             env['LLVM_PROFILE_FILE'] = str(profile)
         log = root / 'daemon.log'
+        peak_rss = None
         with log.open('w') as stderr, subprocess.Popen(
                 [binary, mount, socket, str(uid), str(fixture_size)], env=env, stderr=stderr) as daemon:
             try:
@@ -121,6 +122,8 @@ def main(binary, scan, profdata, lookups, timeout, trim):
                     for line in status.splitlines():
                         if line.startswith(('VmRSS:', 'VmHWM:')):
                             print(line, flush=True)
+                        if line.startswith('VmHWM:'):
+                            peak_rss = int(line.split()[1])
                 daemon.terminate()
                 try:
                     daemon.wait(timeout=10)
@@ -131,6 +134,13 @@ def main(binary, scan, profdata, lookups, timeout, trim):
             if daemon.returncode != 0:
                 raise RuntimeError(f'daemon teardown failed: {daemon.returncode}')
         if trim:
+            assert peak_rss is not None and peak_rss <= 128 * 1024, peak_rss
+            opcodes, = (line for line in log.read_text().splitlines() if line.startswith('casfs lookup_calls='))
+            requests = {key: int(value) for key, value in (word.split('=') for word in opcodes.split()[1:])}
+            # The stat itself may request attributes. Directory search should
+            # avoid refreshing the root and group modes on every path.
+            assert requests['getattr_calls'] <= count + 10_000, requests
+            assert requests['root_getattr_calls'] < 100, requests
             summary, = (line for line in log.read_text().splitlines() if line.startswith('casfs forget_calls='))
             stats = {key: int(value) for key, value in (word.split('=') for word in summary.split()[1:])}
             assert stats['batch_forget_calls'] > 0, stats

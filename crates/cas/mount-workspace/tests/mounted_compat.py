@@ -375,6 +375,13 @@ def source_foreign(root):
     target = root / "hello"
     expect_errno(errno.EACCES, target.stat)
     expect_errno(errno.EACCES, target.read_bytes)
+    expect_errno(errno.EACCES, lambda: target.open("rb"))
+    expect_errno(errno.EACCES, lambda: os.listdir(root))
+    expect_errno(errno.EACCES, lambda: os.chdir(root))
+    libc = ctypes.CDLL(None, use_errno=True)
+    for path in (root, target):
+        require(libc.access(os.fsencode(path), os.R_OK) == -1 and ctypes.get_errno() == errno.EACCES,
+                "source-foreign-access", str(path))
 
 
 def source_readonly(root):

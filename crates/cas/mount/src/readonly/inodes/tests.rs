@@ -16,7 +16,7 @@ fn replays_lean_inode_lifecycle() {
         let generation = number("generation");
         match row["op"].as_str().unwrap() {
             "lookup" => {
-                let result = table.lookup(Path::parse(arg.to_string()).unwrap());
+                let result = table.lookup(Path::parse(arg.to_string()).unwrap(), None);
                 if name == arg {
                     assert_eq!(result.unwrap(), (2, generation), "row {i}");
                 } else {
@@ -76,13 +76,39 @@ fn replays_lean_inode_lifecycle() {
 fn exhausted_generations_retire_the_slot_without_wrapping() {
     let mut table = Inodes::new(1 << 20, 128 << 20);
     let path = Path::parse("old").unwrap();
-    let (ino, _) = table.lookup(path.clone()).unwrap();
+    let (ino, _) = table.lookup(path.clone(), None).unwrap();
     table.slots[1].generation = u64::MAX - 1;
     table.forget(ino, 1);
-    assert_eq!(table.lookup(path.clone()).unwrap(), (ino, u64::MAX));
+    assert_eq!(table.lookup(path.clone(), None).unwrap(), (ino, u64::MAX));
     table.forget(ino, 1);
     assert!(matches!(table.slots[1].occupant, Occupant::Retired));
-    assert_eq!(table.lookup(path).unwrap(), (ino + 1, 1));
+    assert_eq!(table.lookup(path, None).unwrap(), (ino + 1, 1));
     table.forget(1, u64::MAX);
     assert_eq!(table.path(1).unwrap(), (Path::root(), 1));
+}
+
+#[test]
+fn resolved_records_stop_at_the_budget_and_reuse_released_space() {
+    let mut table = Inodes::new(RESOLVED_SLOTS + 2, 1 << 20);
+    let resolved = || {
+        Some(Resolved {
+            reads: super::super::ReadPath::new(),
+            attributes: (crate::backend::Kind::Directory, 0),
+            directory: None,
+        })
+    };
+    for i in 0..RESOLVED_SLOTS {
+        let path = Path::parse(format!("n{i}")).unwrap();
+        table.lookup(path, resolved()).unwrap();
+    }
+    let path = Path::parse("overflow").unwrap();
+    let (extra, generation) = table.lookup(path.clone(), resolved()).unwrap();
+    assert!(table.identity(extra).unwrap().0.resolved.is_none());
+    assert_eq!(table.resolved_count, RESOLVED_SLOTS);
+
+    table.forget(2, 1);
+    assert_eq!(table.resolved_count, RESOLVED_SLOTS - 1);
+    assert_eq!(table.lookup(path, resolved()).unwrap(), (extra, generation));
+    assert!(table.identity(extra).unwrap().0.resolved.is_some());
+    assert_eq!(table.resolved_count, RESOLVED_SLOTS);
 }

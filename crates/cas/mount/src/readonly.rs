@@ -7,13 +7,13 @@
 
 use std::error::Error as StdError;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use covalence_cas_checked::{Error as CheckedError, RangeLimits, View};
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, ready};
 use covalence_cas_vfs::{Content, Entry, Path, Profile, Tree, file};
-use covalence_lib_cid::{Cid32, Fact, Format};
-use covalence_lib_data::Bytes;
+use covalence_lib_cid::{Bdasl, Cid, Cid32, Fact, Format};
+use covalence_lib_data::{ArrayVec, Bytes};
 
 use crate::backend::{
     Apply, Backend, ControlError, Info, Inode, Kind, Node, Outcome, SOURCE_PROFILE, Snapshot,
@@ -21,6 +21,16 @@ use crate::backend::{
 
 mod inodes;
 use inodes::Inodes;
+
+type ReadPath = ArrayVec<Cid32, 8>;
+
+// The ordered checks that established these attributes in the pinned tree.
+// An extent, if present, is last. The record carries no authority.
+struct Resolved {
+    reads: ReadPath,
+    attributes: (Kind, u64),
+    directory: Option<Cid<Bdasl>>,
+}
 
 struct Source {
     view: Arc<View>,
@@ -125,6 +135,7 @@ pub struct Limits {
 /// A pinned, immutable tree read through a scoped block provider.
 pub struct ReadOnly {
     tree: Tree,
+    root_reads: OnceLock<ReadPath>,
     local_grant: bool,
     ranges: Option<(Arc<View>, Limits)>,
     inodes: Mutex<Inodes>,
@@ -142,7 +153,11 @@ impl ReadOnly {
     /// This mount has at most 1,048,576 inode slots and retains at most 128 MiB
     /// of encoded path keys. New identities return `ENOSPC` at either limit.
     /// The decoder retains up to 4,096 nodes weighing at most 16 MiB by encoded
-    /// size, and 4,096 directory validation markers. These are not RSS limits.
+    /// size, 4,096 directory validation markers, and 4,096 file or directory
+    /// lookups of at most four blocks each. These are not RSS limits.
+    /// Live inodes can also retain resolved attributes and up to eight backing
+    /// CIDs. Records share a 12 MiB budget, excluding slot pointers and allocator
+    /// overhead. Each use rechecks the backing blocks in order.
     /// Plain directory listings do not acquire identities or lookup references.
     pub fn new(root: Cid32, view: View, max_block_bytes: usize) -> io::Result<Self> {
         Self::open(root, view, max_block_bytes, None)
@@ -189,6 +204,7 @@ impl ReadOnly {
                 Profile::CANDIDATE,
                 root.cast().map_err(|_| errno(libc::EINVAL))?,
             ),
+            root_reads: OnceLock::new(),
             local_grant: false,
             ranges: limits.map(|limits| (view, limits)),
             inodes: Mutex::new(Inodes::new(
@@ -211,6 +227,7 @@ impl ReadOnly {
     ) -> io::Result<Self> {
         let mount = Self {
             tree: Tree::open_read_through(source, Profile::CANDIDATE, root),
+            root_reads: OnceLock::new(),
             ranges: None,
             inodes: Mutex::new(Inodes::new(1 << 20, 128 << 20)),
             local_grant: true,
@@ -294,7 +311,19 @@ impl ReadOnly {
     }
 
     fn check_root(&self) -> io::Result<()> {
-        self.tree.list(&Path::root(), None, 1).map_err(read_error)?;
+        if let Some(reads) = self.root_reads.get() {
+            return self.check_reads(reads);
+        }
+        let mut reads = ReadPath::new();
+        let mut fits = true;
+        self.tree
+            .check_first_record(|cid| {
+                fits &= reads.try_push(cid.into()).is_ok();
+            })
+            .map_err(read_error)?;
+        if fits {
+            let _ = self.root_reads.set(reads);
+        }
         Ok(())
     }
 
@@ -312,11 +341,22 @@ impl ReadOnly {
         self.inodes.lock().map_err(|_| errno(libc::EIO))?.path(ino)
     }
 
-    fn acquire_lookup(&self, path: Path) -> io::Result<(Inode, u64)> {
+    fn acquire_lookup(&self, path: Path, resolved: Option<Resolved>) -> io::Result<(Inode, u64)> {
         self.inodes
             .lock()
             .map_err(|_| errno(libc::EIO))?
-            .lookup(path)
+            .lookup(path, resolved)
+    }
+
+    fn check_reads(&self, reads: &[Cid32]) -> io::Result<()> {
+        for cid in reads {
+            self.tree
+                .cas()
+                .get_fact(cid)
+                .map_err(read_error)?
+                .ok_or_else(|| errno(libc::EIO))?;
+        }
+        Ok(())
     }
 
     fn entry(&self, ino: Inode) -> io::Result<Entry> {
@@ -369,29 +409,85 @@ impl Backend for ReadOnly {
     }
 
     fn lookup(&self, parent: Inode, name: &[u8]) -> io::Result<Node> {
-        let (parent, _) = self.path(parent)?;
-        let path = parent.join(name).map_err(|_| {
-            errno(if name.len() > covalence_cas_vfs::MAX_NAME {
-                libc::ENAMETOOLONG
-            } else {
-                libc::EINVAL
-            })
-        })?;
-        let Some(entry) = self.tree.lookup(&path).map_err(read_error)? else {
-            // A miss can also mean an ancestor was missing or not a directory.
-            let parent = self
-                .tree
-                .lookup(&parent)
-                .map_err(read_error)?
-                .ok_or_else(|| errno(libc::EIO))?;
-            return Err(errno(if parent.is_directory() {
-                libc::ENOENT
-            } else {
-                libc::ENOTDIR
-            }));
+        let (path, parent_resolution) = {
+            let inodes = self.inodes.lock().map_err(|_| errno(libc::EIO))?;
+            if parent == 1
+                && covalence_cas_vfs::is_name(name)
+                && let Some((path, resolved)) = inodes.named(name)
+            {
+                drop(inodes);
+                self.check_reads(&resolved.reads)?;
+                let identity = self.acquire_lookup(path, None)?;
+                return Ok(node(identity, resolved.attributes));
+            }
+            let (identity, _) = inodes.identity(parent)?;
+            let path = identity.path.join(name).map_err(|_| {
+                errno(if name.len() > covalence_cas_vfs::MAX_NAME {
+                    libc::ENAMETOOLONG
+                } else {
+                    libc::EINVAL
+                })
+            })?;
+            (path, identity.resolved.clone())
         };
+        let directory = if parent == 1 {
+            Some(self.tree.root())
+        } else {
+            parent_resolution
+                .as_ref()
+                .and_then(|parent| parent.directory)
+        };
+        let (entry, reads) = if let Some(directory) = directory {
+            let mut reads = ReadPath::new();
+            if let Some(parent) = &parent_resolution {
+                self.check_reads(&parent.reads)?;
+                reads = parent.reads.clone();
+            }
+            let mut fits = true;
+            let entry = self
+                .tree
+                .lookup_child_with_reads(directory, name, |cid| {
+                    fits &= reads.try_push(cid.into()).is_ok();
+                })
+                .map_err(read_error)?;
+            let Some(entry) = entry else {
+                if let Some(parent) = &parent_resolution {
+                    self.check_reads(&parent.reads)?;
+                }
+                return Err(errno(libc::ENOENT));
+            };
+            (entry, fits.then_some(reads))
+        } else {
+            let Some(entry) = self.tree.lookup(&path).map_err(read_error)? else {
+                // Distinguish a miss from an attempt to search a non-directory.
+                let parent = self.entry_at(&path.parent().expect("a child has a parent"))?;
+                return Err(errno(if parent.is_directory() {
+                    libc::ENOENT
+                } else {
+                    libc::ENOTDIR
+                }));
+            };
+            (entry, None)
+        };
+        let mut directory = None;
+        let mut extent = None;
+        match &entry {
+            Entry::Directory { root } => directory = Some(*root),
+            Entry::File { content, .. } => extent = Some(content.link.cid()),
+            Entry::Symlink { .. } => {}
+        }
         let attributes = self.attributes(entry)?;
-        Ok(node(self.acquire_lookup(path)?, attributes))
+        let resolved = reads.and_then(|mut reads| {
+            if let Some(extent) = extent {
+                reads.try_push(extent.into()).ok()?;
+            }
+            Some(Resolved {
+                reads,
+                attributes,
+                directory,
+            })
+        });
+        Ok(node(self.acquire_lookup(path, resolved)?, attributes))
     }
 
     fn forget(&self, ino: Inode, count: u64) {
@@ -401,11 +497,19 @@ impl Backend for ReadOnly {
     }
 
     fn getattr(&self, ino: Inode) -> io::Result<Node> {
-        let (path, generation) = self.path(ino)?;
-        Ok(node(
-            (ino, generation),
-            self.attributes(self.entry_at(&path)?)?,
-        ))
+        let (generation, resolved, path) = {
+            let inodes = self.inodes.lock().map_err(|_| errno(libc::EIO))?;
+            let (identity, generation) = inodes.identity(ino)?;
+            let path = identity.resolved.is_none().then(|| identity.path.clone());
+            (generation, identity.resolved.clone(), path)
+        };
+        let attributes = if let Some(resolved) = resolved {
+            self.check_reads(&resolved.reads)?;
+            resolved.attributes
+        } else {
+            self.attributes(self.entry_at(&path.expect("an unresolved inode has a path"))?)?
+        };
+        Ok(node((ino, generation), attributes))
     }
 
     fn getattr_with_link(&self, ino: Inode) -> io::Result<(Node, Option<bool>)> {

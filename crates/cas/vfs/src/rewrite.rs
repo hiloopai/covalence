@@ -86,7 +86,7 @@ pub(crate) fn rewrite(
         for (depth, name) in parents.iter().enumerate().skip(common) {
             let top = stack.last().expect("the root stays open");
             let old = match &top.basis {
-                Some(map) => tree.child(map, name)?,
+                Some(map) => tree.child(map.root(), name)?,
                 None => None,
             };
             let basis = match (old, mode) {
@@ -114,7 +114,7 @@ pub(crate) fn rewrite(
         // Edit the entry itself.
         let top = stack.last_mut().expect("the root stays open");
         let old = match &top.basis {
-            Some(map) => tree.child(map, leaf)?,
+            Some(map) => tree.child(map.root(), leaf)?,
             None => None,
         };
         let unchanged = match &entry {

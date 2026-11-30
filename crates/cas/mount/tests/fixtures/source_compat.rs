@@ -119,6 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rss = status
             .lines()
             .find(|line| line.starts_with("VmHWM:"))
+            .or_else(|| status.lines().find(|line| line.starts_with("VmRSS:")))
             .unwrap();
         println!(
             "{count} distinct lookups with FORGET, {elapsed:.3?}, peak slot {peak_ino}, {rss}"

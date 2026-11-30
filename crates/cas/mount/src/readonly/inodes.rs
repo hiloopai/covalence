@@ -1,12 +1,17 @@
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, io, sync::Arc};
 
 use covalence_cas_vfs::Path;
+use covalence_lib_data::Bytes;
 
-use super::errno;
+use super::{Resolved, errno};
 use crate::backend::{Inode, UNKNOWN_INODE};
 
-struct Identity {
-    path: Path,
+// Cap the retained records independently of the number of kernel references.
+const RESOLVED_SLOTS: usize = (12 << 20) / (size_of::<Resolved>() + 2 * size_of::<usize>());
+
+pub(super) struct Identity {
+    pub(super) path: Path,
+    pub(super) resolved: Option<Arc<Resolved>>,
     lookups: u64,
     opens: u64,
 }
@@ -25,9 +30,10 @@ struct Slot {
 
 pub(super) struct Inodes {
     slots: Vec<Slot>,
-    numbers: HashMap<Path, usize>,
+    numbers: HashMap<Bytes, usize>,
     free: Option<usize>,
     key_bytes: usize,
+    resolved_count: usize,
     pub(super) limit_paths: usize,
     pub(super) limit_bytes: usize,
 }
@@ -43,35 +49,56 @@ impl Inodes {
                 generation: 1,
                 occupant: Occupant::Live(Identity {
                     path: Path::root(),
+                    resolved: None,
                     lookups: 0,
                     opens: 0,
                 }),
             }],
-            numbers: HashMap::from([(Path::root(), 0)]),
+            numbers: HashMap::from([(Bytes::new(), 0)]),
             free: None,
             key_bytes: 0,
+            resolved_count: 0,
             limit_paths,
             limit_bytes,
         }
     }
 
     pub(super) fn path(&self, ino: Inode) -> io::Result<(Path, u64)> {
+        let (identity, generation) = self.identity(ino)?;
+        Ok((identity.path.clone(), generation))
+    }
+
+    pub(super) fn identity(&self, ino: Inode) -> io::Result<(&Identity, u64)> {
         if let Some(slot) = index(ino).and_then(|i| self.slots.get(i))
             && let Occupant::Live(identity) = &slot.occupant
         {
-            return Ok((identity.path.clone(), slot.generation));
+            return Ok((identity, slot.generation));
         }
         Err(errno(libc::ESTALE))
     }
 
     pub(super) fn hint(&self, path: &Path) -> (Inode, u64) {
-        self.numbers.get(path).map_or((UNKNOWN_INODE, 0), |&i| {
-            (i as Inode + 1, self.slots[i].generation)
-        })
+        self.numbers
+            .get(path.key())
+            .map_or((UNKNOWN_INODE, 0), |&i| {
+                (i as Inode + 1, self.slots[i].generation)
+            })
     }
 
-    pub(super) fn lookup(&mut self, path: Path) -> io::Result<(Inode, u64)> {
-        if let Some(&i) = self.numbers.get(&path) {
+    pub(super) fn named(&self, key: &[u8]) -> Option<(Path, Arc<Resolved>)> {
+        let &i = self.numbers.get(key)?;
+        let Occupant::Live(identity) = &self.slots[i].occupant else {
+            unreachable!("path index must point to a live slot");
+        };
+        Some((identity.path.clone(), identity.resolved.as_ref()?.clone()))
+    }
+
+    pub(super) fn lookup(
+        &mut self,
+        path: Path,
+        resolved: Option<Resolved>,
+    ) -> io::Result<(Inode, u64)> {
+        if let Some(&i) = self.numbers.get(path.key()) {
             let slot = &mut self.slots[i];
             let Occupant::Live(identity) = &mut slot.occupant else {
                 unreachable!("path index must point to a live slot");
@@ -80,6 +107,10 @@ impl Inodes {
                 .lookups
                 .checked_add(1)
                 .ok_or_else(|| errno(libc::EOVERFLOW))?;
+            if identity.resolved.is_none() && self.resolved_count < RESOLVED_SLOTS {
+                identity.resolved = resolved.map(Arc::new);
+                self.resolved_count += usize::from(identity.resolved.is_some());
+            }
             return Ok((i as Inode + 1, slot.generation));
         }
         let bytes = self
@@ -93,8 +124,17 @@ impl Inodes {
         self.numbers
             .try_reserve(1)
             .map_err(|_| errno(libc::ENOMEM))?;
+        if self.free.is_none() {
+            self.slots.try_reserve(1).map_err(|_| errno(libc::ENOMEM))?;
+        }
+        let resolved = resolved
+            .filter(|_| self.resolved_count < RESOLVED_SLOTS)
+            .map(Arc::new);
+        self.resolved_count += usize::from(resolved.is_some());
+        let key = path.key().clone();
         let occupant = Occupant::Live(Identity {
-            path: path.clone(),
+            path,
+            resolved,
             lookups: 1,
             opens: 0,
         });
@@ -109,7 +149,6 @@ impl Inodes {
             slot.occupant = occupant;
             (i, slot.generation)
         } else {
-            self.slots.try_reserve(1).map_err(|_| errno(libc::ENOMEM))?;
             let i = self.slots.len();
             self.slots.push(Slot {
                 generation: 1,
@@ -117,7 +156,7 @@ impl Inodes {
             });
             (i, 1)
         };
-        self.numbers.insert(path, i);
+        self.numbers.insert(key, i);
         self.key_bytes = bytes;
         Ok((i as Inode + 1, generation))
     }
@@ -156,7 +195,8 @@ impl Inodes {
         identity.opens = identity.opens.saturating_sub(opens);
         if i != 0 && identity.lookups == 0 && identity.opens == 0 {
             self.key_bytes -= identity.path.key().len();
-            self.numbers.remove(&identity.path);
+            self.resolved_count -= usize::from(identity.resolved.is_some());
+            self.numbers.remove(identity.path.key());
             slot.occupant = if slot.generation == u64::MAX {
                 Occupant::Retired
             } else {

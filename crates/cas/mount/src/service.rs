@@ -224,6 +224,10 @@ fn serve_inner(
     let info = backend.info()?;
     let direct_required = ready.is_some() || backend.durable_controls().0 & CAP_FORK != 0;
     let worker = info.profile == crate::backend::WORKER_PROFILE;
+    let userspace_permissions = !direct_required
+        && policy == KernelCache::Off
+        && info.profile == crate::backend::SOURCE_PROFILE
+        && !info.writable;
     if worker && policy != KernelCache::Off {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -264,8 +268,10 @@ fn serve_inner(
         MountOption::FSName("casfs".into()),
         MountOption::NoDev,
         MountOption::NoSuid,
-        MountOption::DefaultPermissions,
     ];
+    if !userspace_permissions {
+        config.mount_options.push(MountOption::DefaultPermissions);
+    }
     if worker
         || matches!(
             info.profile,
@@ -304,6 +310,7 @@ fn serve_inner(
     fs.service_uid = Some(rustix::process::geteuid().as_raw());
     fs.cache = cache.clone();
     fs.kernel_mode_readers = worker;
+    fs.userspace_permissions = userspace_permissions;
     fs.pinned_abi = pinned_abi;
     fs.forget_summary = std::env::var_os("CASFS_FORGET_STATS").is_some_and(|value| value == "1");
     // Allocate fallible control resources before a session can serve. Fills
