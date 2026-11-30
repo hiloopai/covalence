@@ -119,6 +119,47 @@ jobs:
             prototypes/cas-provider-laws/vectors/revocation-delivery.json
       - name: Refuse an unsupported FUSE ABI before opening a control socket
         run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_admission.py target/debug/casfs-workspace
+  mounted-overlayfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [composefs, fuse]
+        backing: [ext4, tmpfs]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build the mounted workspace tests
+        run: |
+          test_bin=$(cargo test --locked -p covalence-cas-overlay --test cut \
+            --no-run --message-format=json | jq -er 'select(.target.name == "cut" and .executable != null) | .executable')
+          echo "OVERLAY_TEST_BIN=$test_bin" >> "$GITHUB_ENV"
+      - name: Build upstream pjdfstest
+        run: |
+          git init "$RUNNER_TEMP/pjdfstest"
+          cd "$RUNNER_TEMP/pjdfstest"
+          git fetch --depth=1 https://github.com/pjd/pjdfstest.git 85a8aea9e685999ef0540392fd80535f873d7ff7
+          git checkout --detach FETCH_HEAD
+          autoreconf -ifs
+          ./configure
+          make pjdfstest
+      - name: Mount, cut, restore and run the upstream POSIX suite
+        env:
+          CAS_OVERLAY_BASE: ${{ matrix.base }}
+          CAS_OVERLAY_BACKING: ${{ matrix.backing }}
+          CAS_OVERLAY_PJDFSTEST: ${{ runner.temp }}/pjdfstest/tests
+        run: |
+          if [ "$CAS_OVERLAY_BASE" = fuse ]; then
+            test -c /dev/fuse || sudo modprobe fuse
+          else
+            sudo modprobe erofs
+            sudo modprobe loop
+          fi
+          sudo --preserve-env=CAS_OVERLAY_BASE,CAS_OVERLAY_BACKING,CAS_OVERLAY_PJDFSTEST \
+            unshare -m --propagation private \
+            bash crates/cas/overlay/tests/mounted.sh "$OVERLAY_TEST_BIN"
   mounted-lookup-scale:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

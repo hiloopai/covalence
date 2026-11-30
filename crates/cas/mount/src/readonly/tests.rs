@@ -12,6 +12,89 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 2 << 20;
 
 #[test]
+fn timestamp_profiles_read_checked_metadata_and_chunked_content() {
+    use covalence_cas_vfs::{InodeTimes, Timestamp};
+
+    let times = InodeTimes {
+        atime: Timestamp::new(101, 123).unwrap(),
+        mtime: Timestamp::new(202, 456).unwrap(),
+        ctime: Timestamp::new(303, 789).unwrap(),
+    };
+    for (profile, id) in [
+        (Profile::TIMESTAMPS, TIMESTAMP_PROFILE),
+        (Profile::TIMESTAMPS_32K, TIMESTAMP_32K_PROFILE),
+        (Profile::WORKER, WORKER_PROFILE),
+    ] {
+        let path = Path::parse("dir/file").unwrap();
+        let bytes = vec![5; profile.chunk_size() as usize + 5];
+        let tree = Tree::empty(MemoryCas::default().into_dyn(), profile)
+            .unwrap()
+            .write(&path, &bytes, false)
+            .unwrap();
+        let file = tree.lookup(&path).unwrap().unwrap();
+        let file_mode = profile.has_modes().then_some(0o640);
+        let dir = tree.subtree(&Path::parse("dir").unwrap()).unwrap();
+        let dir_mode = profile.has_modes().then_some(0o750);
+        let dir = dir
+            .edit_with_metadata([(
+                Path::parse("file").unwrap(),
+                Some((
+                    file,
+                    InodeMetadata {
+                        times,
+                        mode: file_mode,
+                    },
+                )),
+            )])
+            .unwrap()
+            .with_directory_metadata(InodeMetadata {
+                times,
+                mode: dir_mode,
+            })
+            .unwrap();
+        let tree = tree
+            .insert(&Path::parse("dir").unwrap(), Entry::directory(dir.root()))
+            .unwrap();
+        let probe = Probe::default();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let deny = revoked.clone();
+        let denied_cid = dir.root().into();
+        let view = View::new(
+            scope("reader"),
+            Arc::new(move |scope: &Scope, op, key: &Cid32| {
+                if *key == denied_cid && deny.load(Ordering::Relaxed) {
+                    return Err(CheckedError::Denied);
+                }
+                allow(scope, op, key)
+            }),
+            Arc::new(Remote(probe, tree.cas().clone())),
+        );
+        let mount = ReadOnly::new_with_profile(tree.root().into(), profile, view, LIMIT).unwrap();
+        assert_eq!(mount.info().unwrap().profile, id);
+        let dir = mount.lookup(1, b"dir").unwrap();
+        let file = mount.lookup(dir.ino, b"file").unwrap();
+        let listed = mount.readdir(dir.ino, None, 1).unwrap().remove(0).1;
+        for (node, mode) in [(dir, dir_mode), (file, file_mode), (listed, file_mode)] {
+            assert_eq!(node.mode, mode);
+            assert_eq!(Some(node.atime), times.atime.to_system_time());
+            assert_eq!(Some(node.mtime), times.mtime.to_system_time());
+            assert_eq!(Some(node.ctime), times.ctime.to_system_time());
+        }
+        assert_eq!(mount.getattr(file.ino).unwrap(), file);
+        assert_eq!(
+            mount.read(file.ino, profile.chunk_size() - 1, 6).unwrap(),
+            [5; 6]
+        );
+        revoked.store(true, Ordering::Relaxed);
+        check_errno(mount.getattr(dir.ino), libc::EACCES);
+        check_errno(mount.getattr(file.ino), libc::EACCES);
+        check_errno(mount.lookup(dir.ino, b"file"), libc::EACCES);
+        check_errno(mount.readdir(dir.ino, None, 1), libc::EACCES);
+        check_errno(mount.read(file.ino, 0, 1), libc::EACCES);
+    }
+}
+
+#[test]
 fn plain_directory_pages_do_not_consume_identity_budget() {
     let tree = tree()
         .write(&Path::parse("one").unwrap(), b"a", false)

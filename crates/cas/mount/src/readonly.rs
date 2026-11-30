@@ -1,4 +1,4 @@
-//! Immutable mounts of the candidate Covalence source-tree profile.
+//! Immutable mounts of Covalence filesystem trees.
 //!
 //! Directory entries and file indexes are read by `covalence-cas-vfs`; there
 //! is no mount-specific encoding. The tree reader caches decoding, never
@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use covalence_cas_checked::{Error as CheckedError, RangeLimits, View};
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, ready};
-use covalence_cas_vfs::{Content, Entry, Path, Profile, Tree, file};
+use covalence_cas_vfs::{Content, Entry, InodeMetadata, Path, Profile, Tree, file};
 use covalence_lib_cid::{Bdasl, Cid, Cid32, Fact, Format};
 use covalence_lib_data::{ArrayVec, Bytes};
 
 use crate::backend::{
     Apply, Backend, ControlError, Info, Inode, Kind, Node, Outcome, SOURCE_PROFILE, Snapshot,
+    TIMESTAMP_32K_PROFILE, TIMESTAMP_PROFILE, WORKER_PROFILE,
 };
 
 mod inodes;
@@ -117,6 +118,16 @@ fn node((ino, generation): (Inode, u64), (kind, size): (Kind, u64)) -> Node {
     }
 }
 
+fn profile_id(profile: Profile) -> io::Result<&'static str> {
+    match profile {
+        Profile::CANDIDATE => Ok(SOURCE_PROFILE),
+        Profile::TIMESTAMPS => Ok(TIMESTAMP_PROFILE),
+        Profile::TIMESTAMPS_32K => Ok(TIMESTAMP_32K_PROFILE),
+        Profile::WORKER => Ok(WORKER_PROFILE),
+        _ => Err(errno(libc::EINVAL)),
+    }
+}
+
 /// Resource policy for an online immutable mount.
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -135,6 +146,7 @@ pub struct Limits {
 /// A pinned, immutable tree read through a scoped block provider.
 pub struct ReadOnly {
     tree: Tree,
+    profile_id: &'static str,
     root_reads: OnceLock<ReadPath>,
     local_grant: bool,
     ranges: Option<(Arc<View>, Limits)>,
@@ -160,7 +172,21 @@ impl ReadOnly {
     /// overhead. Each use rechecks the backing blocks in order.
     /// Plain directory listings do not acquire identities or lookup references.
     pub fn new(root: Cid32, view: View, max_block_bytes: usize) -> io::Result<Self> {
-        Self::open(root, view, max_block_bytes, None)
+        Self::new_with_profile(root, Profile::CANDIDATE, view, max_block_bytes)
+    }
+
+    /// Mount a checked candidate, timestamp, 32 KiB timestamp, or worker tree.
+    ///
+    /// Timestamp profiles read inode metadata through the checked tree on
+    /// each attribute request. Only the worker profile carries exact modes.
+    /// Returns `EINVAL` for other profiles or an incompatible root CID.
+    pub fn new_with_profile(
+        root: Cid32,
+        profile: Profile,
+        view: View,
+        max_block_bytes: usize,
+    ) -> io::Result<Self> {
+        Self::open(root, profile, view, max_block_bytes, None)
     }
 
     /// Open an online mount with bounded inode metadata, read buffers, and authenticated range reads.
@@ -178,11 +204,18 @@ impl ReadOnly {
         {
             return Err(errno(libc::EINVAL));
         }
-        Self::open(root, view, max_block_bytes, Some(limits))
+        Self::open(
+            root,
+            Profile::CANDIDATE,
+            view,
+            max_block_bytes,
+            Some(limits),
+        )
     }
 
     fn open(
         root: Cid32,
+        profile: Profile,
         view: View,
         max_block_bytes: usize,
         limits: Option<Limits>,
@@ -201,9 +234,10 @@ impl ReadOnly {
         let mount = Self {
             tree: Tree::open_read_through(
                 source,
-                Profile::CANDIDATE,
+                profile,
                 root.cast().map_err(|_| errno(libc::EINVAL))?,
             ),
+            profile_id: profile_id(profile)?,
             root_reads: OnceLock::new(),
             local_grant: false,
             ranges: limits.map(|limits| (view, limits)),
@@ -227,6 +261,7 @@ impl ReadOnly {
     ) -> io::Result<Self> {
         let mount = Self {
             tree: Tree::open_read_through(source, Profile::CANDIDATE, root),
+            profile_id: SOURCE_PROFILE,
             root_reads: OnceLock::new(),
             ranges: None,
             inodes: Mutex::new(Inodes::new(1 << 20, 128 << 20)),
@@ -249,7 +284,7 @@ impl ReadOnly {
             .map_err(|_| errno(libc::ENOMEM))?;
         file::locate(
             self.tree.cas().as_ref(),
-            Profile::CANDIDATE,
+            self.tree.profile(),
             content,
             offset,
             size.into(),
@@ -291,7 +326,7 @@ impl ReadOnly {
     }
 
     fn extent(&self, declared: Content) -> io::Result<u64> {
-        let resolved = file::resolve(self.tree.cas().as_ref(), Profile::CANDIDATE, declared.link)
+        let resolved = file::resolve(self.tree.cas().as_ref(), self.tree.profile(), declared.link)
             .map_err(read_error)?;
         if resolved.size != declared.size {
             return Err(errno(libc::EIO));
@@ -308,6 +343,32 @@ impl ReadOnly {
             Entry::Symlink { target } => (Kind::Symlink, target.len() as u64),
             Entry::Directory { .. } => (Kind::Directory, 0),
         })
+    }
+
+    fn metadata_node(
+        &self,
+        identity: (Inode, u64),
+        entry: Entry,
+        mut metadata: InodeMetadata,
+    ) -> io::Result<Node> {
+        if let Entry::Directory { root } = entry {
+            metadata = self
+                .tree
+                .at(root)
+                .directory_metadata()
+                .map_err(read_error)?;
+        }
+        let mut node = node(identity, self.attributes(entry)?);
+        let time = |timestamp: covalence_cas_vfs::Timestamp| {
+            timestamp
+                .to_system_time()
+                .ok_or_else(|| errno(libc::EOVERFLOW))
+        };
+        node.mode = metadata.mode;
+        node.atime = time(metadata.times.atime)?;
+        node.mtime = time(metadata.times.mtime)?;
+        node.ctime = time(metadata.times.ctime)?;
+        Ok(node)
     }
 
     fn check_root(&self) -> io::Result<()> {
@@ -330,7 +391,7 @@ impl ReadOnly {
     fn binding(&self) -> Info {
         Info {
             workspace_id: 0,
-            profile: SOURCE_PROFILE,
+            profile: self.profile_id,
             origin: self.tree.root().into(),
             revision: 0,
             writable: false,
@@ -430,6 +491,21 @@ impl Backend for ReadOnly {
             })?;
             (path, identity.resolved.clone())
         };
+        if self.tree.profile().has_timestamps() {
+            let Some((entry, metadata)) =
+                self.tree.lookup_with_metadata(&path).map_err(read_error)?
+            else {
+                let parent = self.entry_at(&path.parent().expect("a child has a parent"))?;
+                return Err(errno(if parent.is_directory() {
+                    libc::ENOENT
+                } else {
+                    libc::ENOTDIR
+                }));
+            };
+            let mut result = self.metadata_node((0, 0), entry, metadata)?;
+            (result.ino, result.generation) = self.acquire_lookup(path, None)?;
+            return Ok(result);
+        }
         let directory = if parent == 1 {
             Some(self.tree.root())
         } else {
@@ -497,6 +573,15 @@ impl Backend for ReadOnly {
     }
 
     fn getattr(&self, ino: Inode) -> io::Result<Node> {
+        if self.tree.profile().has_timestamps() {
+            let (path, generation) = self.path(ino)?;
+            let (entry, metadata) = self
+                .tree
+                .lookup_with_metadata(&path)
+                .map_err(read_error)?
+                .ok_or_else(|| errno(libc::EIO))?;
+            return self.metadata_node((ino, generation), entry, metadata);
+        }
         let (generation, resolved, path) = {
             let inodes = self.inodes.lock().map_err(|_| errno(libc::EIO))?;
             let (identity, generation) = inodes.identity(ino)?;
@@ -540,24 +625,32 @@ impl Backend for ReadOnly {
         limit: usize,
     ) -> io::Result<Vec<(Vec<u8>, Node)>> {
         let (path, _) = self.path(ino)?;
-        let rows = self
-            .tree
-            .list(&path, after, limit)
-            .map_err(|error| match error {
-                covalence_cas_vfs::Error::NotADirectory { .. } => errno(libc::ENOTDIR),
-                other => read_error(other),
-            })?;
+        let rows =
+            self.tree
+                .list_with_metadata(&path, after, limit)
+                .map_err(|error| match error {
+                    covalence_cas_vfs::Error::NotADirectory { .. } => errno(libc::ENOTDIR),
+                    other => read_error(other),
+                })?;
         let entries = rows
             .into_iter()
-            .map(|(name, entry)| {
+            .map(|(name, entry, metadata)| {
                 let child = path.join(&name).map_err(read_error)?;
-                Ok((name, child, self.attributes(entry)?))
+                let row = if self.tree.profile().has_timestamps() {
+                    self.metadata_node((0, 0), entry, metadata)?
+                } else {
+                    node((0, 0), self.attributes(entry)?)
+                };
+                Ok((name, child, row))
             })
             .collect::<io::Result<Vec<_>>>()?;
         let inodes = self.inodes.lock().map_err(|_| errno(libc::EIO))?;
         Ok(entries
             .into_iter()
-            .map(|(name, child, attributes)| (name.to_vec(), node(inodes.hint(&child), attributes)))
+            .map(|(name, child, mut row)| {
+                (row.ino, row.generation) = inodes.hint(&child);
+                (name.to_vec(), row)
+            })
             .collect())
     }
 
@@ -620,7 +713,7 @@ impl Backend for ReadOnly {
         }
         let bytes = file::read(
             self.tree.cas().as_ref(),
-            Profile::CANDIDATE,
+            self.tree.profile(),
             content,
             offset,
             u64::from(size),
