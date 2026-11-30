@@ -1,7 +1,9 @@
+use std::io::{self, Read};
+
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::ensure;
 
-use crate::{Cid, CidFormat, Error, Format, Hashed, MismatchSnafu, Multicodec};
+use crate::{Blake3, Cid, CidFormat, Error, Format, Hashed, MismatchSnafu, Multicodec};
 
 /// A claim about bytes, such as a CID, that [`Fact::new`] checks.
 pub trait Claim {
@@ -91,6 +93,37 @@ impl<S: Hashed> Fact<Cid<S>> {
         let digest = S::digest_of(&bytes);
         let claim = Cid::new(S::FORMAT, digest.as_ref()).expect("`S` holds its CIDs");
         Fact { claim, bytes }
+    }
+}
+
+impl Fact<Blake3> {
+    /// Read bytes and compute their BLAKE3 claim while observing the same chunks.
+    ///
+    /// The fact owns the bytes. Bound the reader with `Read::take` when the
+    /// stream may be untrusted, and check its length against any expected size.
+    pub fn read_from(mut reader: impl Read, mut observe: impl FnMut(&[u8])) -> io::Result<Self> {
+        let mut hasher = blake3::Hasher::new();
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = match reader.read(&mut buffer) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            hasher.update(chunk);
+            observe(chunk);
+            bytes.extend_from_slice(chunk);
+        }
+        let claim =
+            Blake3::new(Format::BLAKE3, hasher.finalize().as_bytes()).expect("BLAKE3 digest");
+        Ok(Self {
+            claim,
+            bytes: bytes.into(),
+        })
     }
 }
 

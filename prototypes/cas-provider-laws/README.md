@@ -25,6 +25,7 @@ lake exe cas-vectors dual-cursor > vectors/dual-cursor.json
 | Mounts | `InodeLifecycle` models lookup and open counts and generation-safe reuse. `InodeTimes` covers monotone times and metadata observation. `MountCache` proves that a sound cache agrees with a checked miss. `RevocationDelivery`, `KernelLease`, `DirectoryLinks`, `DirectoryCookies`, `WorkerModes`, `BrokerReplay`, `MountedFork` and `VfsReplay` describe release, inode, directory and fork boundaries. |
 | Object index and detached publication | `ObjectIndex`, `BoardContract`, `ArenaPublication`, `ArenaGroupCommit`, `ArenaRetention` and `ArenaMerge` describe bindings, publication, group reservation, retention and merges. |
 | References, projections and proofs | `RefLaws` models atomic generation-token checks per name. `GitFileFilter`, `HistoryText`, `HistoryInput`, `HistoryParts` and `WikiCatalogue` model projection contracts. `ProverArena` models checked input and isolated proof sessions. |
+| OCI v1 | `OciPlatform` checks exact platform selection and skips attestations. `OciLayers` models whiteouts, path normalization, DiffIDs and ChainIDs. `OciRosetta` models checked blob identity and tags. `OciRecipe` relates direct recipe application to layer replay. Rust replays all four generated vector suites. [Invariants and model limits](../../formal/SPEC-DELTA.md) |
 | Append-log experiment | `AppendLog` models a serial append and recovery over a committed prefix. The [recovery notes](APPEND-RECOVERY.md) describe its link to the local experiment. |
 
 ## Dual-cursor replay

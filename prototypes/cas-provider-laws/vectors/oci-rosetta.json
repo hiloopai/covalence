@@ -1,0 +1,225 @@
+{
+  "schema": 1,
+  "model": "OciRosetta",
+  "scripts": [
+    {
+      "name": "push-pull-round-trip",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "get", "blob": "layer-a", "expect": "ok"},
+        {
+          "op": "put",
+          "blob": "manifest-1",
+          "claim": "manifest-1",
+          "media": "application/vnd.oci.image.manifest.v1+json",
+          "expect": "ok"
+        },
+        {"op": "get", "blob": "manifest-1", "expect": "ok"},
+        {"op": "reverse", "blob": "layer-a", "expect": "layer-a"},
+        {"op": "reverse", "blob": "manifest-1", "expect": "manifest-1"}
+      ]
+    },
+    {
+      "name": "wrong-claim-is-refused",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-b",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "mismatch"
+        },
+        {"op": "get", "blob": "layer-a", "expect": "missing"},
+        {"op": "get", "blob": "layer-b", "expect": "missing"},
+        {"op": "reverse", "blob": "layer-a", "expect": null}
+      ]
+    },
+    {
+      "name": "missing-digest",
+      "ops": [
+        {"op": "get", "blob": "layer-a", "expect": "missing"},
+        {"op": "reverse", "blob": "layer-a", "expect": null}
+      ]
+    },
+    {
+      "name": "push-is-idempotent",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.manifest.v1+json",
+          "expect": "ok"
+        },
+        {"op": "get", "blob": "layer-a", "expect": "ok"}
+      ]
+    },
+    {
+      "name": "corrupt-cas-is-detected",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "corrupt", "blob": "layer-a", "with": "layer-b"},
+        {"op": "get", "blob": "layer-a", "expect": "corrupt"}
+      ]
+    },
+    {
+      "name": "lost-block-is-reported",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "lose", "blob": "layer-a"},
+        {"op": "get", "blob": "layer-a", "expect": "missing-block"}
+      ]
+    },
+    {
+      "name": "repush-repairs-lost-block",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "lose", "blob": "layer-a"},
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "get", "blob": "layer-a", "expect": "ok"}
+      ]
+    },
+    {
+      "name": "two-blobs-two-cids",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {
+          "op": "put",
+          "blob": "layer-b",
+          "claim": "layer-b",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "reverse", "blob": "layer-a", "expect": "layer-a"},
+        {"op": "reverse", "blob": "layer-b", "expect": "layer-b"},
+        {"op": "get", "blob": "layer-b", "expect": "ok"}
+      ]
+    },
+    {
+      "name": "tag-resolves-manifest",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "manifest-1",
+          "claim": "manifest-1",
+          "media": "application/vnd.oci.image.manifest.v1+json",
+          "expect": "ok"
+        },
+        {"op": "tag", "name": "latest", "blob": "manifest-1", "expect": "ok"},
+        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-1"}},
+        {
+          "op": "put",
+          "blob": "manifest-2",
+          "claim": "manifest-2",
+          "media": "application/vnd.oci.image.manifest.v1+json",
+          "expect": "ok"
+        },
+        {"op": "tag", "name": "latest", "blob": "manifest-2", "expect": "ok"},
+        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-2"}}
+      ]
+    },
+    {
+      "name": "tag-needs-manifest",
+      "ops": [
+        {"op": "tag", "name": "latest", "blob": "manifest-1", "expect": "missing"},
+        {"op": "resolve", "name": "latest", "expect": "missing"}
+      ]
+    },
+    {
+      "name": "tag-refuses-stored-layer",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "tag", "name": "latest", "blob": "layer-a", "expect": "not-manifest"},
+        {"op": "resolve", "name": "latest", "expect": "missing"},
+        {
+          "op": "put",
+          "blob": "manifest-1",
+          "claim": "manifest-1",
+          "media": "application/vnd.oci.image.manifest.v1+json",
+          "expect": "ok"
+        },
+        {"op": "tag", "name": "latest", "blob": "manifest-1", "expect": "ok"},
+        {"op": "tag", "name": "latest", "blob": "layer-a", "expect": "not-manifest"},
+        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-1"}}
+      ]
+    },
+    {
+      "name": "tag-accepts-docker-manifest-list",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "index-1",
+          "claim": "index-1",
+          "media": "application/vnd.docker.distribution.manifest.list.v2+json",
+          "expect": "ok"
+        },
+        {"op": "tag", "name": "v1", "blob": "index-1", "expect": "ok"},
+        {"op": "resolve", "name": "v1", "expect": {"blob": "index-1"}}
+      ]
+    },
+    {
+      "name": "tag-over-corrupt-manifest",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "index-1",
+          "claim": "index-1",
+          "media": "application/vnd.oci.image.index.v1+json",
+          "expect": "ok"
+        },
+        {"op": "tag", "name": "v1", "blob": "index-1", "expect": "ok"},
+        {"op": "corrupt", "blob": "index-1", "with": "index-2"},
+        {"op": "resolve", "name": "v1", "expect": "corrupt"}
+      ]
+    }
+  ]
+}

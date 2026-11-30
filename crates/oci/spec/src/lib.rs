@@ -25,6 +25,9 @@
 //!   ([distribution spec, Pulling manifests]).
 //! - [`ImageReference`] is `name[:tag][@digest]`, Docker's [reference] form
 //!   without a registry host.
+//! - [`PlatformSelector`] is `os/architecture[/variant]`, and
+//!   [`Index::select`] picks the one image manifest an index or Docker
+//!   manifest list has for it, skipping attestation manifests.
 //!
 //! ```
 //! use covalence_oci_spec::{Digest, ImageReference};
@@ -50,12 +53,14 @@
 mod digest;
 mod manifest;
 mod name;
+mod platform;
 
 use covalence_lib_error::snafu::Snafu;
 
 pub use digest::{Algorithm, Digest};
 pub use manifest::{Descriptor, Extra, Index, Manifest, Platform};
 pub use name::{ImageReference, MAX_NAME_LEN, MAX_TAG_LEN, Name, Reference, Tag};
+pub use platform::{ATTESTATION_MANIFEST, PlatformSelector, REFERENCE_TYPE};
 
 /// Media types of OCI and Docker schema 2 content, from the image spec's
 /// [Media Types](https://github.com/opencontainers/image-spec/blob/v1.1.1/media-types.md)
@@ -102,6 +107,26 @@ pub mod media_type {
     /// Whether `media_type` is an index or manifest list.
     pub fn is_index(media_type: &str) -> bool {
         media_type == OCI_INDEX || media_type == DOCKER_MANIFEST_LIST
+    }
+
+    /// Whether `media_type` is an image manifest, OCI or Docker schema 2.
+    pub fn is_image_manifest(media_type: &str) -> bool {
+        media_type == OCI_MANIFEST || media_type == DOCKER_MANIFEST
+    }
+
+    /// Whether `media_type` is an image configuration, OCI or Docker.
+    pub fn is_image_config(media_type: &str) -> bool {
+        media_type == OCI_CONFIG || media_type == DOCKER_CONFIG
+    }
+
+    /// Whether `media_type` is a layer tar the importer can read: an OCI
+    /// layer, plain, gzip or Zstandard, or a gzipped Docker layer. Docker
+    /// foreign layers are not.
+    pub fn is_layer(media_type: &str) -> bool {
+        matches!(
+            media_type,
+            OCI_LAYER | OCI_LAYER_GZIP | OCI_LAYER_ZSTD | DOCKER_LAYER
+        )
     }
 }
 
@@ -154,5 +179,37 @@ pub enum Error {
     SchemaVersion {
         /// The version.
         version: u32,
+    },
+    /// Not `os/architecture[/variant]`.
+    #[snafu(display("invalid platform {platform:?}"))]
+    Platform {
+        /// The text.
+        platform: String,
+    },
+    /// No index entry is for the platform.
+    #[snafu(display("no image manifest for {platform}"))]
+    PlatformNotFound {
+        /// The platform asked for.
+        platform: String,
+    },
+    /// Index entries for the platform name different manifests.
+    #[snafu(display("more than one image manifest for {platform}"))]
+    AmbiguousPlatform {
+        /// The platform asked for.
+        platform: String,
+    },
+    /// A descriptor has a media type where another is required.
+    #[snafu(display("unexpected media type {media_type:?}"))]
+    MediaType {
+        /// The media type.
+        media_type: String,
+    },
+    /// A descriptor's size is over a limit.
+    #[snafu(display("{size} bytes is over the limit of {limit}"))]
+    TooLarge {
+        /// The descriptor's size.
+        size: u64,
+        /// The limit.
+        limit: u64,
     },
 }

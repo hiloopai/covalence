@@ -28,6 +28,10 @@ import TreeApi
 import GitFileFilter
 import RemovedDirectories
 import DirectoryLinks
+import OciPlatform
+import OciLayers
+import OciRosetta
+import OciRecipe
 
 /-!
 # Vector generator
@@ -68,7 +72,9 @@ def models : List (String × (Nat → ModelCheck.Json) × Nat) :=
    ("revocation-delivery", RevocationDelivery.document, 0),
    ("tree-api", TreeApi.document, 0),
    ("git-file-filter", GitFileFilter.document, 0),
-   ("removed-directories", CasRemovedDirs.Vectors.document, 6)]
+   ("removed-directories", CasRemovedDirs.Vectors.document, 6),
+    ("oci-platform", OciPlatform.document, 0), ("oci-layers", OciLayers.document, 0),
+    ("oci-rosetta", OciRosetta.document, 0), ("oci-recipe", OciRecipe.document, 0)]
 
 /-- Print the vectors of the model named on the command line. -/
 def main (args : List String) : IO UInt32 := do

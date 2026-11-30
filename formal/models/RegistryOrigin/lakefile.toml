@@ -1,0 +1,10 @@
+name = "RegistryOrigin"
+defaultTargets = ["RegistryOriginLaws"]
+
+[[lean_lib]]
+name = "RegistryOriginLaws"
+roots = ["RegistryOrigin", "Audit"]
+
+[[lean_exe]]
+name = "registry-origin-vectors"
+root = "Vectors"

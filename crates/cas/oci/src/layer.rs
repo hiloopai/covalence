@@ -14,11 +14,11 @@ use sha2::Digest as _;
 
 use crate::{Error, Metadata, Rootfs, rootfs::PORTABLE};
 
-const WHITEOUT: &[u8] = b".wh.";
-const OPAQUE: &[u8] = b".wh..wh..opq";
+pub(crate) const WHITEOUT: &[u8] = b".wh.";
+pub(crate) const OPAQUE: &[u8] = b".wh..wh..opq";
 const BUFFER: usize = 64 * 1024;
 
-fn archive(reason: &'static str) -> Error {
+pub(crate) fn archive(reason: &'static str) -> Error {
     Error::Archive { reason }
 }
 
@@ -81,7 +81,17 @@ pub(crate) fn decode_layer(
     Ok(spool)
 }
 
-fn path(bytes: &[u8]) -> Result<Path, Error> {
+/// A hardlink's target, resolved inside the image as containerd does: a
+/// leading `/` names the image root, not the host's.
+fn link_target(bytes: &[u8]) -> Result<Path, Error> {
+    let start = bytes
+        .iter()
+        .position(|&byte| byte != b'/')
+        .unwrap_or(bytes.len());
+    path(&bytes[start..])
+}
+
+pub(crate) fn path(bytes: &[u8]) -> Result<Path, Error> {
     if bytes.is_empty() || bytes.starts_with(b"/") || bytes.len() > 4096 {
         return Err(archive("invalid or absolute member path"));
     }
@@ -95,7 +105,7 @@ fn path(bytes: &[u8]) -> Result<Path, Error> {
     Path::from_names(parts).map_err(Into::into)
 }
 
-fn timestamp(bytes: &[u8]) -> Result<(i64, u32), Error> {
+pub(crate) fn timestamp(bytes: &[u8]) -> Result<(i64, u32), Error> {
     let input = std::str::from_utf8(bytes).map_err(|_| archive("invalid PAX mtime"))?;
     let (integer, fraction) = input.split_once('.').unwrap_or((input, ""));
     let seconds: i64 = integer.parse().map_err(|_| archive("invalid PAX mtime"))?;
@@ -185,7 +195,7 @@ fn metadata(input: &mut tar::Entry<'_, &mut File>) -> Result<Metadata, Error> {
         return Err(archive("reserved owner ID"));
     }
     if input.header().entry_type().is_symlink() {
-        result.mode = 0o777;
+        result = symlink_metadata(result);
     }
     Ok(result)
 }
@@ -211,15 +221,32 @@ fn whiteout(path: &Path, entry: &tar::Entry<'_, &mut File>) -> Result<Option<(Pa
     }
 }
 
-struct Inode {
-    content: Content,
-    metadata: Metadata,
+pub(crate) struct Inode {
+    pub(crate) content: Content,
+    pub(crate) metadata: Metadata,
 }
 
-enum Node {
+pub(crate) enum Node {
     Directory(Metadata),
     File(Arc<Mutex<Inode>>),
     Symlink(Bytes, Metadata),
+}
+
+/// A symlink entry, checking its target and that it has no xattrs.
+pub(crate) fn symlink(target: &[u8], attrs: Metadata) -> Result<Node, Error> {
+    if target.is_empty() || target.len() > 4095 || target.contains(&0) {
+        return Err(archive("invalid symlink target"));
+    }
+    if !attrs.xattrs.is_empty() {
+        return Err(unsupported("symlink xattrs"));
+    }
+    Ok(Node::Symlink(Bytes::copy_from_slice(target), attrs))
+}
+
+/// Symlinks read as mode 0777, whatever their header says.
+pub(crate) fn symlink_metadata(mut attrs: Metadata) -> Metadata {
+    attrs.mode = 0o777;
+    attrs
 }
 
 /// Accumulate checked OCI layers without extracting anything onto the host filesystem.
@@ -254,20 +281,19 @@ impl Projection {
         diff_id: &Digest,
         maximum: u64,
     ) -> Result<(), Error> {
-        if self.failed {
-            return Err(Error::Incomplete);
-        }
-        self.failed = true;
-        let mut spool = decode_layer(media_type, compressed, diff_id, maximum)?;
-        self.apply_verified(&mut spool)?;
-        self.failed = false;
-        Ok(())
+        self.guarded(|projection| {
+            let mut spool = decode_layer(media_type, compressed, diff_id, maximum)?;
+            projection.apply_verified(&mut spool)
+        })
     }
 
     fn apply_verified(&mut self, spool: &mut File) -> Result<(), Error> {
         let mut tar = tar::Archive::new(&mut *spool);
         for entry in tar.entries()? {
             let entry = entry?;
+            if entry.header().entry_type().is_pax_global_extensions() {
+                continue;
+            }
             let path = path(&entry.path_bytes())?;
             if let Some((target, inclusive)) = whiteout(&path, &entry)? {
                 self.remove(&target, inclusive);
@@ -288,9 +314,12 @@ impl Projection {
         let mut tar = tar::Archive::new(spool);
         for entry in tar.entries()? {
             let mut entry = entry?;
+            if entry.header().entry_type().is_pax_global_extensions() {
+                continue;
+            }
             let name = path(&entry.path_bytes())?;
             let kind = entry.header().entry_type();
-            let mut attrs = metadata(&mut entry)?;
+            let attrs = metadata(&mut entry)?;
             if name.is_root() {
                 if !kind.is_dir() || entry.size() != 0 {
                     return Err(archive("root member is not an empty directory header"));
@@ -305,36 +334,17 @@ impl Projection {
                 return Err(archive("non-file entry carries data"));
             }
             let node = if kind.is_dir() {
-                if let Some(Node::Directory(old)) = self.nodes.get(&name) {
-                    attrs.xattrs = merge_xattrs(&old.xattrs, attrs.xattrs);
-                }
                 Node::Directory(attrs)
             } else if kind.is_symlink() {
                 let target = entry
                     .link_name_bytes()
                     .ok_or_else(|| archive("missing symlink target"))?;
-                if target.is_empty() || target.len() > 4095 || target.contains(&0) {
-                    return Err(archive("invalid symlink target"));
-                }
-                if !attrs.xattrs.is_empty() {
-                    return Err(unsupported("symlink xattrs"));
-                }
-                Node::Symlink(Bytes::copy_from_slice(&target), attrs)
+                symlink(&target, attrs)?
             } else if kind.is_hard_link() {
                 let target = entry
                     .link_name_bytes()
                     .ok_or_else(|| archive("missing hardlink target"))?;
-                let target = path(&target)?;
-                if target.starts_with(&name) {
-                    return Err(archive("hardlink target removed by its own entry"));
-                }
-                let Some(Node::File(inode)) = self.nodes.get(&target) else {
-                    return Err(archive("hardlink target is not an existing regular file"));
-                };
-                let mut data = inode.lock().expect("private inode lock");
-                attrs.xattrs = merge_xattrs(&data.metadata.xattrs, attrs.xattrs);
-                data.metadata = attrs;
-                Node::File(inode.clone())
+                self.hardlink(&name, &link_target(&target)?, attrs)?
             } else if kind.is_file() {
                 let mut writer = file::Writer::new(&*self.cas, PORTABLE);
                 loop {
@@ -358,15 +368,79 @@ impl Projection {
                     kind.as_byte()
                 )));
             };
-            if !(kind.is_dir() && matches!(self.nodes.get(&name), Some(Node::Directory(_)))) {
-                self.remove(&name, true);
-            }
-            self.nodes.insert(name, node);
+            self.put(name, node);
         }
         Ok(())
     }
 
-    fn ensure_parents(&mut self, path: &Path) -> Result<(), Error> {
+    /// The entry a hardlink member at `name` to `target` puts.
+    ///
+    /// A link to a regular file shares its inode: both names then have the
+    /// header's metadata, keeping xattrs it does not name. A link to a
+    /// symlink is a copy of the symlink, since symlinks have no inode here.
+    pub(crate) fn hardlink(
+        &self,
+        name: &Path,
+        target: &Path,
+        mut attrs: Metadata,
+    ) -> Result<Node, Error> {
+        if target.starts_with(name) {
+            return Err(archive("hardlink target removed by its own entry"));
+        }
+        match self.nodes.get(target) {
+            Some(Node::File(inode)) => {
+                let mut data = inode.lock().expect("private inode lock");
+                attrs.xattrs = merge_xattrs(&data.metadata.xattrs, attrs.xattrs);
+                data.metadata = attrs;
+                Ok(Node::File(inode.clone()))
+            }
+            Some(Node::Symlink(link, _)) => symlink(link, symlink_metadata(attrs)),
+            _ => Err(archive(
+                "hardlink target is not an existing regular file or symlink",
+            )),
+        }
+    }
+
+    /// Put `node` at `name`, whose parents are directories. A directory over
+    /// a directory keeps its children and the xattrs the new one does not
+    /// name; anything else replaces the path and everything below it.
+    pub(crate) fn put(&mut self, name: Path, mut node: Node) {
+        if let (Node::Directory(new), Some(Node::Directory(old))) =
+            (&mut node, self.nodes.get(&name))
+        {
+            new.xattrs = merge_xattrs(&old.xattrs, std::mem::take(&mut new.xattrs));
+        } else {
+            self.remove(&name, true);
+        }
+        self.nodes.insert(name, node);
+    }
+
+    /// The entry at `path`, if any.
+    pub(crate) fn node(&self, path: &Path) -> Option<&Node> {
+        self.nodes.get(path)
+    }
+
+    /// The block store entries are written to.
+    pub(crate) fn cas(&self) -> &Arc<dyn Cas> {
+        &self.cas
+    }
+
+    /// Run `change` on the projection, poisoning it if `change` fails.
+    pub(crate) fn guarded<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.failed {
+            return Err(Error::Incomplete);
+        }
+        self.failed = true;
+        let result = change(self)?;
+        self.failed = false;
+        Ok(result)
+    }
+
+    /// Create the missing ancestors of `path` as implicit directories.
+    pub(crate) fn ensure_parents(&mut self, path: &Path) -> Result<(), Error> {
         let mut missing = Vec::new();
         let mut parent = path.parent();
         while let Some(path) = parent {
@@ -386,7 +460,9 @@ impl Projection {
         Ok(())
     }
 
-    fn remove(&mut self, path: &Path, inclusive: bool) {
+    /// Remove `path` and, unless `inclusive` is false, the entry itself; its
+    /// descendants always.
+    pub(crate) fn remove(&mut self, path: &Path, inclusive: bool) {
         let keys: Vec<_> = self
             .nodes
             .range(path.clone()..)

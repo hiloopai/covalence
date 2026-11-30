@@ -34,6 +34,10 @@ import HistoryParts
 import RevocationDelivery
 import RemovedDirectories
 import DirectoryLinks
+import OciPlatform
+import OciLayers
+import OciRosetta
+import OciRecipe
 
 /-!
 # Axiom audit
@@ -102,3 +106,7 @@ elab "#assert_standard_axioms " ns:ident : command => do
 #assert_standard_axioms GitFileFilter
 #assert_standard_axioms CasRemovedDirs
 #assert_standard_axioms DirectoryLinks
+#assert_standard_axioms OciPlatform
+#assert_standard_axioms OciLayers
+#assert_standard_axioms OciRosetta
+#assert_standard_axioms OciRecipe

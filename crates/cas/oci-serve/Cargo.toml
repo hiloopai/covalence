@@ -1,0 +1,42 @@
+[package]
+name = "covalence-cas-oci-serve"
+description = "A private OCI Distribution registry backed by a content-addressed store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+covalence-cas-memory.workspace = true
+covalence-cas-oci = { path = "../oci" }
+covalence-cas-sqlite.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-cli.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-serde.workspace = true
+covalence-lib-sqlite.workspace = true
+covalence-oci-spec = { path = "../../oci/spec" }
+hmac = "0.13"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde_json = "1.0.151"
+sha2.workspace = true
+tempfile = "3.27"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+ureq = { version = "3.4", default-features = false }
+
+[[bin]]
+name = "covalence-oci-serve"
+path = "src/main.rs"
+
+[lints]
+workspace = true

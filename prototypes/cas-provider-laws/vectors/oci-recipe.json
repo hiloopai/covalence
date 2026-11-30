@@ -1,0 +1,1957 @@
+{
+  "schema": 1,
+  "model": "OciRecipe",
+  "marker_meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0},
+  "cases": [
+    {
+      "name": "create-files-and-directories",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "mkdir",
+          "path": "opt",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "opt/app",
+          "data": "v1",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "opt/lib/x.so",
+          "data": "elf",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "opt",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "opt/app",
+            "type": "file",
+            "data": "v1",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "opt/lib/x.so",
+            "type": "file",
+            "data": "elf",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/b",
+            "type": "file",
+            "data": "2",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "opt",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "opt/app",
+            "type": "file",
+            "data": "v1",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {"path": "opt/lib", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}},
+          {
+            "path": "opt/lib/x.so",
+            "type": "file",
+            "data": "elf",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "overwrite-then-delete-in-one-step",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "write",
+          "path": "etc/hosts",
+          "data": "h",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {"op": "delete", "path": "etc/hosts"}
+      ],
+      "layers": [
+        [
+          {
+            "path": "etc/hosts",
+            "type": "file",
+            "data": "h",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ],
+        [
+          {
+            "path": "etc/.wh.hosts",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/b",
+            "type": "file",
+            "data": "2",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "delete-then-recreate",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {"op": "delete", "path": "var/cache"},
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/c",
+          "data": "3",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "var/.wh.cache",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+          },
+          {
+            "path": "var/cache/c",
+            "type": "file",
+            "data": "3",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+          },
+          {
+            "path": "var/cache/c",
+            "type": "file",
+            "data": "3",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "clear-directory",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {"op": "clear", "path": "var/cache"},
+        {
+          "op": "write",
+          "path": "var/cache/c",
+          "data": "3",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "var/cache/.wh..wh..opq",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {
+            "path": "var/cache/c",
+            "type": "file",
+            "data": "3",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/c",
+            "type": "file",
+            "data": "3",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "entry-then-clear-same-directory",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "write",
+          "path": "var/cache/c",
+          "data": "3",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {"op": "clear", "path": "var/cache"}
+      ],
+      "layers": [
+        [
+          {
+            "path": "var/cache/c",
+            "type": "file",
+            "data": "3",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ],
+        [
+          {
+            "path": "var/cache/.wh..wh..opq",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "clear-root",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {"op": "clear", "path": ""},
+        {
+          "op": "write",
+          "path": "only",
+          "data": "o",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": ".wh..wh..opq",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {
+            "path": "only",
+            "type": "file",
+            "data": "o",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "only",
+            "type": "file",
+            "data": "o",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "replace-directory-with-file",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "write",
+          "path": "var",
+          "data": "flat",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "var",
+            "type": "file",
+            "data": "flat",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "file",
+            "data": "flat",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "replace-file-with-directory",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "mkdir",
+          "path": "etc/os-release",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release/id",
+          "data": "x",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "etc/os-release",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release/id",
+            "type": "file",
+            "data": "x",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/b",
+            "type": "file",
+            "data": "2",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release/id",
+            "type": "file",
+            "data": "x",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "canonicalize-metadata",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "write",
+          "path": "etc/build",
+          "data": "b",
+          "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+        },
+        {
+          "op": "set-meta",
+          "path": "etc/build",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+        },
+        {"op": "set-meta", "path": "etc", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}},
+        {"op": "set-meta", "path": "bin", "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}},
+        {
+          "op": "set-meta",
+          "path": "var/cache/a",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "etc/build",
+            "type": "file",
+            "data": "b",
+            "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+          },
+          {
+            "path": "etc/build",
+            "type": "file",
+            "data": "b",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {"path": "etc", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}},
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 0}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {"path": "etc", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}},
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 0}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {
+            "path": "var/cache/b",
+            "type": "file",
+            "data": "2",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/build",
+            "type": "file",
+            "data": "b",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ]
+      }
+    },
+    {
+      "name": "directory-metadata-keeps-children",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 1000, "gid": 1000, "mode": 384, "mtime": 1700000002}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/b",
+            "type": "file",
+            "data": "2",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "delete-missing-creates-parents",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [{"op": "delete", "path": "srv/www/old"}],
+      "layers": [
+        [
+          {
+            "path": "srv/www/.wh.old",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "etc/os-release",
+            "type": "file",
+            "data": "debian",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "dash",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {
+            "path": "var",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/a",
+            "type": "file",
+            "data": "1",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "var/cache/b",
+            "type": "file",
+            "data": "2",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {"path": "srv", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}},
+          {"path": "srv/www", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}}
+        ]
+      }
+    },
+    {
+      "name": "many-whiteouts-make-many-layers",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {"op": "delete", "path": "etc/os-release"},
+        {"op": "delete", "path": "usr/bin/sh"},
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "busybox",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {"op": "delete", "path": "var"},
+        {
+          "op": "write",
+          "path": "var/log",
+          "data": "",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": [
+        [
+          {
+            "path": "etc/.wh.os-release",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ],
+        [
+          {
+            "path": "usr/bin/.wh.sh",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "busybox",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          }
+        ],
+        [
+          {
+            "path": ".wh.var",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          },
+          {
+            "path": "var/log",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [
+          {
+            "path": "etc",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin",
+            "type": "dir",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "usr/bin/sh",
+            "type": "file",
+            "data": "busybox",
+            "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+          },
+          {
+            "path": "bin",
+            "type": "symlink",
+            "target": "usr/bin",
+            "meta": {"uid": 0, "gid": 0, "mode": 511, "mtime": 1700000000}
+          },
+          {"path": "var", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}},
+          {
+            "path": "var/log",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ]
+      }
+    },
+    {
+      "name": "from-empty",
+      "base": [],
+      "ops": [
+        {
+          "op": "write",
+          "path": "a/b/c",
+          "data": "deep",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "a/l",
+          "target": "b/c",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {"op": "clear", "path": "a"}
+      ],
+      "layers": [
+        [
+          {
+            "path": "a/b/c",
+            "type": "file",
+            "data": "deep",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          },
+          {
+            "path": "a/l",
+            "type": "symlink",
+            "target": "b/c",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+          }
+        ],
+        [
+          {
+            "path": "a/.wh..wh..opq",
+            "type": "file",
+            "data": "",
+            "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}
+          }
+        ]
+      ],
+      "expect": {
+        "tree": [{"path": "a", "type": "dir", "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 0}}]
+      }
+    },
+    {
+      "name": "write-below-file-fails",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "write",
+          "path": "etc/os-release/x",
+          "data": "x",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": null,
+      "expect": {"error": "archive"}
+    },
+    {
+      "name": "write-below-symlink-fails",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [
+        {
+          "op": "write",
+          "path": "bin/ls",
+          "data": "x",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "layers": null,
+      "expect": {"error": "archive"}
+    },
+    {
+      "name": "set-meta-of-missing-fails",
+      "base": [
+        {
+          "op": "mkdir",
+          "path": "etc",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "etc/os-release",
+          "data": "debian",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "usr/bin/sh",
+          "data": "dash",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "symlink",
+          "path": "bin",
+          "target": "usr/bin",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "mkdir",
+          "path": "var/cache",
+          "meta": {"uid": 0, "gid": 0, "mode": 493, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/a",
+          "data": "1",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        },
+        {
+          "op": "write",
+          "path": "var/cache/b",
+          "data": "2",
+          "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 1700000000}
+        }
+      ],
+      "ops": [{"op": "set-meta", "path": "nope", "meta": {"uid": 0, "gid": 0, "mode": 420, "mtime": 0}}],
+      "layers": null,
+      "expect": {"error": "missing"}
+    }
+  ]
+}

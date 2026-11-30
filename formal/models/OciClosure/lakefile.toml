@@ -1,0 +1,10 @@
+name = "OciClosure"
+defaultTargets = ["OciClosureLaws"]
+
+[[lean_lib]]
+name = "OciClosureLaws"
+roots = ["OciClosure", "Audit"]
+
+[[lean_exe]]
+name = "oci-closure-vectors"
+root = "Vectors"

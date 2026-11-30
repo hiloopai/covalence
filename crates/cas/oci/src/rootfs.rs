@@ -220,6 +220,17 @@ impl Rootfs {
         value.as_ref().map(Metadata::from_value).transpose()
     }
 
+    pub(crate) fn checked_metadata(&self) -> Result<BTreeMap<Path, Metadata>, Error> {
+        self.metadata.verify()?;
+        self.metadata
+            .range(..)?
+            .map(|item| {
+                let (key, value) = item?;
+                Ok((Path::from_key(key)?, Metadata::from_value(&value)?))
+            })
+            .collect()
+    }
+
     /// Store an overlay from this basis to `result` on the result's store.
     ///
     /// It contains a portable tree delta and changed metadata values only.

@@ -1,0 +1,10 @@
+name = "RegistryServe"
+defaultTargets = ["RegistryServeLaws"]
+
+[[lean_lib]]
+name = "RegistryServeLaws"
+roots = ["RegistryServe", "Audit"]
+
+[[lean_exe]]
+name = "registry-serve-vectors"
+root = "Vectors"

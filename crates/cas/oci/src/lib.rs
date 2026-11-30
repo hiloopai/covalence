@@ -1,22 +1,58 @@
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 
+#[cfg(unix)]
+mod build_context;
+mod canary;
+mod canonical_tar;
+mod convergence;
 mod image;
 mod layer;
+mod recipe;
+mod recipe_record;
 mod rootfs;
+mod rosetta;
+mod runnable;
 
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_error::snafu::Snafu;
 
-pub use image::{Image, ImageError, Limits, import, import_with_referrers};
+#[cfg(unix)]
+pub use build_context::{hash_build_context, hash_build_context_with_ignore};
+pub use canary::{CanaryScanner, scan_secret_canary};
+pub use canonical_tar::{encode_canonical_tar, parse_canonical_tar, write_canonical_tar};
+pub use convergence::{Convergence, TreeVerification, converge, verify_convergence_independently};
+pub use image::{
+    Artifact, Closure, Image, ImageError, Limits, Source, import, import_artifact, import_from,
+    import_platform, import_with_referrers,
+};
 pub use layer::Projection;
+pub use recipe::Change;
+pub use recipe_record::{
+    Builder, PinnedSerialization, Recipe, RecipeError, ingest_recipe, ingest_recipe_with,
+    load_recipe,
+};
 pub use rootfs::{Metadata, Rootfs};
+pub use rosetta::{BlobInfo, Document, Evidence, Rosetta};
+pub use runnable::{RunnableDescriptor, descriptor, runnable_identity, to_oci_config};
 
 /// A failure to verify a layer, project its entries or read a projection.
 #[derive(Debug, Snafu)]
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
 pub enum Error {
+    /// A checked OCI document could not be obtained.
+    #[snafu(context(false), display("{source}"))]
+    Image {
+        /// The original image error.
+        source: Box<ImageError>,
+    },
+    /// OCI configuration could not be translated to or from JSON.
+    #[snafu(context(false), display("OCI config: {source}"))]
+    Json {
+        /// The JSON error.
+        source: serde_json::Error,
+    },
     /// The block store failed an operation.
     #[snafu(context(false), display("{source}"))]
     Store {
@@ -92,4 +128,18 @@ pub enum Error {
     /// An overlay does not bind the supplied basis or the replayed result.
     #[snafu(display("overlay basis or result mismatch"))]
     Overlay,
+    /// A [`Change::Metadata`] names a path with no entry.
+    #[snafu(display("no entry at {path}"))]
+    Absent {
+        /// The path.
+        path: covalence_cas_vfs::Path,
+    },
+}
+
+impl From<ImageError> for Error {
+    fn from(source: ImageError) -> Self {
+        Self::Image {
+            source: Box::new(source),
+        }
+    }
 }

@@ -173,6 +173,34 @@ impl Digest {
         Ok(Cid::new(algorithm.format(), &self.raw()?).expect("a 64-byte CID holds both"))
     }
 
+    /// The [ChainID] of a stack of layers, given their DiffIDs base first,
+    /// or `None` for no layers.
+    ///
+    /// The ChainID of one layer is its DiffID. The ChainID of a layer above
+    /// others is the SHA-256 digest of the ChainID below, a space, and its
+    /// DiffID. It names the filesystem the layers make, whatever their
+    /// compression.
+    ///
+    /// ```
+    /// use covalence_oci_spec::Digest;
+    ///
+    /// let (base, top) = (Digest::sha256(b"base"), Digest::sha256(b"top"));
+    /// assert_eq!(Digest::chain_id(std::slice::from_ref(&base)), Some(base.clone()));
+    /// assert_eq!(
+    ///     Digest::chain_id(&[base.clone(), top.clone()]),
+    ///     Some(Digest::sha256(format!("{base} {top}").as_bytes())),
+    /// );
+    /// assert_eq!(Digest::chain_id(&[]), None);
+    /// ```
+    ///
+    /// [ChainID]: https://github.com/opencontainers/image-spec/blob/v1.1.1/config.md#layer-chainid
+    pub fn chain_id(diff_ids: &[Digest]) -> Option<Digest> {
+        let (base, above) = diff_ids.split_first()?;
+        Some(above.iter().fold(base.clone(), |chain, diff_id| {
+            Digest::sha256(format!("{chain} {diff_id}").as_bytes())
+        }))
+    }
+
     /// The digest of the content a CID names, whatever its codec, if its hash
     /// is registered.
     pub fn from_cid<S: CidFormat>(cid: &Cid<S>) -> Result<Self, Error> {

@@ -70,6 +70,14 @@ paths = [
 ]
 
 [[guard]]
+area = "oci-registry"
+# Outbound trust, repository authority and checked registry delivery.
+paths = [
+  "crates/cas/oci-serve/src/**",
+  "crates/cas/oci-registry/src/**",
+]
+
+[[guard]]
 area = "auth"
 # Grants, scopes, leases, seals and anything that decides access.
 paths = [
@@ -101,5 +109,13 @@ paths = [
 # Repositories whose pull requests may carry the model update for a change here.
 companions = ["hiloopai/covalence"]
 # Where "Formal: no semantic change — <name>" looks the name up.
-lean = ["prototypes/cas-provider-laws", "crates/cas/vfs/formal"]
-vectors = ["prototypes/cas-provider-laws/vectors"]
+lean = [
+  "prototypes/cas-provider-laws", "crates/cas/vfs/formal",
+  "formal/models/OciClosure", "formal/models/RegistryOrigin",
+  "formal/models/RegistryServe", "formal/models/RecipeConvergence",
+]
+vectors = [
+  "prototypes/cas-provider-laws/vectors",
+  "formal/models/OciClosure/vectors", "formal/models/RegistryOrigin/vectors",
+  "formal/models/RegistryServe/vectors", "formal/models/RecipeConvergence/vectors",
+]

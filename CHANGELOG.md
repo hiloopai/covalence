@@ -47,6 +47,17 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   packed objects into CAS, and query or project checked trees. The OCI CAS
   checks and retains image bytes for exact export and projects ordered layers
   with filesystem metadata.
+- OCI imports select one exact platform from an OCI index or Docker manifest
+  list. The digest map checks exact blobs against their OCI digest and BLAKE3
+  CID. Filesystem recipe changes can be applied directly or recorded as layers
+  that import to the same root.
+- `covalence-oci-recipe` stores pinned Dockerfile inputs, imports OCI layouts
+  into SQLite and checks filesystem identity separately from runnable identity.
+  It reports canonical tar digests and searches build outputs for secret canaries.
+- `covalence-oci-serve` serves repository-scoped OCI images and artifacts from
+  a CAS-backed Distribution registry. `covalence-oci` pulls verified OCI and
+  Docker schema 2 images, pushes exact layout bytes, retains standalone
+  referrers and can project or mount a retained root filesystem.
 - Python can verify and retrieve pinned MediaWiki history, Common Crawl
   captures and regional OpenStreetMap cuts. The experimental wiki crate
   builds catalogues from a pinned library commit.
@@ -86,6 +97,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Fixed
 
+- The read-only HTTP mount demo reuses pooled connections after short error
+  replies. It sets `TCP_NODELAY` by default.
+- Layer projection accepts root-relative hardlink targets and hardlinks to
+  symlinks. It ignores global PAX headers.
 - Writable workspaces recover interrupted snapshots that removed a directory
   and preserve open directory handles across removal. New directories report
   their initial access time and live subdirectory link count.

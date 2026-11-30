@@ -3,6 +3,7 @@ name = "covalence-cas-oci"
 description = "Exact OCI image storage and CAS root filesystem projection"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -11,14 +12,18 @@ publish.workspace = true
 base64 = "0.23.1"
 covalence-cas-vfs.workspace = true
 covalence-cas-prolly = { path = "../prolly" }
+covalence-cas-sqlite.workspace = true
 covalence-cas-trait.workspace = true
 covalence-lib-cid.workspace = true
+covalence-lib-cli.workspace = true
 covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
 covalence-lib-serde.workspace = true
+covalence-lib-sqlite.workspace = true
 covalence-oci-spec = { path = "../../oci/spec" }
 flate2 = "1.1.10"
+regex = "1"
 serde_json = "1.0.151"
 sha2.workspace = true
 tar = { version = "=0.4.46", default-features = false }
@@ -30,3 +35,6 @@ covalence-cas-memory.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

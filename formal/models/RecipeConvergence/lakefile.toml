@@ -1,0 +1,10 @@
+name = "recipeConvergence"
+defaultTargets = ["RecipeLaws"]
+
+[[lean_lib]]
+name = "RecipeLaws"
+roots = ["RecipeConvergence", "Audit"]
+
+[[lean_exe]]
+name = "recipe-vectors"
+root = "Vectors"

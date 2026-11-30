@@ -1,0 +1,525 @@
+{
+  "schema": 1,
+  "model": "OciPlatform",
+  "cases": [
+    {
+      "name": "oci-index-amd64-skips-attestations",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "arm64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "unknown", "architecture": "unknown"},
+          "attestation": true,
+          "digest": "att-amd64",
+          "registered": true,
+          "size": 800
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "unknown", "architecture": "unknown"},
+          "attestation": true,
+          "digest": "att-arm64",
+          "registered": true,
+          "size": 800
+        }
+      ],
+      "expect": {"selected": 0}
+    },
+    {
+      "name": "oci-index-arm64-v8",
+      "target": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "arm64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "unknown", "architecture": "unknown"},
+          "attestation": true,
+          "digest": "att-amd64",
+          "registered": true,
+          "size": 800
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "variant-is-exact",
+      "target": {"os": "linux", "architecture": "arm64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "arm64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"error": "not-found"}
+    },
+    {
+      "name": "arm-v7-among-variants",
+      "target": {"os": "linux", "architecture": "arm", "variant": "v7"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "linux", "architecture": "arm", "variant": "v5"},
+          "attestation": false,
+          "digest": "armv5",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "linux", "architecture": "arm", "variant": "v7"},
+          "attestation": false,
+          "digest": "armv7",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "linux", "architecture": "arm", "variant": "v6"},
+          "attestation": false,
+          "digest": "armv6",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "docker-list-skips-windows",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "windows", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "win-ltsc2019",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "windows", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "win-ltsc2022",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 2}
+    },
+    {
+      "name": "attestation-first-is-skipped",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "unknown", "architecture": "unknown"},
+          "attestation": true,
+          "digest": "att-amd64",
+          "registered": true,
+          "size": 800
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "attestation-marker-on-platform-entry",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": true,
+          "digest": "marked",
+          "registered": true,
+          "size": 800
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "unknown-target-matches-nothing",
+      "target": {"os": "unknown", "architecture": "unknown"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "unknown", "architecture": "unknown"},
+          "attestation": true,
+          "digest": "att-amd64",
+          "registered": true,
+          "size": 800
+        }
+      ],
+      "expect": {"error": "not-found"}
+    },
+    {
+      "name": "not-found",
+      "target": {"os": "linux", "architecture": "s390x"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "unknown", "architecture": "unknown"},
+          "attestation": true,
+          "digest": "att-amd64",
+          "registered": true,
+          "size": 800
+        }
+      ],
+      "expect": {"error": "not-found"}
+    },
+    {
+      "name": "empty-index",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [],
+      "expect": {"error": "not-found"}
+    },
+    {
+      "name": "platformless-entry-is-not-a-candidate",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": null,
+          "attestation": false,
+          "digest": "bare",
+          "registered": true,
+          "size": 10
+        }
+      ],
+      "expect": {"error": "not-found"}
+    },
+    {
+      "name": "alias-is-not-ambiguous",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "arm64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 0}
+    },
+    {
+      "name": "two-manifests-are-ambiguous",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64-b",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"error": "ambiguous"}
+    },
+    {
+      "name": "alias-with-other-size-is-ambiguous",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1001
+        }
+      ],
+      "expect": {"error": "ambiguous"}
+    },
+    {
+      "name": "selected-over-limit",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 999,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"error": "limit"}
+    },
+    {
+      "name": "limit-is-inclusive",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 1000,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 0}
+    },
+    {
+      "name": "unselected-over-limit-is-ignored",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "huge",
+          "registered": true,
+          "size": 1000000000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "unselected-index-is-ignored",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.index.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "nested",
+          "registered": true,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "selected-index-is-unsupported",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.index.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "nested",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"error": "unsupported"}
+    },
+    {
+      "name": "selected-manifest-list-is-unsupported",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "nested",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"error": "unsupported"}
+    },
+    {
+      "name": "selected-unregistered-digest",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": false,
+          "size": 1000
+        }
+      ],
+      "expect": {"error": "digest"}
+    },
+    {
+      "name": "unselected-unregistered-digest-is-ignored",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+          "attestation": false,
+          "digest": "arm64",
+          "registered": false,
+          "size": 1000
+        },
+        {
+          "mediaType": "application/vnd.oci.image.manifest.v1+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 1}
+    },
+    {
+      "name": "docker-manifest-in-oci-index",
+      "target": {"os": "linux", "architecture": "amd64"},
+      "max": 4096,
+      "entries": [
+        {
+          "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+          "platform": {"os": "linux", "architecture": "amd64"},
+          "attestation": false,
+          "digest": "amd64",
+          "registered": true,
+          "size": 1000
+        }
+      ],
+      "expect": {"selected": 0}
+    }
+  ]
+}

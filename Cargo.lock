@@ -1086,20 +1086,82 @@ dependencies = [
  "base64",
  "covalence-cas-memory",
  "covalence-cas-prolly",
+ "covalence-cas-sqlite",
  "covalence-cas-trait",
  "covalence-cas-vfs",
  "covalence-lib-cid",
+ "covalence-lib-cli",
  "covalence-lib-dasl",
  "covalence-lib-data",
  "covalence-lib-error",
  "covalence-lib-serde",
+ "covalence-lib-sqlite",
  "covalence-oci-spec",
  "flate2",
+ "regex",
+ "rustix",
  "serde_json",
  "sha2",
  "tar",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "covalence-cas-oci-registry"
+version = "0.1.0-dev.12"
+dependencies = [
+ "base64",
+ "covalence-cas-mount",
+ "covalence-cas-oci",
+ "covalence-cas-oci-serve",
+ "covalence-cas-sqlite",
+ "covalence-cas-trait",
+ "covalence-cas-vfs",
+ "covalence-lib-cid",
+ "covalence-lib-cli",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-serde",
+ "covalence-lib-sqlite",
+ "covalence-oci-spec",
+ "httpdate",
+ "nix",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "covalence-cas-oci-serve"
+version = "0.1.0-dev.12"
+dependencies = [
+ "base64",
+ "covalence-cas-memory",
+ "covalence-cas-oci",
+ "covalence-cas-sqlite",
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-cli",
+ "covalence-lib-error",
+ "covalence-lib-serde",
+ "covalence-lib-sqlite",
+ "covalence-oci-spec",
+ "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "ureq",
+ "url",
+ "uuid",
 ]
 
 [[package]]

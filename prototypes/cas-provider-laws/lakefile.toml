@@ -17,6 +17,7 @@ roots = [
   "AppendLog", "Audit",
   "MountedFork", "VfsReplay", "VfsVectors", "DirectoryCookies", "DirectoryLinks", "WorkerModes", "HeadPermit", "RevocationDelivery", "TreeApi", "GitFileFilter",
   "RemovedDirectories",
+  "OciPlatform", "OciLayers", "OciRosetta", "OciRecipe",
 ]
 
 # Prints the JSON test vectors of one model: `lake exe cas-vectors snapshot`.

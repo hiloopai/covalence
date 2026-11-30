@@ -7,6 +7,8 @@
 # - Every namespace with theorems in a project that has an `Audit.lean` must be
 #   named there, so that no theorem escapes the axiom audit (which is what
 #   rejects `sorry`, `native_decide` and declared axioms).
+# - Each required OCI project supplies its own audit and compares the
+#   checked-in vectors with its executable.
 # - A Lean file outside any project is checked on its own with `lean`, unless
 #   it is a byte-identical copy of a file a project builds.
 #
@@ -21,6 +23,14 @@ complain() {
 }
 
 mapfile -t projects < <(git ls-files -- '*lakefile.toml' | xargs -r -n1 dirname | sort -u)
+
+for model in OciClosure RegistryOrigin RegistryServe RecipeConvergence; do
+  for file in lakefile.toml Audit.lean check.sh; do
+    git ls-files --error-unmatch "formal/models/$model/$file" >/dev/null 2>&1 ||
+      complain "$model must track $file"
+  done
+  [[ -x "formal/models/$model/check.sh" ]] || complain "$model must have an executable check.sh"
+done
 
 for project in "${projects[@]}"; do
   echo "== Lake project $project"
