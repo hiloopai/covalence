@@ -524,16 +524,23 @@ impl Engine {
 
     /// Register a received directory descriptor, not a caller's integer FD number.
     pub fn register_destination(&self, uid: u32, mount: u64, fd: OwnedFd) -> Result<u64, i32> {
-        let (mut state, _, caps) = self.access(uid, mount)?;
-        if (caps | self.backend.durable_controls().0) & CAP_FORK == 0 {
-            return Err(EOPNOTSUPP);
-        }
+        let access = || {
+            let (state, _, caps) = self.access(uid, mount)?;
+            if (caps | self.backend.durable_controls().0) & CAP_FORK == 0 {
+                return Err(EOPNOTSUPP);
+            }
+            Ok(state)
+        };
+        drop(access()?);
         let dir = File::from(fd);
         use std::os::unix::fs::MetadataExt;
+        // A descriptor on this mount can send GETATTR back to a worker. Release
+        // the engine lock during that call and recheck authority before registering.
         let meta = dir.metadata().map_err(errno)?;
         if !meta.is_dir() {
             return Err(ENOTDIR);
         }
+        let mut state = access()?;
         Self::register(
             &mut state,
             Resource::Destination(dir, (meta.dev(), meta.ino())),

@@ -1,5 +1,6 @@
 [
   {"op": "warm", "expected": "A"},
+  {"op": "unrelated edit", "expected": "A"},
   {"op": "write", "expected": "B"},
   {"op": "cut", "expected": "B"},
   {"op": "remove", "expected": null},

@@ -2,13 +2,36 @@ use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
 use covalence_cas_vfs::{Path, Profile, Tree, file};
 use covalence_cas_workspace::{
-    ApplyEdit, ApplyRequest, Basis, Durability, Error, Outcome, ROOT, SnapshotRequest, Store,
+    ApplyEdit, ApplyRequest, Basis, Durability, Error, Kind, Outcome, ROOT, SnapshotRequest, Store,
     WorkspaceId,
 };
 use serde_json::Value;
 
 const ID: WorkspaceId = WorkspaceId([15; 16]);
 const PROFILE: Profile = Profile::CANDIDATE;
+
+#[test]
+fn borrowed_names_and_directory_links_follow_the_committed_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), None).unwrap();
+    let tree = Tree::empty(store.cas().clone(), PROFILE).unwrap();
+    let ws = store.create(ID, PROFILE, tree.root(), true).unwrap();
+    ws.configure_local_read_cache(true, 0).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(ws.lookup(ROOT, b"child"), Err(Error::NotFound)));
+        assert_eq!(ws.directory_link_count(ROOT).unwrap(), 2);
+    }
+    let child = ws
+        .create(ROOT, b"child", Kind::Directory, None, None)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(ws.lookup(ROOT, b"child").unwrap(), child);
+        assert_eq!(ws.directory_link_count(ROOT).unwrap(), 3);
+    }
+    ws.unlink(ROOT, b"child", true).unwrap();
+    assert!(matches!(ws.lookup(ROOT, b"child"), Err(Error::NotFound)));
+    assert_eq!(ws.directory_link_count(ROOT).unwrap(), 2);
+}
 
 #[test]
 fn observations_follow_the_lean_edit_cut_and_external_batch_trace() {
@@ -33,6 +56,11 @@ fn observations_follow_the_lean_edit_cut_and_external_batch_trace() {
         let op = row["op"].as_str().unwrap();
         match op {
             "warm" | "warm-negative" => (),
+            "unrelated edit" => {
+                external
+                    .create(ROOT, b"peer", Kind::Directory, None, None)
+                    .unwrap();
+            }
             "write" => assert_eq!(external.write(initial, 0, b"B").unwrap(), 1),
             "cut" => {
                 let outcome = external
@@ -125,6 +153,26 @@ fn only_checked_local_data_enters_the_range_cache() {
         durability: Durability::Local,
     };
     expect_cold();
+    assert_eq!(
+        db.execute(
+            "UPDATE blobs SET data=x'ff' WHERE data=cast('basis-payload' as blob)",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    ws.create(ROOT, b"peer", Kind::Directory, None, None)
+        .unwrap();
+    assert_eq!(ws.read(ino, 0, 5).unwrap().as_ref(), b"basis");
+    assert!(ws.read(ino, 1, 5).is_err());
+    assert_eq!(
+        db.execute(
+            "UPDATE blobs SET data=cast('basis-payload' as blob) WHERE data=x'ff'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
     ws.capture(request).unwrap();
     expect_cold();
     assert!(matches!(
@@ -141,4 +189,35 @@ fn only_checked_local_data_enters_the_range_cache() {
         .unwrap();
     assert!(layered.configure_local_read_cache(true, 0).is_err());
     assert!(layered.configure_local_read_cache(false, 1).is_err());
+}
+
+#[test]
+fn warm_bindings_and_ranges_follow_truncate_rename_and_unlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), None).unwrap();
+    let tree = Tree::empty(store.cas().clone(), PROFILE)
+        .unwrap()
+        .write(&Path::parse("from").unwrap(), b"basis", false)
+        .unwrap()
+        .write(&Path::parse("to").unwrap(), b"destination", false)
+        .unwrap();
+    let ws = store.create(ID, PROFILE, tree.root(), true).unwrap();
+    ws.configure_local_read_cache(true, 4096).unwrap();
+    let from = ws.lookup(ROOT, b"from").unwrap().ino;
+    let to = ws.lookup(ROOT, b"to").unwrap().ino;
+    assert_eq!(ws.read(from, 0, 8).unwrap().as_ref(), b"basis");
+    assert!(ws.is_linked(to).unwrap());
+
+    ws.setattr(from, Some(2), None).unwrap();
+    assert_eq!(ws.read(from, 0, 8).unwrap().as_ref(), b"ba");
+    assert_eq!(ws.lookup(ROOT, b"from").unwrap().size, 2);
+    ws.rename(ROOT, b"from", ROOT, b"to", false).unwrap();
+    assert!(matches!(ws.lookup(ROOT, b"from"), Err(Error::NotFound)));
+    assert_eq!(ws.lookup(ROOT, b"to").unwrap().ino, from);
+    assert!(!ws.is_linked(to).unwrap());
+    assert!(ws.is_linked(from).unwrap());
+    ws.unlink(ROOT, b"to", false).unwrap();
+    assert!(matches!(ws.lookup(ROOT, b"to"), Err(Error::NotFound)));
+    assert!(!ws.is_linked(from).unwrap());
+    assert_eq!(ws.read(from, 0, 8).unwrap().as_ref(), b"ba");
 }

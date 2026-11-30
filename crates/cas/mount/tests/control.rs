@@ -654,6 +654,17 @@ fn fork_from_receipt_and_rebound_workspace() {
 }
 
 #[test]
+fn destination_registration_rechecks_the_writer_fence() {
+    let backend = Arc::new(Fixture::new());
+    let engine = Engine::new(12, 23, backend.clone());
+    backend.rotate_after_check.store(true, SeqCst);
+    assert_eq!(
+        engine.register_destination(12, 23, File::open(".").unwrap().into()),
+        Err(libc::ESTALE)
+    );
+}
+
+#[test]
 fn registration_limits_and_concurrent_retry() {
     let backend = Arc::new(Fixture::new());
     let engine = Arc::new(Engine::new(12, 23, backend.clone()));

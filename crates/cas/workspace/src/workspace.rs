@@ -23,7 +23,7 @@ use covalence_lib_sqlite::{Connection, OptionalExtension, rusqlite::params};
 use crate::{
     ApplyEdit, ApplyRequest, Attr, Closure, Commit, Cut, CutState, Durability, DurabilityClass,
     Error, GENERATION, Info, Ino, Kind, LocalClosure, Op, Outcome, Overlay, ROOT, Receipt,
-    RequestId, SnapshotRequest, TimeUpdate,
+    RequestId, SnapshotRequest, TimeUpdate, WriterCutoff,
     build::{Builder, empty_file, file_state},
     fault::Faults,
     journal::{self, Extent, Inode, InodeKind, Meta, Node, State},
@@ -43,8 +43,9 @@ const PAGE: usize = 256;
 
 /// A writable (or read-only) workspace over an immutable origin tree.
 ///
-/// Cloning shares the workspace. Operations on one workspace are
-/// serialized, except that a snapshot's build runs beside them.
+/// Cloning shares the workspace. The journal serializes live state access.
+/// Reads of unchanged base bytes and snapshot builds can run concurrently
+/// with other operations.
 #[derive(Clone)]
 pub struct Workspace {
     inner: Arc<Inner>,
@@ -71,6 +72,7 @@ pub(crate) struct Inner {
 /// The state behind the workspace lock.
 struct Live {
     cache: Option<Box<ReadCache>>,
+    closing: Option<RequestId>,
     db: Connection,
     spool: Spool,
     state: State,
@@ -700,6 +702,7 @@ impl Workspace {
                 faults,
                 live: Mutex::new(Live {
                     cache: None,
+                    closing: None,
                     db,
                     spool,
                     state,
@@ -722,8 +725,9 @@ impl Workspace {
 
     /// Memoize mount metadata and up to `bytes` of checked basis reads on this local workspace.
     ///
-    /// Both caches start empty and are discarded on edit, capture and fold. Passing
-    /// `false, 0` disables them. Upstream-backed workspaces are ineligible.
+    /// Ordinary edits invalidate affected observations after commit. Batch apply, capture
+    /// and fold discard all observations. Passing `false, 0` disables the cache.
+    /// Upstream-backed workspaces are ineligible.
     pub fn configure_local_read_cache(&self, metadata: bool, bytes: usize) -> Result<(), Error> {
         if self.inner.store.upstream && (metadata || bytes != 0) {
             return Err(Error::Invalid {
@@ -753,6 +757,15 @@ impl Workspace {
         }
     }
 
+    fn require_open_writer(&self, live: &Live) -> Result<(), Error> {
+        if live.closing.is_some() {
+            return Err(Error::Fenced {
+                fence: live.state.fence,
+            });
+        }
+        Ok(())
+    }
+
     /// Run `body` as one edit: one journal transaction taking the next
     /// revision, which is checked against the writer fence.
     fn edit<T>(
@@ -760,6 +773,7 @@ impl Workspace {
         live: &mut Live,
         body: impl FnOnce(&Ctx<'_>, u64) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.require_open_writer(live)?;
         let fence = live.state.fence;
         let layer = live.state.active;
         let tree = &self.inner.tree;
@@ -786,9 +800,6 @@ impl Workspace {
             Ok((seq, value))
         })?;
         live.state.revision = seq;
-        if let Some(cache) = &mut live.cache {
-            cache.reset();
-        }
         Ok(value)
     }
 
@@ -800,7 +811,7 @@ impl Workspace {
             profile: self.inner.meta.profile,
             origin: self.inner.meta.origin,
             revision: live.state.revision,
-            writable: self.inner.meta.writable,
+            writable: self.inner.meta.writable && live.closing.is_none(),
             previous: live.state.previous,
             version: live.state.version,
             fence: live.state.fence,
@@ -825,18 +836,10 @@ impl Workspace {
     pub fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Attr, Error> {
         check_name(name)?;
         let mut live = self.live();
-        let key = live
-            .cache
-            .as_ref()
-            .filter(|c| c.meta)
-            .map(|_| (parent, name.to_vec()));
-        if let Some(hit) = key
-            .as_ref()
-            .and_then(|k| live.cache.as_ref()?.names.get(k))
-            .copied()
-        {
-            let attr = hit.ok_or(Error::NotFound)?;
-            *live.lookups.entry(attr.ino).or_default() += 1;
+        if let Some(hit) = live.cache.as_ref().and_then(|c| c.name(parent, name)) {
+            let ino = hit.ok_or(Error::NotFound)?;
+            let attr = self.live_attr(&mut live, ino)?;
+            *live.lookups.entry(ino).or_default() += 1;
             return Ok(attr);
         }
         let ino = {
@@ -844,8 +847,8 @@ impl Workspace {
             ctx.directory(parent)?;
             match ctx.child(parent, name)? {
                 None => {
-                    if let (Some(k), Some(c)) = (key, &mut live.cache) {
-                        ReadCache::remember(&mut c.names, k, None);
+                    if let Some(c) = live.cache.as_mut().filter(|c| c.meta) {
+                        c.remember_name(parent, name, None);
                     }
                     return Err(Error::NotFound);
                 }
@@ -869,8 +872,8 @@ impl Workspace {
             }
         };
         let attr = self.ctx(&live).attr(ino)?;
-        if let (Some(k), Some(c)) = (key, &mut live.cache) {
-            ReadCache::remember(&mut c.names, k, Some(attr));
+        if let Some(c) = live.cache.as_mut().filter(|c| c.meta) {
+            c.remember_name(parent, name, Some(ino));
             ReadCache::remember(&mut c.attrs, ino, attr);
         }
         *live.lookups.entry(ino).or_default() += 1;
@@ -904,8 +907,23 @@ impl Workspace {
     /// [`Error::Unsupported`] if the count exceeds 32 bits.
     /// Unknown inodes and unreadable basis entries can also fail the observation.
     pub fn directory_link_count(&self, ino: Ino) -> Result<u32, Error> {
-        let live = self.live();
-        let ctx = self.ctx(&live);
+        let mut live = self.live();
+        if let Some(&count) = live
+            .cache
+            .as_ref()
+            .and_then(|c| c.directory_links.get(&ino))
+        {
+            return Ok(count);
+        }
+        let count = self.load_directory_link_count(&live, ino)?;
+        if let Some(c) = live.cache.as_mut().filter(|c| c.meta) {
+            ReadCache::remember(&mut c.directory_links, ino, count);
+        }
+        Ok(count)
+    }
+
+    fn load_directory_link_count(&self, live: &Live, ino: Ino) -> Result<u32, Error> {
+        let ctx = self.ctx(live);
         ctx.directory(ino)?;
         if !ctx.reachable(ino)? {
             return Ok(0);
@@ -1072,6 +1090,7 @@ impl Workspace {
         let attr = self.live_attr(&mut live, ino)?;
         if write {
             self.writable()?;
+            self.require_open_writer(&live)?;
             if attr.kind == Kind::Directory {
                 return Err(Error::IsADirectory);
             }
@@ -1099,10 +1118,11 @@ impl Workspace {
 
     /// Read with an optional provider for unchanged bytes of the authenticated base file.
     ///
-    /// The provider receives its content identity and the range clipped to the authenticated
-    /// file size, while the journal holds the file state stable. It must verify those bytes
-    /// against that identity and return exactly the requested range. Returning `None` uses
-    /// the usual block reads. A provider failure ends the read.
+    /// The journal captures the content identity and clips the range to the file size before
+    /// calling the provider without the journal lock. Concurrent edits can proceed while the
+    /// provider verifies and reads those bytes. It must return exactly the requested range.
+    /// Returning `None` reads blocks for the same captured identity. A provider failure ends
+    /// the read.
     pub fn read_with_base(
         &self,
         ino: Ino,
@@ -1111,8 +1131,7 @@ impl Workspace {
         read_base: impl FnOnce(Content, std::ops::Range<u64>) -> Result<Option<Bytes>, Error>,
     ) -> Result<Bytes, Error> {
         let mut live = self.live();
-        let key = (ino, offset, size);
-        if let Some(bytes) = live.cache.as_ref().and_then(|c| c.ranges.get(&key)) {
+        if let Some(bytes) = live.cache.as_ref().and_then(|c| c.range(ino, offset, size)) {
             return Ok(bytes.clone());
         }
         let layer = live.state.active;
@@ -1129,9 +1148,21 @@ impl Workspace {
         let state = file_state(&live.db, &inode, layer)?;
         if let Some(content) = state.base.filter(|_| !state.changed()) {
             let end = offset.saturating_add(u64::from(size)).min(content.size);
-            if offset < end
-                && let Some(bytes) = read_base(content, offset..end)?
-            {
+            if offset >= end {
+                return Ok(Bytes::new());
+            }
+            // Ordinary edits invalidate affected observations. Conservatively skip
+            // publication after any edit, capture, fold or cache reconfiguration.
+            let observed = live.cache.as_ref().map(|cache| {
+                (
+                    live.state.revision,
+                    layer,
+                    live.state.version,
+                    cache.identity.clone(),
+                )
+            });
+            drop(live);
+            if let Some(bytes) = read_base(content, offset..end)? {
                 if bytes.len() as u64 != end - offset {
                     return Err(Error::Corrupt {
                         reason: "base provider returned the wrong length".into(),
@@ -1139,23 +1170,37 @@ impl Workspace {
                 }
                 return Ok(bytes);
             }
+            let bytes = file::read(
+                &*self.inner.store.cas,
+                self.inner.meta.profile,
+                content,
+                offset,
+                end - offset,
+            )?;
+            if bytes.len() as u64 != end - offset {
+                return Err(corrupt("a base file is shorter than its recorded length"));
+            }
+            if let Some((revision, layer, version, cache_id)) = observed {
+                let mut live = self.live();
+                if (live.state.revision, live.state.active, live.state.version)
+                    == (revision, layer, version)
+                    && let Some(cache) = &mut live.cache
+                    && Arc::ptr_eq(&cache_id, &cache.identity)
+                {
+                    cache.remember_range(ino, offset, size, &bytes);
+                }
+            }
+            return Ok(bytes);
         }
-        let cas = self.inner.store.cas.clone();
         let spool = &mut live.spool;
         let bytes = state.read(
-            &*cas,
+            &*self.inner.store.cas,
             self.inner.meta.profile,
             offset,
             size as u64,
             &mut |layer, at, buf| spool.read(layer, at, buf),
         )?;
-        let bytes = Bytes::from(bytes);
-        if let Some(c) = &mut live.cache
-            && !state.changed()
-        {
-            c.range(key, &bytes);
-        }
-        Ok(bytes)
+        Ok(bytes.into())
     }
 
     /// The target of the symlink `ino`.
@@ -1256,6 +1301,9 @@ impl Workspace {
             )?;
             Ok(ino)
         })?;
+        if let Some(cache) = &mut live.cache {
+            cache.binding_changed(parent, name);
+        }
         let attr = self.ctx(&live).attr(ino)?;
         *live.lookups.entry(ino).or_default() += 1;
         if open.is_some() {
@@ -1283,6 +1331,7 @@ impl Workspace {
                 reason: "a write ends past 2^63",
             })?;
         let mut live = self.live();
+        self.require_open_writer(&live)?;
         {
             let ctx = self.ctx(&live);
             match ctx.inode(ino)?.kind {
@@ -1342,6 +1391,9 @@ impl Workspace {
                 [None, None],
             )
         })?;
+        if let Some(cache) = &mut live.cache {
+            cache.inode_changed(ino, true);
+        }
         Ok(len)
     }
 
@@ -1547,6 +1599,9 @@ impl Workspace {
             }
             journal::put_node(ctx.db, &node)
         })?;
+        if let Some(cache) = &mut live.cache {
+            cache.inode_changed(ino, size.is_some());
+        }
         self.ctx(&live).attr(ino)
     }
 
@@ -1569,7 +1624,7 @@ impl Workspace {
         check_name(name)?;
         check_name(new_name)?;
         let mut live = self.live();
-        self.edit(&mut live, |ctx, seq| {
+        let changed = self.edit(&mut live, |ctx, seq| {
             ctx.directory(parent)?;
             ctx.directory(new_parent)?;
             if !ctx.reachable(parent)? || !ctx.reachable(new_parent)? {
@@ -1582,7 +1637,7 @@ impl Workspace {
                 return if no_replace {
                     Err(Error::Exists)
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
             }
             let source_dir = ctx.inode(source)?.kind == InodeKind::Directory;
@@ -1591,9 +1646,10 @@ impl Workspace {
                     reason: "a directory cannot move under itself",
                 });
             }
-            if let Some(target) = ctx.child_ino(new_parent, new_name)? {
+            let target = ctx.child_ino(new_parent, new_name)?;
+            if let Some(target) = target {
                 if target == source {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if no_replace {
                     return Err(Error::Exists);
@@ -1630,8 +1686,19 @@ impl Workspace {
                 None,
                 None,
                 [Some((parent, name)), Some((new_parent, new_name))],
-            )
-        })
+            )?;
+            Ok(Some((source, target)))
+        })?;
+        if let (Some(cache), Some((source, target))) = (&mut live.cache, changed) {
+            cache.binding_changed(parent, name);
+            cache.binding_changed(new_parent, new_name);
+            cache.bindings_moved_or_removed();
+            cache.inode_changed(source, false);
+            if let Some(target) = target {
+                cache.inode_changed(target, false);
+            }
+        }
+        Ok(())
     }
 
     /// Remove `name` from `parent`: a directory, which must be empty, if
@@ -1641,7 +1708,7 @@ impl Workspace {
         self.writable()?;
         check_name(name)?;
         let mut live = self.live();
-        self.edit(&mut live, |ctx, seq| {
+        let ino = self.edit(&mut live, |ctx, seq| {
             ctx.directory(parent)?;
             let ino = ctx.child_ino(parent, name)?.ok_or(Error::NotFound)?;
             let is_dir = ctx.inode(ino)?.kind == InodeKind::Directory;
@@ -1661,8 +1728,15 @@ impl Workspace {
                 None,
                 None,
                 [Some((parent, name)), None],
-            )
-        })
+            )?;
+            Ok(ino)
+        })?;
+        if let Some(cache) = &mut live.cache {
+            cache.binding_changed(parent, name);
+            cache.bindings_moved_or_removed();
+            cache.inode_changed(ino, false);
+        }
+        Ok(())
     }
 
     /// Make every edit so far durable on this node: sync the active spool,
@@ -1686,6 +1760,60 @@ impl Workspace {
         Ok(())
     }
 
+    /// Sync and permanently retire this journal's writer for a close request.
+    ///
+    /// The caller must stop external admission and drain the mount, including
+    /// kernel replies and mappings, before treating this as a hosted cutoff.
+    /// The returned record attests only to the local journal.
+    ///
+    /// A pending snapshot must be reconciled first. A failed sync closes
+    /// edits in this process and the same close request can be retried. Once
+    /// retirement commits, reopening for edits fails, including after a crash.
+    #[tracing::instrument(
+        target = "covalence_cas",
+        name = "cas.workspace.writer_cutoff",
+        skip_all
+    )]
+    pub fn retire_writer(&self, request: RequestId) -> Result<WriterCutoff, Error> {
+        check_request(&request)?;
+        self.writable()?;
+        let _serial = self
+            .inner
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut live = self.live();
+        if live.closing.is_some_and(|closing| closing != request) {
+            return Err(Error::RequestMismatch { request });
+        }
+        if let Some(cutoff) = journal::writer_cutoff(&live.db, self.inner.meta.id)? {
+            return journal::durably(&mut live.db, |tx| {
+                journal::replay_writer_cutoff(tx, cutoff, request)
+            });
+        }
+        if let Some(pending) = journal::unfinished(&live.db)? {
+            return Err(Error::Busy { pending });
+        }
+        live.closing = Some(request);
+        let cutoff = WriterCutoff {
+            workspace: self.inner.meta.id,
+            request,
+            fence: live.state.fence,
+            revision: live.state.revision,
+        };
+        let layer = live.state.active;
+        live.spool.sync(layer)?;
+        self.inner.store.sync()?;
+        self.inner.faults.check("writer_cutoff.synced")?;
+        journal::durably(&mut live.db, |tx| {
+            self.clear_time_undo(tx)?;
+            journal::record_writer_cutoff(tx, cutoff)
+        })?;
+        live.state.synced = cutoff.revision;
+        self.inner.faults.check("writer_cutoff.recorded")?;
+        Ok(cutoff)
+    }
+
     /// Apply an edit batch: all edits as one revision, or none.
     ///
     /// - The same request ID with the same batch returns the revision it
@@ -1704,6 +1832,7 @@ impl Workspace {
         check_request(&request.request_id)?;
         let body = apply_hash(&request);
         let mut live = self.live();
+        self.require_open_writer(&live)?;
         if let Some((kind, recorded, revision)) = journal::request(&live.db, &request.request_id)? {
             if kind == "apply" && recorded == body {
                 journal::check_fence(&live.db, live.state.fence)?;
@@ -1761,7 +1890,7 @@ impl Workspace {
         }
         let faults = self.inner.faults.clone();
         let empty_dir = self.inner.empty_dir;
-        self.edit(&mut live, |ctx, seq| {
+        let seq = self.edit(&mut live, |ctx, seq| {
             for (edit, content) in request.edits.iter().zip(contents) {
                 let (op, path) = match edit {
                     ApplyEdit::Attach {
@@ -1909,7 +2038,11 @@ impl Workspace {
             faults.check("apply.validated")?;
             journal::insert_request(ctx.db, &request.request_id, "apply", &body, seq)?;
             Ok(seq)
-        })
+        })?;
+        if let Some(cache) = &mut live.cache {
+            cache.reset();
+        }
+        Ok(seq)
     }
 
     /// The operation log from revision `after` on, as far back as the
@@ -2035,6 +2168,7 @@ impl Workspace {
 
     fn capture_locked(&self, request: SnapshotRequest) -> Result<Cut, Error> {
         let mut live = self.live();
+        self.require_open_writer(&live)?;
         if let Some(cut) = journal::cut(&live.db, &request.request_id)? {
             if cut.request != request {
                 return Err(Error::RequestMismatch {

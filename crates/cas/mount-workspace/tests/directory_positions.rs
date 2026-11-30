@@ -20,24 +20,28 @@
 //!
 //! The same wire also checks `GETATTR` of a held directory whose parent an
 //! edit batch removed, across the snapshots that follow.
+//! It checks uncached reply TTLs and revocation during workspace basis reads.
 #![cfg(target_os = "linux")]
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::os::unix::net::UnixDatagram;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use covalence_cas_memory::MemoryCas;
 use covalence_cas_mount::backend::{
-    Backend, Basis, DirectoryPage, Durability, Info, Inode, Kind, Node, Outcome, Snapshot,
+    Backend, Basis, DirectoryPage, Durability, Info, Inode, KernelCache, Kind, Node, Outcome,
+    Snapshot,
 };
 use covalence_cas_mount::fs::MountFs;
 use covalence_cas_mount::memory::Memory;
 use covalence_cas_mount_workspace::Adapter;
-use covalence_cas_vfs::{Path as TreePath, Profile, Tree};
-use covalence_cas_workspace::{Store, WorkspaceId};
+use covalence_cas_trait::Cas as _;
+use covalence_cas_vfs::{Path as TreePath, Profile, Tree, file};
+use covalence_cas_workspace::{Store, Workspace, WorkspaceId};
 use fuser::{Config, Session, SessionACL};
 
 const OWNER: u32 = 65534;
@@ -60,10 +64,15 @@ struct Wire {
     socket: UnixDatagram,
     unique: u64,
     worker: JoinHandle<io::Result<()>>,
+    threads: usize,
 }
 
 impl Wire {
     fn new(backend: Arc<dyn Backend>) -> Self {
+        Self::with_threads(backend, 1)
+    }
+
+    fn with_threads(backend: Arc<dyn Backend>, threads: usize) -> Self {
         let fs = MountFs::new(
             backend,
             |_, _, _, bytes, _| Ok(bytes.to_vec()),
@@ -76,12 +85,15 @@ impl Wire {
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let worker = thread::spawn(move || {
-            Session::from_fd(fs, server.into(), SessionACL::All, Config::default())?.run()
+            let mut config = Config::default();
+            config.n_threads = Some(threads);
+            Session::from_fd(fs, server.into(), SessionACL::All, config)?.run()
         });
         let mut wire = Self {
             socket: client,
             unique: 0,
             worker,
+            threads,
         };
         let mut init = [0; 64];
         put(&mut init, 0, 7u32.to_ne_bytes());
@@ -91,7 +103,7 @@ impl Wire {
         wire
     }
 
-    fn call(&mut self, opcode: u32, ino: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
+    fn send(&mut self, opcode: u32, ino: u64, body: &[u8]) -> u64 {
         self.unique += 1;
         let mut request = vec![0; 40];
         put(&mut request, 0, ((40 + body.len()) as u32).to_ne_bytes());
@@ -102,14 +114,29 @@ impl Wire {
         put(&mut request, 28, OWNER.to_ne_bytes());
         request.extend_from_slice(body);
         assert_eq!(self.socket.send(&request).unwrap(), request.len());
+        self.unique
+    }
+
+    fn receive(&self) -> (u64, Result<Vec<u8>, i32>) {
         let mut reply = vec![0; 131072];
         let len = self.socket.recv(&mut reply).unwrap();
         reply.truncate(len);
-        assert_eq!(wide(&reply, 8), self.unique);
-        match word(&reply, 4) as i32 {
+        let unique = wide(&reply, 8);
+        let result = match word(&reply, 4) as i32 {
             0 => Ok(reply.split_off(16)),
-            error => Err(-error),
-        }
+            error => {
+                assert_eq!(reply.len(), 16, "an error reply carried data");
+                Err(-error)
+            }
+        };
+        (unique, result)
+    }
+
+    fn call(&mut self, opcode: u32, ino: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
+        let sent = self.send(opcode, ino, body);
+        let (received, result) = self.receive();
+        assert_eq!(received, sent);
+        result
     }
 
     fn lookup(&mut self, parent: u64, name: &[u8]) -> u64 {
@@ -160,7 +187,9 @@ impl Wire {
     }
 
     fn finish(mut self) {
-        self.call(38, 0, &[]).unwrap();
+        for _ in 0..self.threads {
+            self.call(38, 0, &[]).unwrap();
+        }
         self.worker.join().unwrap().unwrap();
     }
 }
@@ -218,6 +247,170 @@ impl Backend for Counted {
         self.pages.fetch_add(1, Ordering::Relaxed);
         self.largest.fetch_max(limit, Ordering::Relaxed);
         self.inner.directory_page(ino, after, limit, expected)
+    }
+}
+
+struct RevocableWorkspace {
+    inner: Adapter,
+    workspace: Workspace,
+    delegate_reads: bool,
+    revoked: AtomicBool,
+    delegated: AtomicUsize,
+    prepared: AtomicUsize,
+    entered: mpsc::Sender<mpsc::Sender<()>>,
+    forgotten: mpsc::Sender<Inode>,
+}
+
+impl Backend for RevocableWorkspace {
+    delegate! {
+        fn lookup(parent: Inode, name: &[u8]) -> io::Result<Node>;
+        fn getattr(ino: Inode) -> io::Result<Node>;
+        fn readdir(ino: Inode, after: Option<&[u8]>, limit: usize) -> io::Result<Vec<(Vec<u8>, Node)>>;
+        fn open(ino: Inode, write: bool) -> io::Result<()>;
+        fn close(ino: Inode) -> ();
+        fn readlink(ino: Inode) -> io::Result<Vec<u8>>;
+        fn create(parent: Inode, name: &[u8], kind: Kind, target: Option<&[u8]>, open: Option<bool>) -> io::Result<Node>;
+        fn write(ino: Inode, offset: u64, data: &[u8]) -> io::Result<u32>;
+        fn setattr(ino: Inode, size: Option<u64>, executable: Option<bool>) -> io::Result<Node>;
+        fn rename(parent: Inode, name: &[u8], dest: Inode, new_name: &[u8], no_replace: bool) -> io::Result<()>;
+        fn unlink(parent: Inode, name: &[u8], directory: bool) -> io::Result<()>;
+        fn fsync(ino: Inode, directory: bool) -> io::Result<()>;
+    }
+
+    fn info(&self) -> io::Result<Info> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+        self.inner.info()
+    }
+
+    fn forget(&self, ino: Inode, count: u64) {
+        self.inner.forget(ino, count);
+        let _ = self.forgotten.send(ino);
+    }
+
+    fn read(&self, ino: Inode, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+        let bytes = self
+            .workspace
+            .read_with_base(ino, offset, size, |content, range| {
+                let (release, wait) = mpsc::channel();
+                self.entered.send(release).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                // An admitted storage fetch can finish even if the mount grant was revoked.
+                let bytes = file::read(
+                    &**self.workspace.cas(),
+                    self.workspace.profile(),
+                    content,
+                    range.start,
+                    range.end - range.start,
+                )?;
+                self.prepared.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(bytes))
+            })?;
+        Ok(bytes.to_vec())
+    }
+
+    fn releases_direct_reads(&self) -> bool {
+        self.delegate_reads
+    }
+
+    fn read_direct(&self, ino: Inode, offset: u64, size: u32) -> io::Result<(Vec<u8>, Info)> {
+        self.delegated.fetch_add(1, Ordering::Relaxed);
+        self.info()?;
+        let bytes = self.read(ino, offset, size)?;
+        Ok((bytes, self.info()?))
+    }
+}
+
+fn read_request(fh: u64, offset: u64) -> [u8; 40] {
+    let mut body = [0; 40];
+    put(&mut body, 0, fh.to_ne_bytes());
+    put(&mut body, 8, offset.to_ne_bytes());
+    put(&mut body, 16, 4096u32.to_ne_bytes());
+    put(&mut body, 20, 2u32.to_ne_bytes()); // FUSE_READ_LOCKOWNER marks direct I/O.
+    body
+}
+
+#[test]
+fn uncached_workspace_reads_respect_revocation_edits_and_forget() {
+    for delegate_reads in [false, true] {
+        for revoke in [false, true] {
+            let upstream = MemoryCas::default().into_dyn();
+            let profile = Profile::CANDIDATE;
+            let tree = Tree::empty(upstream.clone(), profile)
+                .unwrap()
+                .write(&TreePath::parse("data").unwrap(), b"original", false)
+                .unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = Store::open(temp.path(), Some(upstream))
+                .unwrap()
+                .create(WorkspaceId([1; 16]), profile, tree.root(), true)
+                .unwrap();
+            let (entered, entries) = mpsc::channel();
+            let (forgotten, forgets) = mpsc::channel();
+            let backend = Arc::new(RevocableWorkspace {
+                inner: Adapter::bind(workspace.clone()).unwrap(),
+                workspace: workspace.clone(),
+                delegate_reads,
+                revoked: AtomicBool::new(false),
+                delegated: AtomicUsize::new(0),
+                prepared: AtomicUsize::new(0),
+                entered,
+                forgotten,
+            });
+            assert_eq!(backend.kernel_cache(), KernelCache::Off);
+            let mut wire = Wire::with_threads(backend.clone(), 8);
+
+            let entry = wire.call(1, ROOT, b"data\0").unwrap();
+            let ino = wide(&entry, 0);
+            // LOOKUP carries seconds and nanoseconds for both entry and attribute TTL.
+            assert_eq!(entry[16..40], [0; 24]);
+            let attr = wire.call(3, ino, &[0; 16]).unwrap();
+            assert_eq!(attr[..12], [0; 12]); // GETATTR attribute TTL.
+            let open = wire.call(14, ino, &[0; 8]).unwrap();
+            assert_eq!(word(&open, 8), fuser::FopenFlags::FOPEN_DIRECT_IO.bits());
+            let fh = wide(&open, 0);
+
+            let whole = wire.send(15, ino, &read_request(fh, 0));
+            let tail = wire.send(15, ino, &read_request(fh, 3));
+            let releases = [(); 2].map(|()| entries.recv_timeout(Duration::from_secs(5)).unwrap());
+            wire.send(2, ino, &1u64.to_ne_bytes()); // FORGET has no reply.
+            assert_eq!(forgets.recv_timeout(Duration::from_secs(5)).unwrap(), ino);
+            if revoke {
+                backend.revoked.store(true, Ordering::Release);
+            } else {
+                workspace.write(ino, 2, b"new").unwrap();
+                workspace.setattr(ino, Some(5), None).unwrap();
+                workspace.unlink(ROOT, b"data", false).unwrap();
+            }
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            let expected = if revoke {
+                [(whole, Err(libc::EACCES)), (tail, Err(libc::EACCES))]
+            } else {
+                [
+                    (whole, Ok(b"original".to_vec())),
+                    (tail, Ok(b"ginal".to_vec())),
+                ]
+            };
+            let mut replies = [wire.receive(), wire.receive()];
+            replies.sort_unstable_by_key(|(unique, _)| *unique);
+            assert_eq!(replies, expected);
+            assert_eq!(backend.prepared.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                backend.delegated.load(Ordering::Relaxed),
+                usize::from(delegate_reads) * 2
+            );
+            if !revoke {
+                assert_eq!(wire.call(1, ROOT, b"data\0"), Err(libc::ENOENT));
+                assert_eq!(wire.call(15, ino, &read_request(fh, 0)).unwrap(), b"ornew");
+            }
+            let mut release = [0; 24];
+            put(&mut release, 0, fh.to_ne_bytes());
+            wire.call(18, ino, &release).unwrap();
+            wire.finish();
+        }
     }
 }
 

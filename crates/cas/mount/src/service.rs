@@ -49,9 +49,11 @@ pub fn stop_fd() -> io::Result<nix::sys::signalfd::SignalFd> {
 ///
 /// Shutdown releases the listener and registered descriptors before unmounting.
 /// A direct mount uses a non-lazy unmount, then wakes and joins its reader.
-/// A busy mount returns `EBUSY` even if cleanup detaches it. A helper-mounted
-/// session retains upstream cleanup and its connection check.
-/// A backend advertising durable forks requires direct mount and unmount authority.
+/// A delegated mount closes publication and drains private page fills before
+/// verified detach and callback join, even if a descriptor is still open.
+/// Other busy direct mounts report `EBUSY`. A helper-mounted session retains
+/// upstream cleanup and its connection check.
+/// Delegated mounts and durable forks require direct mount and unmount authority.
 pub fn serve(
     backend: Arc<dyn Backend>,
     mount: &Path,
@@ -62,7 +64,9 @@ pub fn serve(
     stop: BorrowedFd<'_>,
 ) -> io::Result<()> {
     let policy = backend.kernel_cache();
-    if policy != KernelCache::Off && backend.grant_can_be_revoked() {
+    if matches!(policy, KernelCache::Immutable | KernelCache::Workspace(_))
+        && backend.grant_can_be_revoked()
+    {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "kernel caching requires a mount-long read grant",
@@ -222,7 +226,9 @@ fn serve_inner(
     (ready, pinned_abi): (Option<Ready>, Option<fuser::Version>),
 ) -> io::Result<()> {
     let info = backend.info()?;
-    let direct_required = ready.is_some() || backend.durable_controls().0 & CAP_FORK != 0;
+    let delegated = matches!(policy, KernelCache::Delegated(_));
+    let direct_required =
+        delegated || ready.is_some() || backend.durable_controls().0 & CAP_FORK != 0;
     let worker = info.profile == crate::backend::WORKER_PROFILE;
     let userspace_permissions = !direct_required
         && policy == KernelCache::Off
@@ -246,6 +252,11 @@ fn serve_inner(
         let checked = std::time::Instant::now();
         check()?;
         probe = Some((bound, checked, check));
+    } else if let KernelCache::Delegated(bound) = policy {
+        if bound.is_zero() || bound > Duration::from_millis(150) || !info.writable {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        engine.cache = Some(cache.clone());
     } else if policy == KernelCache::Immutable && info.writable {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -253,6 +264,9 @@ fn serve_inner(
     let ioctl = Arc::downgrade(&engine);
     let mut config = Config::default();
     config.acl = if policy == KernelCache::Off {
+        // Match the hosted read concurrency budget. Both Linux session paths
+        // share the device, with one request buffer per dispatcher.
+        config.n_threads = Some(8);
         SessionACL::All
     } else {
         if rustix::process::geteuid().as_raw() != uid || rustix::process::getegid().as_raw() != gid
@@ -289,6 +303,9 @@ fn serve_inner(
     if !info.writable {
         config.mount_options.push(MountOption::RO);
     }
+    let metadata_probe = delegated
+        .then(|| crate::fs::kernel::probe::Probe::new(uid, gid).map(Arc::new))
+        .transpose()?;
     let mut fs = MountFs::new(
         backend,
         move |principal, fence, cmd, input, out_size| {
@@ -308,6 +325,7 @@ fn serve_inner(
     );
     let native_write_flags = fs.native_write_flags.clone();
     fs.service_uid = Some(rustix::process::geteuid().as_raw());
+    fs.metadata_probe = metadata_probe.clone();
     fs.cache = cache.clone();
     fs.kernel_mode_readers = worker;
     fs.userspace_permissions = userspace_permissions;
@@ -326,13 +344,19 @@ fn serve_inner(
         cache.set_abort_file(file);
     }
     let mut child = None;
-    let finish: Box<dyn FnOnce() -> io::Result<()>> = if session.is_direct_mount() {
+    let finish: Box<dyn FnOnce(bool) -> io::Result<()>> = if session.is_direct_mount() {
         let session = session.spawn_eager()?;
         child = ready.map(|tx| (tx, session.mount().clone()));
-        Box::new(move || session.umount_and_join())
+        Box::new(move |detach| {
+            if detach {
+                session.detach_and_join()
+            } else {
+                session.umount_and_join()
+            }
+        })
     } else {
         let session = session.spawn()?;
-        Box::new(move || session.umount_and_join())
+        Box::new(move |_| session.umount_and_join())
     };
     let stopping = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
@@ -346,7 +370,7 @@ fn serve_inner(
         // failed unmount), so the sweeper closes fills and evicts every recorded
         // page before it stops, and a sweeper that failed closed stops the service.
         let cache = &cache;
-        let sweeper = (policy == KernelCache::Off).then(|| {
+        let sweeper = cache.sweeps_pages().then(|| {
             scope.spawn(move || {
                 let result = cache.run_page_sweeps();
                 if result.is_err() && !stopping.load(Ordering::Acquire) {
@@ -394,6 +418,9 @@ fn serve_inner(
                 Ok(())
             })
         });
+        if let Some(probe) = &metadata_probe {
+            cache.verify_metadata(mount, probe);
+        }
         let result = serve_control(
             &engine,
             mount,
@@ -403,6 +430,12 @@ fn serve_inner(
             failed.as_fd(),
             child,
         );
+        let result = result.and_then(|()| {
+            if delegated {
+                cache.revoke()?;
+            }
+            Ok(())
+        });
         stopping.store(true, Ordering::Release);
         drop(shutdown);
         cache.stop_page_sweeps();
@@ -419,7 +452,11 @@ fn serve_inner(
         result
     });
     drop(engine);
-    match (result, finish()) {
+    let unmount = finish(delegated && result.is_ok());
+    // The joined worker and cache notifier are the remaining FUSE device
+    // handles. Closing both keeps a detached descriptor from getting a reply.
+    drop(cache);
+    match (result, unmount) {
         (Err(service), Err(unmount)) => Err(io::Error::new(
             unmount.kind(),
             format!("control service failed: {service}; FUSE teardown also failed: {unmount}"),

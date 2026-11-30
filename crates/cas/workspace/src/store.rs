@@ -13,7 +13,7 @@ use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_sqlite::Connection;
 
 use crate::{
-    Error, RequestId, Workspace, WorkspaceId,
+    Error, RequestId, Workspace, WorkspaceId, WriterCutoff,
     fault::Faults,
     journal::{self, Inode, InodeKind, Meta, Node, State},
     layered::Layered,
@@ -426,6 +426,34 @@ impl Store {
         self.open_locked(id, dir, lock)
     }
 
+    /// Replay the exact durable cutoff after the retired daemon has released its journal.
+    ///
+    /// Takes the same exclusive lock as opening a workspace. Returns `None`
+    /// if the journal exists and retirement did not commit. A different
+    /// close request fails with [`Error::RequestMismatch`].
+    pub fn replay_writer_cutoff(
+        &self,
+        id: WorkspaceId,
+        request: RequestId,
+    ) -> Result<Option<WriterCutoff>, Error> {
+        let dir = self.workspace_dir(id);
+        if !dir.join("journal.sqlite").is_file() {
+            return Err(Error::NotFound);
+        }
+        let _lock = lock(&dir)?;
+        let mut db = journal::open(&dir.join("journal.sqlite"))?;
+        if journal::read_meta(&db)?.id != id {
+            return Err(Error::Corrupt {
+                reason: "the journal belongs to another workspace".into(),
+            });
+        }
+        journal::durably(&mut db, |tx| {
+            journal::writer_cutoff(tx, id)?
+                .map(|cutoff| journal::replay_writer_cutoff(tx, cutoff, request))
+                .transpose()
+        })
+    }
+
     /// Open workspace `id` in `dir`, whose lock this process holds.
     #[tracing::instrument(target = "covalence_cas", name = "cas.workspace.reopen", skip_all)]
     fn open_locked(
@@ -446,6 +474,11 @@ impl Store {
             });
         }
         let (clean, check_links) = journal::durably(&mut db, |tx| {
+            if let Some(cutoff) = journal::writer_cutoff(tx, id)? {
+                return Err(Error::Fenced {
+                    fence: cutoff.fence,
+                });
+            }
             let state = journal::read_state(tx)?;
             let check_links = !journal::links_checked(tx, state.fence)?;
             tx.execute(

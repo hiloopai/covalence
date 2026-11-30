@@ -307,9 +307,23 @@ impl std::error::Error for ControlError {
 pub trait Backend: Send + Sync + 'static {
     /// Kernel caching contract explicitly granted by this backend for this mount.
     ///
-    /// A revocable read grant requires [`KernelCache::Off`].
+    /// A revocable read grant uses [`KernelCache::Off`], or a verified
+    /// exclusive writer lease with [`KernelCache::Delegated`].
     fn kernel_cache(&self) -> KernelCache {
         KernelCache::Off
+    }
+    /// Remaining checked publication window for delegated kernel metadata.
+    ///
+    /// Return zero on a closed gate, unknown clock or expired lease. This
+    /// check must use the same mount identity as the filesystem callbacks.
+    fn metadata_window(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    /// Optionally prepare a local-only lookup or getattr under a publication guard.
+    /// Scope the guard to this thread and mount. The final release covers the
+    /// prepared attributes, verified absence and lookup errors.
+    fn metadata_observation(&self) -> io::Result<Option<Box<dyn MetadataObservation + '_>>> {
+        Ok(None)
     }
     /// Report whether the principal's read grant can be removed during the mount.
     ///
@@ -567,6 +581,12 @@ pub trait Backend: Send + Sync + 'static {
     }
 }
 
+/// One lookup or getattr preparation with a live check before reply.
+pub trait MetadataObservation {
+    /// Verify that the mount may still release the prepared observation.
+    fn release(&mut self) -> io::Result<()>;
+}
+
 /// Kernel cache authority for a single-principal mount.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KernelCache {
@@ -580,6 +600,11 @@ pub enum KernelCache {
     /// All external mutations enter via its control engine. A separate lease
     /// guards the workspace's writer fence.
     Workspace(std::time::Duration),
+    /// Direct I/O with bounded metadata publication under a revocable lease.
+    ///
+    /// Requires kernel epoch invalidation. Private page fills continue to use
+    /// the revocable page sweeper. The backend closes admission before stop.
+    Delegated(std::time::Duration),
 }
 
 impl KernelCache {
@@ -589,7 +614,7 @@ impl KernelCache {
     pub fn require_broker_off(self) -> io::Result<()> {
         match self {
             Self::Off => Ok(()),
-            Self::Workspace(_) | Self::Immutable => Err(io::Error::new(
+            Self::Workspace(_) | Self::Immutable | Self::Delegated(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "kernel caching is not supported with a broker domain",
             )),

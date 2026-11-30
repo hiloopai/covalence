@@ -21,8 +21,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const MIB: usize = 1 << 20;
     let backend: Arc<dyn Backend> = match mode.as_str() {
         "readonly" => Arc::new(checked(base)?),
-        "writable" | "slow" => {
+        "writable" | "slow" | "parallel" => {
             let backend = Arc::new(Memory::new(true));
+            if mode == "parallel" {
+                let signals = base.join("signals");
+                backend.set_read_delay(move |_, offset| {
+                    fs::write(signals.join(format!("reading-{offset}")), b"")
+                        .expect("signal entry into the backend read");
+                    assert!(wait_for(&signals.join(format!("release-{offset}"))));
+                    std::time::Duration::ZERO
+                });
+            }
             if mode == "slow" {
                 // Like a remote backend: one read in ten takes 50 to 500 ms, the rest 5 ms.
                 let reads = std::sync::atomic::AtomicU64::new(0);

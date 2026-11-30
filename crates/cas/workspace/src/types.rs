@@ -160,6 +160,19 @@ pub struct Info {
     pub fence: u64,
 }
 
+/// The final durable revision of a retired local writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterCutoff {
+    /// The workspace whose journal was retired.
+    pub workspace: WorkspaceId,
+    /// The authority's request to close this writer.
+    pub request: RequestId,
+    /// The retired journal fence, local to this store.
+    pub fence: u64,
+    /// The revision that was synced before retirement.
+    pub revision: u64,
+}
+
 /// The bases a snapshot compares its tree with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Basis {

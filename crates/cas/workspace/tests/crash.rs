@@ -249,7 +249,11 @@ fn reference_run_is_deterministic() {
 fn every_boundary_fails_and_recovers_in_process() {
     let _serial = serial();
     let reference = reference();
-    for point in POINTS {
+    // The terminal writer cutoff has its own crash/reopen trace.
+    for point in POINTS
+        .into_iter()
+        .filter(|p| !p.starts_with("writer_cutoff."))
+    {
         let dir = tempfile::tempdir().unwrap();
         let faults = Faults::new();
         faults.set(point, Action::Fail);
@@ -280,7 +284,10 @@ fn every_boundary_aborts_the_process() {
     let _serial = serial();
     let reference = reference();
     let exe = std::env::current_exe().unwrap();
-    for point in POINTS {
+    for point in POINTS
+        .into_iter()
+        .filter(|p| !p.starts_with("writer_cutoff."))
+    {
         let dir = tempfile::tempdir().unwrap();
         let status = Command::new(&exe)
             .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])

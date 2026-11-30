@@ -55,6 +55,30 @@ def writable (live : Bool) (held observed : Nat) : Bool := live && held == obser
 theorem observed_takeover_fences (held later : Nat) :
     writable (writable true held (held+1)) held later = false := by simp [writable]
 
+/-- A retiring journal records the close request and its final revision in the
+same durable transaction that advances its fence. Reopen cannot admit edits. -/
+structure JournalCutoff where
+  request : Nat
+  fence : Nat
+  revision : Nat
+  deriving DecidableEq
+
+def replayCutoff (record : Option JournalCutoff) (request : Nat) (synced : Bool) :
+    Option JournalCutoff :=
+  record.filter fun cut => synced && request == cut.request
+
+theorem precommit_crash_yields_no_cutoff (r : Nat) (synced : Bool) :
+    replayCutoff none r synced = none := rfl
+
+theorem wrong_close_cannot_replay (c : JournalCutoff) (r : Nat) (h : r ≠ c.request) :
+    replayCutoff (some c) r true = none := by simp [replayCutoff, h]
+
+theorem lost_reply_replays_exact_cutoff (c : JournalCutoff) :
+    replayCutoff (some c) c.request true = some c := by simp [replayCutoff]
+
+theorem retired_fence_cannot_edit (c : JournalCutoff) :
+    writable true c.fence (c.fence + 1) = false := by simp [writable]
+
 /-- Under the child row lock, an existing intent can only retrieve the exact
 generation it acquired. A fresh intent compares the observed head before bumping. -/
 def bindIntent (head expected : Nat) (prior : Option Nat) (sameTimeline := true) : Option Nat :=

@@ -7,6 +7,7 @@ sees that with `mincore` while authorized and then takes either fill errno from
 the vectors: the reply's before 6.19, `EIO` from 6.19 through 7.3.5.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 import errno
@@ -24,6 +25,11 @@ import time
 MIB = 1 << 20
 PAGE = mmap.PAGESIZE
 UID = 65534
+DISPATCHERS = 8
+PARALLEL_OFFSETS = (
+    tuple(page * PAGE for page in range(DISPATCHERS)),
+    (DISPATCHERS * PAGE, (DISPATCHERS + 1) * PAGE),
+)
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.restype = ctypes.c_void_p
 libc.mmap.argtypes = [
@@ -80,7 +86,7 @@ def faults_with_sigbus(touch):
 
 
 @contextmanager
-def source_fd(path, flags):
+def source_fd(path, flags, close_errors=(errno.EACCES,)):
     fd = os.open(path, flags)
     try:
         yield fd
@@ -89,7 +95,7 @@ def source_fd(path, flags):
             os.close(fd)
         except OSError as error:
             # FUSE flush checks the grant even on close.
-            if error.errno != errno.EACCES:
+            if error.errno not in close_errors:
                 raise
 
 
@@ -183,6 +189,107 @@ def wait_for(path, process=None):
         time.sleep(0.01)
 
 
+def parallel_client(base, busy):
+    path = base / "mount/data"
+    revoked = (errno.EACCES, errno.ESTALE)
+    teardown = (errno.ECONNABORTED, errno.ENODEV, errno.ENOTCONN, errno.EIO) if busy else ()
+    with (
+        source_fd(path, os.O_RDWR, revoked + teardown) as first,
+        source_fd(path, os.O_RDONLY, revoked + teardown) as second,
+        ThreadPoolExecutor(max_workers=DISPATCHERS) as workers,
+    ):
+        payload = b"\x01" * MIB
+        written = workers.map(lambda _: os.pwrite(first, payload, 0), range(DISPATCHERS))
+        assert list(written) == [MIB] * DISPATCHERS
+        for phase, offsets in enumerate(PARALLEL_OFFSETS):
+            pending = [
+                workers.submit(os.pread, (first, second)[i % 2], PAGE, offset)
+                for i, offset in enumerate(offsets)
+            ]
+            for result in pending:
+                if phase == 0:
+                    assert result.result(timeout=15) == b"\x01" * PAGE
+                else:
+                    denied(lambda: result.result(timeout=15), revoked + teardown)
+
+
+def is_mounted(path):
+    return any(
+        row.split()[4] == str(path)
+        for row in Path("/proc/self/mountinfo").read_text().splitlines()
+    )
+
+
+def check_dispatcher_rss(pid):
+    status = Path(f"/proc/{pid}/status").read_text().splitlines()
+    rss = {
+        line.split(":", 1)[0]: int(line.split()[1])
+        for line in status
+        if line.startswith(("VmRSS:", "VmHWM:"))
+    }
+    print(f"{DISPATCHERS} active reads after 1 MiB writes, daemon RSS {rss['VmRSS']} KiB, "
+          f"high-water RSS {rss['VmHWM']} KiB", flush=True)
+    assert rss["VmHWM"] < 128 * 1024, rss
+
+
+def run_parallel(daemon, busy):
+    with tempfile.TemporaryDirectory(prefix="cas-parallel-") as tmp:
+        base = Path(tmp)
+        base.chmod(0o755)
+        mount = base / "mount"
+        mount.mkdir()
+        signals = base / "signals"
+        signals.mkdir()
+        with subprocess.Popen(
+            [daemon, base, str(UID), "parallel"], stderr=subprocess.PIPE, text=True
+        ) as service:
+            try:
+                wait_for(base / "socket", service)
+                with subprocess.Popen(
+                    [sys.executable, __file__, "parallel-client", base, str(int(busy))],
+                    user=UID,
+                    group=UID,
+                    extra_groups=[],
+                ) as reader:
+                    try:
+                        for phase, offsets in enumerate(PARALLEL_OFFSETS):
+                            # All callbacks must arrive before any can return.
+                            for offset in offsets:
+                                wait_for(signals / f"reading-{offset}", reader)
+                            if phase == 0:
+                                check_dispatcher_rss(service.pid)
+                            else:
+                                (signals / "revoke").touch()
+                                wait_for(base / "applied", service)
+                                if busy:
+                                    service.terminate()
+                                    deadline = time.monotonic() + 4
+                                    while is_mounted(mount):
+                                        assert service.poll() is None
+                                        assert time.monotonic() < deadline, "mount stayed attached"
+                                        time.sleep(0.01)
+                                    assert service.poll() is None, "shutdown did not join callbacks"
+                            for offset in offsets:
+                                (signals / f"release-{offset}").touch()
+                        assert reader.wait(timeout=15) == 0
+                    finally:
+                        if reader.poll() is None:
+                            reader.kill()
+                if not busy:
+                    service.terminate()
+                _, output = service.communicate(timeout=15)
+                if busy:
+                    assert service.returncode == 1 and "code: 16," in output, output
+                else:
+                    assert service.returncode == 0, output
+                assert not is_mounted(mount)
+                assert not (base / "socket").exists()
+            finally:
+                if service.poll() is None:
+                    service.kill()
+    print(f"parallel reads and revocation verified (busy shutdown={busy})")
+
+
 def run(daemon, expected, mode):
     with tempfile.TemporaryDirectory(prefix="cas-revoke-") as tmp:
         base = Path(tmp)
@@ -217,9 +324,13 @@ def run(daemon, expected, mode):
 if __name__ == "__main__":
     if sys.argv[1] == "client":
         client(Path(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4])
+    elif sys.argv[1] == "parallel-client":
+        parallel_client(Path(sys.argv[2]), bool(int(sys.argv[3])))
     else:
         vectors = json.loads(Path(sys.argv[2]).read_text())
         expected = {row["op"]: row["revoked_errno_by_path"] for row in vectors["data"]}
         expected["page_sweep_ms"] = vectors["page_sweep_ms"]
         for mode in ("readonly", "writable"):
             run(Path(sys.argv[1]), expected, mode)
+        for busy in (False, True):
+            run_parallel(Path(sys.argv[1]), busy)

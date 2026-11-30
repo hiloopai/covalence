@@ -28,7 +28,9 @@ use crate::{Error, error::InjectedSnafu};
 ///   the frozen spool is deleted.
 /// - `commit.released`: after the frozen spool is deleted.
 /// - `apply.validated`: after an edit batch is checked, before it commits.
-pub const POINTS: [&str; 12] = [
+/// - `writer_cutoff.synced`: after syncing the spool and blocks, before recording retirement.
+/// - `writer_cutoff.recorded`: after retirement commits, before returning it.
+pub const POINTS: [&str; 14] = [
     "create.journal",
     "spool.append",
     "write.spooled",
@@ -41,6 +43,8 @@ pub const POINTS: [&str; 12] = [
     "commit.recorded",
     "commit.released",
     "apply.validated",
+    "writer_cutoff.synced",
+    "writer_cutoff.recorded",
 ];
 
 /// What happens at a fault point.

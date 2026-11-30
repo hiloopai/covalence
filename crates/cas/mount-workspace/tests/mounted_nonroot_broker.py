@@ -66,6 +66,18 @@ def denied_private_paths(state):
         must_fail(errno.EACCES, lambda name=name: os.open(state / name, os.O_RDONLY))
 
 
+def release_after_close(mount, child):
+    # The socket sender can still hold its copy of the delivered root FD.
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            return release_child(mount, child)
+        except OSError as error:
+            if error.errno != errno.EBUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def client(base, method, channel):
     check_creds(CLIENT)
     runtime = base / "broker"
@@ -157,7 +169,7 @@ def client(base, method, channel):
     os.close(redeemed)
     must_fail(errno.ETIMEDOUT, lambda: packet(control, 3, ticket, [parent]))
     os.close(child)
-    release_child(mount, child_id)
+    release_after_close(mount, child_id)
     must_fail(errno.ENOENT, lambda: release_child(mount, child_id))
 
     right = os.open(runtime / "slots/right", DIRECTORY)
@@ -169,7 +181,7 @@ def client(base, method, channel):
     finally:
         os.close(right)
     os.close(sdk_root)
-    release_child(mount, sdk_child)
+    release_after_close(mount, sdk_child)
     again, unspent = issue("right", 4)
     assert again == sdk_child
     pending = fork_frame(runtime / "slots/right", 4)

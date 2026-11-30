@@ -134,6 +134,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Fixed
 
+- Linux mounts with kernel caching off can serve several reads at once.
+  Workspace reads of unchanged base files release the journal lock during storage I/O.
 - The read-only HTTP mount demo reuses pooled connections after short error
   replies. It sets `TCP_NODELAY` by default.
 - Layer projection accepts root-relative hardlink targets and hardlinks to

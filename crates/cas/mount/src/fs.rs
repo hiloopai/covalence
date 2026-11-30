@@ -51,8 +51,8 @@ use fuser::{
 };
 
 use crate::backend::{
-    Backend, Info, Inode, Kind, MEMORY_PROFILE, Node, SOURCE_PROFILE, TIMESTAMP_32K_PROFILE,
-    TIMESTAMP_PROFILE, TimeUpdate,
+    Backend, Info, Inode, Kind, MEMORY_PROFILE, MetadataObservation, Node, SOURCE_PROFILE,
+    TIMESTAMP_32K_PROFILE, TIMESTAMP_PROFILE, TimeUpdate,
 };
 
 mod hot_ops;
@@ -322,6 +322,7 @@ impl State {
 /// A single-principal Linux filesystem with mount-local handle and lookup lifetimes.
 pub struct MountFs {
     pub(crate) service_uid: Option<u32>,
+    pub(crate) metadata_probe: Option<Arc<kernel::probe::Probe>>,
     // Set only by the service which installs Linux default_permissions and zero TTL.
     pub(crate) kernel_mode_readers: bool,
     pub(crate) userspace_permissions: bool,
@@ -403,6 +404,7 @@ impl MountFs {
         let session = hot_ops::session();
         Self {
             service_uid: None,
+            metadata_probe: None,
             cache: Arc::new(kernel::Cache::new(crate::backend::KernelCache::Off)),
             kernel_mode_readers: false,
             userspace_permissions: false,
@@ -480,6 +482,23 @@ impl MountFs {
     fn release_data(&self, data: Vec<u8>) -> Result<Vec<u8>> {
         self.check_scope(Admission::Fresh)?;
         Ok(data)
+    }
+
+    fn release_metadata<T>(
+        &self,
+        observation: &mut Option<Box<dyn MetadataObservation + '_>>,
+        prepared: Result<T>,
+        discard: impl FnOnce(T),
+    ) -> Result<T> {
+        if let Some(observation) = observation
+            && let Err(error) = self.observe_scope(observation.release().map_err(Into::into))
+        {
+            if let Ok(value) = prepared {
+                discard(value);
+            }
+            return Err(error);
+        }
+        prepared
     }
 
     fn check_directory_access(
@@ -793,10 +812,22 @@ impl Filesystem for MountFs {
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        if let Some(attr) = self
+            .metadata_probe
+            .as_ref()
+            .and_then(|probe| probe.lookup(req, parent, name))
+        {
+            return reply.entry(&kernel::probe::TTL, &attr, Generation(1));
+        }
         let _op = self.hot.as_ref().map(|hot| hot.time(Op::Lookup));
         let fill = fill!(self, reply);
         let start = Instant::now();
-        let ttl = |ino| fill.ttl(start, ino);
+        let ttl = |ino| fill.metadata_ttl(self.backend.as_ref(), start, ino);
+        let mut observation =
+            match self.observe_scope(self.backend.metadata_observation().map_err(Into::into)) {
+                Ok(observation) => observation,
+                Err(error) => return reply.error(error),
+            };
         let result = (|| {
             // The kernel's permission GETATTR used to validate the root listing
             // before searching it. Preserve this check for a top-level lookup.
@@ -811,11 +842,16 @@ impl Filesystem for MountFs {
             if state.forget_summary {
                 state.forget_stats.lookup_calls += 1;
             }
-            match self.backend.lookup(parent.0, name.as_bytes()) {
+            let prepared = match self.backend.lookup(parent.0, name.as_bytes()) {
                 Ok(node) => self.entry(&mut state, parent.0, name, node).map(Some),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
-            }
+            };
+            self.release_metadata(&mut observation, prepared, |entry| {
+                if let Some((attr, _)) = entry {
+                    state.forget(self.backend.as_ref(), attr.ino.0, 1);
+                }
+            })
         })();
         match result {
             Ok(Some(pair)) => entry_reply(reply, Ok(pair), ttl),
@@ -849,9 +885,21 @@ impl Filesystem for MountFs {
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        if let Some(attr) = self
+            .metadata_probe
+            .as_ref()
+            .and_then(|probe| probe.getattr(req, ino))
+        {
+            return reply.attr(&kernel::probe::TTL, &attr);
+        }
         let _op = self.hot.as_ref().map(|hot| hot.time(Op::Getattr));
         let fill = fill!(self, reply);
         let start = Instant::now();
+        let mut observation =
+            match self.observe_scope(self.backend.metadata_observation().map_err(Into::into)) {
+                Ok(observation) => observation,
+                Err(error) => return reply.error(error),
+            };
         let result = (|| {
             self.check_directory_access(req, ino.0, Admission::OrdinaryRead)?;
             let mut state = self.state()?;
@@ -859,18 +907,24 @@ impl Filesystem for MountFs {
                 state.forget_stats.getattr_calls += 1;
                 state.forget_stats.root_getattr_calls += u64::from(ino.0 == ROOT);
             }
-            if let Some(fh) = fh {
-                state.handle(ino.0, fh)?;
-            }
-            let (node, linked) = self.backend.getattr_with_link(ino.0)?;
-            let linked = match linked {
-                Some(linked) => linked,
-                None => self.is_linked(&state, ino.0)?,
-            };
-            self.attr(node, linked)
+            let prepared = (|| {
+                if let Some(fh) = fh {
+                    state.handle(ino.0, fh)?;
+                }
+                let (node, linked) = self.backend.getattr_with_link(ino.0)?;
+                let linked = match linked {
+                    Some(linked) => linked,
+                    None => self.is_linked(&state, ino.0)?,
+                };
+                self.attr(node, linked)
+            })();
+            self.release_metadata(&mut observation, prepared, drop)
         })();
         match result {
-            Ok(attr) => reply.attr(&fill.ttl(start, ino.0), &attr),
+            Ok(attr) => reply.attr(
+                &fill.metadata_ttl(self.backend.as_ref(), start, ino.0),
+                &attr,
+            ),
             Err(error) => reply.error(error),
         }
     }
@@ -964,7 +1018,10 @@ impl Filesystem for MountFs {
             self.attr(node, linked)
         })();
         match result {
-            Ok(attr) => reply.attr(&fill.ttl(start, ino.0), &attr),
+            Ok(attr) => reply.attr(
+                &fill.metadata_ttl(self.backend.as_ref(), start, ino.0),
+                &attr,
+            ),
             Err(error) => reply.error(error),
         }
     }
@@ -1011,7 +1068,7 @@ impl Filesystem for MountFs {
                     (mode & !umask & 0o777) as u16,
                 )
             })(),
-            |ino| fill.ttl(start, ino),
+            |ino| fill.metadata_ttl(self.backend.as_ref(), start, ino),
         );
     }
 
@@ -1043,7 +1100,7 @@ impl Filesystem for MountFs {
                     (mode & !umask & 0o777) as u16,
                 )
             })(),
-            |ino| fill.ttl(start, ino),
+            |ino| fill.metadata_ttl(self.backend.as_ref(), start, ino),
         );
     }
 
@@ -1070,7 +1127,7 @@ impl Filesystem for MountFs {
                 Some(target.as_os_str().as_bytes()),
                 0o777,
             ),
-            |ino| fill.ttl(start, ino),
+            |ino| fill.metadata_ttl(self.backend.as_ref(), start, ino),
         );
     }
 
@@ -1185,9 +1242,13 @@ impl Filesystem for MountFs {
             ))
         })();
         match result {
-            Ok((attr, generation, fh, flags)) => {
-                reply.created(&fill.ttl(start, attr.ino.0), &attr, generation, fh, flags)
-            }
+            Ok((attr, generation, fh, flags)) => reply.created(
+                &fill.metadata_ttl(self.backend.as_ref(), start, attr.ino.0),
+                &attr,
+                generation,
+                fh,
+                flags,
+            ),
             Err(error) => reply.error(error),
         }
     }
@@ -1213,7 +1274,7 @@ impl Filesystem for MountFs {
             return;
         }
         // A native page fill still uses the sweeper's existing publication path.
-        if self.cache.is_off()
+        if self.cache.sweeps_pages()
             && (!self.guard_page_fills || lock_owner.is_some())
             && self.backend.releases_direct_reads()
         {
@@ -1563,6 +1624,48 @@ fn check_probe_abi(
 mod tests {
     use super::*;
     use crate::memory::Memory;
+
+    #[test]
+    fn metadata_release_vetoes_positive_negative_and_failed_preparations() {
+        use std::cell::Cell;
+
+        struct Witness<'a>(&'a Cell<bool>, &'a Cell<u8>);
+        impl MetadataObservation for Witness<'_> {
+            fn release(&mut self) -> io::Result<()> {
+                self.1.set(self.1.get() + 1);
+                if self.0.get() {
+                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                Ok(())
+            }
+        }
+
+        let fs = MountFs::new(
+            Arc::new(Memory::new(true)),
+            |_, _, _, _, _| unreachable!(),
+            42,
+            42,
+            1,
+        );
+        for prepared in [Ok(Some(7)), Ok(None), Err(Errno::ENOENT)] {
+            let fault = Cell::new(false);
+            let checks = Cell::new(0);
+            let discarded = Cell::new(None);
+            let mut witness: Option<Box<dyn MetadataObservation>> =
+                Some(Box::new(Witness(&fault, &checks)));
+            assert_eq!(
+                fs.release_metadata(&mut witness, prepared, |_| unreachable!()),
+                prepared
+            );
+            fault.set(true);
+            assert_eq!(
+                fs.release_metadata(&mut witness, prepared, |value| discarded.set(value)),
+                Err(Errno::ESTALE)
+            );
+            assert_eq!(discarded.get(), prepared.ok().flatten());
+            assert_eq!(checks.get(), 2);
+        }
+    }
 
     /// A raw FUSE peer for a session over a socket pair.
     struct Peer(std::os::unix::net::UnixDatagram, u64);

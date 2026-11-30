@@ -11,20 +11,61 @@ not consequences of this transition system.
 -/
 namespace KernelLease
 
-inductive Mode where | off | workspace | immutable deriving DecidableEq
+inductive Mode where | off | workspace | immutable | delegated deriving DecidableEq
 inductive Open where | direct | buffered | keep deriving DecidableEq
 
 /-- Broker domain policy can change without advancing the workspace fence. -/
 def brokerAdmits : Mode → Bool
   | .off => true
-  | .workspace | .immutable => false
+  | .workspace | .immutable | .delegated => false
 
 theorem broker_admits_only_off (m : Mode) : brokerAdmits m = true ↔ m = .off := by
   cases m <;> decide
 
 def flags (mode : Mode) (write : Bool) : Open :=
   if write then .direct else match mode with
-    | .off => .direct | .workspace => .direct | .immutable => .keep
+    | .off | .workspace | .delegated => .direct
+    | .immutable => .keep
+
+/-- A delegated reply is capped by both the backend's live lease remainder
+and the configured metadata budget. Refusal publishes no usable TTL. -/
+def delegatedTTL (openGate : Bool) (remaining cap age margin : Nat) : Nat :=
+  if openGate then min remaining cap - (age + margin) else 0
+
+theorem delegated_ttl_within_lease (gate : Bool) (remaining cap age margin : Nat) :
+    delegatedTTL gate remaining cap age margin ≤ remaining := by
+  cases gate
+  · simp [delegatedTTL]
+  · change min remaining cap - (age + margin) ≤ remaining
+    exact Nat.le_trans (Nat.sub_le ..) (Nat.min_le_left ..)
+
+theorem no_ttl_after_close (remaining cap age margin : Nat) :
+    delegatedTTL false remaining cap age margin = 0 := rfl
+
+/-- Kernel support is established by observing refreshed attributes and dentries,
+including after an epoch change. A notification acknowledgement alone grants no TTL. -/
+def probeEnablesTTL (attrs entries epoch cleanup : Bool) : Bool :=
+  attrs && entries && epoch && cleanup
+
+theorem no_ttl_when_notification_did_not_evict (entries epoch cleanup : Bool)
+    (remaining cap age margin : Nat) :
+    delegatedTTL (probeEnablesTTL false entries epoch cleanup) remaining cap age margin = 0 := rfl
+
+/-- A retained descriptor need not disappear. The detached mount must have
+stopped replying, and publication and callback drain must already be witnessed. -/
+def detachedQuiescence (closed invalidated pageDrained detached callbacksJoined deviceClosed : Bool) :
+    Bool := closed && invalidated && pageDrained && detached && callbacksJoined && deviceClosed
+
+theorem detach_alone_cannot_witness_quiescence (joined deviceClosed : Bool) :
+    detachedQuiescence true false false true joined deviceClosed = false := rfl
+
+/-- Local preparation can use caller and binding checks. Publishing a
+completed result, including an absence or error, takes a live release. -/
+def metadataReply (entered resolved released : Bool) : Bool :=
+  entered && resolved && released
+
+theorem observation_cannot_publish_after_denial (entered resolved : Bool) :
+    metadataReply entered resolved false = false := by simp [metadataReply]
 
 /-- All live regular workspace handles may own clean file-backed private pages. -/
 def trackPages (m : Mode) (_write : Bool) : Bool := m == .workspace

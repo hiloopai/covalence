@@ -111,7 +111,7 @@ pub struct EagerSession {
     mount: EagerMount,
     id: u64,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
-    shutdown: mpsc::Sender<thread::JoinHandle<io::Result<()>>>,
+    shutdown: mpsc::Sender<(thread::JoinHandle<io::Result<()>>, bool)>,
     finished: mpsc::Receiver<io::Result<()>>,
 }
 
@@ -182,12 +182,14 @@ impl<FS: Filesystem> Session<FS> {
             kernel_capabilities: self.kernel_capabilities,
             kernel_abi: self.proto_version,
         };
-        let (shutdown, requested) = mpsc::channel::<thread::JoinHandle<io::Result<()>>>();
+        let (shutdown, requested) = mpsc::channel::<(thread::JoinHandle<io::Result<()>>, bool)>();
         let (done, finished) = mpsc::channel();
         thread::Builder::new()
             .name("fuser-unmount".into())
             .spawn(move || {
-                let Ok(worker) = requested.recv() else { return };
+                let Ok((worker, allow_detach)) = requested.recv() else {
+                    return;
+                };
                 mount.disarm();
                 let result = (|| {
                     let eager = cleanup.try_unmount();
@@ -196,6 +198,9 @@ impl<FS: Filesystem> Session<FS> {
                             return eager;
                         }
                         cleanup.unmount(MntFlags::MNT_DETACH)?;
+                    }
+                    if allow_detach && mount_id(&cleanup.0.path)? == cleanup.0.expected {
+                        return Err(Errno::EBUSY.into());
                     }
                     loop {
                         match stop.write(1) {
@@ -207,7 +212,7 @@ impl<FS: Filesystem> Session<FS> {
                     worker
                         .join()
                         .map_err(|_| io::Error::other("filesystem reader panicked"))??;
-                    eager
+                    if allow_detach { Ok(()) } else { eager }
                 })();
                 let _ = done.send(result);
             })?;
@@ -253,15 +258,24 @@ impl EagerSession {
     /// `ETIMEDOUT`; cleanup continues, and success is never inferred from detach.
     /// Dropping this handle requests the same bounded cleanup.
     pub fn umount_and_join(mut self) -> io::Result<()> {
-        self.finish()
+        self.finish(false)
     }
 
-    fn finish(&mut self) -> io::Result<()> {
+    /// Unmount or detach this mount, then join every filesystem callback.
+    ///
+    /// A held reference can outlive detach. Before calling this method, the
+    /// caller must close admission, invalidate any cached responses that must
+    /// no longer be served, and account for every other device handle.
+    pub fn detach_and_join(mut self) -> io::Result<()> {
+        self.finish(true)
+    }
+
+    fn finish(&mut self, allow_detach: bool) -> io::Result<()> {
         let Some(worker) = self.worker.take() else {
             return Ok(());
         };
         self.shutdown
-            .send(worker)
+            .send((worker, allow_detach))
             .map_err(|_| io::Error::other("shutdown worker exited"))?;
         if CURRENT_SESSION.get() == self.id {
             return Err(Errno::EDEADLK.into());
@@ -277,7 +291,7 @@ impl EagerSession {
 
 impl Drop for EagerSession {
     fn drop(&mut self) {
-        if let Err(err) = self.finish() {
+        if let Err(err) = self.finish(false) {
             log::warn!("Eager FUSE shutdown failed: {err}");
         }
     }

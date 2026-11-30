@@ -21,6 +21,6 @@ pub use store::{HostedCheckpoint, Store};
 pub use types::{
     ApplyEdit, ApplyRequest, Attr, Basis, Closure, Commit, Cut, CutState, Durability,
     DurabilityClass, GENERATION, Info, Ino, Kind, LocalClosure, Op, Outcome, Overlay, ROOT,
-    Receipt, RequestId, SnapshotRequest, TimeUpdate, WorkspaceId,
+    Receipt, RequestId, SnapshotRequest, TimeUpdate, WorkspaceId, WriterCutoff,
 };
 pub use workspace::{Recovery, Workspace};

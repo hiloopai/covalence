@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use fuser::{Errno, FopenFlags, INodeNo, Notifier};
 
-use crate::backend::{Inode, KernelCache};
+use crate::backend::{Backend, Inode, KernelCache};
 
 const LIMIT: usize = 131_072;
 const SWEEPS: usize = 4;
 const TICKS: Duration = Duration::from_millis(20);
 mod pages;
+pub(crate) mod probe;
 #[cfg(test)]
 pub(crate) use pages::PAGE_INODES;
 
@@ -48,23 +49,48 @@ impl<'a> Fill<'a> {
         cancel: pages::Cancel,
     ) -> Result<pages::Flight<'a>, Errno> {
         let cache = self.cache;
-        if cache.policy != KernelCache::Off || cache.notifier.get().is_none() {
+        if !cache.sweeps_pages() || cache.notifier.get().is_none() {
             return Err(Errno::EIO);
         }
         let end = offset.saturating_add(u64::from(size.max(1)));
         cache.pages.admit(ino, offset, end, Some(cancel))
     }
 
+    #[cfg(test)]
     pub(super) fn ttl(&self, start: Instant, ino: Inode) -> Duration {
+        self.ttl_until(start, ino, || Duration::ZERO)
+    }
+
+    pub(super) fn metadata_ttl(
+        &self,
+        backend: &dyn Backend,
+        start: Instant,
+        ino: Inode,
+    ) -> Duration {
+        self.ttl_until(start, ino, || backend.metadata_window())
+    }
+
+    fn ttl_until(
+        &self,
+        start: Instant,
+        ino: Inode,
+        remaining: impl FnOnce() -> Duration,
+    ) -> Duration {
         let cache = self.cache;
+        if cache.revoked.load(Ordering::Acquire)
+            || cache.degraded.load(Ordering::Acquire)
+            || cache.sweeping.load(Ordering::Acquire)
+            || (matches!(cache.policy, KernelCache::Delegated(_))
+                && !cache.metadata_verified.load(Ordering::Acquire))
+        {
+            return Duration::ZERO;
+        }
         let bound = match cache.policy {
             KernelCache::Off => return Duration::ZERO,
             KernelCache::Immutable => return Duration::from_secs(3600),
             KernelCache::Workspace(bound) => bound,
+            KernelCache::Delegated(bound) => bound.min(remaining()),
         };
-        if cache.degraded.load(Ordering::Acquire) || cache.sweeping.load(Ordering::Acquire) {
-            return Duration::ZERO;
-        }
         let ttl = reply_ttl(bound, start.elapsed());
         if ino != 0 && !ttl.is_zero() {
             let mut lines = cache.lines.lock().unwrap();
@@ -100,6 +126,7 @@ pub(crate) struct Cache {
     revoked: AtomicBool,
     degraded: AtomicBool,
     epoch: AtomicBool,
+    metadata_verified: AtomicBool,
     sweeping: AtomicBool,
     page_fill: AtomicBool,
     pages: pages::Pages,
@@ -116,6 +143,7 @@ impl Cache {
             revoked: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
             epoch: AtomicBool::new(false),
+            metadata_verified: AtomicBool::new(false),
             sweeping: AtomicBool::new(false),
             page_fill: AtomicBool::new(false),
             pages: pages::Pages::default(),
@@ -127,7 +155,7 @@ impl Cache {
 
     pub(crate) fn attach(&self, notify: Notifier) -> io::Result<()> {
         // Also covers names introduced by a kernel-side rename and not looked up again.
-        if matches!(self.policy, KernelCache::Workspace(_)) {
+        if self.caches_metadata() {
             match notify.inc_epoch() {
                 Ok(()) => self.epoch.store(true, Ordering::Release),
                 Err(err) => self.degrade(&err),
@@ -138,24 +166,46 @@ impl Cache {
             .map_err(|_| io::Error::other("cache already attached"))
     }
 
+    pub(crate) fn verify_metadata(&self, mount: &std::path::Path, probe: &probe::Probe) {
+        if self.degraded.load(Ordering::Acquire) {
+            return;
+        }
+        let result = self
+            .notifier
+            .get()
+            .ok_or_else(|| io::Error::other("cache not attached"))
+            .and_then(|notify| probe.run(mount, notify));
+        match result {
+            Ok(()) => self.metadata_verified.store(true, Ordering::Release),
+            Err(error) => self.degrade(&error),
+        }
+    }
+
     /// Whether page-cache fills must be recorded for the page sweep.
     ///
     /// Native Linux marks direct reads with a lock owner; a fill has none. On
     /// a mount without kernel caching and with a revocable grant, a fill is
     /// released only after the live check and is invalidated by the next sweep.
     pub(super) fn guards_page_fills(&self, revocable: bool, native: bool) -> bool {
-        self.policy == KernelCache::Off && revocable && native
+        self.sweeps_pages() && revocable && native
     }
 
-    pub(super) fn is_off(&self) -> bool {
-        self.policy == KernelCache::Off
+    pub(crate) fn sweeps_pages(&self) -> bool {
+        matches!(self.policy, KernelCache::Off | KernelCache::Delegated(_))
+    }
+
+    fn caches_metadata(&self) -> bool {
+        matches!(
+            self.policy,
+            KernelCache::Workspace(_) | KernelCache::Delegated(_)
+        )
     }
 
     pub(super) fn fill(&self) -> Result<Fill<'_>, Errno> {
         self.check_live()?;
         // Only a workspace TTL publication drains this gate. Page fills use
         // their own publication gate, which covers no backend work.
-        let guard = if matches!(self.policy, KernelCache::Workspace(_)) {
+        let guard = if self.caches_metadata() {
             Some(self.fills.read().map_err(|_| Errno::EIO)?)
         } else {
             None
@@ -260,7 +310,7 @@ impl Cache {
     /// Drain and invalidate every page-cache fill published since the previous sweep.
     #[cfg(test)]
     pub(crate) fn sweep_pages(&self) -> io::Result<usize> {
-        if self.policy != KernelCache::Off {
+        if !self.sweeps_pages() {
             return Ok(0);
         }
         self.pages.sweep(&self.kernel()?)
@@ -340,7 +390,7 @@ impl Cache {
         let lines = self.live_lines();
         drop(guard);
         let drained = Instant::now();
-        if self.policy == KernelCache::Off {
+        if self.sweeps_pages() {
             // Refuse later fills now; the sweeper ends those in flight and evicts the recorded ones.
             self.pages.revoke();
         }
@@ -434,6 +484,18 @@ mod tests {
             );
             assert_eq!(cache.sweep_pages().unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn delegated_ttl_requires_observed_kernel_eviction() {
+        let bound = Duration::from_millis(125);
+        let cache = Cache::new(KernelCache::Delegated(bound));
+        let ttl = || cache.fill().unwrap().ttl_until(Instant::now(), 2, || bound);
+        assert_eq!(ttl(), Duration::ZERO);
+        cache.metadata_verified.store(true, Ordering::Release);
+        assert!((Duration::from_millis(1)..=reply_ttl(bound, Duration::ZERO)).contains(&ttl()));
+        cache.degrade(&io::Error::other("kernel kept a cached entry"));
+        assert_eq!(ttl(), Duration::ZERO);
     }
 
     #[test]

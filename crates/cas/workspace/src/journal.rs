@@ -14,8 +14,8 @@ use covalence_lib_sqlite::{
 };
 
 use crate::{
-    Basis, Cut, CutState, Durability, Error, Ino, Overlay, Receipt, SnapshotRequest, WorkspaceId,
-    receipt,
+    Basis, Cut, CutState, Durability, Error, Ino, Overlay, Receipt, RequestId, SnapshotRequest,
+    WorkspaceId, WriterCutoff, receipt,
     timestamps::{Times, from_legacy, legacy_ns},
 };
 
@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS ws_state (
     next_ino INTEGER NOT NULL,
     synced INTEGER NOT NULL,
     clean INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ws_writer_cutoff (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    request BLOB NOT NULL CHECK (length(request) = 16),
+    fence INTEGER NOT NULL CHECK (fence > 0),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    replay INTEGER NOT NULL DEFAULT 0 CHECK (replay IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS ws_inode (
     ino INTEGER PRIMARY KEY,
@@ -150,10 +157,16 @@ CREATE TABLE IF NOT EXISTS ws_pin (
 ";
 
 /// Open the journal at `path` for writing, in WAL mode with
-/// `synchronous = NORMAL`.
+/// `synchronous = NORMAL`. New journals use 1 KiB pages because each edit
+/// touches only a few small rows on several pages. Existing journals keep
+/// their page size and format.
 pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
+    let pages: u32 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    if pages == 0 {
+        db.pragma_update(None, "page_size", 1024)?;
+    }
     db.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;",
     )?;
@@ -317,6 +330,80 @@ pub(crate) fn check_fence(db: &Connection, fence: u64) -> Result<(), Error> {
     } else {
         Err(Error::Fenced { fence })
     }
+}
+
+pub(crate) fn writer_cutoff(
+    db: &Connection,
+    workspace: WorkspaceId,
+) -> Result<Option<WriterCutoff>, Error> {
+    let row = db
+        .query_row(
+            "SELECT c.request, c.fence, c.revision,
+                    s.fence = c.fence + 1 AND s.revision = c.revision AND s.synced = c.revision
+             FROM ws_writer_cutoff c JOIN ws_state s USING (id)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        None => Ok(None),
+        Some((request, fence, revision, true)) => Ok(Some(WriterCutoff {
+            workspace,
+            request,
+            fence: fence as u64,
+            revision: revision as u64,
+        })),
+        Some(_) => Err(Error::Corrupt {
+            reason: "retired writer does not match the journal state".into(),
+        }),
+    }
+}
+
+pub(crate) fn record_writer_cutoff(tx: &Connection, cutoff: WriterCutoff) -> Result<(), Error> {
+    let updated = tx.execute(
+        "UPDATE ws_state SET fence = fence + 1, synced = revision
+         WHERE id = 1 AND fence = ?1 AND revision = ?2 AND fence < 9223372036854775807",
+        params![cutoff.fence as i64, cutoff.revision as i64],
+    )?;
+    if updated != 1 {
+        return Err(Error::Fenced {
+            fence: cutoff.fence,
+        });
+    }
+    tx.execute(
+        "INSERT INTO ws_writer_cutoff (id, request, fence, revision) VALUES (1, ?1, ?2, ?3)",
+        params![cutoff.request, cutoff.fence as i64, cutoff.revision as i64],
+    )?;
+    // Even an older opener must fail when it tries to advance this fence.
+    tx.execute_batch(
+        "CREATE TRIGGER ws_retired_writer BEFORE UPDATE OF fence, revision ON ws_state
+         BEGIN SELECT RAISE(ABORT, 'writer journal retired'); END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn replay_writer_cutoff(
+    tx: &Connection,
+    cutoff: WriterCutoff,
+    request: RequestId,
+) -> Result<WriterCutoff, Error> {
+    if cutoff.request != request {
+        return Err(Error::RequestMismatch { request });
+    }
+    // Force a WAL write under FULL. An earlier commit might have become
+    // readable before its caller observed completion.
+    tx.execute(
+        "UPDATE ws_writer_cutoff SET replay = 1 - replay WHERE id = 1",
+        [],
+    )?;
+    Ok(cutoff)
 }
 
 /// Whether the workspace's creation committed: its metadata is recorded.
@@ -1189,4 +1276,33 @@ pub(crate) fn insert_request(
         params![request.as_slice(), kind, body, result as i64],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_journals_use_small_pages_and_existing_journals_keep_their_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new.sqlite");
+        let old = dir.path().join("old.sqlite");
+        {
+            let db = Connection::open(&old).unwrap();
+            db.execute_batch("PRAGMA page_size = 4096; CREATE TABLE marker (x INTEGER); INSERT INTO marker VALUES (7)").unwrap();
+        }
+        let page_size = |db: &Connection| {
+            db.pragma_query_value(None, "page_size", |row| row.get::<_, u32>(0))
+                .unwrap()
+        };
+        assert_eq!(page_size(&open(&new).unwrap()), 1024);
+        assert_eq!(page_size(&open(&new).unwrap()), 1024);
+        let old = open(&old).unwrap();
+        assert_eq!(page_size(&old), 4096);
+        assert_eq!(
+            old.query_row("SELECT x FROM marker", [], |row| row.get::<_, i32>(0))
+                .unwrap(),
+            7
+        );
+    }
 }
