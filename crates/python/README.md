@@ -165,8 +165,10 @@ same Rust implementation as `covalence-lib-config`.
 - `Kv.s3` raises `ValueError` for an invalid location, a URL with a prefix
   argument too, or no region.
 - Without `s3:ListBucket`, S3 answers 403 for a missing key, so reading one
-  raises `StoreError` instead of returning `None` or `False`, here and
-  through `Cas.kv`.
+  raises `DeniedError` here and through `Cas.kv`. A bare HEAD 404 counts as
+  a miss for `exists`, `Cas.has` and `Cas.missing`. It cannot distinguish a
+  missing key from a missing bucket. GET reports absence only for a 404
+  identifying `NoSuchKey`.
 - S3 keys must be UTF-8 with non-empty `/`-separated segments other than `.`
   and `..`; other keys raise `StoreError`.
 - On S3, values over 8 MiB go up as multipart uploads, and values come down
@@ -409,6 +411,9 @@ True
 - Other failures raise a subclass of `covalence.Error`:
   - `IntegrityError` (also a `ValueError`) when data does not match its CID;
   - `StoreError` (also an `OSError`) when a store's storage fails;
+  - `DeniedError` and `UnavailableError` specialize `StoreError` for access
+    failures and outages. They also inherit `PermissionError` and
+    `ConnectionError`, respectively.
   - `UnsupportedError` (also a `NotImplementedError`) for an unsupported
     operation, such as hashing with an unknown function.
 - A local file that cannot be read or written raises `OSError`.

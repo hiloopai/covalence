@@ -28,6 +28,8 @@ __all__ = [
     "Error",
     "IntegrityError",
     "StoreError",
+    "DeniedError",
+    "UnavailableError",
     "UnsupportedError",
     "config",
 ]
@@ -66,6 +68,10 @@ class IntegrityError(Error, ValueError):
     """Data does not match its CID."""
 class StoreError(Error, OSError):
     """The storage under a store failed."""
+class DeniedError(StoreError, PermissionError):
+    """The store lacks credentials or refused access."""
+class UnavailableError(StoreError, ConnectionError):
+    """The storage service timed out, throttled the request or could not serve it."""
 class UnsupportedError(Error, NotImplementedError):
     """Covalence or a store does not support the operation."""
 
@@ -402,8 +408,9 @@ class Kv:
           `.` and `..`; other keys raise StoreError.
         - Credentials are fetched at the first request; missing or failed
           credentials raise StoreError then.
-        - Without `s3:ListBucket`, S3 answers 403 for a missing key, so reading
-          one raises StoreError instead of returning None or False.
+        - A 403 without `s3:ListBucket` raises DeniedError. A bare HEAD 404
+          counts as a miss even if the bucket itself is missing. GET reports
+          absence only for a 404 identifying NoSuchKey.
         """
     def get(self, key: _BytesLike) -> bytes | None:
         """The value under `key`, or None if there is none."""

@@ -11,7 +11,7 @@ use rusty_s3::S3Action;
 
 use crate::{
     ChangedSnafu, EXPIRY, Error, IoSnafu, MAX_ERROR, MissingFieldSnafu, MissingLengthSnafu,
-    RangeResponseSnafu, S3Kv, StatusSnafu, body, exact_etag, status_error, timeout,
+    RangeResponseSnafu, S3Kv, body, error::object_failure, exact_etag, timeout,
 };
 
 /// The reply to a ranged GET.
@@ -33,12 +33,13 @@ enum Reply {
 impl S3Kv {
     /// Read one small object and the ETag for those exact bytes.
     ///
-    /// Returns `None` on 404. A successful response must have a strong ETag.
+    /// Returns `None` on a 404 identifying `NoSuchKey`.
+    /// A successful response must have a strong ETag.
     /// If the body exceeds `limit` bytes, returns [`Error::ReadLimit`].
     pub fn read_versioned(&self, key: &[u8], limit: u64) -> Result<Option<(Bytes, String)>, Error> {
         let object = self.object(key)?;
         let credentials = self.credentials()?;
-        let (status, (value, etag)) = self.send(|| {
+        let (status, (value, headers)) = self.send(|| {
             let action = self.bucket.get_object(Some(&credentials), &object);
             let mut response = self.agent.get(action.sign(EXPIRY).as_str()).call()?;
             let status = response.status().as_u16();
@@ -54,22 +55,22 @@ impl S3Kv {
                 .as_reader()
                 .take(bound)
                 .read_to_end(&mut value)?;
-            let etag = response
-                .headers()
-                .get("etag")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            Ok((status, (value, etag)))
+            Ok((status, (value, response.into_parts().0.headers)))
         })?;
         match status {
             200 if value.len() as u64 > limit => Err(Error::ReadLimit { limit }),
             200 => Ok(Some((
                 value.into(),
-                etag.filter(|value| exact_etag(value))
-                    .context(MissingFieldSnafu { field: "ETag" })?,
+                headers
+                    .get("etag")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| exact_etag(value))
+                    .context(MissingFieldSnafu { field: "ETag" })?
+                    .to_owned(),
             ))),
-            404 => Ok(None),
-            _ => status_error(status, &value),
+            // At the cap, apparent XML may be only a prefix of an error body.
+            status if value.len() as u64 == MAX_ERROR => Err(Error::Status { status, code: None }),
+            status => object_failure(status, &headers, &value).map(|()| None),
         }
     }
 
@@ -150,23 +151,25 @@ impl S3Kv {
     pub(crate) fn read_size(&self, key: &[u8]) -> Result<Option<u64>, Error> {
         let object = self.object(key)?;
         let credentials = self.credentials()?;
-        let (status, len) = self.send(|| {
+        let (status, headers) = self.send(|| {
             let url = self
                 .bucket
                 .head_object(Some(&credentials), &object)
                 .sign(EXPIRY);
             let response = self.agent.head(url.as_str()).call()?;
-            let len = response
-                .headers()
-                .get("content-length")
-                .and_then(|len| len.to_str().ok()?.parse::<u64>().ok());
-            Ok((response.status().as_u16(), len))
+            Ok((response.status().as_u16(), response.into_parts().0.headers))
         })?;
-        match status {
-            200 => Ok(Some(len.context(MissingLengthSnafu)?)),
-            404 => Ok(None),
-            status => StatusSnafu { status, code: None }.fail(),
+        // AWS HeadObject can return the same bare 404 for a missing key or bucket.
+        if status == 404 && !headers.contains_key("x-amz-error-code") {
+            return Ok(None);
         }
+        if status != 200 {
+            return object_failure(status, &headers, &[]).map(|()| None);
+        }
+        let len = headers
+            .get("content-length")
+            .and_then(|len| len.to_str().ok()?.parse::<u64>().ok());
+        Ok(Some(len.context(MissingLengthSnafu)?))
     }
 
     pub(crate) fn read_range(
@@ -208,29 +211,25 @@ impl S3Kv {
         let buffer = Cell::new(buffer);
         let range = format!("bytes={start}-{end}");
         let credentials = self.credentials()?;
-        let (status, (body, content_range, etag)) = self.send(|| {
+        let (status, (body, headers)) = self.send(|| {
             let mut action = self.bucket.get_object(Some(&credentials), object);
             action.headers_mut().insert("range", &range);
             let url = action.sign(EXPIRY);
             let request = self.agent.get(url.as_str()).config();
             let request = request.timeout_global(Some(timeout(limit))).build();
-            let response = request.header("Range", &range).call()?;
-            let header = |name| {
-                response
-                    .headers()
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            let (content_range, etag) = (header("content-range"), header("etag"));
-            let (status, body) = body(response, limit, buffer.take())?;
-            Ok((status, (body, content_range, etag)))
+            let mut response = request.header("Range", &range).call()?;
+            let (status, bytes) = body(&mut response, limit, buffer.take())?;
+            Ok((status, (bytes, response.into_parts().0.headers)))
         })?;
         match status {
             206 => {
-                let len = body.len() as u64;
-                let size = matches_range(content_range.as_deref(), start, end, len)
+                let range = headers.get("content-range").and_then(|h| h.to_str().ok());
+                let size = matches_range(range, start, end, body.len() as u64)
                     .context(RangeResponseSnafu)?;
+                let etag = headers
+                    .get("etag")
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_owned);
                 Ok(Reply::Partial {
                     body: body.into(),
                     size,
@@ -241,8 +240,7 @@ impl S3Kv {
             // the read limit bounds.
             200 => Ok(Reply::Whole(body.into())),
             416 => Ok(Reply::Unsatisfiable),
-            404 => Ok(Reply::Missing),
-            status => status_error(status, &body),
+            status => object_failure(status, &headers, &body).map(|()| Reply::Missing),
         }
     }
 }

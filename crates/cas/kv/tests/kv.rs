@@ -6,10 +6,10 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use covalence_cas_kv::KvCas;
+use covalence_cas_kv::{Compression, KvCas};
 use covalence_cas_trait::{AsyncGet, AsyncGetExt, AsyncPut, Cas, Error, Get, GetExt, Put};
 use covalence_kv_memory::MemoryKv;
-use covalence_kv_s3::{Credentials, S3Kv};
+use covalence_kv_s3::{Credentials, Error as S3Error, FailureKind, S3Kv};
 use covalence_kv_trait::{Kv, KvFuture, Op, ready};
 use covalence_lib_cid::{Blake3, Cid, Format};
 use covalence_lib_data::Bytes;
@@ -278,9 +278,43 @@ fn s3_files() {
 fn s3_failure_is_a_backend_error() {
     let root = tempfile::tempdir().unwrap();
     let server = serve(root.path());
-    let store = s3(&server.endpoint, "wrong", "blocks");
-    let error = Put::<Cid>::put(&store, "hello".into()).unwrap_err();
-    assert!(matches!(error, Error::Backend { .. }), "{error}");
+    for codec in [
+        Compression::identity(),
+        #[cfg(feature = "deflate")]
+        Compression::gzip(1),
+        #[cfg(feature = "deflate")]
+        Compression::deflate(1),
+        #[cfg(feature = "brotli")]
+        Compression::br(1),
+        #[cfg(feature = "zstd")]
+        Compression::zstd(1),
+    ] {
+        let store = s3(&server.endpoint, "wrong", "blocks").with_compression(codec);
+        let cid: Cid = Blake3::of(b"hello").into();
+        for error in [
+            Put::<Cid>::put(&store, "hello".into()).unwrap_err(),
+            store.get_to(&cid, &mut io::sink()).unwrap_err(),
+            block_on(store.aget(&cid)).unwrap_err(),
+        ] {
+            assert_eq!(FailureKind::of(&error), Some(FailureKind::Denied));
+            assert!(matches!(
+                s3_source(error),
+                S3Error::Status { status: 403, .. }
+            ));
+        }
+    }
+}
+
+/// Preserve the public backend variants and both downcasts.
+fn s3_source(error: Error) -> S3Error {
+    let Error::Backend { source } = error else {
+        panic!("{error}")
+    };
+    let kv = *source.downcast::<covalence_kv_trait::Error>().unwrap();
+    let covalence_kv_trait::Error::Backend { source } = kv else {
+        panic!("{kv}")
+    };
+    *source.downcast().unwrap()
 }
 
 #[test]
@@ -298,6 +332,8 @@ fn s3_sizes_and_ranges_are_untrusted() {
     );
     let missing: Cid = Blake3::of(b"missing").into();
     assert_eq!(store.size(&missing).unwrap(), None);
+    assert_eq!(store.missing(&[cid, missing]).unwrap(), [missing]);
+    assert_eq!(store.get_range(&missing, 0, 0).unwrap(), None);
     assert_eq!(store.get_range(&missing, 0, 1).unwrap(), None);
     // The metadata and partial bytes are reported without proving the CID.
     std::fs::write(root.path().join("test/p/blocks").join(HELLO), "corrupt").unwrap();
@@ -308,7 +344,6 @@ fn s3_sizes_and_ranges_are_untrusted() {
         store.get_range(&cid, 1, u64::MAX).unwrap().unwrap(),
         "orrupt"
     );
-    assert_eq!(store.get_range(&missing, 0, 0).unwrap(), None);
     assert_eq!(
         block_on(store.aget_range(&cid, 0, 3)).unwrap().unwrap(),
         "cor"

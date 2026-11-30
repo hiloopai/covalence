@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use covalence_kv_s3::{Credentials, Error, S3Kv, S3Location};
+use covalence_kv_s3::{Credentials, Error, FailureKind, S3Kv, S3Location};
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
 use hyper_util::{
@@ -349,10 +349,17 @@ fn versioned_reads_obey_the_byte_limit() {
 
 #[test]
 fn versioned_reads_classify_errors_at_small_limits() {
-    let mut responses = vec![response(
-        "404 Not Found",
-        "<Error><Code>NoSuchKey</Code></Error>",
-    )];
+    let missing = "<Error><Code>NoSuchKey</Code></Error>";
+    // A valid-looking prefix cannot prove absence when the error body is capped.
+    let cap = 64 << 10;
+    let mut oversized = missing.to_owned();
+    oversized.extend(std::iter::repeat_n(' ', cap - missing.len()));
+    oversized.push_str("trailing garbage");
+    let mut responses = vec![
+        response("404 Not Found", missing),
+        response("404 Not Found", &oversized),
+        response("206 Partial Content", &oversized),
+    ];
     // The store retries a 500 before returning its status.
     responses.extend(std::iter::repeat_n(
         response(
@@ -364,6 +371,20 @@ fn versioned_reads_classify_errors_at_small_limits() {
     let (endpoint, server) = fake(responses);
     let kv = kv(&endpoint, "s3://test", SECRET);
     assert_eq!(kv.read_versioned(b"root", 2).unwrap(), None);
+    assert!(matches!(
+        kv.read_versioned(b"root", u64::MAX),
+        Err(Error::Status {
+            status: 404,
+            code: None
+        })
+    ));
+    assert!(matches!(
+        kv.read_versioned(b"root", u64::MAX),
+        Err(Error::Status {
+            status: 206,
+            code: None
+        })
+    ));
     let error = kv.read_versioned(b"root", 2).unwrap_err();
     assert!(
         matches!(
@@ -372,7 +393,8 @@ fn versioned_reads_classify_errors_at_small_limits() {
         ),
         "{error:?}"
     );
-    assert_eq!(server.join().unwrap().len(), 5);
+    assert_eq!(FailureKind::of(&error), Some(FailureKind::Unavailable));
+    assert_eq!(server.join().unwrap().len(), 7);
 }
 
 #[test]
@@ -506,9 +528,12 @@ fn s3_wrong_credentials() {
     let root = tempfile::tempdir().unwrap();
     let server = serve(root.path());
     let kv = self::kv(&server.endpoint, "s3://test", "wrong");
-    let denied = |error| match s3_error(error) {
-        Error::Status { status, code } => (status, code),
-        error => panic!("{error}"),
+    let denied = |error| {
+        assert_eq!(FailureKind::of(&error), Some(FailureKind::Denied));
+        match s3_error(error) {
+            Error::Status { status, code } => (status, code),
+            error => panic!("{error}"),
+        }
     };
     let expected = (403, Some("SignatureDoesNotMatch".to_owned()));
     assert_eq!(
@@ -524,6 +549,222 @@ fn s3_wrong_credentials() {
     assert_eq!(kv.get(b"a").unwrap(), None);
 }
 
+/// A GET or conditional replacement needs one unambiguous code naming the key.
+#[test]
+fn object_absence_requires_no_such_key() {
+    let missing = "<Error><Code>NoSuchKey</Code></Error>";
+    let status = "404 Not Found";
+    let cases = [
+        (response(status, missing), true, Some("NoSuchKey")),
+        (
+            with_header(status, "x-amz-error-code: NoSuchKey", ""),
+            true,
+            Some("NoSuchKey"),
+        ),
+        (
+            with_header(status, "x-amz-error-code: NoSuchKey", missing),
+            true,
+            Some("NoSuchKey"),
+        ),
+        (
+            response(status, "<Error><Code>NoSuchBucket</Code></Error>"),
+            false,
+            Some("NoSuchBucket"),
+        ),
+        (
+            response(status, "<Error><Code>AccessDenied</Code></Error>"),
+            false,
+            Some("AccessDenied"),
+        ),
+        (response(status, ""), false, None),
+        (
+            response(status, "<html><Code>NoSuchKey</Code></html>"),
+            false,
+            None,
+        ),
+        (response(status, &format!("{missing}garbage")), false, None),
+        (
+            response(status, &format!(" \n<?xml version=\"1.0\"?>{missing}")),
+            false,
+            None,
+        ),
+        (
+            response(status, "<Error><Code>NoSuchKey</Code>"),
+            false,
+            None,
+        ),
+        (
+            response(
+                status,
+                "<Error><Code>NoSuchKey</Code><Code>AccessDenied</Code></Error>",
+            ),
+            false,
+            None,
+        ),
+        (
+            response(
+                status,
+                "<Error><Message><Code>NoSuchKey</Code></Message></Error>",
+            ),
+            false,
+            None,
+        ),
+        (
+            response(
+                status,
+                r#"<Error xmlns="urn:unrelated"><Code>NoSuchKey</Code></Error>"#,
+            ),
+            false,
+            None,
+        ),
+        (
+            with_header(status, "x-amz-error-code: NoSuchBucket", missing),
+            false,
+            None,
+        ),
+        (
+            with_header(status, "x-amz-error-code: NoSuchKey", "broken"),
+            false,
+            None,
+        ),
+        (
+            with_header(
+                status,
+                "x-amz-error-code: NoSuchKey\r\nx-amz-error-code: AccessDenied",
+                "",
+            ),
+            false,
+            None,
+        ),
+    ];
+    for (reply, absent, code) in cases {
+        let (endpoint, server) = fake(vec![reply; 5]);
+        let store = kv(&endpoint, "s3://test", SECRET);
+        let mut out = Vec::new();
+        for result in [
+            store.get(b"key").map(|v| v.is_none()).map_err(s3_error),
+            store
+                .get_to(b"key", &mut out)
+                .map(|v| v.is_none())
+                .map_err(s3_error),
+            store
+                .get_range(b"key", 0, 1)
+                .map(|v| v.is_none())
+                .map_err(s3_error),
+            store.read_versioned(b"key", 1).map(|v| v.is_none()),
+            store
+                .replace_versioned(b"key", "new".into(), "\"old\"")
+                .map(|stored| !stored),
+        ] {
+            if absent {
+                assert!(result.unwrap());
+            } else {
+                assert!(
+                    matches!(result.unwrap_err(), Error::Status { status: 404, code: actual } if actual.as_deref() == code)
+                );
+            }
+        }
+        assert!(out.is_empty());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests[..4]
+                .iter()
+                .all(|request| request.starts_with("GET /test/key?"))
+        );
+        assert!(requests[4].starts_with("PUT /test/key?"));
+    }
+}
+
+/// HEAD accepts a bare 404 as a hint, but a present code must identify the key.
+#[test]
+fn head_absence_hint() {
+    let status = "404 Not Found";
+    for (reply, expected) in [
+        (response(status, ""), Ok(None)),
+        (
+            with_header(status, "x-amz-error-code: NoSuchKey", ""),
+            Ok(None),
+        ),
+        (
+            with_header(status, "x-amz-error-code: NoSuchBucket", ""),
+            Err(Some("NoSuchBucket")),
+        ),
+        (with_header(status, "x-amz-error-code:", ""), Err(Some(""))),
+        (with_header(status, "x-amz-error-code: é", ""), Err(None)),
+        (
+            with_header(
+                status,
+                "x-amz-error-code: NoSuchKey\r\nx-amz-error-code: AccessDenied",
+                "",
+            ),
+            Err(None),
+        ),
+    ] {
+        let (endpoint, server) = fake(vec![reply]);
+        let result = kv(&endpoint, "s3://test", SECRET).size(b"key");
+        match expected {
+            Ok(size) => assert_eq!(result.unwrap(), size),
+            Err(code) => assert!(
+                matches!(s3_error(result.unwrap_err()), Error::Status { status: 404, code: actual } if actual.as_deref() == code)
+            ),
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("HEAD /test/key?"));
+    }
+}
+
+/// Refusal on a later range is an error even after part of the value was written.
+#[test]
+fn ranged_read_propagates_denial_after_output() {
+    let first = with_header(
+        "206 Partial Content",
+        "Content-Range: bytes 0-1/4\r\nETag: v1",
+        "ab",
+    );
+    let (endpoint, server) = fake(vec![first, response("403 Forbidden", "")]);
+    let store = kv(&endpoint, "s3://test", SECRET).part_size(2);
+    let mut out = Vec::new();
+    let error = store.get_to(b"key", &mut out).unwrap_err();
+    assert_eq!(FailureKind::of(&error), Some(FailureKind::Denied));
+    assert_eq!(out, b"ab");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+/// A create-only write can lose its precondition, but a contrary provider
+/// error or a malformed body does not establish that a value already exists.
+#[test]
+fn conditional_write_checks_the_returned_code() {
+    let replies = [
+        "",
+        "<Error><Code>PreconditionFailed</Code></Error>",
+        "<Error><Code>AccessDenied</Code></Error>",
+        "<Code>PreconditionFailed</Code>",
+    ];
+    let (endpoint, server) = fake(
+        replies
+            .map(|body| response("412 Precondition Failed", body))
+            .into(),
+    );
+    let kv = kv(&endpoint, "s3://test", SECRET);
+    let put = || kv.put_new(b"key", "value".into());
+    assert!(!put().unwrap());
+    assert!(!put().unwrap());
+    assert_eq!(
+        FailureKind::of(&put().unwrap_err()),
+        Some(FailureKind::Denied)
+    );
+    assert!(matches!(
+        s3_error(put().unwrap_err()),
+        Error::Status {
+            status: 412,
+            code: None
+        }
+    ));
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
 /// A GET whose body is cut off is retried.
 #[test]
 fn s3_retries_cut_off_body() {
@@ -532,6 +773,56 @@ fn s3_retries_cut_off_body() {
     let kv = kv(&endpoint, "s3://test", SECRET);
     assert_eq!(kv.get(b"a").unwrap().unwrap(), "partial");
     assert_eq!(server.join().unwrap().len(), 2);
+}
+
+/// Exhaust retries on actual wire failures and inspect the preserved ureq error.
+#[test]
+fn transport_failures_through_get() {
+    let cut_off = response("200 OK", "partial")
+        .strip_suffix("tial")
+        .unwrap()
+        .to_owned();
+    for (reply, kind) in [
+        (String::new(), Some(FailureKind::Unavailable)),
+        (cut_off, Some(FailureKind::Unavailable)),
+        ("not HTTP\r\n\r\n".to_owned(), None),
+    ] {
+        let (endpoint, server) = fake(vec![reply; 4]);
+        let error = kv(&endpoint, "s3://test", SECRET).get(b"a").unwrap_err();
+        assert_eq!(FailureKind::of(&error), kind);
+        match s3_error(error) {
+            Error::Http {
+                source: ureq::Error::Io(io),
+            } if kind.is_some() => {
+                assert_eq!(io.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            Error::Http {
+                source: ureq::Error::Protocol(_),
+            } if kind.is_none() => {}
+            error => panic!("{error:?}"),
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.starts_with("GET /test/a?"))
+        );
+    }
+}
+
+#[test]
+fn refused_connection_is_unavailable() {
+    // Keep the ephemeral port bound but never listen, including across retries.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let error = kv(&endpoint, "s3://test", SECRET).get(b"a").unwrap_err();
+    assert_eq!(FailureKind::of(&error), Some(FailureKind::Unavailable));
+    assert!(
+        matches!(s3_error(error), Error::Http { source: ureq::Error::Io(io) }
+        if io.kind() == io::ErrorKind::ConnectionRefused)
+    );
 }
 
 /// A PUT is retried after 429 and 5xx, and sends its SHA-256 every time.
@@ -563,7 +854,9 @@ fn s3_stops_after_four_attempts() {
     );
     let (endpoint, server) = fake(vec![slow; 4]);
     let kv = kv(&endpoint, "s3://test", SECRET);
-    let error = s3_error(kv.get(b"a").unwrap_err());
+    let error = kv.get(b"a").unwrap_err();
+    assert_eq!(FailureKind::of(&error), Some(FailureKind::Unavailable));
+    let error = s3_error(error);
     assert!(
         matches!(&error, Error::Status { status: 503, code: Some(code) } if code == "SlowDown"),
         "{error}"
@@ -757,22 +1050,25 @@ fn empty_ranges_use_head() {
 #[test]
 fn ranges_clamp_offsets() {
     let (endpoint, server) = fake(vec![
+        response("404 Not Found", ""),
         "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".into(),
         partial("bytes 6-10/11", "world"),
     ]);
     let kv = kv(&endpoint, "s3://test", SECRET);
+    assert_eq!(kv.get_range(b"a", u64::MAX, 2).unwrap(), None);
     assert!(kv.get_range(b"a", u64::MAX, 2).unwrap().unwrap().is_empty());
     assert_eq!(kv.get_range(b"a", 6, u64::MAX).unwrap().unwrap(), "world");
     let heads = server.join().unwrap();
-    assert_eq!(heads.len(), 2);
+    assert_eq!(heads.len(), 3);
     assert!(heads[0].starts_with("HEAD /test/a?"), "{}", heads[0]);
+    assert!(heads[1].starts_with("HEAD /test/a?"), "{}", heads[1]);
     let range = format!("range: bytes=6-{}", i64::MAX);
     assert!(
-        heads[1]
+        heads[2]
             .lines()
             .any(|line| line.eq_ignore_ascii_case(&range)),
         "{}",
-        heads[1]
+        heads[2]
     );
 }
 
@@ -1340,17 +1636,49 @@ fn new_value_requests() {
     }
 }
 
+/// S3 can send whitespace while completing an upload, before its XML declaration.
+#[test]
+fn multipart_completion_with_keepalive_whitespace() {
+    let (endpoint, server) = fake(vec![
+        created(),
+        with_header("200 OK", "ETag: \"e1\"", ""),
+        with_header("200 OK", "ETag: \"e2\"", ""),
+        with_header("200 OK", "ETag: \"e3\"", ""),
+        response(
+            "200 OK",
+            " \t\r\n<?xml version=\"1.0\"?><CompleteMultipartUploadResult/>",
+        ),
+    ]);
+    let kv = kv(&endpoint, "s3://test", SECRET)
+        .part_size(5 << 20)
+        .concurrency(1);
+    assert!(kv.put_new(b"a", multipart_ascii().into()).unwrap());
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].starts_with("POST /test/a?"));
+    assert!(requests[4].contains("uploadId=u1"));
+}
+
 /// Embedded completion errors remain failures unless a create-only write
 /// specifically lost its precondition. Failed completions still abort.
 #[test]
 fn multipart_completion_errors_stay_errors() {
-    for (create_only, code) in [(false, "PreconditionFailed"), (true, "InternalError")] {
+    for (create_only, code, kind) in [
+        (false, "PreconditionFailed", None),
+        (true, "InternalError", Some(FailureKind::Unavailable)),
+        (true, "AccessDenied", Some(FailureKind::Denied)),
+    ] {
         let (endpoint, server) = fake(vec![
             created(),
             with_header("200 OK", "ETag: \"e1\"", ""),
             with_header("200 OK", "ETag: \"e2\"", ""),
             with_header("200 OK", "ETag: \"e3\"", ""),
-            response("200 OK", &format!("<Error><Code>{code}</Code></Error>")),
+            response(
+                "200 OK",
+                &format!(
+                    r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>{code}</Code></Error>"#
+                ),
+            ),
             response("204 No Content", ""),
         ]);
         let kv = kv(&endpoint, "s3://test", SECRET)
@@ -1363,6 +1691,7 @@ fn multipart_completion_errors_stay_errors() {
         } else {
             kv.put(b"a", value.into()).unwrap_err()
         };
+        assert_eq!(FailureKind::of(&error), kind);
         let error = s3_error(error);
         assert!(
             matches!(&error, Error::Status { status: 200, code: Some(actual) } if actual == code),
@@ -1520,6 +1849,53 @@ fn multipart_abort_failures() {
     assert_eq!(methods, expected);
 }
 
+/// An ambiguous completion fails the upload. A missing bucket during abort
+/// preserves both errors, whereas NoSuchUpload confirms cleanup.
+#[test]
+fn malformed_completion_and_missing_bucket_during_cleanup() {
+    for code in ["NoSuchUpload", "NoSuchBucket"] {
+        let (endpoint, server) = fake(vec![
+            created(),
+            with_header("200 OK", "ETag: e1", ""),
+            with_header("200 OK", "ETag: e2", ""),
+            response("200 OK", "<Error><Code>PreconditionFailed</Code>"),
+            response(
+                "404 Not Found",
+                &format!("<Error><Code>{code}</Code></Error>"),
+            ),
+        ]);
+        let store = kv(&endpoint, "s3://test", SECRET)
+            .part_size(5 << 20)
+            .concurrency(1);
+        let error = s3_error(
+            store
+                .put_new(b"a", Bytes::from(vec![0; (5 << 20) + 1]))
+                .unwrap_err(),
+        );
+        let cause = match error {
+            Error::Abort { cause, source, .. } => {
+                assert_eq!(code, "NoSuchBucket");
+                assert!(
+                    matches!(*source, Error::Status { status: 404, code: Some(ref c) } if c == code)
+                );
+                *cause
+            }
+            cause => {
+                assert_eq!(code, "NoSuchUpload");
+                cause
+            }
+        };
+        assert!(matches!(
+            cause,
+            Error::Status {
+                status: 200,
+                code: None
+            }
+        ));
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+}
+
 /// Values come down in ranges of the part size, all of one value: the same
 /// size and ETag, which a value of more than one part must have.
 #[test]
@@ -1539,7 +1915,7 @@ fn reads_are_of_one_value() {
         part("bytes 0-3/10", "0123", "\"a\""),
         part("bytes 4-7/11", "4567", "\"a\""),
         part("bytes 0-3/10", "0123", "\"a\""),
-        response("404 Not Found", ""),
+        response("404 Not Found", "<Error><Code>NoSuchKey</Code></Error>"),
         partial("bytes 0-3/10", "0123"),
         partial("bytes 0-3/4", "0123"),
     ]);

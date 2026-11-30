@@ -12,5 +12,11 @@ Errors
 .. autoexception:: StoreError
    :show-inheritance:
 
+.. autoexception:: DeniedError
+   :show-inheritance:
+
+.. autoexception:: UnavailableError
+   :show-inheritance:
+
 .. autoexception:: UnsupportedError
    :show-inheritance:

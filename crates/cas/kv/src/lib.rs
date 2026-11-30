@@ -304,8 +304,10 @@ impl Compression {
 /// Writes use conditional requests to preserve existing blocks. They do not
 /// make a preliminary HEAD request, so they need only write access.
 ///
-/// `has` uses a HEAD request. S3 answers a HEAD for a missing key with 403 to
-/// a client that may not list the bucket.
+/// `has` and `missing` use HEAD. A bare 404 counts as a miss, even if the
+/// bucket itself is missing. Without permission to list the bucket, a missing
+/// key can produce a 403, which raises an error. GET reports absence only for
+/// a 404 identifying `NoSuchKey`.
 ///
 /// For uncompressed blocks, S3 may consume the source before discovering that
 /// a block already exists. `put_from` then reads and checks the rest.

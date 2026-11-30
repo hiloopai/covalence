@@ -27,12 +27,15 @@
 //! ```
 #![deny(missing_docs)]
 
+mod error;
 mod list;
 mod read;
 mod resolve;
 mod sign;
 mod write;
 
+pub use error::FailureKind;
+use error::status_error;
 pub use list::{ListPage, ObjectInfo};
 pub use write::UploadPlan;
 use write::Write;
@@ -145,7 +148,8 @@ pub enum Error {
     /// A request failed to complete, after any retries.
     #[snafu(display("S3 request failed: {source}"))]
     Http {
-        /// The last attempt's error.
+        /// The last attempt's error. Match [`ureq::Error::Io`] to inspect the
+        /// underlying I/O error. The source chain ends at the ureq error.
         source: ureq::Error,
     },
     /// A request completed with an unexpected status, after any retries.
@@ -156,7 +160,7 @@ pub enum Error {
     Status {
         /// The HTTP status.
         status: u16,
-        /// The S3 error code from the response body, if it had one.
+        /// The S3 error code, when supplied unambiguously.
         code: Option<String>,
     },
     /// The store cannot hold `key`; see [`S3Kv`].
@@ -528,8 +532,13 @@ impl Cached {
 ///   with [`Error::Changed`], so the bytes all come from one value.
 /// - A server may ignore `Range` and send the whole value. That works for a
 ///   value of up to the part size; for a larger one the read fails.
-/// - [`Kv::size`] and [`Kv::exists`] use HEAD; [`Kv::get_range`] uses one
-///   ranged GET.
+/// - [`Kv::size`] and [`Kv::exists`] use HEAD. A 404 without a provider
+///   code is a legacy absence hint. It cannot distinguish a missing key from a
+///   missing bucket. An explicit code must identify `NoSuchKey` to report a miss.
+/// - GET reports absence only for a 404 identifying `NoSuchKey`.
+///   [`Kv::get_range`] uses GET except for empty ranges and starts above
+///   `i64::MAX`, which use the same HEAD hint as [`Kv::size`].
+/// - [`FailureKind::of`] classifies refusals and outages from the error.
 ///
 /// # Requests
 ///
@@ -1051,7 +1060,7 @@ fn exact_etag(value: &str) -> bool {
 /// The status and body of a response, read into `buffer`, reading at most
 /// `limit` bytes of a 200 or 206 body and [`MAX_ERROR`] bytes of any other.
 fn body(
-    mut response: ureq::http::Response<ureq::Body>,
+    response: &mut ureq::http::Response<ureq::Body>,
     limit: u64,
     mut body: Vec<u8>,
 ) -> Result<(u16, Vec<u8>), ureq::Error> {
@@ -1078,16 +1087,6 @@ fn body(
     Ok((status, body))
 }
 
-/// [`Error::Status`], with the `<Code>` of the S3 error `body` if it has one.
-fn status_error<T>(status: u16, body: &[u8]) -> Result<T, Error> {
-    let code = str::from_utf8(body)
-        .ok()
-        .and_then(|body| body.split_once("<Code>"))
-        .and_then(|(_, rest)| rest.split_once("</Code>"))
-        .map(|(code, _)| code.to_owned());
-    StatusSnafu { status, code }.fail()
-}
-
 impl Kv for S3Kv {
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>, covalence_kv_trait::Error> {
         Ok(self.read(key)?)
@@ -1095,7 +1094,9 @@ impl Kv for S3Kv {
 
     /// Query the object size with HEAD.
     ///
-    /// - Returns `None` on 404, and zero for an empty object.
+    /// - Returns zero for an empty object.
+    /// - Returns `None` on a 404 with no provider code or a single
+    ///   `x-amz-error-code: NoSuchKey`. A bare 404 can also mean a missing bucket.
     /// - Requires a valid Content-Length on a successful response, else
     ///   [`Error::MissingLength`].
     /// - Does not download the value.

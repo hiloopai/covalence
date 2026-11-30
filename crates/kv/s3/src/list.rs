@@ -93,13 +93,13 @@ impl S3Kv {
                 request.with_continuation_token(token);
             }
             body(
-                self.agent.get(request.sign(EXPIRY).as_str()).call()?,
+                &mut self.agent.get(request.sign(EXPIRY).as_str()).call()?,
                 8 * 1024 * 1024,
                 Vec::new(),
             )
         })?;
         if status != 200 {
-            return status_error(status, &bytes);
+            return Err(status_error(status, &bytes));
         }
         let xml = str::from_utf8(&bytes).map_err(|_| invalid("XML is not UTF-8"))?;
         self.parse_page(xml, &full_prefix, continuation)

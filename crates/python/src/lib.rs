@@ -645,8 +645,9 @@ impl PyKv {
     ///   `.` and `..`; other keys raise StoreError.
     /// - Credentials are fetched at the first request; missing or failed
     ///   credentials raise StoreError then.
-    /// - Without `s3:ListBucket`, S3 answers 403 for a missing key, so reading
-    ///   one raises StoreError instead of returning None or False.
+    /// - A 403 without `s3:ListBucket` raises DeniedError. A bare HEAD 404
+    ///   counts as a miss even if the bucket itself is missing. GET reports
+    ///   absence only for a 404 identifying NoSuchKey.
     #[staticmethod]
     #[pyo3(signature = (location, prefix = None, *, region = None, profile = None, concurrency = None, upload_buffer_bytes = None))]
     fn s3(

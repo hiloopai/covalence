@@ -22,6 +22,7 @@ covalence-lib-error.workspace = true
 data-encoding = "2.11.1"
 instant-xml = "0.7.6"
 percent-encoding = "2"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 rusty-s3 = "0.10"
 sha2.workspace = true
 tokio = { version = "1", features = ["rt"] }

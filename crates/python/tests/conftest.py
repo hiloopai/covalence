@@ -45,6 +45,7 @@ def http_server() -> (
             server.objects, server.requests, server.denied = {}, [], set()
             server.lock = threading.Lock()
             server.live, server.peak, server.delay = 0, 0, 0
+            server.failure = None
             server.headers = []
             server.pending_headers, server.peak_before_headers = 0, 0
             thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -4,9 +4,11 @@ import base64
 import copy
 import hashlib
 import importlib.resources
+import io
 import math
 import os
 import pathlib
+import socket
 import sqlite3
 import threading
 import uuid
@@ -22,12 +24,14 @@ from covalence import (
     Cas,
     Cid,
     Codec,
+    DeniedError,
     Error,
     Fact,
     Hash,
     IntegrityError,
     Kv,
     StoreError,
+    UnavailableError,
     UnsupportedError,
     Value,
 )
@@ -628,13 +632,86 @@ class TestS3:
         with pytest.raises(IntegrityError):
             checked.put_from(Cid.of(b"x"), iter([b"y"]), 1)
         s3_server.denied.add("PUT")
-        with pytest.raises(StoreError):
+        with pytest.raises(DeniedError):
             one.put(b"failed", b"x")
         s3_server.denied.clear()
         one.put(b"success", b"x")
         one.put(b"success-again", b"x")
         # Upload admission does not constrain ranged reads.
         assert zero.get(b"success") == b"x"
+
+    @pytest.mark.parametrize(
+        "status, codes, body, error, attempts",
+        [
+            (403, [], b"", DeniedError, 1),
+            (403, ["NoSuchKey"], b"", DeniedError, 1),
+            (503, [], b"<Error><Code>SlowDown</Code></Error>", UnavailableError, 4),
+            (404, ["NoSuchBucket"], b"", StoreError, 1),
+            (
+                404,
+                ["NoSuchBucket"],
+                b"<Error><Code>NoSuchKey</Code></Error>",
+                StoreError,
+                1,
+            ),
+            (404, ["NoSuchKey", "AccessDenied"], b"", StoreError, 1),
+        ],
+    )
+    def test_read_failure_through_kv_and_kvcas(
+        self, s3_server, status, codes, body, error, attempts
+    ) -> None:
+        os.environ.update(AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY="secret")
+        kv = Kv.s3("bucket", region="us-east-1")
+        cid, sink = Cid.of(b"unread"), io.BytesIO()
+        s3_server.failure = (status, codes, body)
+        plain, compressed = Cas.kv(kv), Cas.kv(kv, compression="gzip")
+        for method, read in [
+            ("GET", lambda: kv.get(b"key")),
+            ("HEAD", lambda: plain.missing([cid])),
+            ("GET", lambda: compressed.get_to(cid, sink, max_bytes=32)),
+        ]:
+            s3_server.requests.clear()
+            with pytest.raises(StoreError) as raised:
+                read()
+            assert type(raised.value) is error
+            if error is DeniedError:
+                assert isinstance(raised.value, PermissionError)
+            if error is UnavailableError:
+                assert isinstance(raised.value, ConnectionError)
+            assert isinstance(raised.value, OSError) and isinstance(raised.value, Error)
+            assert [request[0] for request in s3_server.requests] == [method] * attempts
+        assert sink.getvalue() == b""
+
+    @pytest.mark.parametrize("body", [b"", b"<Error><Code>NoSuchBucket</Code></Error>"])
+    def test_head_hint_and_get_absence(self, s3_server, body) -> None:
+        os.environ.update(AWS_ACCESS_KEY_ID="key", AWS_SECRET_ACCESS_KEY="secret")
+        kv = Kv.s3("bucket", region="us-east-1")
+        cid = Cid.of(b"missing")
+        cas = Cas.kv(kv)
+        s3_server.failure = (404, [], body)
+        assert not kv.exists(b"key")
+        assert not cas.has(cid)
+        assert cas.missing([cid]) == [cid]
+        with pytest.raises(StoreError) as raised:
+            kv.get(b"key")
+        assert type(raised.value) is StoreError
+        s3_server.failure = None  # AWS-shaped GET with a NoSuchKey XML body.
+        assert kv.get(b"key") is None
+        assert [r[0] for r in s3_server.requests] == ["HEAD"] * 3 + ["GET"] * 2
+
+    def test_refused_connection_through_kvcas(self, isolated_aws) -> None:
+        with socket.socket() as bound:
+            bound.bind(("127.0.0.1", 0))
+            os.environ.update(
+                AWS_ACCESS_KEY_ID="key",
+                AWS_SECRET_ACCESS_KEY="secret",
+                AWS_ENDPOINT_URL=f"http://127.0.0.1:{bound.getsockname()[1]}",
+            )
+            cas = Cas.kv(Kv.s3("bucket", region="us-east-1"))
+            with pytest.raises(StoreError) as raised:
+                cas.get(Cid.of(b"key"))
+            assert type(raised.value) is UnavailableError
+            assert isinstance(raised.value, ConnectionError)
 
     def test_environment_credentials(self, s3_server) -> None:
         os.environ.update(
@@ -737,7 +814,7 @@ class TestS3:
         cas = Cas.kv(Kv.s3("s3://bucket/p", region="us-east-1"))
         cid = cas.put(b"one")
         assert cas.get(cid) == b"one"
-        with pytest.raises(StoreError):
+        with pytest.raises(DeniedError):
             cas.has(cid)
 
     def test_cas_files_over_s3(self, tmp_path: Path, s3_server) -> None:
@@ -808,7 +885,7 @@ class TestS3:
         with pytest.raises(ValueError):
             Kv.s3("s3://bucket")  # no region anywhere
         kv = Kv.s3("s3://bucket", region="us-east-1")  # no credentials anywhere
-        with pytest.raises(StoreError):
+        with pytest.raises(DeniedError):
             kv.get(b"a")
         with pytest.raises(
             StoreError
@@ -840,6 +917,7 @@ class TestRealS3:
         assert cas.put_value(value) == value.cid()
         assert cas.get_fact(value.cid()).value() == value
         assert cas.missing([cid, value.cid(), Cid.of(b"three")]) == [Cid.of(b"three")]
+        assert cas.get(Cid.of(b"three")) is None
 
     def test_streams_in_parts_with_racing_writers(self) -> None:
         location = os.environ["COVALENCE_TEST_S3"].rstrip("/") + f"/{uuid.uuid4()}/"
@@ -851,6 +929,7 @@ class TestRealS3:
         with pytest.raises(IntegrityError):
             cas.put_from(Cid.of(b"other"), chunks(), len(data))
         assert not cas.has(cid)
+        assert cas.get(cid) is None
         results = []
         racers = [
             threading.Thread(

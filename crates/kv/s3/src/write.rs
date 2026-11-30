@@ -10,10 +10,12 @@ use covalence_lib_error::snafu::{OptionExt, ResultExt};
 use data_encoding::BASE64;
 use rusty_s3::{S3Action, actions::CreateMultipartUpload};
 use sha2::{Digest, Sha256};
+use ureq::http::HeaderMap;
 
 use crate::{
     EXPIRY, Error, IoSnafu, MAX_ERROR, MAX_OBJECT, MAX_PART, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART,
-    MissingFieldSnafu, S3Kv, UploadAllocationSnafu, body, exact_etag, status_error, timeout,
+    MissingFieldSnafu, S3Kv, UploadAllocationSnafu, body, error::object_failure, exact_etag,
+    status_error, timeout,
 };
 
 /// The checked geometry and upload payload reservation for a value.
@@ -70,8 +72,14 @@ pub(crate) enum Write {
 fn stored(status: u16, body: &[u8], write: Write) -> Result<bool, Error> {
     match status {
         200 => Ok(true),
-        412 if write == Write::New => Ok(false),
-        status => status_error(status, body),
+        412 if write == Write::New && body.is_empty() => Ok(false),
+        status => match status_error(status, body) {
+            Error::Status {
+                status: 412,
+                code: Some(code),
+            } if write == Write::New && code == "PreconditionFailed" => Ok(false),
+            error => Err(error),
+        },
     }
 }
 
@@ -97,15 +105,11 @@ impl S3Kv {
             self.part.min(MAX_SINGLE_PUT),
         )?;
         let object = self.object(key)?;
-        let (status, body) = self.send_put(&object, value, Some((IF_MATCH, expected)))?;
+        let (status, (body, headers)) =
+            self.send_put(&object, value, Some((IF_MATCH, expected)))?;
         match status {
             409 | 412 => Ok(false),
-            404 => match status_error(status, &body) {
-                Err(Error::Status {
-                    code: Some(code), ..
-                }) if code == "NoSuchKey" => Ok(false),
-                result => result,
-            },
+            404 => object_failure(status, &headers, &body).map(|()| false),
             _ => stored(status, &body, Write::Replace),
         }
     }
@@ -250,7 +254,7 @@ impl S3Kv {
     /// stored.
     fn put_object(&self, object: &str, value: Bytes, write: Write) -> Result<bool, Error> {
         let condition = (write == Write::New).then_some((IF_NONE_MATCH, "*"));
-        let (status, body) = self.send_put(object, value, condition)?;
+        let (status, (body, _)) = self.send_put(object, value, condition)?;
         stored(status, &body, write)
     }
 
@@ -259,7 +263,7 @@ impl S3Kv {
         object: &str,
         value: Bytes,
         condition: Option<(&str, &str)>,
-    ) -> Result<(u16, Vec<u8>), Error> {
+    ) -> Result<(u16, (Vec<u8>, HeaderMap)), Error> {
         let checksum = BASE64.encode(&Sha256::digest(&value));
         let credentials = self.credentials()?;
         self.send(|| {
@@ -275,7 +279,9 @@ impl S3Kv {
             if let Some((name, value)) = condition {
                 request = request.header(name, value);
             }
-            body(request.send(&value[..])?, MAX_ERROR, Vec::new())
+            let mut response = request.send(&value[..])?;
+            let (status, bytes) = body(&mut response, MAX_ERROR, Vec::new())?;
+            Ok((status, (bytes, response.into_parts().0.headers)))
         })
     }
 
@@ -288,10 +294,10 @@ impl S3Kv {
                 .create_multipart_upload(Some(&credentials), object);
             let url = action.sign(EXPIRY);
             let request = self.agent.post(url.as_str());
-            body(request.send_empty()?, MAX_ERROR, Vec::new())
+            body(&mut request.send_empty()?, MAX_ERROR, Vec::new())
         })?;
         if status != 200 {
-            return status_error(status, &body);
+            return Err(status_error(status, &body));
         }
         let id = str::from_utf8(&body)
             .ok()
@@ -322,17 +328,17 @@ impl S3Kv {
             for (name, value) in signature.headers() {
                 request = request.header(name, value);
             }
-            let response = request.send(bytes)?;
+            let mut response = request.send(bytes)?;
             let etag = response
                 .headers()
                 .get("etag")
                 .and_then(|etag| etag.to_str().ok())
                 .map(str::to_owned);
-            let (status, body) = body(response, MAX_ERROR, Vec::new())?;
+            let (status, body) = body(&mut response, MAX_ERROR, Vec::new())?;
             Ok((status, (body, etag)))
         })?;
         if status != 200 {
-            return status_error(status, &body);
+            return Err(status_error(status, &body));
         }
         etag.context(MissingFieldSnafu { field: "ETag" })
     }
@@ -366,17 +372,23 @@ impl S3Kv {
             if write == Write::New {
                 request = request.header(IF_NONE_MATCH, "*");
             }
-            body(request.send(action.body())?, MAX_ERROR, Vec::new())
+            body(&mut request.send(action.body())?, MAX_ERROR, Vec::new())
         })?;
-        if status == 200 && body.windows(7).any(|window| window == b"<Error>") {
-            return match status_error(status, &body) {
-                Err(Error::Status {
-                    code: Some(code), ..
-                }) if write == Write::New && code == "PreconditionFailed" => Ok(false),
-                result => result,
-            };
+        if status != 200 {
+            return stored(status, &body, write);
         }
-        stored(status, &body, write)
+        // S3 may send whitespace while it is completing the upload.
+        let doc = crate::error::xml(body.trim_ascii_start());
+        let root = doc.as_ref().map(|doc| doc.root_element());
+        if root.is_some_and(|root| crate::error::s3_element(root, "CompleteMultipartUploadResult"))
+        {
+            return Ok(true);
+        }
+        let code = root.and_then(crate::error::error_code);
+        if write == Write::New && code.as_deref() == Some("PreconditionFailed") {
+            return Ok(false);
+        }
+        Err(Error::Status { status, code })
     }
 
     /// Abort upload `upload_id`, freeing its parts. A missing upload is
@@ -389,14 +401,20 @@ impl S3Kv {
                 .abort_multipart_upload(Some(&credentials), object, upload_id)
                 .sign(EXPIRY);
             body(
-                self.agent.delete(url.as_str()).call()?,
+                &mut self.agent.delete(url.as_str()).call()?,
                 MAX_ERROR,
                 Vec::new(),
             )
         })?;
         match status {
-            200 | 204 | 404 => Ok(()),
-            status => status_error(status, &body),
+            200 | 204 => Ok(()),
+            status => match status_error(status, &body) {
+                Error::Status {
+                    status: 404,
+                    code: Some(code),
+                } if code == "NoSuchUpload" => Ok(()),
+                error => Err(error),
+            },
         }
     }
 }

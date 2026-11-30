@@ -26,6 +26,16 @@ class FakeS3(BaseHTTPRequestHandler):
     def serve(self, body):
         url = urlsplit(self.path)
         self.server.requests.append((self.command, url.path, parse_qs(url.query)))
+        if self.server.failure is not None:
+            status, codes, data = self.server.failure
+            self.send_response(status)
+            for code in codes:
+                self.send_header("x-amz-error-code", code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if body:
+                self.wfile.write(data)
+            return
         if self.command in self.server.denied:
             self.send_response(403)
             self.send_header("Content-Length", "0")
@@ -43,9 +53,12 @@ class FakeS3(BaseHTTPRequestHandler):
         elif url.path in self.server.objects:
             data = self.server.objects[url.path]
         else:
+            data = b"<Error><Code>NoSuchKey</Code></Error>" if body else b""
             self.send_response(404)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
+            if body:
+                self.wfile.write(data)
             return
         status, headers = 200, {}
         if self.command == "GET" and (requested := self.headers["Range"]):

@@ -2,9 +2,13 @@
 
 use std::fmt::Display;
 
+use covalence_kv_s3::FailureKind;
 use covalence_lib_python::pyo3::{
     create_exception,
-    exceptions::{PyException, PyNotImplementedError, PyOSError, PyValueError},
+    exceptions::{
+        PyConnectionError, PyException, PyNotImplementedError, PyOSError, PyPermissionError,
+        PyValueError,
+    },
     prelude::*,
     sync::PyOnceLock,
     types::{PyDict, PyTuple, PyType},
@@ -17,17 +21,16 @@ create_exception!(
     "The base class of IntegrityError, StoreError and UnsupportedError."
 );
 
-/// A subclass of [`Error`] and `base`, made once. `create_exception!` takes
-/// a single base.
+/// Make and cache an exception with the given bases.
 fn subclass<'py>(
     py: Python<'py>,
     cell: &'static PyOnceLock<Py<PyType>>,
     name: &str,
-    base: Bound<'py, PyType>,
+    bases: [Bound<'py, PyType>; 2],
     doc: &str,
 ) -> PyResult<Bound<'py, PyType>> {
     let class = cell.get_or_try_init(py, || {
-        let bases = PyTuple::new(py, [py.get_type::<Error>(), base])?;
+        let bases = PyTuple::new(py, bases)?;
         let namespace = PyDict::new(py);
         namespace.set_item("__module__", "covalence")?;
         namespace.set_item("__doc__", doc)?;
@@ -45,7 +48,7 @@ pub(crate) fn integrity_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
         py,
         &CLASS,
         "IntegrityError",
-        py.get_type::<PyValueError>(),
+        [py.get_type::<Error>(), py.get_type::<PyValueError>()],
         doc,
     )
 }
@@ -54,7 +57,35 @@ pub(crate) fn integrity_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
 pub(crate) fn store_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
     let doc = "The storage under a store failed.";
-    subclass(py, &CLASS, "StoreError", py.get_type::<PyOSError>(), doc)
+    subclass(
+        py,
+        &CLASS,
+        "StoreError",
+        [py.get_type::<Error>(), py.get_type::<PyOSError>()],
+        doc,
+    )
+}
+
+fn denied_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
+    static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    subclass(
+        py,
+        &CLASS,
+        "DeniedError",
+        [store_error(py)?, py.get_type::<PyPermissionError>()],
+        "The store lacks credentials or refused access.",
+    )
+}
+
+fn unavailable_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
+    static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    subclass(
+        py,
+        &CLASS,
+        "UnavailableError",
+        [store_error(py)?, py.get_type::<PyConnectionError>()],
+        "The storage service timed out, throttled the request or could not serve it.",
+    )
 }
 
 /// `UnsupportedError(Error, NotImplementedError)`.
@@ -62,7 +93,13 @@ pub(crate) fn unsupported_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
     let doc = "Covalence or a store does not support the operation.";
     let base = py.get_type::<PyNotImplementedError>();
-    subclass(py, &CLASS, "UnsupportedError", base, doc)
+    subclass(
+        py,
+        &CLASS,
+        "UnsupportedError",
+        [py.get_type::<Error>(), base],
+        doc,
+    )
 }
 
 /// Adds the exceptions to the module.
@@ -71,6 +108,8 @@ pub(crate) fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Error", py.get_type::<Error>())?;
     m.add("IntegrityError", integrity_error(py)?)?;
     m.add("StoreError", store_error(py)?)?;
+    m.add("DeniedError", denied_error(py)?)?;
+    m.add("UnavailableError", unavailable_error(py)?)?;
     m.add("UnsupportedError", unsupported_error(py)?)
 }
 
@@ -83,6 +122,10 @@ pub(crate) enum Class {
     Integrity,
     /// `StoreError`.
     Store,
+    /// `DeniedError`.
+    Denied,
+    /// `UnavailableError`.
+    Unavailable,
     /// `UnsupportedError`.
     Unsupported,
     /// `OSError`: a local file failed.
@@ -97,6 +140,8 @@ pub(crate) fn raise_as(class: Class, message: impl Display) -> PyErr {
         Class::Os => return PyOSError::new_err(message),
         Class::Integrity => integrity_error,
         Class::Store => store_error,
+        Class::Denied => denied_error,
+        Class::Unavailable => unavailable_error,
         Class::Unsupported => unsupported_error,
     };
     Python::attach(|py| match class(py) {
@@ -137,12 +182,20 @@ impl Raise for covalence_lib_dasl::Error {
     }
 }
 
+fn store_class(error: &(dyn std::error::Error + 'static)) -> Class {
+    match FailureKind::of(error) {
+        Some(FailureKind::Denied) => Class::Denied,
+        Some(FailureKind::Unavailable) => Class::Unavailable,
+        _ => Class::Store,
+    }
+}
+
 impl Raise for covalence_kv_trait::Error {
     fn class(&self) -> Class {
         use covalence_kv_trait::Error::*;
         match self {
             Unsupported { .. } => Class::Unsupported,
-            Backend { .. } => Class::Store,
+            Backend { .. } => store_class(self),
             Io { .. } => Class::Os,
             _ => Class::Value,
         }
@@ -161,7 +214,7 @@ impl Raise for covalence_kv_s3::Error {
             | Changed
             | Abort { .. }
             | Credentials { .. }
-            | Runtime { .. } => Class::Store,
+            | Runtime { .. } => store_class(self),
             Io { .. } => Class::Os,
             _ => Class::Value,
         }
@@ -186,7 +239,7 @@ impl Raise for covalence_cas_trait::Error {
         match self {
             Mismatch | Check { .. } => Class::Integrity,
             Unsupported { .. } => Class::Unsupported,
-            Backend { .. } => Class::Store,
+            Backend { .. } => store_class(self),
             Io { .. } => Class::Os,
             _ => Class::Value,
         }

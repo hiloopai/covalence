@@ -62,6 +62,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   inputs. `S3Kv::read_versioned` returns `ReadLimit` when the object exceeds its
   byte limit. `S3Kv::replace_versioned` returns `InvalidETag` for malformed
   conditional ETags and `false` if the object is deleted during the write.
+- Rust callers can use `covalence_kv_s3::FailureKind::of` on S3, KV and
+  CAS errors to distinguish access failures from outages. Python exposes
+  `DeniedError` and `UnavailableError` as subclasses of `StoreError`.
 
 ### Changed
 
@@ -71,6 +74,15 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   writes into one commit. Pooled reads use system calls by default.
 - Rust callers can construct a BDASL CID from an existing digest in a
   constant declaration with `Cid::<Bdasl>::from_digest`.
+- **Breaking:** S3 GET now requires a 404 identifying `NoSuchKey` to report
+  absence. Handle storage errors for ambiguous GET replies and explicit
+  errors such as `NoSuchBucket`. HEAD still treats a bare 404 as a miss,
+  which can mean either the key or the bucket is missing.
+- **Breaking:** S3-compatible services must return an empty 412 or an S3
+  `PreconditionFailed` error for a lost create-only write. Return a
+  `CompleteMultipartUploadResult` for successful completion and `NoSuchUpload`
+  for an already absent upload on abort. Malformed completion replies and
+  ambiguous cleanup failures now surface as storage errors.
 
 ### Fixed
 
