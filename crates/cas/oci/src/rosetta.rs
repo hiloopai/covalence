@@ -81,9 +81,10 @@ pub enum Document {
 ///   [`Rosetta::resolve`] reads it back.
 ///
 /// The model `OciRosetta` in the repository's formal models states these
-/// rules. It proves the push-then-pull round trip, that the reverse entry
-/// never changes once set, and, for digests of one algorithm, that two
-/// digests never share a CID. Hash collision resistance is assumed.
+/// rules, with SHA-256 and SHA-512 digests. It proves the push-then-pull
+/// round trip, that the reverse entry is the first digest stored and never
+/// changes, and, for digests of one algorithm, that two digests never share
+/// a CID. Hash collision resistance is assumed.
 ///
 /// ```
 /// use covalence_cas_memory::MemoryCas;

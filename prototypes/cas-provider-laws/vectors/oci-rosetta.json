@@ -9,20 +9,22 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
-        {"op": "get", "blob": "layer-a", "expect": "ok"},
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "ok"},
         {
           "op": "put",
           "blob": "manifest-1",
           "claim": "manifest-1",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.manifest.v1+json",
           "expect": "ok"
         },
-        {"op": "get", "blob": "manifest-1", "expect": "ok"},
-        {"op": "reverse", "blob": "layer-a", "expect": "layer-a"},
-        {"op": "reverse", "blob": "manifest-1", "expect": "manifest-1"}
+        {"op": "get", "blob": "manifest-1", "alg": "sha256", "expect": "ok"},
+        {"op": "reverse", "blob": "layer-a", "expect": {"blob": "layer-a", "alg": "sha256"}},
+        {"op": "reverse", "blob": "manifest-1", "expect": {"blob": "manifest-1", "alg": "sha256"}}
       ]
     },
     {
@@ -32,18 +34,19 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-b",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "mismatch"
         },
-        {"op": "get", "blob": "layer-a", "expect": "missing"},
-        {"op": "get", "blob": "layer-b", "expect": "missing"},
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "missing"},
+        {"op": "get", "blob": "layer-b", "alg": "sha256", "expect": "missing"},
         {"op": "reverse", "blob": "layer-a", "expect": null}
       ]
     },
     {
       "name": "missing-digest",
       "ops": [
-        {"op": "get", "blob": "layer-a", "expect": "missing"},
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "missing"},
         {"op": "reverse", "blob": "layer-a", "expect": null}
       ]
     },
@@ -54,6 +57,7 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
@@ -61,10 +65,11 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.manifest.v1+json",
           "expect": "ok"
         },
-        {"op": "get", "blob": "layer-a", "expect": "ok"}
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "ok"}
       ]
     },
     {
@@ -74,11 +79,12 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
         {"op": "corrupt", "blob": "layer-a", "with": "layer-b"},
-        {"op": "get", "blob": "layer-a", "expect": "corrupt"}
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "corrupt"}
       ]
     },
     {
@@ -88,11 +94,12 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
         {"op": "lose", "blob": "layer-a"},
-        {"op": "get", "blob": "layer-a", "expect": "missing-block"}
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "missing-block"}
       ]
     },
     {
@@ -102,6 +109,7 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
@@ -110,10 +118,11 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
-        {"op": "get", "blob": "layer-a", "expect": "ok"}
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "ok"}
       ]
     },
     {
@@ -123,6 +132,7 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
@@ -130,12 +140,13 @@
           "op": "put",
           "blob": "layer-b",
           "claim": "layer-b",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
-        {"op": "reverse", "blob": "layer-a", "expect": "layer-a"},
-        {"op": "reverse", "blob": "layer-b", "expect": "layer-b"},
-        {"op": "get", "blob": "layer-b", "expect": "ok"}
+        {"op": "reverse", "blob": "layer-a", "expect": {"blob": "layer-a", "alg": "sha256"}},
+        {"op": "reverse", "blob": "layer-b", "expect": {"blob": "layer-b", "alg": "sha256"}},
+        {"op": "get", "blob": "layer-b", "alg": "sha256", "expect": "ok"}
       ]
     },
     {
@@ -145,20 +156,22 @@
           "op": "put",
           "blob": "manifest-1",
           "claim": "manifest-1",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.manifest.v1+json",
           "expect": "ok"
         },
         {"op": "tag", "name": "latest", "blob": "manifest-1", "expect": "ok"},
-        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-1"}},
+        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-1", "alg": "sha256"}},
         {
           "op": "put",
           "blob": "manifest-2",
           "claim": "manifest-2",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.manifest.v1+json",
           "expect": "ok"
         },
         {"op": "tag", "name": "latest", "blob": "manifest-2", "expect": "ok"},
-        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-2"}}
+        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-2", "alg": "sha256"}}
       ]
     },
     {
@@ -175,6 +188,7 @@
           "op": "put",
           "blob": "layer-a",
           "claim": "layer-a",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.layer.v1.tar+gzip",
           "expect": "ok"
         },
@@ -184,12 +198,13 @@
           "op": "put",
           "blob": "manifest-1",
           "claim": "manifest-1",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.manifest.v1+json",
           "expect": "ok"
         },
         {"op": "tag", "name": "latest", "blob": "manifest-1", "expect": "ok"},
         {"op": "tag", "name": "latest", "blob": "layer-a", "expect": "not-manifest"},
-        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-1"}}
+        {"op": "resolve", "name": "latest", "expect": {"blob": "manifest-1", "alg": "sha256"}}
       ]
     },
     {
@@ -199,11 +214,12 @@
           "op": "put",
           "blob": "index-1",
           "claim": "index-1",
+          "alg": "sha256",
           "media": "application/vnd.docker.distribution.manifest.list.v2+json",
           "expect": "ok"
         },
         {"op": "tag", "name": "v1", "blob": "index-1", "expect": "ok"},
-        {"op": "resolve", "name": "v1", "expect": {"blob": "index-1"}}
+        {"op": "resolve", "name": "v1", "expect": {"blob": "index-1", "alg": "sha256"}}
       ]
     },
     {
@@ -213,12 +229,108 @@
           "op": "put",
           "blob": "index-1",
           "claim": "index-1",
+          "alg": "sha256",
           "media": "application/vnd.oci.image.index.v1+json",
           "expect": "ok"
         },
         {"op": "tag", "name": "v1", "blob": "index-1", "expect": "ok"},
         {"op": "corrupt", "blob": "index-1", "with": "index-2"},
         {"op": "resolve", "name": "v1", "expect": "corrupt"}
+      ]
+    },
+    {
+      "name": "reverse-keeps-first-algorithm",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "alg": "sha256",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "alg": "sha512",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "reverse", "blob": "layer-a", "expect": {"blob": "layer-a", "alg": "sha256"}},
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "alg": "sha256",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "reverse", "blob": "layer-a", "expect": {"blob": "layer-a", "alg": "sha256"}},
+        {"op": "get", "blob": "layer-a", "alg": "sha512", "expect": "ok"},
+        {"op": "get", "blob": "layer-a", "alg": "sha256", "expect": "ok"}
+      ]
+    },
+    {
+      "name": "reverse-keeps-first-sha512",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-b",
+          "claim": "layer-b",
+          "alg": "sha512",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {
+          "op": "put",
+          "blob": "layer-b",
+          "claim": "layer-b",
+          "alg": "sha256",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "reverse", "blob": "layer-b", "expect": {"blob": "layer-b", "alg": "sha512"}},
+        {
+          "op": "put",
+          "blob": "layer-b",
+          "claim": "layer-b",
+          "alg": "sha512",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "reverse", "blob": "layer-b", "expect": {"blob": "layer-b", "alg": "sha512"}}
+      ]
+    },
+    {
+      "name": "sha512-wrong-claim-is-refused",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-b",
+          "alg": "sha512",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "mismatch"
+        },
+        {"op": "get", "blob": "layer-a", "alg": "sha512", "expect": "missing"},
+        {"op": "get", "blob": "layer-b", "alg": "sha512", "expect": "missing"},
+        {"op": "reverse", "blob": "layer-a", "expect": null}
+      ]
+    },
+    {
+      "name": "algorithms-are-separate-digests",
+      "ops": [
+        {
+          "op": "put",
+          "blob": "layer-a",
+          "claim": "layer-a",
+          "alg": "sha256",
+          "media": "application/vnd.oci.image.layer.v1.tar+gzip",
+          "expect": "ok"
+        },
+        {"op": "get", "blob": "layer-a", "alg": "sha512", "expect": "missing"},
+        {"op": "reverse", "blob": "layer-a", "expect": {"blob": "layer-a", "alg": "sha256"}}
       ]
     }
   ]

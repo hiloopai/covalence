@@ -13,7 +13,7 @@ use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Get, Put, ready};
 use covalence_cas_vfs::{Entry, Path};
 use covalence_lib_cid::{Blake3, Cid};
 use covalence_lib_data::Bytes;
-use covalence_oci_spec::{Digest, Reference, media_type};
+use covalence_oci_spec::{Algorithm, Digest, Reference, media_type};
 use serde_json::Value;
 
 fn vectors(name: &str) -> Value {
@@ -162,11 +162,11 @@ fn cas() -> Arc<dyn Cas> {
 #[test]
 fn layer_application_matches_the_model() {
     let document = vectors("oci-layers.json");
-    // Every member's components render to text that parses back to them, so
-    // the importer reads the model's own components.
+    // The model reads every member's components as it reads their text, so
+    // the importer, which sees only the text, reads what the model reads.
     assert_eq!(document["canonical"], true);
     let cases = document["cases"].as_array().unwrap();
-    assert!(cases.len() >= 30);
+    assert!(cases.len() >= 40);
     for case in cases {
         let name = text(&case["name"]);
         let mut projection = Projection::new(cas());
@@ -387,9 +387,13 @@ fn read_kind(result: Result<Option<Bytes>, ImageError>, expected: &[u8]) -> &'st
 fn rosetta_store_matches_the_model() {
     let document = vectors("oci-rosetta.json");
     let scripts = document["scripts"].as_array().unwrap();
-    assert!(scripts.len() >= 13);
+    assert!(scripts.len() >= 17);
     let repository = "library/rosetta".parse().unwrap();
-    let digest = |label: &Value| Digest::sha256(text(label).as_bytes());
+    let algorithm = |name: &Value| Algorithm::from_name(text(name)).unwrap();
+    let digest = |label: &Value, alg: &Value| Digest::of(algorithm(alg), text(label).as_bytes());
+    // A digest the model prints as `{"blob": label, "alg": algorithm}`.
+    let named = |found: &Value| digest(&found["blob"], &found["alg"]);
+    let sha256 = Value::String("sha256".into());
     let bytes = |label: &Value| Bytes::copy_from_slice(text(label).as_bytes());
     for script in scripts {
         let name = text(&script["name"]);
@@ -402,7 +406,7 @@ fn rosetta_store_matches_the_model() {
             let expect = &op["expect"];
             match text(&op["op"]) {
                 "put" => {
-                    let claim = digest(&op["claim"]);
+                    let claim = digest(&op["claim"], &op["alg"]);
                     let result = store.put(&claim, text(&op["media"]), bytes(&op["blob"]));
                     match result {
                         Ok(info) => {
@@ -419,7 +423,7 @@ fn rosetta_store_matches_the_model() {
                     }
                 }
                 "get" => {
-                    let result = store.get(&digest(&op["blob"]));
+                    let result = store.get(&digest(&op["blob"], &op["alg"]));
                     let kind = read_kind(result, text(&op["blob"]).as_bytes());
                     assert_eq!(kind, text(expect), "{context}");
                 }
@@ -436,7 +440,7 @@ fn rosetta_store_matches_the_model() {
                 }
                 "tag" => {
                     let tag = text(&op["name"]).parse().unwrap();
-                    match store.tag(&repository, &tag, &digest(&op["blob"])) {
+                    match store.tag(&repository, &tag, &digest(&op["blob"], &sha256)) {
                         Ok(()) => assert_eq!(text(expect), "ok", "{context}"),
                         Err(ImageError::NotFound { .. }) => {
                             assert_eq!(text(expect), "missing", "{context}")
@@ -453,7 +457,7 @@ fn rosetta_store_matches_the_model() {
                     match (result, expect) {
                         (Ok(Some((info, read))), Value::Object(found)) => {
                             let label = text(&found["blob"]);
-                            assert_eq!(info.digest, Digest::sha256(label.as_bytes()));
+                            assert_eq!(info.digest, named(expect), "{context}");
                             assert_eq!(&read[..], label.as_bytes(), "{context}");
                         }
                         (Ok(None), _) => assert_eq!(text(expect), "missing", "{context}"),
@@ -466,9 +470,7 @@ fn rosetta_store_matches_the_model() {
                 "reverse" => {
                     let cid = Blake3::of(text(&op["blob"]).as_bytes());
                     let found = store.digest_of(&cid).unwrap();
-                    let expected = expect
-                        .as_str()
-                        .map(|label| Digest::sha256(label.as_bytes()));
+                    let expected = (!expect.is_null()).then(|| named(expect));
                     assert_eq!(found, expected, "{context}");
                 }
                 other => panic!("op {other}"),
@@ -493,7 +495,7 @@ fn rosetta_reverse_keeps_the_first_digest_across_algorithms() {
     let mut store = Rosetta::empty(cas()).unwrap();
     let bytes = Bytes::from_static(b"layer bytes");
     let sha256 = Digest::sha256(&bytes);
-    let sha512 = Digest::of(covalence_oci_spec::Algorithm::Sha512, &bytes);
+    let sha512 = Digest::of(Algorithm::Sha512, &bytes);
     let first = store
         .put(&sha256, media_type::OCI_LAYER, bytes.clone())
         .unwrap();

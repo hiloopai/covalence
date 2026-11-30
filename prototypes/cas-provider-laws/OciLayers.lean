@@ -6,11 +6,14 @@ import ModelCheck
 How `covalence_cas_oci::Projection` applies an image's ordered layers to a
 filesystem, without extracting anything to the host.
 
-- A tar member's path is split on `/`. Empty and `.` components are dropped;
-  an absolute path or a `..` component is rejected. What remains is the
-  member's path below the image root.
+- A tar member's path is split on `/`. An empty or absolute path is
+  rejected. Empty and `.` components are dropped; a `..` component is
+  rejected. Every remaining name must be valid (not empty, `.` or `..`, and
+  without `/` or NUL), whatever the model constructor spelling it: the
+  importer sees only bytes. What remains is the member's path below the image
+  root.
 - A last component `.wh.<name>` is a whiteout: it removes `<name>` and
-  everything below it. `.wh..wh..opq` is an opaque marker: it removes every
+  everything below it. `<name>` must be valid and must not start with `.wh.`. `.wh..wh..opq` is an opaque marker: it removes every
   child of its directory. Both must be empty regular files.
 - A layer applies in two passes, as the Rust importer does. The first
   applies every whiteout and opaque marker to the lower layers. The second
@@ -171,8 +174,18 @@ theorem ensureDirs_keeps {d q : Path} {s s' : State} (h : ensureDirs d s = .ok s
 
 /-! ## Archive members -/
 
+/-- A name the importer accepts as a path component, as
+`covalence_cas_vfs::is_name` checks it without its 255-byte limit: not empty,
+`.` or `..`, and without `/` or NUL. -/
+def validName (n : String) : Bool :=
+  n != "" && n != "." && n != ".." && !n.contains '/' && !n.contains '\x00'
+
+/-- Whether a name starts with `.wh.`, which marks a whiteout. -/
+def hasWh (n : String) : Bool := n.startsWith ".wh."
+
 /-- A path component as the archive spells it. `whiteout n` is `.wh.<n>`;
-`opq` is `.wh..wh..opq`; `empty` comes from `//` or a trailing `/`. -/
+`opq` is `.wh..wh..opq`; `empty` comes from `//`, a leading or a trailing
+`/`. -/
 inductive Comp where
   | name (n : String)
   | whiteout (n : String)
@@ -194,6 +207,25 @@ def Comp.asName : Comp → String
 /-- The component's bytes in the archive. -/
 def Comp.text (c : Comp) : String := c.asName
 
+/-- How the importer reads the component's bytes, `c.text`: by its bytes, not
+by the constructor that spelled them.
+
+- A `name` spelled `""`, `.` or `..` is `empty`, `dot` or `dotdot`; one
+  spelled `.wh..wh..opq` is the opaque marker; one spelled `.wh.<x>` is a
+  whiteout of `x`.
+- A whiteout of `.wh..opq` is the opaque marker.
+
+So `[.name ".."]` and `[.dotdot]`, which render as the same bytes, normalize
+alike. A component holding `/` is left as it is; its name is not valid. -/
+def Comp.canon : Comp → Comp
+  | .name n =>
+    if n = "" then .empty else if n = "." then .dot else if n = ".." then .dotdot
+    else if n = ".wh..wh..opq" then .opq
+    else if hasWh n then .whiteout (n.drop 4).copy
+    else .name n
+  | .whiteout x => if x = ".wh..opq" then .opq else .whiteout x
+  | c => c
+
 /-- A member path: a leading `/` and the components between slashes. -/
 structure RawPath where
   absolute : Bool
@@ -202,6 +234,12 @@ structure RawPath where
 
 def RawPath.text (r : RawPath) : String :=
   (if r.absolute then "/" else "") ++ "/".intercalate (r.comps.map Comp.text)
+
+/-- Whether the path's bytes are empty or start with `/`, both of which the
+importer refuses: it is absolute, has no components, or its first component
+is empty. -/
+def RawPath.rooted (r : RawPath) : Bool :=
+  r.absolute || r.comps.head?.all (·.canon == .empty)
 
 /-- Dropped while normalizing. -/
 def Comp.skip : Comp → Bool
@@ -220,71 +258,129 @@ inductive Target where
   | opq (d : Path)
   deriving DecidableEq, Repr
 
-/-- A name the importer accepts as a path component: not empty, `.` or
-`..`, without `/`, and not starting with `.wh.`, which would read as a
-whiteout. -/
-def validName (s : String) : Bool :=
-  s != "" && s != "." && s != ".." && !s.toList.contains '/' &&
-    !(s.toList.take 4 == ".wh.".toList)
+/-- Normalize a member path, as the Rust importer does with its bytes.
 
-/-- Components whose spelling the importer accepts. A `name` must be a valid
-name; the other constructors stand for their own spelling, and a `.wh.`
-prefix inside a path is just part of a directory's name. -/
-def Comp.ok : Comp → Bool
-  | .name s => validName s
-  | .whiteout s => !s.toList.contains '/'
-  | _ => true
-
-/-- Normalize a member path, rejecting absolute paths, `..`, components the
-importer refuses, and whiteouts of invalid names. -/
+- Refuse an empty or absolute path.
+- Read each component by its bytes (`Comp.canon`). Drop `.` and empty
+  components; refuse `..`.
+- Refuse any remaining component whose name is not a `validName`.
+- A last `.wh.<x>` is a whiteout of `x`; `x` must be a `validName` that does
+  not itself start with `.wh.`. A last `.wh..wh..opq` is an opaque marker. -/
 def normalize (r : RawPath) : Except Err Target :=
-  if r.absolute then .error .archive else
-  if !(r.comps.all Comp.ok) then .error .archive else
-  let cs := r.comps.filter (fun c => !c.skip)
+  if r.rooted then .error .archive else
+  let cs := (r.comps.map Comp.canon).filter (fun c => !c.skip)
   if cs.any Comp.isDotdot then .error .archive else
+  if !(cs.dropLast.map Comp.asName).all validName then .error .archive else
   match cs.getLast? with
   | none => .ok .root
   | some (.whiteout x) =>
-    if validName x then .ok (.whiteout (cs.dropLast.map Comp.asName ++ [x])) else .error .archive
+    if validName x && !hasWh x then .ok (.whiteout (cs.dropLast.map Comp.asName ++ [x]))
+    else .error .archive
   | some .opq => .ok (.opq (cs.dropLast.map Comp.asName))
-  | some _ => .ok (.entry (cs.map Comp.asName))
+  | some c => if validName c.asName then .ok (.entry (cs.map Comp.asName)) else .error .archive
 
-theorem normalize_absolute (cs : List Comp) : normalize ⟨true, cs⟩ = .error .archive := rfl
+theorem normalize_absolute (cs : List Comp) : normalize ⟨true, cs⟩ = .error .archive := by
+  simp [normalize, RawPath.rooted]
 
-/-- A `..` anywhere is rejected, even when the path would stay inside. -/
-theorem normalize_dotdot (cs : List Comp) (h : Comp.dotdot ∈ cs) :
+/-- A component that reads as `..` is rejected anywhere, even when the path
+would stay inside, however it is spelled. -/
+theorem normalize_dotdot (cs : List Comp) (c : Comp) (hc : c.canon = .dotdot) (h : c ∈ cs) :
     normalize ⟨false, cs⟩ = .error .archive := by
-  have : (cs.filter (fun c => !c.skip)).any Comp.isDotdot = true :=
-    List.any_eq_true.2 ⟨.dotdot, List.mem_filter.2 ⟨h, rfl⟩, rfl⟩
+  have : ((cs.map Comp.canon).filter (fun c => !c.skip)).any Comp.isDotdot = true :=
+    List.any_eq_true.2 ⟨.dotdot, List.mem_filter.2 ⟨List.mem_map.2 ⟨c, h, hc⟩, rfl⟩, rfl⟩
   unfold normalize
-  simp only [Bool.false_eq_true, ite_false]
   split
   · rfl
-  · simp only
+  · simp [this]
+
+/-- `..` spelled as a name is `..`. -/
+theorem canon_name_dotdot : (Comp.name "..").canon = .dotdot := by
+  simp [Comp.canon]
+
+theorem canon_dotdot : Comp.dotdot.canon = .dotdot := rfl
+
+/-- A whiteout of `..`, `.`, the empty name, or a name with `/` or NUL is
+refused, whatever precedes it. -/
+theorem normalize_whiteout_invalid (q : List Comp) (x : String) (hx : validName x = false) :
+    normalize ⟨false, q ++ [.whiteout x]⟩ = .error .archive := by
+  have hopq : x ≠ ".wh..opq" := by intro e; subst e; simp [validName] at hx
+  unfold normalize
+  split
+  · rfl
+  · simp only [List.map_append, List.map_cons, List.map_nil, Comp.canon, hopq, ite_false,
+      List.filter_append, List.filter_cons, Comp.skip, Bool.not_false, ite_true,
+      List.filter_nil, List.getLast?_concat]
+    split
+    · rfl
+    · split
+      · rfl
+      · simp [hx]
+
+theorem dropLast_valid {cs : List Comp} {c : Comp} (hl : cs.getLast? = some c)
+    (hd : (cs.dropLast.map Comp.asName).all validName = true) (hc : validName c.asName = true) :
+    (cs.map Comp.asName).all validName = true := by
+  have hne : cs ≠ [] := by intro e; subst e; simp at hl
+  have hlast : cs.getLast hne = c := by
+    rw [List.getLast?_eq_some_getLast hne] at hl; exact Option.some.inj hl
+  rw [← List.dropLast_concat_getLast hne, hlast]
+  simp only [List.map_append, List.map_cons, List.map_nil, List.all_append, hd, List.all_cons,
+    hc, List.all_nil, Bool.and_self]
+
+/-- A normalized path is safe to join below the root, judged by the names it
+yields rather than by the constructors that spelled them: it was relative
+and not empty, and every name is a `validName`, so none is empty, `.` or
+`..` or holds a `/` or NUL. A whiteout's target also does not start with
+`.wh.`. -/
+theorem normalize_safe {r : RawPath} {t : Target} (h : normalize r = .ok t) :
+    r.rooted = false ∧
+      match t with
+      | .root => True
+      | .entry p => p ≠ [] ∧ ∀ n ∈ p, validName n = true
+      | .whiteout p => (∀ n ∈ p, validName n = true) ∧ (p.getLast?.all fun x => !hasWh x)
+      | .opq d => ∀ n ∈ d, validName n = true := by
+  unfold normalize at h
+  split at h
+  · cases h
+  · rename_i hr
+    refine ⟨by simpa using hr, ?_⟩
+    simp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · rename_i hd
+        simp only [Bool.not_eq_true', Bool.not_eq_false] at hd
+        have hd' : ∀ n ∈ ((r.comps.map Comp.canon).filter (fun c => !c.skip)).dropLast.map
+            Comp.asName, validName n = true := fun n hn => List.all_eq_true.1 hd n hn
+        split at h
+        · cases h; trivial
+        · split at h
+          · rename_i hx
+            cases h
+            simp only [Bool.and_eq_true, Bool.not_eq_true'] at hx
+            refine ⟨fun n hn => ?_, by simp [hx.2]⟩
+            simp only [List.mem_append, List.mem_singleton] at hn
+            rcases hn with hn | rfl
+            · exact hd' n hn
+            · exact hx.1
+          · cases h
+        · cases h; exact hd'
+        · rename_i c _ _ hl
+          split at h
+          · rename_i hc
+            cases h
+            have hne : (r.comps.map Comp.canon).filter (fun c => !c.skip) ≠ [] := by
+              intro e; rw [e] at hl; cases hl
+            refine ⟨by simpa using hne, ?_⟩
+            exact List.all_eq_true.1 (dropLast_valid hl hd hc)
+          · cases h
 
 /-- Not empty, `.` or `..`: a name that cannot leave or alias its directory. -/
 def SafeName (n : String) : Prop := n ≠ "" ∧ n ≠ "." ∧ n ≠ ".."
 
-theorem validName_safe {s : String} (h : validName s = true) : SafeName s := by
+theorem validName_safe {n : String} (h : validName n = true) : SafeName n := by
   simp only [validName, Bool.and_eq_true, bne_iff_ne, ne_eq] at h
   exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2⟩
-
-theorem asName_safe {c : Comp} (hok : c.ok = true) (hs : c.skip = false)
-    (hd : c.isDotdot = false) : SafeName c.asName := by
-  cases c with
-  | name s => exact validName_safe hok
-  | whiteout s =>
-    have hl : (".wh." ++ s).length = 4 + s.length := by
-      rw [String.length_append]; rfl
-    have l0 : "".length = 0 := rfl
-    have l1 : ".".length = 1 := rfl
-    have l2 : "..".length = 2 := rfl
-    refine ⟨fun e => ?_, fun e => ?_, fun e => ?_⟩ <;> have := congrArg String.length e <;>
-      simp only [Comp.asName] at this <;> rw [hl] at this <;> omega
-  | opq => refine ⟨?_, ?_, ?_⟩ <;> decide
-  | dot => simp [Comp.skip] at hs
-  | dotdot => simp [Comp.isDotdot] at hd
-  | empty => simp [Comp.skip] at hs
 
 /-- The names a target names. -/
 def Target.names : Target → Path
@@ -294,53 +390,21 @@ def Target.names : Target → Path
 /-- Every name of a normalized path is safe: none is empty, `.` or `..`,
 however the archive spelled it. This covers entries, whiteout targets and
 opaque directories. -/
-theorem normalize_safe {r : RawPath} {t : Target} (h : normalize r = .ok t) :
+theorem normalize_names_safe {r : RawPath} {t : Target} (h : normalize r = .ok t) :
     r.absolute = false ∧ ∀ n ∈ t.names, SafeName n := by
-  unfold normalize at h
-  split at h
-  · cases h
-  · rename_i habs
-    split at h
-    · cases h
-    · rename_i hok
-      simp only at h
-      split at h
-      · cases h
-      · rename_i hdd
-        refine ⟨by simpa using habs, ?_⟩
-        have hok : r.comps.all Comp.ok = true := by simpa using hok
-        have good : ∀ c ∈ r.comps.filter (fun c => !c.skip), SafeName c.asName := by
-          intro c hc
-          have hm := List.mem_filter.1 hc
-          refine asName_safe (List.all_eq_true.1 hok c hm.1) (by simpa using hm.2) ?_
-          cases hcd : c.isDotdot
-          · rfl
-          · exact absurd (List.any_eq_true.2 ⟨c, hc, hcd⟩) hdd
-        have dropped : ∀ n ∈ (r.comps.filter (fun c => !c.skip)).dropLast.map Comp.asName,
-            SafeName n := by
-          intro n hn
-          obtain ⟨c, hc, rfl⟩ := List.mem_map.1 hn
-          exact good c (List.dropLast_subset _ hc)
-        split at h
-        · cases h; intro n hn; cases hn
-        · split at h
-          · rename_i x _ hx
-            cases h
-            intro n hn
-            simp only [Target.names, List.mem_append, List.mem_singleton] at hn
-            rcases hn with hn | rfl
-            · exact dropped n hn
-            · exact validName_safe hx
-          · cases h
-        · cases h; exact dropped
-        · cases h
-          intro n hn
-          obtain ⟨c, hc, rfl⟩ := List.mem_map.1 hn
-          exact good c hc
+  obtain ⟨hr, ht⟩ := normalize_safe h
+  refine ⟨by simp only [RawPath.rooted, Bool.or_eq_false_iff] at hr; exact hr.1, ?_⟩
+  intro n hn
+  apply validName_safe
+  cases t with
+  | root => cases hn
+  | entry p => exact ht.2 n hn
+  | whiteout p => exact ht.1 n hn
+  | opq d => exact ht n hn
 
 /-- The component a text between slashes parses to, as the importer reads
-it. The vectors use only components that render to text parsing back to
-themselves, so the Rust replay reads exactly the model's components. -/
+it. The vectors check that every component reads as its own text does, so
+the Rust replay, which sees only text, reads what the model reads. -/
 def Comp.ofText (t : String) : Comp :=
   if t = "" then .empty
   else if t = "." then .dot
@@ -349,8 +413,10 @@ def Comp.ofText (t : String) : Comp :=
   else if t.toList.take 4 == ".wh.".toList then .whiteout (String.ofList (t.toList.drop 4))
   else .name t
 
-/-- The component's text has no `/` and parses back to it. -/
-def Comp.canonical (c : Comp) : Bool := !c.text.toList.contains '/' && Comp.ofText c.text == c
+/-- The component's text has no `/` and the model reads it as it reads that
+text. -/
+def Comp.readsAsText (c : Comp) : Bool :=
+  !c.text.toList.contains '/' && (Comp.ofText c.text).canon == c.canon
 
 /-- What a member is. Devices and FIFOs carry their tar type. -/
 inductive Kind where
@@ -617,7 +683,7 @@ open ModelCheck.Json
 def metaJson (m : Meta) : ModelCheck.Json :=
   obj [("uid", num m.uid), ("gid", num m.gid), ("mode", num m.mode), ("mtime", num m.mtime)]
 
-def memberCanonical (m : Member) : Bool := m.path.comps.all Comp.canonical
+def memberCanonical (m : Member) : Bool := m.path.comps.all Comp.readsAsText
 
 def kindJson : Kind → List (String × ModelCheck.Json)
   | .dir => [("type", str "dir")]
@@ -715,6 +781,18 @@ def cases : List Case := [
   ⟨"absolute-path-is-refused", [ok [⟨⟨true, [.name "etc", .name "passwd"]⟩, .file "x", m0⟩]]⟩,
   ⟨"dotdot-is-refused", [ok [⟨raw [.name "a", .dotdot, .name "b"], .file "x", m0⟩]]⟩,
   ⟨"leading-dotdot-is-refused", [ok [⟨raw [.dotdot, .name "etc"], .file "x", m0⟩]]⟩,
+  ⟨"dotdot-spelled-as-name-is-refused", [ok [⟨raw [.name ".."], .file "x", m0⟩]]⟩,
+  ⟨"dot-spelled-as-name-is-dropped", [ok [⟨raw [.name ".", .name "a"], .file "x", m0⟩]]⟩,
+  ⟨"whiteout-spelled-as-name-is-a-whiteout", [base, ok [⟨nm ["etc", ".wh.os-release"], .file "", m0⟩]]⟩,
+  ⟨"opaque-spelled-as-whiteout-is-opaque", [base, ok [⟨raw [.name "var", .whiteout ".wh..opq"], .file "", m0⟩]]⟩,
+  ⟨"empty-path-is-refused", [ok [⟨raw [], .dir, m0⟩]]⟩,
+  ⟨"leading-slash-from-empty-component-is-refused", [ok [⟨raw [.empty, .name "etc"], .file "x", m0⟩]]⟩,
+  ⟨"whiteout-of-dotdot-is-refused", [base, ok [⟨raw [.name "etc", .whiteout ".."], .file "", m0⟩]]⟩,
+  ⟨"whiteout-of-dot-is-refused", [base, ok [⟨raw [.name "etc", .whiteout "."], .file "", m0⟩]]⟩,
+  ⟨"whiteout-of-empty-name-is-refused", [base, ok [⟨raw [.name "etc", .whiteout ""], .file "", m0⟩]]⟩,
+  ⟨"whiteout-of-whiteout-name-is-refused", [ok [⟨raw [.whiteout ".wh.x"], .file "", m0⟩]]⟩,
+  ⟨"whiteout-prefix-inside-a-path-is-a-name",
+    [ok [⟨raw [.name "a", .whiteout "x", .name "b"], .file "y", m0⟩]]⟩,
   ⟨"char-device-is-refused", [ok [⟨nm ["dev", "null"], .device "char", m0⟩]]⟩,
   ⟨"block-device-is-refused", [ok [⟨nm ["dev", "sda"], .device "block", m0⟩]]⟩,
   ⟨"fifo-is-refused", [ok [⟨nm ["run", "fifo"], .device "fifo", m0⟩]]⟩,
@@ -722,11 +800,6 @@ def cases : List Case := [
   ⟨"entry-below-symlink-is-refused", [base, ok [file ["bin", "ls"] "x"]]⟩,
   ⟨"whiteout-with-data-is-refused", [ok [⟨raw [.whiteout "x"], .file "data", m0⟩]]⟩,
   ⟨"whiteout-directory-is-refused", [ok [⟨raw [.whiteout "x"], .dir, m0⟩]]⟩,
-  ⟨"whiteout-of-dotdot-is-refused", [base, ok [⟨raw [.name "etc", .whiteout ".."], .file "", m0⟩]]⟩,
-  ⟨"whiteout-of-empty-name-is-refused", [base, ok [⟨raw [.name "etc", .whiteout ""], .file "", m0⟩]]⟩,
-  ⟨"whiteout-of-whiteout-name-is-refused", [base, ok [⟨raw [.whiteout ".wh.x"], .file "", m0⟩]]⟩,
-  ⟨"whiteout-prefix-inside-a-path-is-a-name",
-    [ok [⟨raw [.name "a", .whiteout "x", .name "b"], .file "y", m0⟩]]⟩,
   ⟨"diff-id-mismatch", [base, ⟨[file ["a"] "x"], false⟩]⟩,
   ⟨"three-layers-in-order", [base, ok [wh ["usr", "bin"] "sh", file ["usr", "bin", "bash"] "bash" mx],
     ok [file ["usr", "bin", "sh"] "bash" mx, wh [] "etc"]]⟩

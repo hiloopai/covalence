@@ -20,8 +20,9 @@ A metadata change is written as the whole entry with its new metadata, as an
 image builder's snapshot would.
 
 Operations name non-root paths, except `clear`, which may clear the root.
-Names are assumed valid: not empty, `.` or `..`, and not starting with `.wh.`;
-the Rust `Change` checks them.
+Every name must be a `plainName`: a `validName` (not empty, `.` or `..`, and
+without `/` or NUL) that does not start with `.wh.`. The Rust `Change` checks
+the same through `covalence_cas_vfs::Path` and its own whiteout check.
 -/
 
 namespace OciRecipe
@@ -44,11 +45,14 @@ inductive Op where
   | setMeta (p : Path) (m : Meta)
   deriving DecidableEq, Repr
 
-/-- Only `clear` may name the root, and every name must be a valid name. -/
+/-- A name a recipe may use: valid, and not a whiteout. -/
+def plainName (n : String) : Bool := validName n && !hasWh n
+
+/-- Every name is a `plainName`, and only `clear` may name the root. -/
 def Op.valid : Op → Bool
   | .write p _ _ | .mkdir p _ | .symlink p _ _ | .delete p | .setMeta p _ =>
-    !p.isEmpty && p.all validName
-  | .clear d => d.all validName
+    !p.isEmpty && p.all plainName
+  | .clear d => d.all plainName
 
 def _root_.OciLayers.Node.withMeta : Node → Meta → Node
   | .dir _, m => .dir m
@@ -132,16 +136,33 @@ def layers (ls : List (List Member)) : List Layer := ls.map fun ms => ⟨ms, tru
 
 /-! ## Proof -/
 
-theorem normalize_names (q : Path) (last : Comp) (hq : q.all validName = true)
-    (hok : last.ok = true) (hl : last.skip = false) (hd : last.isDotdot = false) :
+theorem plain_canon {n : String} (h : plainName n = true) : (Comp.name n).canon = .name n := by
+  simp only [plainName, validName, Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, ne_eq] at h
+  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, -⟩, -⟩, h6⟩ := h
+  have h4 : n ≠ ".wh..wh..opq" := by intro e; subst e; simp [hasWh] at h6
+  simp [Comp.canon, h1, h2, h3, h4, h6]
+
+theorem plain_valid {n : String} (h : plainName n = true) : validName n = true := by
+  simp only [plainName, Bool.and_eq_true] at h
+  exact h.1
+
+theorem normalize_names (q : Path) (last : Comp) (hq : q.all plainName = true)
+    (hl : last.skip = false) (hd : last.isDotdot = false) (hc : last.canon = last)
+    (hv : match last with
+      | .whiteout x => plainName x = true
+      | .opq => True
+      | c => validName c.asName = true) :
     normalize ⟨false, q.map Comp.name ++ [last]⟩ =
       match last with
-      | .whiteout x => if validName x then .ok (.whiteout (q ++ [x])) else .error .archive
+      | .whiteout x => .ok (.whiteout (q ++ [x]))
       | .opq => .ok (.opq q)
       | _ => .ok (.entry (q ++ [last.asName])) := by
-  have hall : (q.map Comp.name ++ [last]).all Comp.ok = true := by
-    simp only [List.all_append, List.all_map, List.all_cons, List.all_nil, Bool.and_true, hok]
-    simpa [Function.comp_def, Comp.ok] using hq
+  have hq' : ∀ n ∈ q, plainName n = true := fun n hn => List.all_eq_true.1 hq n hn
+  have hcq : (q.map Comp.name).map Comp.canon = q.map Comp.name := by
+    rw [List.map_map]
+    exact List.map_congr_left fun n hn => plain_canon (hq' n hn)
+  have hcs : (q.map Comp.name ++ [last]).map Comp.canon = q.map Comp.name ++ [last] := by
+    simp only [List.map_append, hcq, List.map_cons, hc, List.map_nil]
   have hf : (q.map Comp.name ++ [last]).filter (fun c => !c.skip) = q.map Comp.name ++ [last] := by
     rw [List.filter_eq_self]
     intro c hc
@@ -158,42 +179,55 @@ theorem normalize_names (q : Path) (last : Comp) (hq : q.all validName = true)
   have hmap : (q.map Comp.name).map Comp.asName = q := by
     rw [List.map_map]
     exact List.map_id'' (fun _ => rfl) q
-  simp only [normalize, hall, hf, ha, List.getLast?_concat, List.dropLast_concat,
-    Bool.false_eq_true, Bool.not_true, ite_false]
-  cases last <;> simp_all [Comp.skip, Comp.isDotdot, Comp.asName]
+  have hvq : q.all validName = true := List.all_eq_true.2 fun n hn => plain_valid (hq' n hn)
+  have hroot : (RawPath.rooted ⟨false, q.map Comp.name ++ [last]⟩) = false := by
+    cases q with
+    | nil => cases last <;> simp_all [RawPath.rooted, Comp.skip]
+    | cons n q =>
+      have := plain_canon (hq' n List.mem_cons_self)
+      simp [RawPath.rooted, this]
+  simp only [normalize, hroot, hcs, hf, ha, hmap, hvq, List.getLast?_concat,
+    List.dropLast_concat, Bool.false_eq_true, Bool.not_true, ite_false]
+  cases last with
+  | whiteout x =>
+    simp only [plainName] at hv
+    simp [hv]
+  | opq => rfl
+  | name n => simp_all
+  | dot => simp [Comp.skip] at hl
+  | dotdot => simp [Comp.isDotdot] at hd
+  | empty => simp [Comp.skip] at hl
 
 theorem eq_concat {p : Path} (h : p.isEmpty = false) : ∃ q x, p = q ++ [x] := by
   have hne : p ≠ [] := by intro e; subst e; simp at h
   exact ⟨p.dropLast, p.getLast hne, (List.dropLast_concat_getLast hne).symm⟩
 
-theorem valid_split {q : Path} {x : String} (h : (q ++ [x]).all validName = true) :
-    q.all validName = true ∧ validName x = true := by
-  simpa [List.all_append] using h
+theorem plain_split {q : Path} {x : String} (h : (q ++ [x]).all plainName = true) :
+    q.all plainName = true ∧ plainName x = true := by
+  simpa using h
 
-theorem validName_slash {x : String} (h : validName x = true) : x.toList.contains '/' = false := by
-  simp only [validName, Bool.and_eq_true, Bool.not_eq_true'] at h
-  exact h.1.2
-
-theorem normalize_entry {p : Path} (h : p.isEmpty = false) (hv : p.all validName = true) :
+theorem normalize_entry {p : Path} (h : p.isEmpty = false) (hp : p.all plainName = true) :
     normalize (entryPath p) = .ok (.entry p) := by
   obtain ⟨q, x, rfl⟩ := eq_concat h
-  obtain ⟨hq, hx⟩ := valid_split hv
+  obtain ⟨hq, hx⟩ := plain_split hp
   simp only [entryPath, List.map_append, List.map_cons, List.map_nil]
-  rw [normalize_names q (.name x) hq hx rfl rfl]
+  rw [normalize_names q (.name x) hq rfl rfl (plain_canon hx) (plain_valid hx)]
   rfl
 
-theorem normalize_whiteout {p : Path} (h : p.isEmpty = false) (hv : p.all validName = true) :
+theorem normalize_whiteout {p : Path} (h : p.isEmpty = false) (hp : p.all plainName = true) :
     normalize (whiteoutPath p) = .ok (.whiteout p) := by
   obtain ⟨q, x, rfl⟩ := eq_concat h
-  obtain ⟨hq, hx⟩ := valid_split hv
+  obtain ⟨hq, hx⟩ := plain_split hp
+  have hc : (Comp.whiteout x).canon = .whiteout x := by
+    have : x ≠ ".wh..opq" := by intro e; subst e; simp [plainName, hasWh] at hx
+    simp [Comp.canon, this]
   simp only [whiteoutPath, List.dropLast_concat, List.getLast?_concat, Option.getD_some]
-  rw [normalize_names q (.whiteout x) hq (by simp only [Comp.ok, validName_slash hx, Bool.not_false]) rfl rfl]
-  simp [hx]
+  rw [normalize_names q (.whiteout x) hq rfl rfl hc hx]
 
-theorem normalize_opaque {d : Path} (hv : d.all validName = true) :
+theorem normalize_opaque {d : Path} (hd : d.all plainName = true) :
     normalize (opaquePath d) = .ok (.opq d) := by
   simp only [opaquePath]
-  rw [normalize_names d .opq hv rfl rfl rfl]
+  rw [normalize_names d .opq hd rfl rfl rfl trivial]
 
 /-- The target each operation's member names. -/
 def opTarget : Op → Target

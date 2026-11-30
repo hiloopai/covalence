@@ -9,6 +9,28 @@ use covalence_cas_workspace::{
 const ID: WorkspaceId = WorkspaceId([25; 16]);
 const CLOSE: [u8; 16] = [32; 16];
 
+fn run_isolated(test: &str, check: impl FnOnce()) {
+    const ISOLATED_TEST: &str = "COVALENCE_CUTOFF_ISOLATED_TEST";
+    if env::var(ISOLATED_TEST).ok().as_deref() == Some(test) {
+        check();
+        return;
+    }
+    // A sibling spawn can retain a CLOEXEC flock until exec. Open the fixture
+    // in a process where no sibling test can inherit its lock.
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(ISOLATED_TEST, test)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{test} failed in isolation ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 fn create(dir: &Path, faults: Faults) -> (Store, Workspace, u64) {
     let store = Store::open_with(dir, None, faults).unwrap();
     let root = Tree::empty(store.cas().clone(), Profile::TIMESTAMPS_32K)
@@ -32,6 +54,13 @@ fn create(dir: &Path, faults: Faults) -> (Store, Workspace, u64) {
 
 #[test]
 fn cutoff_drains_journal_edits_and_rejects_stale_handles() {
+    run_isolated(
+        "cutoff_drains_journal_edits_and_rejects_stale_handles",
+        check_stale_handles,
+    );
+}
+
+fn check_stale_handles() {
     let dir = tempfile::tempdir().unwrap();
     let (store, work, ino) = create(dir.path(), Faults::new());
     let stale = work.clone();
@@ -150,6 +179,14 @@ fn cutoff_crash_child() {
 #[cfg(unix)]
 #[test]
 fn crash_on_either_side_of_retirement_commit() {
+    run_isolated(
+        "crash_on_either_side_of_retirement_commit",
+        check_crash_recovery,
+    );
+}
+
+#[cfg(unix)]
+fn check_crash_recovery() {
     use std::os::unix::process::ExitStatusExt as _;
     for (point, recorded) in [
         ("writer_cutoff.synced", false),
