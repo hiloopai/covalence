@@ -8,7 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-covalence-cas-prolly = { path = "../prolly" }
+covalence-cas-prolly = { path = "../prolly", default-features = false }
 covalence-cas-trait = { path = "../trait" }
 covalence-lib-cid = { path = "../../lib/cid" }
 covalence-lib-dasl = { path = "../../lib/dasl" }

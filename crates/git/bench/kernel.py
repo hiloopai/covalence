@@ -24,7 +24,7 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def run(repo, driver, output, reader):
+def run(repo, driver, output):
     git = ["git", "--git-dir", str(repo)]
     head = text(*git, "rev-parse", "HEAD")
     if head != PIN or text(*git, "rev-parse", "--is-shallow-repository") != "true":
@@ -46,7 +46,7 @@ def run(repo, driver, output, reader):
     )
     command = [*git, "fsck", "--full", "--no-reflogs"]
     if driver:
-        command = [str(driver), str(index), sample["head_tree"], str(output / "cas.sqlite"), reader]
+        command = [str(driver), str(index), sample["head_tree"], str(output / "cas.sqlite")]
         sample["driver_sha256"] = digest(driver)
     sample["command"] = command
     with tempfile.TemporaryFile(mode="w+") as usage:
@@ -74,6 +74,5 @@ if __name__ == "__main__":
     parser.add_argument("repo", type=Path)
     parser.add_argument("output", type=Path, help="new directory for this trial's database")
     parser.add_argument("--driver", type=Path, help="candidate binary (default: stock git fsck)")
-    parser.add_argument("--reader", choices=("gix", "readat"), default="gix")
     args = parser.parse_args()
-    sys.exit(run(args.repo.resolve(), args.driver and args.driver.resolve(), args.output.resolve(), args.reader))
+    sys.exit(run(args.repo.resolve(), args.driver and args.driver.resolve(), args.output.resolve()))

@@ -14,7 +14,6 @@ covalence-cas-sqlite = { path = "../../cas/sqlite" }
 covalence-cas-prolly = { path = "../../cas/prolly" }
 covalence-cas-trait = { path = "../../cas/trait" }
 covalence-git-object = { path = "../object" }
-covalence-git-pack = { path = "../pack" }
 covalence-lib-cid = { path = "../../lib/cid" }
 covalence-lib-cli.workspace = true
 covalence-lib-dasl = { path = "../../lib/dasl" }

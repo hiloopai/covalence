@@ -8,10 +8,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-covalence-cas-prolly = { path = "../../cas/prolly" }
+covalence-cas-prolly = { path = "../../cas/prolly", default-features = false }
 covalence-cas-trait = { path = "../../cas/trait" }
 covalence-git-object = { path = "../object" }
-covalence-git-pack = { path = "../pack" }
 covalence-lib-cid = { path = "../../lib/cid" }
 covalence-lib-dasl = { path = "../../lib/dasl" }
 covalence-lib-data = { path = "../../lib/data" }
@@ -19,6 +18,7 @@ covalence-lib-error.workspace = true
 hex = "0.4.3"
 
 [dev-dependencies]
+covalence-git-pack = { path = "../pack" }
 covalence-cas-memory = { path = "../../cas/memory" }
 covalence-cas-sqlite.workspace = true
 covalence-git-object = { path = "../object", features = ["testing"] }

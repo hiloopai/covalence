@@ -114,6 +114,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - The bundled SQLite Rust wrapper provides owned prepared statements and typed
   results. **Breaking:** Replace direct `rusqlite` calls through the old facade
   with the wrapper’s `Connection`, `Statement`, and `query_row_with` APIs.
+- **Breaking:** The complete-pack import benchmark now uses gitoxide for
+  every run. Drop `--reader` from the Python harness and the reader argument
+  from direct invocations of the Rust example.
 
 - The DASL documentation now specifies the DRISL nesting limit of 126 levels
   and the `TooDeep` error at 127.
@@ -142,6 +145,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   ambiguous cleanup failures now surface as storage errors.
 
 ### Fixed
+
+- The Git import, filesystem and query crates can be used alongside other
+  SQLite bindings. Their regular dependencies no longer enable the SQLite
+  backend in Prolly maps.
 
 - Linux mounts with kernel caching off can serve several reads at once.
   Workspace reads of unchanged base files release the journal lock during storage I/O.

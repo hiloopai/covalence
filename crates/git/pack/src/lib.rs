@@ -1,6 +1,11 @@
 //! Git packfiles, read in place: [`Pack`] reads entries from any [`ReadAt`]
 //! source and resolves deltas, and [`Idx`] finds where entries start.
 //!
+//! Use `CachedPack` with the default `gix` feature for complete local pack
+//! and index files validated by Git. Use [`Pack`] and [`Idx`] for byte buffers
+//! or caller-provided range sources, or when resolving thin packs against
+//! caller-authorized bases through [`covalence_git_object::Objects`].
+//!
 //! A pack (version 2 or 3) is `PACK`, its version and its number of entries
 //! (each 4 bytes, big-endian), the entries, and a checksum of the ID's width.
 //! An entry starts with a header: its type in bits 4–6 of the first byte and

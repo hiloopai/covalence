@@ -22,17 +22,15 @@ for depth in 1 8; do
   git -C "$repo" fetch --no-tags --depth="$depth" origin "$pin:refs/heads/pinned"
   git -C "$repo" symbolic-ref HEAD refs/heads/pinned
   python3 crates/git/bench/kernel.py "$repo" "$scratch/check-$depth" >"$scratch/stock-$depth.json"
-  for reader in gix readat; do
-    python3 crates/git/bench/kernel.py "$repo" "$scratch/db-$reader-$depth" \
-      --driver "$driver" --reader "$reader" >"$scratch/$reader-$depth.json"
-  done
+  python3 crates/git/bench/kernel.py "$repo" "$scratch/db-$depth" \
+    --driver "$driver" >"$scratch/gix-$depth.json"
 done
 ```
 
-At each depth, both importers must print the same `root`, `objects`, `bytes`
-and `head_tree`; the root covers all index rows. The stock sample is `git fsck
---full`, which checks connectivity too but does **not** write a database. Do
-not interpret the ratio of its time to import time as a decoder speedup. The
-two candidate runs do identical work and use fresh databases. Report cache
-state, ambient load, pack/index bytes, SQLite size, process peak RSS and raw
-wall times; the generated databases can be discarded after verification.
+The driver uses gitoxide to decode the complete local pack. The harness checks
+its object count and HEAD tree against stock Git. The reported CAS root covers
+all index rows. The stock sample uses `git fsck --full` to check connectivity
+as well. Only the import sample writes a database, so the timings measure
+different workloads. Report cache state, ambient load, pack and index sizes,
+SQLite size, process peak RSS and wall time. The generated databases can be
+discarded after verification.
