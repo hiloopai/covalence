@@ -1,0 +1,8 @@
+name = "mount-consistency-checker"
+defaultTargets = ["MountConsistency"]
+
+[[lean_lib]]
+name = "MountConsistency"
+
+[[lean_lib]]
+name = "Check"

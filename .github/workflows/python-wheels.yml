@@ -103,6 +103,35 @@ jobs:
           manylinux: ${{ matrix.container && '2_28' || '' }}
           container: ${{ matrix.container }}
           args: --release --locked --manifest-path crates/python/Cargo.toml --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  test-wheels:
+    name: test wheel (${{ matrix.platform }})
+    needs: wheel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.0"
@@ -114,18 +143,18 @@ jobs:
         env:
           DIST: ${{ github.workspace }}/dist
           TESTS: ${{ github.workspace }}/crates/python/tests
+          TEST_CONFIG: ${{ github.workspace }}/crates/python/pyproject.toml
+          TEST_REQUIREMENTS: ${{ github.workspace }}/crates/python/requirements-test.txt
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
           for python in 3.11 3.14; do
             uv venv --python "$python" --managed-python "venv-$python"
             uv pip install --python "venv-$python" --no-index --no-deps "$DIST"/*.whl
-            "venv-$python/bin/python" -I -m unittest discover -v -s "$TESTS"
+            uv pip install --python "venv-$python" --require-hashes --only-binary :all: -r "$TEST_REQUIREMENTS"
+            "venv-$python/bin/python" -I -m pytest -c "$TEST_CONFIG" -v "$TESTS"
+            "venv-$python/bin/python" -I -m unittest discover -s "$TESTS" -t "$(dirname "$TESTS")"
             PY="venv-$python/bin/python"; "$PY" -I -c 'import importlib.resources as r; assert r.files("covalence").joinpath("THIRD-PARTY-LICENSES.md").is_file(), "THIRD-PARTY-LICENSES.md missing"'
           done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheel-${{ matrix.platform }}
-          path: dist/*.whl
-          if-no-files-found: error
 
   sdist:
     needs: third-party-licenses
@@ -185,16 +214,21 @@ jobs:
         env:
           DIST: ${{ github.workspace }}/dist
           TESTS: ${{ github.workspace }}/crates/python/tests
+          TEST_CONFIG: ${{ github.workspace }}/crates/python/pyproject.toml
+          TEST_REQUIREMENTS: ${{ github.workspace }}/crates/python/requirements-test.txt
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
           RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
         run: |
           uv venv --python 3.11 --managed-python venv
           uv pip install --python venv --no-binary covalence "$DIST"/*.tar.gz
-          venv/bin/python -I -m unittest discover -v -s "$TESTS"
+          uv pip install --python venv --require-hashes --only-binary :all: -r "$TEST_REQUIREMENTS"
+          venv/bin/python -I -m pytest -c "$TEST_CONFIG" -v "$TESTS"
+          venv/bin/python -I -m unittest discover -s "$TESTS" -t "$(dirname "$TESTS")"
           PY=venv/bin/python; "$PY" -I -c 'import importlib.resources as r; assert r.files("covalence").joinpath("THIRD-PARTY-LICENSES.md").is_file(), "THIRD-PARTY-LICENSES.md missing"'
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/python-v')
-    needs: [wheel, sdist, sdist-install]
+    needs: [wheel, test-wheels, sdist, sdist-install]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -209,7 +243,7 @@ jobs:
       # notices the build jobs already packed into them.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{wheel-*,sdist}"
+          pattern: "{wheel-linux-x86_64,wheel-linux-aarch64,wheel-macos-arm64,sdist}"
           path: dist
           merge-multiple: true
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
@@ -230,9 +264,14 @@ jobs:
             echo "::error::tag $TAG does not match the workspace version $cargo_version"
             exit 1
           fi
-          version="$(uv run --no-project --with packaging==26.3 python -I -c \
-            'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' \
-            "$cargo_version")"
+          # Use uv's built-in PEP 440 parser without running Python packages.
+          version_project="$(mktemp -d)"
+          cat > "$version_project/pyproject.toml" <<'EOF'
+          [project]
+          name = "release-version-check"
+          version = "0.0.0"
+          EOF
+          version="$(uv version --directory "$version_project" --offline --dry-run --no-sync --short "$cargo_version")"
           for file in dist/*; do
             case "$(basename "$file")" in
               "covalence-$version-"*.whl | "covalence-$version.tar.gz") ;;
@@ -257,7 +296,7 @@ jobs:
   # PyPI authenticates the upload by trusted publishing.
   pypi:
     if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'hiloopai/covalence'
-    needs: [wheel, sdist, sdist-install, release]
+    needs: [wheel, test-wheels, sdist, sdist-install, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
@@ -270,7 +309,7 @@ jobs:
       # notices the build jobs already packed into them.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{wheel-*,sdist}"
+          pattern: "{wheel-linux-x86_64,wheel-linux-aarch64,wheel-macos-arm64,sdist}"
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2

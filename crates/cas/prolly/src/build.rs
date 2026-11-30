@@ -9,7 +9,7 @@ use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::OptionExt;
 
 use crate::{
-    Error, TooLargeSnafu,
+    Error, NodeEncoder, TooLargeSnafu,
     node::{Child, Node},
 };
 
@@ -61,8 +61,8 @@ pub(crate) type Block = (Cid<Bdasl>, Bytes);
 /// Feeding a whole node is the same as feeding its entries when the levels
 /// up to the node's own are empty, and either the node ended at a boundary
 /// (it is not the last node of its level) or nothing follows it.
-#[derive(Default)]
-pub(crate) struct Builder {
+pub(crate) struct Builder<'a> {
+    encoder: &'a NodeEncoder<'a>,
     entries: Vec<(Bytes, Value)>,
     /// `children[l - 1]` holds the pending items of level `l`.
     children: Vec<Vec<Child>>,
@@ -70,7 +70,16 @@ pub(crate) struct Builder {
     blocks: Vec<Block>,
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
+    pub(crate) fn new(encoder: &'a NodeEncoder<'a>) -> Self {
+        Self {
+            encoder,
+            entries: Vec::new(),
+            children: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
     /// Feed an entry. Keys must be fed in strictly increasing order.
     pub(crate) fn push_entry(&mut self, key: Bytes, value: Value) -> Result<(), Error> {
         let end = ends_node(0, &key, self.entries.len() + 1);
@@ -123,7 +132,7 @@ impl Builder {
             Node::Branch(children) => children[0].key.clone(),
         };
         let count = node.count().context(TooLargeSnafu)?;
-        let block = node.encode()?;
+        let block = node.encode_with(self.encoder)?;
         let cid = block.0;
         self.blocks.push(block);
         Ok(Child { key, count, cid })
@@ -151,7 +160,7 @@ impl Builder {
             }
             self.children[level].push(child);
         }
-        let block = Node::Leaf(Vec::new()).encode()?;
+        let block = Node::Leaf(Vec::new()).encode_with(self.encoder)?;
         let cid = block.0;
         self.blocks.push(block);
         Ok(cid)

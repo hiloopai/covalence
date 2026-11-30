@@ -1,0 +1,25 @@
+name = "casProviderLaws"
+defaultTargets = ["CasLaws"]
+
+# Models of the Universal CAS contracts. Core Lean only: no Mathlib, no
+# network fetch. The toolchain is the one the repository's Lake tests pin.
+[[lean_lib]]
+name = "CasLaws"
+roots = [
+  "FsDeltaLaws", "TreeLaws", "StoreLaws",
+  "SnapshotLaws", "SnapshotOverlay", "DualCursor", "RefLaws",
+  "ObjectIndex", "BoardContract", "ArenaPublication", "ArenaGroupCommit", "ArenaMerge", "WikiCatalogue", "ProverArena",
+  "ArenaRetention",
+  "CheckedExport", "MirroredProvider",
+  "MountCache", "KernelLease", "InodeLifecycle", "InodeTimes",
+  "CacheCompaction",
+  "ModelCheck", "HistoryText", "HistoryInput", "HistoryParts", "BrokerReplay", "SnapshotVectors", "DualCursorVectors", "OrderedRead", "OrderedReadVectors",
+  "AppendLog", "Audit",
+  "MountedFork", "VfsReplay", "VfsVectors", "DirectoryCookies", "DirectoryLinks", "WorkerModes", "HeadPermit", "RevocationDelivery", "TreeApi", "GitFileFilter",
+  "RemovedDirectories",
+]
+
+# Prints the JSON test vectors of one model: `lake exe cas-vectors snapshot`.
+[[lean_exe]]
+name = "cas-vectors"
+root = "Vectors"

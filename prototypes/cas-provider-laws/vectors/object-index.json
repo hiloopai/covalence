@@ -1,0 +1,7 @@
+{
+  "assigned": [1, 1, 2, 1, 2],
+  "identities": [null, 1, 2, 2, 2],
+  "third_attachment": {"assigned": 3, "before": [1, 2], "after": [1, 2, 3], "reverse": [1, 2, 3]},
+  "reads": [{"found": null}, {"found": "done"}, "absent"],
+  "incomplete": "missing"
+}

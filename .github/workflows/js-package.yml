@@ -5,10 +5,15 @@ name: JavaScript package
 on:
   push:
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   package:
@@ -18,6 +23,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Free disk for the Nix shell and release build
+        run: |
+          sudo rm --recursive --force -- /usr/local/lib/android
+          df -h "$RUNNER_TEMP"
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install

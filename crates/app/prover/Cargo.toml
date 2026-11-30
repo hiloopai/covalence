@@ -1,0 +1,30 @@
+[package]
+name = "covalence-app-prover"
+description = "Reproducible proof checks over pinned object commits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-checked = { path = "../../cas/checked" }
+covalence-cas-fs = { path = "../../cas/fs" }
+covalence-cas-memory.workspace = true
+covalence-cas-object-index = { path = "../../cas/object-index" }
+covalence-cas-sqlite.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-sqlite.workspace = true
+blake3.workspace = true
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+repo = "https://github.com/cberner/fuser"
+commit = "893dfeb4854828ad7ea1d68c934fa6a6964061f7"
+path = "."
+retrieved = "2026-11-22"
+license = "MIT"
+src_tree = "b6335a0ab39728646eaa8417737ef21b24b47291"

@@ -253,6 +253,34 @@ proptest! {
         union.verify().unwrap();
         prop_assert_eq!(ours.union(&ours, both).unwrap().root(), ours.root());
     }
+
+    /// `diff_iter` yields the changes `diff` returns, which are the model's:
+    /// between unrelated maps, and between a map and an edit of it, which
+    /// share most subtrees.
+    #[test]
+    fn diff_iter_matches_diff(
+        ours in prop_oneof![model(20), model(3000)],
+        theirs in prop_oneof![model(20), model(3000)],
+        edits in prop_oneof![edits(5), edits(300)],
+    ) {
+        let cas = Arc::new(MemoryCas::default());
+        let map = build(&cas, &ours);
+        let edited_model = edited(&ours, &edits);
+        let maps = [
+            (&ours, map.clone()),
+            (&theirs, build(&cas, &theirs)),
+            (&edited_model, map.apply(edits).unwrap()),
+        ];
+        for (old_model, old) in &maps {
+            for (new_model, new) in &maps {
+                let mut diff = old.diff_iter(new).unwrap();
+                let got: Vec<Change> = diff.by_ref().map(Result::unwrap).collect();
+                prop_assert!(diff.next().is_none());
+                prop_assert_eq!(&got, &old.diff(new).unwrap());
+                prop_assert_eq!(got, changes(old_model, new_model));
+            }
+        }
+    }
 }
 
 /// Union reads `other` from its own store and writes to this map's.
@@ -924,6 +952,249 @@ fn diff_learns_heights_from_shared_subtrees() {
     let (old, new) = (Map::open(cas.clone(), old), Map::open(cas.clone(), new));
     assert_eq!(old.diff(&new).unwrap(), [removed(&a), removed(&b)]);
     assert_eq!(cas.take().0, 3);
+}
+
+/// Two maps of 100k entries on `cas` that differ at 50 keys far apart: their
+/// roots, and the changes from the first to the second.
+fn far_apart(cas: &Arc<Counting>) -> (Cid<Bdasl>, Cid<Bdasl>, Vec<Change>) {
+    let key = |i: u64| Bytes::from(format!("key{i:08}"));
+    let entries = (0..100_000).map(|i| (key(i), Value::Integer(i as i64)));
+    let old = Map::build(cas.clone(), entries).unwrap();
+    let changes: Vec<_> = (1000..100_000)
+        .step_by(2000)
+        .map(|i| Change {
+            key: key(i),
+            old: Some(Value::Integer(i as i64)),
+            new: Some(Value::Null),
+        })
+        .collect();
+    let edits = changes
+        .iter()
+        .map(|change| Edit::Insert(change.key.clone(), Value::Null));
+    let new = old.apply(edits).unwrap();
+    (old.root(), new.root(), changes)
+}
+
+/// `diff_iter` reads nodes as it advances: the first of many changes far
+/// apart costs a path in each map and each later one no more, where
+/// collecting them all reads a leaf of each map for every change.
+#[test]
+fn diff_iter_reads_as_it_advances() {
+    let cas = Arc::new(Counting::default());
+    let (old, new, want) = far_apart(&cas);
+    // Maps opened afresh have empty caches, so they read every node they
+    // load from the store.
+    let open = || (Map::open(cas.clone(), old), Map::open(cas.clone(), new));
+
+    // A path from the root to a leaf, in each map.
+    let (a, b) = open();
+    cas.take();
+    a.get(&want[0].key).unwrap();
+    b.get(&want[0].key).unwrap();
+    let paths = cas.take().0;
+
+    let (a, b) = open();
+    let first = a.diff_iter(&b).unwrap().next().unwrap().unwrap();
+    let first_reads = cas.take().0;
+    assert_eq!(first, want[0]);
+    assert!(first_reads <= paths, "{first_reads} reads");
+
+    let (a, b) = open();
+    assert_eq!(a.diff(&b).unwrap(), want);
+    let all_reads = cas.take().0;
+    assert!(all_reads >= 2 * want.len(), "{all_reads} reads");
+    assert!(
+        10 * first_reads <= all_reads,
+        "{first_reads} of {all_reads} reads"
+    );
+
+    // Change by change, the iterator reads the nodes `diff` reads.
+    let (a, b) = open();
+    let mut diff = a.diff_iter(&b).unwrap();
+    let mut reads = cas.take().0;
+    assert_eq!(reads, 2, "the roots");
+    for change in &want {
+        assert_eq!(&diff.next().unwrap().unwrap(), change);
+        let step = cas.take().0;
+        assert!(step <= paths, "{step} reads");
+        reads += step;
+    }
+    assert!(diff.next().is_none());
+    assert_eq!(reads + cas.take().0, all_reads);
+}
+
+/// The leaf of the tree at `root` whose keys include `key`, or would.
+fn leaf_holding(cas: &MemoryCas, root: Cid<Bdasl>, key: &[u8]) -> Cid<Bdasl> {
+    let mut cid = root;
+    loop {
+        let fact = cas.get_fact(&Cid32::from(cid)).unwrap().unwrap();
+        let Value::Map(record) = Value::decode(fact.bytes()).unwrap() else {
+            panic!("not a record");
+        };
+        let Some(Value::List(children)) = record.get("children") else {
+            return cid;
+        };
+        // The last child that starts at or before `key`.
+        let links = children.iter().map_while(|child| match child {
+            Value::List(fields) => match &fields[..] {
+                [Value::Bytes(first), _, Value::Link(link)] if first[..] <= *key => Some(*link),
+                _ => None,
+            },
+            _ => None,
+        });
+        cid = links.last().expect("a child starts at or before the key");
+    }
+}
+
+/// A node missing deep in one map: the iterator yields the changes before
+/// it, then the error, and then stops, where `diff` gives only the error.
+#[test]
+fn diff_iter_stops_at_a_missing_node() {
+    let mut cas = Arc::new(Counting::default());
+    let (old, new, want) = far_apart(&cas);
+    // Lose the leaf of the second map that holds the fourth change.
+    let lost = leaf_holding(&cas.cas, new, &want[3].key);
+    Arc::get_mut(&mut cas).unwrap().lost.push(lost.into());
+    let (old, new) = (Map::open(cas.clone(), old), Map::open(cas.clone(), new));
+    let mut diff = old.diff_iter(&new).unwrap();
+    for change in &want[..3] {
+        assert_eq!(&diff.next().unwrap().unwrap(), change);
+    }
+    assert!(matches!(diff.next(), Some(Err(Error::Missing { cid })) if cid == lost));
+    assert!(diff.next().is_none());
+    assert!(diff.next().is_none());
+    assert!(matches!(old.diff(&new), Err(Error::Missing { cid }) if cid == lost));
+}
+
+/// The changes `old.diff_iter(new)` yields before it fails, and how the
+/// error prints. The iterator must then stop, and `diff` must fail alike.
+fn failing_diff(old: &Map, new: &Map) -> (Vec<Change>, String) {
+    let mut diff = old.diff_iter(new).unwrap();
+    let mut changes = Vec::new();
+    let error = loop {
+        match diff.next().expect("the diff fails") {
+            Ok(change) => changes.push(change),
+            Err(error) => break format!("{error:?}"),
+        }
+    };
+    assert!(diff.next().is_none());
+    assert!(diff.next().is_none());
+    assert_eq!(format!("{:?}", old.diff(new).unwrap_err()), error);
+    (changes, error)
+}
+
+/// An error ends the iterator after the changes before it, whichever map it
+/// is in: a missing or malformed node where it is loaded, and a level found
+/// wrong only when no change is left.
+#[test]
+fn diff_iter_stops_at_the_first_error() {
+    let cas = Arc::new(MemoryCas::default());
+    let [a, b, c, d] = abcd();
+    let (a2, c1) = (key_at("a", 0, false), key_at("c", 1, true));
+    let (d1, f1) = (key_at("d", 0, true), key_at("f", 0, true));
+    let (a, a2, b, c, d) = (&a[..], &a2[..], &b[..], &c[..], &d[..]);
+    let (c1, d1, e, f1, g, h) = (&c1[..], &d1[..], "e", &f1[..], "g", "h");
+    let ab = leaf(&cas, &[a, b]);
+    let aab = leaf(&cas, &[a, a2, b]);
+    let cd = leaf(&cas, &[c, d]);
+    let ce = leaf(&cas, &[c, e]);
+    let de = leaf(&cas, &[d, e]);
+    let gone = unstored(&leaf_value(&[c, "f"]));
+    let over_ce = branch(&cas, &[(c, 2, ce)]);
+    let good = branch(&cas, &[(a, 2, ab), (c, 2, cd)]);
+    // A tree of two levels of branches, as `c1` ends a branch, and a root
+    // that holds its first three leaves, though `c1` should end it.
+    let c1d1 = leaf(&cas, &[c1, d1]);
+    let ef = leaf(&cas, &[e, f1]);
+    let gh = leaf(&cas, &[g, h]);
+    let left = branch(&cas, &[(a, 2, ab), (c1, 2, c1d1)]);
+    let right = branch(&cas, &[(e, 2, ef), (g, 2, gh)]);
+    let tall = branch(&cas, &[(a, 4, left), (e, 4, right)]);
+    let flat = branch(&cas, &[(a, 2, ab), (c1, 2, c1d1), (e, 2, ef)]);
+    assert_eq!(malformed(&cas, tall), None);
+    assert_eq!(malformed(&cas, flat), Some(flat));
+    let added = |key: &str| Change {
+        key: key.to_owned().into(),
+        old: None,
+        new: Some(Value::Null),
+    };
+    let removed = |key: &str| Change {
+        key: key.to_owned().into(),
+        old: Some(Value::Null),
+        new: None,
+    };
+    // Each pair of trees, the changes from the first to the second before
+    // the error, and the error.
+    for (old, new, changes, error) in [
+        // A leaf that is not stored.
+        (
+            good,
+            branch(&cas, &[(a, 3, aab), (c, 2, gone)]),
+            vec![added(a2)],
+            Error::Missing { cid: gone },
+        ),
+        // A leaf that does not start at its key.
+        (
+            good,
+            branch(&cas, &[(a, 3, aab), (c, 2, de)]),
+            vec![added(a2)],
+            Error::Malformed { cid: de },
+        ),
+        // A leaf one level below its sibling `ab`. The diff skips `ab` and
+        // loads the deeper leaf, so it learns only at the end that `ab` is
+        // not at the same level in both trees.
+        (
+            good,
+            branch(&cas, &[(a, 2, ab), (c, 2, over_ce)]),
+            vec![removed(d), added(e)],
+            Error::Malformed { cid: ab },
+        ),
+        // The diff skips every leaf of `flat`, so it learns the level of
+        // that root, and rejects it, only at the end.
+        (
+            tall,
+            flat,
+            vec![removed(g), removed(h)],
+            Error::Malformed { cid: flat },
+        ),
+    ] {
+        let (old, new) = (Map::open(cas.clone(), old), Map::open(cas.clone(), new));
+        let error = format!("{error:?}");
+        assert_eq!(failing_diff(&old, &new), (changes.clone(), error.clone()));
+        // The other way round, the opposite changes and the same error.
+        let opposite = changes.into_iter().map(|change| Change {
+            key: change.key,
+            old: change.new,
+            new: change.old,
+        });
+        assert_eq!(failing_diff(&new, &old), (opposite.collect(), error));
+    }
+}
+
+/// Equal roots are equal maps: the iterator is empty and reads nothing, not
+/// even a root. Other roots are read at once.
+#[test]
+fn diff_iter_of_equal_roots_reads_nothing() {
+    let cas = Arc::new(Counting::default());
+    let key = |i: u32| Bytes::from(format!("key{i:05}"));
+    let entries = (0..10_000).map(|i| (key(i), Value::Null));
+    let root = Map::build(cas.clone(), entries).unwrap().root();
+    // Opened apart, the maps share no cache.
+    let (map, same) = (Map::open(cas.clone(), root), Map::open(cas.clone(), root));
+    cas.take();
+    let mut diff = map.diff_iter(&same).unwrap();
+    assert!(diff.next().is_none());
+    assert!(diff.next().is_none());
+    assert!(map.diff(&same).unwrap().is_empty());
+    assert_eq!(cas.take().0, 0);
+    // Not even roots that are not stored.
+    let missing = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, b"missing");
+    let nowhere = Map::open(cas.clone(), missing);
+    assert!(nowhere.diff_iter(&nowhere).unwrap().next().is_none());
+    assert_eq!(cas.take().0, 0);
+    // Different roots are read at once, so a missing one fails `diff_iter`.
+    assert!(matches!(map.diff_iter(&nowhere), Err(Error::Missing { cid }) if cid == missing));
+    assert!(matches!(nowhere.diff_iter(&map), Err(Error::Missing { cid }) if cid == missing));
 }
 
 /// Maps derived from one another, or made with `at`, read a checked node

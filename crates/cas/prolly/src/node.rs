@@ -107,6 +107,13 @@ impl Node {
 
     /// The DRISL encoding and its CID. Counts must be DASL integers.
     pub(crate) fn encode(&self) -> Result<(Cid<Bdasl>, Bytes), Error> {
+        self.encode_with(&Value::encode)
+    }
+
+    pub(crate) fn encode_with(
+        &self,
+        encoder: &crate::NodeEncoder<'_>,
+    ) -> Result<(Cid<Bdasl>, Bytes), Error> {
         let (kind, field, items) = match self {
             Node::Leaf(entries) => (
                 LEAF,
@@ -136,7 +143,7 @@ impl Node {
             ("$type".to_owned(), Value::String(kind.to_owned())),
             (field.to_owned(), Value::List(items)),
         ]);
-        let bytes = Value::Map(record).encode()?;
+        let bytes = encoder(&Value::Map(record))?;
         let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &bytes);
         Ok((cid, bytes.into()))
     }

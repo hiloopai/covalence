@@ -27,7 +27,12 @@ pwd >> "$GLU_TEST_CWD"
 printf '%s\n' "${RUSTDOCFLAGS:-}" >> "$GLU_TEST_RUSTDOCFLAGS"
 if [ "${GLU_TEST_FAIL_PROGRAM:-}" = "${0##*/}" ]; then exit 23; fi
 if [ "${GLU_TEST_STATUS:-0}" != 0 ]; then exit "$GLU_TEST_STATUS"; fi
-if [ "${3:-}" = pip ] && [ "${PIP_CONFIG_FILE:-}" != /dev/null ]; then exit 24; fi
+if [ "${3:-}" = pip ] && [ "${4:-}" = --isolated ] && [ "${PIP_CONFIG_FILE:-}" != /dev/null ]; then exit 24; fi
+if [ "${3:-}" = pip ] && [ "${7:-}" = --only-binary=:all: ] && [ "${GLU_TEST_TEST_DEPS_FAIL:-0}" = 1 ]; then exit 27; fi
+if [ "${3:-}" = unittest ] && [ "${GLU_TEST_UNITTEST_FAIL:-0}" = 1 ]; then exit 30; fi
+if [ "${3:-}" = pytest ]; then
+  if [ "${4:-}" != -c ] || [ "${PYTEST_DISABLE_PLUGIN_AUTOLOAD:-}" != 1 ]; then exit 29; fi
+fi
 case "${0##*/}" in
   cargo)
     if [ "${1:-}" = install ]; then
@@ -35,6 +40,24 @@ case "${0##*/}" in
       mkdir -p "$2/bin"
       cp "$0" "$2/bin/wasm-bindgen"
     fi
+    if [ "${1:-}" = build ] && [ "${4:-}" = covalence-cas-sqlite ]; then
+      if [ "${GLU_TEST_PEER_BUILD_FAIL:-0}" = 1 ]; then exit 25; fi
+      if [ "${GLU_TEST_PEER_MISSING:-0}" != 1 ]; then
+        mkdir -p "$8/debug/examples"
+        cp "$0" "$8/debug/examples/storage_peer"
+      fi
+    fi
+    ;;
+  python)
+    case "${7:-}" in
+      */crates/python/tests)
+        if [ "${GLU_TEST_PYTEST_FAIL:-0}" = 1 ]; then exit 28; fi
+        ;;
+      */crates/python/interop)
+        printf '%s\n' "${COVALENCE_STORAGE_PEER:-}" > "$GLU_TEST_PEER_PATH"
+        if [ "${GLU_TEST_INTEROP_FAIL:-0}" = 1 ]; then exit 26; fi
+        ;;
+    esac
     ;;
   maturin)
     while [ "$1" != --out ]; do shift; done
@@ -46,6 +69,9 @@ case "${0##*/}" in
     mkdir -p "$2"
     ;;
   python3)
+    if [ "${1:-}" = -I ] && [ "${2:-}" = -c ]; then
+      [ "${GLU_TEST_PREINSTALLED:-0}" = 1 ] || exit 1
+    fi
     if [ "${1:-}" = -I ] && [ "${2:-}" = -m ] && [ "${3:-}" = venv ]; then
       mkdir -p "$4/bin"
       cp "$0" "$4/bin/python"
@@ -80,6 +106,7 @@ esac
             .env("GLU_TEST_CWD", self.dir.join("cwd"))
             .env("GLU_TEST_CALLS", self.dir.join("calls"))
             .env("GLU_TEST_RUSTDOCFLAGS", self.dir.join("rustdocflags"))
+            .env("GLU_TEST_PEER_PATH", self.dir.join("peer-path"))
             .env_remove("RUSTDOCFLAGS");
         command
     }
@@ -284,8 +311,14 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
             "cargo",
             "cargo",
             "cargo",
+            "cargo",
+            "python3",
             "python3",
             "python",
+            "python",
+            "python",
+            "python",
+            "cargo",
             "python",
             "node"
         ]
@@ -301,12 +334,43 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
         args.windows(2)
             .any(|pair| pair == ["-p", "covalence-blob-verify"])
     );
+    assert!(args.windows(4).any(|args| args
+        == [
+            "-p",
+            "covalence-cas-object-index",
+            "--features",
+            "retention"
+        ]));
     for codec in ["zstd", "deflate", "brotli"] {
         assert!(args.windows(2).any(|pair| pair == ["--features", codec]));
     }
     assert_eq!(args.iter().filter(|arg| *arg == "--isolated").count(), 1);
-    assert_eq!(args.iter().filter(|arg| *arg == "-I").count(), 4);
+    assert_eq!(args.iter().filter(|arg| *arg == "-I").count(), 8);
+    assert!(args.iter().any(|arg| arg == "--require-hashes"));
     assert!(!args.iter().any(|arg| arg == "--clear"));
+    assert_eq!(args.iter().filter(|arg| *arg == "pytest").count(), 2);
+    assert_eq!(
+        args.iter()
+            .filter(|arg| arg.ends_with("crates/python/pyproject.toml"))
+            .count(),
+        2
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg.ends_with("crates/python/requirements-test.txt"))
+    );
+    assert!(
+        args.windows(3)
+            .any(|args| args == ["unittest", "discover", "-s"])
+    );
+    assert_eq!(args.iter().filter(|arg| *arg == "storage_peer").count(), 1);
+    let peer = fs::read_to_string(fixture.dir.join("peer-path")).unwrap();
+    assert_eq!(
+        PathBuf::from(peer.trim()),
+        fixture
+            .dir
+            .join("target/glu/storage-interop/debug/examples/storage_peer")
+    );
     // Python runs in its test environment; the JavaScript tests last, from
     // the checkout.
     let cwds = fixture.cwds();
@@ -412,4 +476,80 @@ fn changelog_checker_regression_cases() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn interop_build_missing_artifact_and_test_failures_stop_the_pipeline() {
+    for (name, variable, status, diagnostic) in [
+        ("peer_build", "GLU_TEST_PEER_BUILD_FAIL", 25, "Cargo failed"),
+        (
+            "peer_missing",
+            "GLU_TEST_PEER_MISSING",
+            1,
+            "artifact operation failed",
+        ),
+        (
+            "interop",
+            "GLU_TEST_INTEROP_FAIL",
+            26,
+            "SQLite interoperability tests failed",
+        ),
+    ] {
+        let fixture = Fixture::new(name);
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_glu"))
+            .arg("ci")
+            .env(variable, "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+        if variable != "GLU_TEST_INTEROP_FAIL" {
+            assert!(!fixture.dir.join("peer-path").exists());
+        }
+    }
+}
+
+#[test]
+fn python_dependency_and_suite_failures_stop_before_interop_build() {
+    for (name, variable, status) in [
+        ("test_dependencies", "GLU_TEST_TEST_DEPS_FAIL", 27),
+        ("pytest", "GLU_TEST_PYTEST_FAIL", 28),
+        ("unittest", "GLU_TEST_UNITTEST_FAIL", 30),
+    ] {
+        let fixture = Fixture::new(name);
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_glu"))
+            .arg("ci")
+            .env(variable, "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert!(!fixture.args().iter().any(|arg| arg == "storage_peer"));
+        assert!(!fixture.dir.join("peer-path").exists());
+    }
+}
+
+#[test]
+fn python_ci_uses_preinstalled_test_tools_without_fetching_dependencies() {
+    let fixture = Fixture::new("python_preinstalled");
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_glu"))
+        .arg("ci")
+        .env("GLU_TEST_PREINSTALLED", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let args = fixture.args();
+    assert!(args.iter().any(|arg| arg == "--system-site-packages"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.ends_with("requirements-test.txt"))
+    );
+    assert!(args.iter().any(|arg| arg == "--no-index"));
+    assert!(args.iter().any(|arg| arg == "unittest"));
 }

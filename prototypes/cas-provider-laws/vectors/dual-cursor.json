@@ -1,0 +1,696 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "name": "lost-hosted-ack-and-successor-write",
+      "mode": "hosted",
+      "allow_mixed": false,
+      "steps": [
+        {
+          "op": "freeze",
+          "request": 90,
+          "durability": "local",
+          "outcome": "mode_denied",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 0,
+            "pending": null
+          }
+        },
+        {
+          "op": "write",
+          "value": 11,
+          "outcome": "written",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": null
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 1,
+          "durability": "hosted",
+          "outcome": "frozen",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "write",
+          "value": 22,
+          "outcome": "written",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 1,
+          "durability": "hosted",
+          "outcome": "frozen",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 2,
+          "durability": "hosted",
+          "outcome": "busy",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "crash",
+          "outcome": "reopened",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "finalize",
+          "request": 1,
+          "outcome": "hosted_committed",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "crash",
+          "outcome": "reopened",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "retry",
+          "request": 1,
+          "outcome": "replayed",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 22,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "ack",
+          "request": 1,
+          "outcome": "acknowledged",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 22,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "ack",
+          "request": 1,
+          "outcome": "replayed",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 22,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 2,
+          "durability": "hosted",
+          "outcome": "frozen",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 22,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 2,
+              "previous": {"generation": 1, "tree": 11},
+              "tree": 22,
+              "successor": 3
+            }
+          }
+        },
+        {
+          "op": "finalize",
+          "request": 2,
+          "outcome": "hosted_committed",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 2, "tree": 22},
+            "live": 22,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 2,
+              "previous": {"generation": 1, "tree": 11},
+              "tree": 22,
+              "successor": 3
+            }
+          },
+          "receipt": {
+            "request": 2,
+            "cut": 2,
+            "revision": 2,
+            "previous": {"generation": 1, "tree": 11},
+            "tree": 22,
+            "generation": 2,
+            "stamp": 2
+          }
+        },
+        {
+          "op": "ack",
+          "request": 2,
+          "outcome": "acknowledged",
+          "state": {
+            "local": {"generation": 2, "tree": 22},
+            "hosted": {"generation": 2, "tree": 22},
+            "live": 22,
+            "pending": null
+          },
+          "receipt": {
+            "request": 2,
+            "cut": 2,
+            "revision": 2,
+            "previous": {"generation": 1, "tree": 11},
+            "tree": 22,
+            "generation": 2,
+            "stamp": 2
+          }
+        },
+        {
+          "op": "retry",
+          "request": 1,
+          "outcome": "replayed",
+          "state": {
+            "local": {"generation": 2, "tree": 22},
+            "hosted": {"generation": 2, "tree": 22},
+            "live": 22,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "two-hosted-cuts-at-one-revision",
+      "mode": "hosted",
+      "allow_mixed": false,
+      "steps": [
+        {
+          "op": "write",
+          "value": 11,
+          "outcome": "written",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": null
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 1,
+          "durability": "hosted",
+          "outcome": "frozen",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          }
+        },
+        {
+          "op": "finalize",
+          "request": 1,
+          "outcome": "hosted_committed",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 11,
+            "pending": {
+              "request": 1,
+              "cut": 1,
+              "revision": 1,
+              "previous": {"generation": 0, "tree": 0},
+              "tree": 11,
+              "successor": 2
+            }
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "ack",
+          "request": 1,
+          "outcome": "acknowledged",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 11,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 2,
+          "durability": "hosted",
+          "outcome": "frozen",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 1, "tree": 11},
+            "live": 11,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 1,
+              "previous": {"generation": 1, "tree": 11},
+              "tree": 11,
+              "successor": 3
+            }
+          }
+        },
+        {
+          "op": "finalize",
+          "request": 2,
+          "outcome": "hosted_committed",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 2, "tree": 11},
+            "live": 11,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 1,
+              "previous": {"generation": 1, "tree": 11},
+              "tree": 11,
+              "successor": 3
+            }
+          },
+          "receipt": {
+            "request": 2,
+            "cut": 2,
+            "revision": 1,
+            "previous": {"generation": 1, "tree": 11},
+            "tree": 11,
+            "generation": 2,
+            "stamp": 2
+          }
+        },
+        {
+          "op": "ack",
+          "request": 2,
+          "outcome": "acknowledged",
+          "state": {
+            "local": {"generation": 2, "tree": 11},
+            "hosted": {"generation": 2, "tree": 11},
+            "live": 11,
+            "pending": null
+          },
+          "receipt": {
+            "request": 2,
+            "cut": 2,
+            "revision": 1,
+            "previous": {"generation": 1, "tree": 11},
+            "tree": 11,
+            "generation": 2,
+            "stamp": 2
+          }
+        },
+        {
+          "op": "retry",
+          "request": 1,
+          "outcome": "replayed",
+          "state": {
+            "local": {"generation": 2, "tree": 11},
+            "hosted": {"generation": 2, "tree": 11},
+            "live": 11,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "local-reopen-and-replay",
+      "mode": "local",
+      "allow_mixed": false,
+      "steps": [
+        {
+          "op": "write",
+          "value": 11,
+          "outcome": "written",
+          "state": {
+            "local": {"generation": 0, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": null
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 1,
+          "durability": "local",
+          "outcome": "local_committed",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "crash",
+          "outcome": "reopened",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": null
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 1,
+          "durability": "local",
+          "outcome": "replayed",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 11,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 1,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 11,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "write",
+          "value": 22,
+          "outcome": "written",
+          "state": {
+            "local": {"generation": 1, "tree": 11},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 22,
+            "pending": null
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 2,
+          "durability": "local",
+          "outcome": "local_committed",
+          "state": {
+            "local": {"generation": 2, "tree": 22},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 22,
+            "pending": null
+          },
+          "receipt": {
+            "request": 2,
+            "cut": 2,
+            "revision": 2,
+            "previous": {"generation": 1, "tree": 11},
+            "tree": 22,
+            "generation": 2,
+            "stamp": 2
+          }
+        }
+      ]
+    },
+    {
+      "name": "mixed-local-noop-blocks-hosted",
+      "mode": "hosted",
+      "allow_mixed": true,
+      "steps": [
+        {
+          "op": "freeze",
+          "request": 1,
+          "durability": "local",
+          "outcome": "local_committed",
+          "state": {
+            "local": {"generation": 1, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 0,
+            "pending": null
+          },
+          "receipt": {
+            "request": 1,
+            "cut": 1,
+            "revision": 0,
+            "previous": {"generation": 0, "tree": 0},
+            "tree": 0,
+            "generation": 1,
+            "stamp": 1
+          }
+        },
+        {
+          "op": "freeze",
+          "request": 2,
+          "durability": "hosted",
+          "outcome": "frozen",
+          "state": {
+            "local": {"generation": 1, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 0,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 0,
+              "previous": {"generation": 1, "tree": 0},
+              "tree": 0,
+              "successor": 3
+            }
+          }
+        },
+        {
+          "op": "finalize",
+          "request": 2,
+          "outcome": "cursor_conflict",
+          "state": {
+            "local": {"generation": 1, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 0,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 0,
+              "previous": {"generation": 1, "tree": 0},
+              "tree": 0,
+              "successor": 3
+            }
+          }
+        },
+        {
+          "op": "crash",
+          "outcome": "reopened",
+          "state": {
+            "local": {"generation": 1, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 0,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 0,
+              "previous": {"generation": 1, "tree": 0},
+              "tree": 0,
+              "successor": 3
+            }
+          }
+        },
+        {
+          "op": "retry",
+          "request": 2,
+          "outcome": "cursor_conflict",
+          "state": {
+            "local": {"generation": 1, "tree": 0},
+            "hosted": {"generation": 0, "tree": 0},
+            "live": 0,
+            "pending": {
+              "request": 2,
+              "cut": 2,
+              "revision": 0,
+              "previous": {"generation": 1, "tree": 0},
+              "tree": 0,
+              "successor": 3
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -22,7 +22,9 @@ covalence-lib-sqlite.workspace = true
 [dev-dependencies]
 covalence-lib-rand.workspace = true
 covalence-lib-sqlite = { workspace = true, features = ["hooks"] }
+anyhow = "1"
 pollster = "1.0.1"
+serde_json = "1"
 tempfile = "3.27.0"
 
 [package.metadata.docs.rs]

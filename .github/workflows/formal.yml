@@ -1,0 +1,44 @@
+name: Formal models
+
+# Build every Lean model in the repository (formal/lean-models.sh): typecheck
+# with warnings as errors, audit the axioms, and check that the test vectors
+# are what the models generate. Runs on every pull request, so that it can be
+# a required check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same ref supersedes the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # The same release and checksum as ci-lake.yml, which the lean-toolchain
+      # file of the models names.
+      - name: Install the pinned Lean release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/leanprover/lean4-nightly/releases/download/nightly-2026-10-30/lean-4.37.0-nightly-2026-10-30-linux.tar.zst \
+            --output lean.tar.zst
+          echo '4cdb35bfebccab607403d642081b12fa01c9b2e79b9f9ab323f95803e9b8abc8  lean.tar.zst' | sha256sum --check
+          mkdir lean
+          tar --zstd -xf lean.tar.zst --strip-components=1 -C lean
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - name: Build every model, audit the axioms and compare the vectors
+        run: formal/lean-models.sh

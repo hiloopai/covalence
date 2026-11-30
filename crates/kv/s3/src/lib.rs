@@ -42,6 +42,7 @@ use std::{
     fmt,
     io::{self, Read},
     panic::{self, AssertUnwindSafe},
+    path::Path,
     str::FromStr,
     sync::{
         Mutex, PoisonError,
@@ -64,6 +65,7 @@ use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::{OptionExt, ResultExt, Snafu};
 pub use rusty_s3::Credentials;
 use rusty_s3::{Bucket, BucketError, UrlStyle};
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use ureq::unversioned::{resolver::DefaultResolver, transport::DefaultConnector};
 
 /// Errors from configuring and using an S3 store.
@@ -184,6 +186,15 @@ pub enum Error {
         /// The field.
         field: &'static str,
     },
+    /// The provided identifier is not a single strong S3 ETag.
+    #[snafu(display("expected a single strong S3 ETag"))]
+    InvalidETag,
+    /// A bounded read exceeded the caller's limit.
+    #[snafu(display("S3 value exceeds the {limit}-byte read limit"))]
+    ReadLimit {
+        /// Maximum accepted length in bytes.
+        limit: u64,
+    },
     /// The value changed between the ranged GETs reading it.
     #[snafu(display("the S3 value changed while it was read"))]
     Changed,
@@ -206,6 +217,17 @@ pub enum Error {
     /// The AWS configuration names no region.
     #[snafu(display("no AWS region: pass one, or set AWS_REGION or a profile's region"))]
     Region,
+    /// An enrolled endpoint must be an HTTPS origin.
+    #[snafu(display(
+        "expected an HTTPS S3 authority without a path, credentials, query or fragment"
+    ))]
+    AuthorityEndpoint,
+    /// The enrolled TLS root could not be parsed.
+    #[snafu(display("invalid S3 authority CA certificate: {source}"))]
+    AuthorityCertificate {
+        /// The certificate parser's error.
+        source: ureq::Error,
+    },
     /// The AWS credential chain found no credentials, or failed to fetch them.
     #[snafu(display("could not load AWS credentials: {source}"))]
     Credentials {
@@ -613,6 +635,7 @@ impl S3Kv {
             region,
             location,
             Source::Static(credentials),
+            TlsConfig::default(),
         )
     }
 
@@ -622,6 +645,7 @@ impl S3Kv {
         region: &str,
         location: S3Location,
         credentials: Source,
+        tls: TlsConfig,
     ) -> Result<Self, Error> {
         let url = url::Url::parse(endpoint).context(EndpointSnafu { endpoint })?;
         let bucket =
@@ -630,7 +654,7 @@ impl S3Kv {
             bucket,
             prefix: location.prefix,
             credentials,
-            agent: agent(IDLE_CONNECTIONS, ADDRESS_REUSE),
+            agent: agent(IDLE_CONNECTIONS, ADDRESS_REUSE, tls),
             idle_connections: IDLE_CONNECTIONS,
             address_reuse: ADDRESS_REUSE,
             part: PART,
@@ -665,7 +689,11 @@ impl S3Kv {
     /// pool and reused addresses.
     pub fn max_idle_connections(mut self, connections: usize) -> Self {
         self.idle_connections = connections;
-        self.agent = agent(self.idle_connections, self.address_reuse);
+        self.agent = agent(
+            self.idle_connections,
+            self.address_reuse,
+            self.agent.config().tls_config().clone(),
+        );
         self
     }
 
@@ -677,7 +705,11 @@ impl S3Kv {
     /// any existing pool and reused addresses.
     pub fn address_reuse(mut self, period: Duration) -> Self {
         self.address_reuse = period;
-        self.agent = agent(self.idle_connections, self.address_reuse);
+        self.agent = agent(
+            self.idle_connections,
+            self.address_reuse,
+            self.agent.config().tls_config().clone(),
+        );
         self
     }
 
@@ -724,7 +756,7 @@ impl S3Kv {
     /// metadata, which takes a moment off EC2 unless a region is set. This
     /// may be called inside an async runtime, though it blocks.
     pub fn from_aws(location: S3Location, options: &AwsOptions) -> Result<Self, Error> {
-        Self::from_aws_seeded(location, options, None)
+        Self::from_aws_at(location, options, None, None, TlsConfig::default())
     }
 
     /// As [`S3Kv::from_aws`], but sign with `credentials`, which another
@@ -739,7 +771,13 @@ impl S3Kv {
         credentials: Credentials,
         expiry: SystemTime,
     ) -> Result<Self, Error> {
-        Self::from_aws_seeded(location, options, Some((credentials, Some(expiry))))
+        Self::from_aws_at(
+            location,
+            options,
+            Some((credentials, Some(expiry))),
+            None,
+            TlsConfig::default(),
+        )
     }
 
     /// The credentials the next request signs with, and when they expire:
@@ -760,10 +798,37 @@ impl S3Kv {
         }
     }
 
-    fn from_aws_seeded(
+    /// A store at an explicitly enrolled HTTPS origin.
+    ///
+    /// Verifies the server's hostname and TLS certificate for all requests.
+    /// With a PEM CA certificate file, trusts only that CA for the store.
+    /// AWS configuration supplies the region and credentials, while the
+    /// provided origin determines the endpoint. Redirects are disabled.
+    pub fn from_aws_https(
+        location: S3Location,
+        options: &AwsOptions,
+        endpoint: &str,
+        ca_certificate: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let endpoint = authority_origin(endpoint)?;
+        let tls = if let Some(path) = ca_certificate {
+            let pem = std::fs::read(path).context(IoSnafu)?;
+            let cert = Certificate::from_pem(&pem).context(AuthorityCertificateSnafu)?;
+            TlsConfig::builder()
+                .root_certs(RootCerts::from([cert]))
+                .build()
+        } else {
+            TlsConfig::default()
+        };
+        Self::from_aws_at(location, options, None, Some(endpoint.as_str()), tls)
+    }
+
+    fn from_aws_at(
         location: S3Location,
         options: &AwsOptions,
         seed: Option<(Credentials, Option<SystemTime>)>,
+        endpoint: Option<&str>,
+        tls: TlsConfig,
     ) -> Result<Self, Error> {
         let runtime = Runtime::new()?;
         let http = aws_smithy_http_client::Builder::new()
@@ -785,7 +850,7 @@ impl S3Kv {
         }
         let config = block_on(runtime.get(), loader.load())?;
         let region = config.region().context(RegionSnafu)?.to_string();
-        let (endpoint, style) = match config.endpoint_url() {
+        let (endpoint, style) = match endpoint.or_else(|| config.endpoint_url()) {
             Some(endpoint) => (endpoint.to_owned(), UrlStyle::Path),
             // Acceleration answers only on the bucket's own host name.
             None if options.accelerate => (
@@ -805,7 +870,7 @@ impl S3Kv {
                 source: CredentialsError::not_loaded("no credential provider configured"),
             })?;
         let source = Source::Provider(Box::new(Cached::new(runtime, provider, seed)));
-        Self::with_source(&endpoint, style, &region, location, source)
+        Self::with_source(&endpoint, style, &region, location, source, tls)
     }
 
     /// The credentials to sign the next request with.
@@ -940,8 +1005,9 @@ impl S3Kv {
 
 /// An agent keeping up to `connections` idle connections across shared calls,
 /// which reuses the endpoint's addresses for `address_reuse`.
-fn agent(connections: usize, address_reuse: Duration) -> ureq::Agent {
+fn agent(connections: usize, address_reuse: Duration, tls: TlsConfig) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
+        .tls_config(tls)
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(TIMEOUT))
@@ -953,6 +1019,33 @@ fn agent(connections: usize, address_reuse: Duration) -> ureq::Agent {
         DefaultConnector::default(),
         resolve::Reusing::new(DefaultResolver::default(), address_reuse),
     )
+}
+
+fn authority_origin(endpoint: &str) -> Result<url::Url, Error> {
+    let url = url::Url::parse(endpoint).map_err(|_| Error::AuthorityEndpoint)?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::AuthorityEndpoint);
+    }
+    Ok(url)
+}
+
+fn exact_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .is_some_and(|inner| {
+            !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+        })
 }
 
 /// The status and body of a response, read into `buffer`, reading at most
@@ -1133,7 +1226,7 @@ mod tests {
         ProvideCredentials, SharedCredentialsProvider, future::ProvideCredentials as Future,
     };
 
-    use super::{Cached, REFRESH, Runtime};
+    use super::{Cached, Error, REFRESH, Runtime, authority_origin};
 
     /// A provider counting its calls, whose credentials last `lifetime`.
     #[derive(Debug)]
@@ -1179,6 +1272,24 @@ mod tests {
             })
             .collect();
         (keys, calls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn enrolled_authority_requires_an_https_origin() {
+        for endpoint in [
+            "http://store.example",
+            "https://someone@store.example",
+            "https://store.example/other",
+            "https://store.example/?query",
+            "https://store.example/#fragment",
+        ] {
+            assert!(matches!(
+                authority_origin(endpoint),
+                Err(Error::AuthorityEndpoint)
+            ));
+        }
+        let origin = authority_origin("https://store.example:9443").unwrap();
+        assert_eq!(origin.as_str(), "https://store.example:9443/");
     }
 
     #[test]

@@ -19,6 +19,9 @@ mod fact;
 mod git;
 mod multicodec;
 mod o256;
+#[cfg(feature = "checked-ranges")]
+/// Verified byte intervals and object extents.
+pub mod range;
 /// Storages: how a [`Cid`] stores its bytes.
 pub mod storage;
 

@@ -27,6 +27,12 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      # The installation test downloads another Lean release and stores a copy
+      # in its local object store before restoring it from the pool.
+      - name: Free disk for toolchain installation tests
+        run: |
+          sudo rm --recursive --force -- /usr/local/lib/android
+          df -h "$RUNNER_TEMP"
       - name: Install the tested Lean release
         shell: bash
         env:
@@ -41,7 +47,15 @@ jobs:
           echo "$SHA256  lean.tar.zst" | sha256sum --check
           mkdir lean
           tar --zstd -xf lean.tar.zst --strip-components=1 -C lean
+          rm -- lean.tar.zst
           echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      # The checker project pins nightly-2026-10-30.
+      - name: Build and run the independent VFS checker off-mount
+        if: matrix.lean.nightly == 'nightly-2026-10-30'
+        working-directory: crates/cas/mount/clients/independent/lean
+        run: |
+          lake build
+          test "$(lake env lean --run Check.lean)" = 52164
       # Thomas owns these pins until Lean ships the scalar-array, NUL-string,
       # and explicit-stack fixes (leangz#12, #15, and #22).
       - name: Prepare the pinned archive codec

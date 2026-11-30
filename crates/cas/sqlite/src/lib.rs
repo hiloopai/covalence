@@ -22,9 +22,14 @@
 //! ```
 #![deny(missing_docs)]
 
-use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, mpsc},
+};
 
 use covalence_cas_trait::{
     AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, map, ready,
@@ -75,13 +80,55 @@ use covalence_lib_sqlite::{Connection, OptionalExtension};
 /// - [`Cas::info`] is `{"name": "sqlite", "id": <hex id or null>}`;
 ///   [`Cas::stats`] counts `blocks` and the `bytes` of inline data.
 ///
-/// One connection, behind a mutex, serves every caller. Files use SQLite's
+/// Concurrent puts may share a transaction; each returns after commit or rollback.
+/// File-backed reads share a bounded pool of read-only connections, which
+/// read with system calls unless [`SqliteCas::set_mmap_size`] maps the file. Writes
+/// and private in-memory databases use a single connection. Files use SQLite's
 /// write-ahead log (`journal_mode = WAL`) with `synchronous = NORMAL`. The
 /// async methods call the sync ones, so they block.
 pub struct SqliteCas {
+    // SQLite checkpoints on last close if that handle is writable. Struct
+    // fields drop in declaration order, so release our readers first.
+    readers: Vec<Mutex<Connection>>,
     db: Mutex<Connection>,
+    // None while idle; otherwise exactly one caller owns the writer turn.
+    waiting: Mutex<Option<VecDeque<Waiter>>>,
     policy: Sha256Policy,
 }
+
+// Stable affinity keeps prepared statements and SQLite page caches useful.
+// The TLS holds no connections, so dropping the store releases every handle.
+static NEXT_READER: AtomicUsize = AtomicUsize::new(0);
+thread_local! { static READER: usize = NEXT_READER.fetch_add(1, Ordering::Relaxed); }
+
+const SELECT_DATA: &str = "SELECT storage, data FROM hashes JOIN blobs USING (blobid)
+                           WHERE digest = ?1 AND hashfn = ?2";
+const SELECT_BLOB: &str = "SELECT blobid, storage FROM hashes JOIN blobs USING (blobid)
+                           WHERE digest = ?1 AND hashfn = ?2";
+
+struct BlockWrite {
+    blake3: Blake3,
+    sha256: Option<[u8; 32]>,
+    data: Bytes,
+}
+
+type CommitResult = Result<(), Arc<rusqlite::Error>>;
+type Waiter = (BlockWrite, mpsc::Sender<Turn>);
+enum Turn {
+    Commit(BlockWrite),
+    Finished(CommitResult),
+}
+
+/// A batch exceeded 128 keys or 16 MiB of payload.
+#[derive(Debug, Snafu)]
+#[snafu(
+    crate_root(covalence_lib_error::snafu),
+    display("SQLite block batch exceeds 128 keys or 16 MiB")
+)]
+pub struct BatchLimit;
+
+const BATCH_KEYS: usize = 128;
+const BATCH_BYTES: usize = 16 << 20;
 
 /// When a store gives a block its SHA-256 row.
 ///
@@ -201,8 +248,9 @@ impl SqliteCas {
             Some(policy) => {
                 let [hashes, on_demand] = policy.codes();
                 db.execute(
-                    "INSERT OR REPLACE INTO meta (key, value)
-                    VALUES ('hashes', ?1), ('on-demand', ?2)",
+                    "INSERT INTO meta (key, value) VALUES ('hashes', ?1), ('on-demand', ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                     WHERE meta.value IS NOT excluded.value",
                     [hashes.as_bytes(), on_demand.as_bytes()],
                 )
                 .map_err(backend)?;
@@ -210,10 +258,45 @@ impl SqliteCas {
             }
             None => recorded_policy(&db)?.unwrap_or_default(),
         };
+        let mut readers = Vec::new();
+        if let Some(path) = db.path().filter(|p| !p.is_empty()) {
+            let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            for _ in 0..count {
+                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let reader = Connection::open_with_flags(path, flags).map_err(backend)?;
+                reader
+                    .execute_batch("PRAGMA cache_size = -512;")
+                    .map_err(backend)?;
+                // Load the schema once rather than on a burst of first reads.
+                drop(reader.prepare_cached(SELECT_DATA).map_err(backend)?);
+                readers.push(Mutex::new(reader));
+            }
+        }
         Ok(Self {
             db: Mutex::new(db),
+            readers,
+            waiting: Mutex::default(),
             policy,
         })
+    }
+
+    /// Memory-map up to `bytes` of the database file for pooled reads
+    /// (`PRAGMA mmap_size` on each read-only connection); 0 turns it off.
+    ///
+    /// Off by default. Mapped reads skip read(2), so syscall I/O accounting
+    /// no longer sees them, and an I/O error on a mapped page can raise
+    /// SIGBUS instead of returning an error. In-memory stores and writes are
+    /// unaffected.
+    pub fn set_mmap_size(&self, bytes: u64) -> Result<(), Error> {
+        for reader in &self.readers {
+            reader
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("PRAGMA mmap_size = {bytes};"))
+                .map_err(backend)?;
+        }
+        Ok(())
     }
 
     /// The connection.
@@ -221,9 +304,110 @@ impl SqliteCas {
         self.db.lock().unwrap()
     }
 
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            self.db()
+        } else {
+            READER.with(|i| self.readers[i % self.readers.len()].lock().unwrap())
+        }
+    }
+
     /// When this store gives a block its SHA-256 row.
     pub fn policy(&self) -> Sha256Policy {
         self.policy
+    }
+
+    /// Read up to 128 blocks from a single snapshot, checking every found CID.
+    ///
+    /// Missing or unsupported keys yield `None` in input order. A corrupt
+    /// block or more than 16 MiB of returned payload fails the whole batch.
+    pub fn get_many(&self, keys: &[Cid]) -> Result<Vec<Option<Fact>>, Error> {
+        if keys.len() > BATCH_KEYS {
+            return Err(backend(BatchLimit));
+        }
+        let mut remaining = BATCH_BYTES;
+        let bytes = {
+            let db = self.reader();
+            let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
+                .map_err(backend)?;
+            let mut q = tx.prepare_cached("SELECT storage, CASE WHEN octet_length(data) <= ?3 THEN data END,
+                octet_length(data) FROM hashes JOIN blobs USING (blobid) WHERE digest = ?1 AND hashfn = ?2").map_err(backend)?;
+            let rows = keys
+                .iter()
+                .map(|key| {
+                    if key.raw_blake3().is_none() && key.raw_sha256().is_none() {
+                        return Ok(None);
+                    }
+                    let row = q
+                        .query_row(
+                            params![key.digest(), key.hash().0 as i64, remaining as i64],
+                            |r| {
+                                let storage: String = r.get(0)?;
+                                Ok(if !storage.is_empty() {
+                                    Err(backend(UnknownStorage { storage }))
+                                } else if r.get::<_, u32>(2)? as usize > remaining {
+                                    Err(backend(BatchLimit))
+                                } else {
+                                    Ok(Bytes::from(r.get::<_, Vec<u8>>(1)?))
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(backend)?
+                        .transpose()?;
+                    remaining -= row.as_ref().map_or(0, Bytes::len);
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            drop(q);
+            tx.commit().map_err(backend)?;
+            rows
+        };
+        // Hash after releasing the read handle; verification in different
+        // calling threads can overlap. No unchecked prefix escapes on failure.
+        keys.iter()
+            .zip(bytes)
+            .map(|(key, bytes)| Ok(bytes.map(|b| Fact::new(*key, b)).transpose()?))
+            .collect()
+    }
+
+    /// Hash and atomically store up to 128 raw blocks and 16 MiB of payload.
+    ///
+    /// The returned raw BLAKE3 CIDs retain input order, including duplicates.
+    /// Each input is hashed even if its bytes are already indexed.
+    ///
+    /// Use [`Put::put_many`] for an owned batch without these size limits.
+    ///
+    /// ```compile_fail
+    /// use covalence_cas_sqlite::SqliteCas;
+    ///
+    /// let _ = SqliteCas::put_many;
+    /// ```
+    pub fn put_batch(&self, blocks: &[Bytes]) -> Result<Vec<Cid>, Error> {
+        if blocks.len() > BATCH_KEYS
+            || blocks
+                .iter()
+                .try_fold(BATCH_BYTES, |left, b| left.checked_sub(b.len()))
+                .is_none()
+        {
+            return Err(backend(BatchLimit));
+        }
+        let writes: Vec<_> = blocks
+            .iter()
+            .map(|bytes| BlockWrite {
+                blake3: Blake3::of(bytes),
+                sha256: (self.policy == Sha256Policy::Always)
+                    .then(|| storage::Sha256::digest_of(bytes)),
+                data: bytes.clone(),
+            })
+            .collect();
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(backend)?;
+        for write in &writes {
+            write.store(&tx).map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(writes.iter().map(|w| w.blake3.into()).collect())
     }
 
     /// Adds a SHA-256 row for every inline block that lacks one, whatever the
@@ -279,11 +463,8 @@ impl SqliteCas {
     /// The inline bytes of the blob with `digest` under `hash`.
     fn select(&self, hash: Multicodec, digest: &[u8]) -> Result<Option<Bytes>, Error> {
         let blob = self
-            .db()
-            .prepare_cached(
-                "SELECT storage, data FROM hashes JOIN blobs USING (blobid)
-                WHERE digest = ?1 AND hashfn = ?2",
-            )
+            .reader()
+            .prepare_cached(SELECT_DATA)
             .and_then(|mut query| {
                 query
                     .query_row(params![digest, hash.0 as i64], |row| {
@@ -304,18 +485,20 @@ impl SqliteCas {
     /// The id of the inline blob under `digest`, or `None` if missing,
     /// without reading its payload.
     fn find_blob(db: &Connection, hash: Multicodec, digest: &[u8]) -> Result<Option<i64>, Error> {
-        let found = db
-            .prepare_cached(
-                "SELECT blobid, storage FROM hashes JOIN blobs USING (blobid)
-             WHERE digest = ?1 AND hashfn = ?2",
-            )
-            .and_then(|mut query| {
-                query
-                    .query_row(params![digest, hash.0 as i64], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .optional()
+        let mut query = db.prepare_cached(SELECT_BLOB).map_err(backend)?;
+        Self::lookup_blob(&mut query, hash, digest)
+    }
+
+    fn lookup_blob(
+        query: &mut rusqlite::Statement<'_>,
+        hash: Multicodec,
+        digest: &[u8],
+    ) -> Result<Option<i64>, Error> {
+        let found = query
+            .query_row(params![digest, hash.0 as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
+            .optional()
             .map_err(backend)?;
         let Some((blobid, storage)) = found else {
             return Ok(None);
@@ -343,13 +526,31 @@ impl SqliteCas {
 
     /// Check the hash index and storage without reading the blob payload.
     fn contains(&self, hash: Multicodec, digest: &[u8]) -> Result<bool, Error> {
-        Ok(Self::find_blob(&self.db(), hash, digest)?.is_some())
+        Ok(Self::find_blob(&self.reader(), hash, digest)?.is_some())
     }
 
     /// The size of the inline blob under `digest`, not checked.
     fn select_size(&self, hash: Multicodec, digest: &[u8]) -> Result<Option<u64>, Error> {
-        let db = self.db();
-        Ok(Self::open_blob(&db, hash, digest)?.map(|blob| blob.len() as u64))
+        let found = self
+            .reader()
+            .prepare_cached(
+                "SELECT storage, CASE typeof(data) WHEN 'blob' THEN length(data)
+                 WHEN 'text' THEN octet_length(data) END FROM hashes JOIN blobs USING (blobid)
+             WHERE digest = ?1 AND hashfn = ?2",
+            )
+            .and_then(|mut q| {
+                q.query_row(params![digest, hash.0 as i64], |row| {
+                    let storage: String = row.get(0)?;
+                    Ok(if storage.is_empty() {
+                        Ok(u64::from(row.get::<_, u32>(1)?))
+                    } else {
+                        Err(UnknownStorage { storage })
+                    })
+                })
+                .optional()
+            })
+            .map_err(backend)?;
+        found.transpose().map_err(backend)
     }
 
     /// Up to `len` bytes from `start` of the inline blob under `digest`, not
@@ -361,7 +562,7 @@ impl SqliteCas {
         start: u64,
         len: u64,
     ) -> Result<Option<Bytes>, Error> {
-        let db = self.db();
+        let db = self.reader();
         let Some(blob) = Self::open_blob(&db, hash, digest)? else {
             return Ok(None);
         };
@@ -375,46 +576,87 @@ impl SqliteCas {
 
     /// Stores `data` unless a blob has its BLAKE3 digest, and adds a SHA-256
     /// row if `sha256` is given, in one write transaction.
-    fn insert(&self, blake3: &[u8], sha256: Option<&[u8]>, data: &[u8]) -> Result<(), Error> {
-        self.insert_all(&[(blake3, sha256, data)])
-    }
-
-    /// [`SqliteCas::insert`] for each `(blake3, sha256, data)`, all in one
-    /// write transaction: one commit, not one per blob.
-    fn insert_all(&self, rows: &[Row<'_>]) -> Result<(), Error> {
-        let db = self.db();
-        let insert = || {
-            let tx = db.unchecked_transaction()?;
-            for &(blake3, sha256, data) in rows {
-                let found = tx
-                    .prepare_cached("SELECT blobid FROM hashes WHERE digest = ?1 AND hashfn = ?2")?
-                    .query_row(params![blake3, Multicodec::BLAKE3.0 as i64], |row| {
-                        row.get(0)
-                    })
-                    .optional()?;
-                let blobid: i64 = match found {
-                    Some(blobid) => blobid,
-                    None => {
-                        tx.prepare_cached("INSERT INTO blobs (data) VALUES (?1)")?
-                            .execute([data])?;
-                        let blobid = tx.last_insert_rowid();
-                        add_row(&tx, blake3, Multicodec::BLAKE3, blobid)?;
-                        blobid
-                    }
-                };
-                if let Some(sha256) = sha256 {
-                    add_row(&tx, sha256, Multicodec::SHA2_256, blobid)?;
+    fn insert(&self, write: BlockWrite) -> Result<(), Error> {
+        let mut queue = self.waiting.lock().unwrap();
+        let first = if let Some(pending) = queue.as_mut() {
+            let (tx, rx) = mpsc::channel();
+            pending.push_back((write, tx));
+            drop(queue);
+            match rx.recv().expect("active SQLite writer") {
+                Turn::Finished(result) => return result.map_err(backend),
+                Turn::Commit(write) => write,
+            }
+        } else {
+            *queue = Some(VecDeque::new());
+            drop(queue);
+            write
+        };
+        let mut group = Vec::new();
+        {
+            let mut queue = self.waiting.lock().unwrap();
+            let queue = queue.as_mut().unwrap();
+            let mut bytes = first.data.len();
+            while group.len() < 63
+                && let Some((next, _)) = queue.front()
+            {
+                bytes = bytes.saturating_add(next.data.len());
+                if bytes > 4 << 20 {
+                    break;
                 }
+                group.push(queue.pop_front().unwrap());
+            }
+        }
+        let result = (|| {
+            let db = self.db();
+            let tx = db.unchecked_transaction()?;
+            first.store(&tx)?;
+            for (write, _) in &group {
+                write.store(&tx)?;
             }
             tx.commit()
-        };
-        insert().map_err(backend)
+        })()
+        .map_err(Arc::new);
+        let mut queue = self.waiting.lock().unwrap();
+        if let Some((next, sender)) = queue.as_mut().unwrap().pop_front() {
+            sender.send(Turn::Commit(next)).expect("waiting writer");
+        } else {
+            *queue = None;
+        }
+        drop(queue);
+        for (_, sender) in group {
+            sender
+                .send(Turn::Finished(result.clone()))
+                .expect("waiting writer");
+        }
+        result.map_err(backend)
     }
 }
 
-/// A blob to insert: its BLAKE3 digest, its SHA-256 digest when one is
-/// recorded, and its bytes.
-type Row<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8]);
+impl BlockWrite {
+    fn store(&self, tx: &Connection) -> rusqlite::Result<()> {
+        let blake3 = self.blake3.digest();
+        let found = tx
+            .prepare_cached("SELECT blobid FROM hashes WHERE digest = ?1 AND hashfn = ?2")?
+            .query_row(params![blake3, Multicodec::BLAKE3.0 as i64], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let blobid: i64 = match found {
+            Some(blobid) => blobid,
+            None => {
+                tx.prepare_cached("INSERT INTO blobs (data) VALUES (?1)")?
+                    .execute([self.data.as_ref()])?;
+                let blobid = tx.last_insert_rowid();
+                add_row(tx, blake3, Multicodec::BLAKE3, blobid)?;
+                blobid
+            }
+        };
+        if let Some(sha256) = &self.sha256 {
+            add_row(tx, sha256, Multicodec::SHA2_256, blobid)?;
+        }
+        Ok(())
+    }
+}
 
 /// Maps `digest` under `hash` to `blobid`, unless it maps somewhere already.
 fn add_row(db: &Connection, digest: &[u8], hash: Multicodec, blobid: i64) -> rusqlite::Result<()> {
@@ -690,8 +932,11 @@ impl Put<Blake3> for SqliteCas {
     fn put_fact(&self, fact: Fact<Blake3>) -> Result<Blake3, Error> {
         let sha256 =
             (self.policy == Sha256Policy::Always).then(|| storage::Sha256::digest_of(fact.bytes()));
-        let sha256 = sha256.as_ref().map(|digest| &digest[..]);
-        self.insert(fact.claim().digest(), sha256, fact.bytes())?;
+        self.insert(BlockWrite {
+            blake3: *fact.claim(),
+            sha256,
+            data: fact.bytes().clone(),
+        })?;
         Ok(*fact.claim())
     }
 }
@@ -704,8 +949,12 @@ impl Put<Sha256> for SqliteCas {
             return Err(Op::Put.unsupported());
         }
         let fact = Fact::<Sha256>::of(bytes);
-        let blake3 = storage::Blake3::digest_of(fact.bytes());
-        self.insert(&blake3, Some(fact.claim().digest()), fact.bytes())?;
+        let blake3 = Blake3::of(fact.bytes());
+        self.insert(BlockWrite {
+            blake3,
+            sha256: Some(*fact.claim().digest()),
+            data: fact.bytes().clone(),
+        })?;
         Ok(*fact.claim())
     }
 }
@@ -725,24 +974,22 @@ impl Put for SqliteCas {
     /// Stores every value in one write transaction; also adds each SHA-256
     /// row under [`Sha256Policy::Always`].
     fn put_many(&self, values: Vec<Bytes>) -> Result<Vec<Cid>, Error> {
-        let facts: Vec<Fact<Blake3>> = values.into_iter().map(Fact::of).collect();
-        let sha256s: Vec<Option<_>> = facts
-            .iter()
-            .map(|fact| {
-                (self.policy == Sha256Policy::Always)
-                    .then(|| storage::Sha256::digest_of(fact.bytes()))
+        let writes: Vec<_> = values
+            .into_iter()
+            .map(|data| BlockWrite {
+                blake3: Blake3::of(&data),
+                sha256: (self.policy == Sha256Policy::Always)
+                    .then(|| storage::Sha256::digest_of(&data)),
+                data,
             })
             .collect();
-        let rows: Vec<_> = facts
-            .iter()
-            .zip(&sha256s)
-            .map(|(fact, sha256)| {
-                let sha256 = sha256.as_ref().map(|digest| &digest[..]);
-                (&fact.claim().digest()[..], sha256, &fact.bytes()[..])
-            })
-            .collect();
-        self.insert_all(&rows)?;
-        Ok(facts.iter().map(|fact| (*fact.claim()).into()).collect())
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(backend)?;
+        for write in &writes {
+            write.store(&tx).map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(writes.iter().map(|w| w.blake3.into()).collect())
     }
 }
 
@@ -773,6 +1020,27 @@ impl Cas for SqliteCas {
             return Ok(false);
         }
         self.contains(key.hash(), key.digest())
+    }
+
+    /// Probe up to 1,024 keys per read transaction, preserving order and duplicates.
+    fn missing(&self, keys: &[Cid]) -> Result<Vec<Cid>, Error> {
+        let mut missing = Vec::new();
+        for chunk in keys.chunks(1024) {
+            let db = self.reader();
+            let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
+                .map_err(backend)?;
+            let mut query = tx.prepare_cached(SELECT_BLOB).map_err(backend)?;
+            for key in chunk {
+                if (key.raw_blake3().is_none() && key.raw_sha256().is_none())
+                    || Self::lookup_blob(&mut query, key.hash(), key.digest())?.is_none()
+                {
+                    missing.push(*key);
+                }
+            }
+            drop(query);
+            tx.commit().map_err(backend)?;
+        }
+        Ok(missing)
     }
 
     /// The name `sqlite` and the database's id as hex, or null if unset.

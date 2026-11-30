@@ -1,0 +1,8 @@
+[
+  {"op": "warm", "expected": "A"},
+  {"op": "write", "expected": "B"},
+  {"op": "cut", "expected": "B"},
+  {"op": "remove", "expected": null},
+  {"op": "warm-negative", "expected": null},
+  {"op": "attach", "expected": "C"}
+]

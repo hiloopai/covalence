@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     EXPIRY, Error, IoSnafu, MAX_ERROR, MAX_OBJECT, MAX_PART, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART,
-    MissingFieldSnafu, S3Kv, UploadAllocationSnafu, body, status_error, timeout,
+    MissingFieldSnafu, S3Kv, UploadAllocationSnafu, body, exact_etag, status_error, timeout,
 };
 
 /// The checked geometry and upload payload reservation for a value.
@@ -54,6 +54,7 @@ const CHECKSUM: &str = "x-amz-checksum-sha256";
 
 /// The header making a write conditional on the key holding no value.
 const IF_NONE_MATCH: &str = "if-none-match";
+const IF_MATCH: &str = "if-match";
 
 /// Whether a write may replace a value under its key.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,40 @@ fn stored(status: u16, body: &[u8], write: Write) -> Result<bool, Error> {
 }
 
 impl S3Kv {
+    /// Replace a small object only if its current ETag is `expected`.
+    ///
+    /// Pass the ETag returned by [`Self::read_versioned`] without changing its
+    /// quotes. Returns `false` on a failed precondition or conditional race,
+    /// including a concurrent deletion reported as `NoSuchKey`.
+    pub fn replace_versioned(
+        &self,
+        key: &[u8],
+        value: Bytes,
+        expected: &str,
+    ) -> Result<bool, Error> {
+        if !exact_etag(expected) {
+            return Err(Error::InvalidETag);
+        }
+        within(
+            "versioned object length",
+            value.len() as u64,
+            0,
+            self.part.min(MAX_SINGLE_PUT),
+        )?;
+        let object = self.object(key)?;
+        let (status, body) = self.send_put(&object, value, Some((IF_MATCH, expected)))?;
+        match status {
+            409 | 412 => Ok(false),
+            404 => match status_error(status, &body) {
+                Err(Error::Status {
+                    code: Some(code), ..
+                }) if code == "NoSuchKey" => Ok(false),
+                result => result,
+            },
+            _ => stored(status, &body, Write::Replace),
+        }
+    }
+
     /// Plan a write of `len` bytes without reading, allocating or sending.
     ///
     /// Checks S3's 10,000-part limit, 5 GiB maximum part, 5 MiB minimum
@@ -214,24 +249,34 @@ impl S3Kv {
     /// PUT `value` as `object` in one request, as `write` says; whether it
     /// stored.
     fn put_object(&self, object: &str, value: Bytes, write: Write) -> Result<bool, Error> {
+        let condition = (write == Write::New).then_some((IF_NONE_MATCH, "*"));
+        let (status, body) = self.send_put(object, value, condition)?;
+        stored(status, &body, write)
+    }
+
+    fn send_put(
+        &self,
+        object: &str,
+        value: Bytes,
+        condition: Option<(&str, &str)>,
+    ) -> Result<(u16, Vec<u8>), Error> {
         let checksum = BASE64.encode(&Sha256::digest(&value));
         let credentials = self.credentials()?;
-        let (status, body) = self.send(|| {
+        self.send(|| {
             let mut action = self.bucket.put_object(Some(&credentials), object);
             action.headers_mut().insert(CHECKSUM, &checksum);
-            if write == Write::New {
-                action.headers_mut().insert(IF_NONE_MATCH, "*");
+            if let Some((name, value)) = condition {
+                action.headers_mut().insert(name, value);
             }
             let url = action.sign(EXPIRY);
             let request = self.agent.put(url.as_str()).config();
             let request = request.timeout_global(Some(timeout(value.len() as u64)));
             let mut request = request.build().header(CHECKSUM, &checksum);
-            if write == Write::New {
-                request = request.header(IF_NONE_MATCH, "*");
+            if let Some((name, value)) = condition {
+                request = request.header(name, value);
             }
             body(request.send(&value[..])?, MAX_ERROR, Vec::new())
-        })?;
-        stored(status, &body, write)
+        })
     }
 
     /// Start a multipart upload of `object` and return its ID.
@@ -379,5 +424,28 @@ mod tests {
         }
         assert_eq!(kv.part_for(PART * MAX_PARTS), PART);
         assert_eq!(kv.part_for(PART * MAX_PARTS + 1), PART + 1);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use crate::{Credentials, S3Location};
+
+    #[test]
+    fn replacement_requires_one_strong_etag() {
+        let store = S3Kv::new(
+            "http://127.0.0.1:1",
+            "us-east-1",
+            S3Location::new("versioned-test", "").unwrap(),
+            Credentials::new("fixture-key", "fixture-credential"),
+        )
+        .unwrap();
+        for invalid in ["*", "W/\"a\"", "\"a\", \"b\"", "a", "\"\""] {
+            assert!(matches!(
+                store.replace_versioned(b"root", "fixture".into(), invalid),
+                Err(Error::InvalidETag)
+            ));
+        }
     }
 }

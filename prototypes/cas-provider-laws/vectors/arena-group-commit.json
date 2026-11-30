@@ -1,0 +1,20 @@
+{
+  "first": [1, 1],
+  "pending_visible": null,
+  "outside_while_pending": false,
+  "owner": [2, 2],
+  "joined": [2, 2],
+  "third": [3, 3],
+  "failed": 4,
+  "failed_generation": 3,
+  "renumbered": [4, 4],
+  "after": [5, 5],
+  "detached": [6, 6],
+  "won": true,
+  "lost": false,
+  "replayed": [7, 7],
+  "unpublished": 8,
+  "recovered": 2,
+  "fresh": [8, 8],
+  "identities": [1, 2, 3, 5, 4, 6, 7, 8]
+}

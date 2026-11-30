@@ -1,0 +1,51 @@
+name: Structure query replay
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/structure-query.yml'
+      - 'experiments/structure-query/**'
+      - 'experiments/git-file-query/**'
+      - 'prototypes/cas-provider-laws/vectors/git-file-filter.json'
+      - 'crates/cas/prolly/**'
+      - 'crates/cas/memory/**'
+      - 'crates/cas/trait/**'
+      - 'crates/lib/cid/**'
+      - 'crates/lib/dasl/**'
+      - 'crates/lib/data/**'
+      - 'crates/lib/error/**'
+      - 'crates/lib/rand/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build the locked query module and native serving path
+        run: |
+          rustup target add wasm32-unknown-unknown
+          experiments/structure-query/build.sh
+          cargo build --locked --release -p covalence-cas-prolly --example structure_query
+      - name: Check verifier failures and compare all three modes
+        run: |
+          query=experiments/structure-query
+          python3 -m venv "$RUNNER_TEMP/query-env"
+          source "$RUNNER_TEMP/query-env/bin/activate"
+          python -m pip install -r "$query/requirements.txt"
+          native=target/release/examples/structure_query
+          fixture=$(mktemp -d)
+          "$native" "$fixture" 1
+          python "$query/test_verifier.py" "$fixture"
+          python -B experiments/git-file-query/test_filter.py
+          python "$query/measure.py" --native "$native" --trials 1 \
+            --wasm "$query/guest/target/wasm32-unknown-unknown/release/covalence_structure_query_export.wasm"

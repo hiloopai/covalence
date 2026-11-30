@@ -12,6 +12,8 @@
 //! - Maps are values: [`Map::insert`], [`Map::remove`], [`Map::apply`] and
 //!   [`Map::union`] return new maps, sharing unchanged nodes with the old one.
 //! - [`Map::diff`] skips subtrees the two maps share without reading them.
+//!   [`Map::diff_iter`] yields the same changes one at a time, reading nodes
+//!   as it advances.
 //!
 //! Terms:
 //!
@@ -78,7 +80,9 @@
 //!
 //! A read learns the tree's height at the first leaf it reaches, or in
 //! [`Map::diff`] from a subtree both trees share, and checks the levels of the
-//! nodes it loaded before then.
+//! nodes it loaded before then. An iterator from [`Map::diff_iter`] that is
+//! dropped before its end may not have learned a tree's height yet, and then
+//! has not checked the levels of the nodes it loaded from that tree.
 //!
 //! What is not loaded is trusted: the counts, chunking and heights of skipped
 //! subtrees, which [`Map::len`], [`Map::nth`] and [`Map::rank`] sum and
@@ -109,6 +113,9 @@ use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::{OptionExt, Snafu, ensure};
+
+/// A canonical DRISL encoder for map nodes, such as a bounded writer.
+pub type NodeEncoder<'a> = dyn Fn(&Value) -> Result<Vec<u8>, covalence_lib_dasl::Error> + 'a;
 
 use build::Builder;
 use cache::Cache;
@@ -214,6 +221,16 @@ impl Map {
         Self { cas, cache, root }
     }
 
+    /// Open a map that caches decoding but performs a checked read on every node load.
+    ///
+    /// Use this when the store must check live authorization or availability on
+    /// every read. This does no I/O until the map is used. The shared cache
+    /// retains at most 4,096 nodes weighing at most 16 MiB by encoded size.
+    pub fn open_read_through(cas: Arc<dyn Cas>, root: Cid<Bdasl>) -> Self {
+        let cache = Arc::new(Cache::read_through());
+        Self { cas, cache, root }
+    }
+
     /// The map with root `root` on this map's store, sharing its cache.
     pub fn at(&self, root: Cid<Bdasl>) -> Self {
         let (cas, cache) = (self.cas.clone(), self.cache.clone());
@@ -235,7 +252,19 @@ impl Map {
         cas: Arc<dyn Cas>,
         entries: impl IntoIterator<Item = (Bytes, Value)>,
     ) -> Result<Self, Error> {
-        let mut builder = Builder::default();
+        Self::build_with_encoder(cas, entries, &Value::encode)
+    }
+
+    /// Build a map using a caller-supplied canonical DRISL node encoder.
+    ///
+    /// The encoder must produce exactly the bytes of [`Value::encode`] or
+    /// return an error. It can refuse a node before allocating its output.
+    pub fn build_with_encoder(
+        cas: Arc<dyn Cas>,
+        entries: impl IntoIterator<Item = (Bytes, Value)>,
+        encoder: &NodeEncoder<'_>,
+    ) -> Result<Self, Error> {
+        let mut builder = Builder::new(encoder);
         let mut last: Option<Bytes> = None;
         for (key, value) in entries {
             ensure!(last.is_none_or(|last| last < key), UnsortedSnafu { key });
@@ -251,13 +280,67 @@ impl Map {
         self.root
     }
 
+    /// Visit the keys in the checked root node without descending.
+    ///
+    /// A leaf key comes with its value; a branch key has no value. The
+    /// root is checked against its CID and decoded as a map node. Checks
+    /// that need the height or child nodes are deferred.
+    pub fn visit_root<Failure>(
+        &self,
+        mut visit: impl FnMut(&[u8], Option<&Value>) -> Result<(), Failure>,
+    ) -> Result<(), Failure>
+    where
+        Failure: From<Error>,
+    {
+        let node = self.loader().root(self.root)?;
+        match &*node {
+            Node::Leaf(entries) => {
+                for (key, value) in entries {
+                    visit(key, Some(value))?;
+                }
+            }
+            Node::Branch(children) => {
+                for child in children {
+                    visit(&child.key, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The value under `key`, or `None` if missing. Reads one path from the
     /// root to a leaf.
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>, Error> {
-        let leaf = self.walk(|children| child_for(children, key).unwrap_or(0))?;
-        let entries = leaf.entries();
-        let found = entries.binary_search_by(|(k, _)| k[..].cmp(key));
-        Ok(found.ok().map(|i| entries[i].1.clone()))
+        self.with_leaf(key, |entries| {
+            let found = entries.binary_search_by(|(name, _)| name[..].cmp(key));
+            found.ok().map(|index| entries[index].1.clone())
+        })
+    }
+
+    /// Inspect the checked map leaf that would contain `key`.
+    ///
+    /// Reads one path from the root. The callback receives that leaf's
+    /// entries, even when none has `key`, so it can check their application
+    /// schema before reporting absence.
+    pub fn with_leaf<T>(
+        &self,
+        key: &[u8],
+        inspect: impl FnOnce(&[(Bytes, Value)]) -> T,
+    ) -> Result<T, Error> {
+        self.with_identified_leaf(key, |_, entries| inspect(entries))
+    }
+
+    /// Inspect the checked leaf for `key` together with its content identifier.
+    ///
+    /// Like [`Self::with_leaf`], this checks the path to the leaf, including
+    /// when the leaf does not contain `key`.
+    pub fn with_identified_leaf<T>(
+        &self,
+        key: &[u8],
+        inspect: impl FnOnce(Cid<Bdasl>, &[(Bytes, Value)]) -> T,
+    ) -> Result<T, Error> {
+        let (cid, leaf) = self.walk(|children| child_for(children, key).unwrap_or(0))?;
+        Ok(inspect(cid, leaf.entries()))
     }
 
     /// Insert or replace an entry.
@@ -274,6 +357,17 @@ impl Map {
     /// [`Error::Unsorted`]. Only the paths to the edited keys are rewritten,
     /// with the nodes after them that chunking must cut again.
     pub fn apply(&self, edits: impl IntoIterator<Item = Edit>) -> Result<Self, Error> {
+        self.apply_with_encoder(edits, &Value::encode)
+    }
+
+    /// Apply edits using a caller-supplied canonical DRISL node encoder.
+    ///
+    /// The encoder follows the contract of [`Self::build_with_encoder`].
+    pub fn apply_with_encoder(
+        &self,
+        edits: impl IntoIterator<Item = Edit>,
+        encoder: &NodeEncoder<'_>,
+    ) -> Result<Self, Error> {
         let edits: Vec<Edit> = edits.into_iter().collect();
         if let Some(pair) = edits.windows(2).find(|pair| pair[0].key() >= pair[1].key()) {
             return UnsortedSnafu {
@@ -291,7 +385,7 @@ impl Map {
             cas: &*self.cas,
             tree,
             height,
-            builder: Builder::default(),
+            builder: Builder::new(encoder),
             edits: edits.into_iter().peekable(),
         };
         rewrite.node(top, 0, &None)?;
@@ -315,7 +409,7 @@ impl Map {
     /// The entry at position `index` in key order, or `None` if there are
     /// not that many.
     pub fn nth(&self, mut index: u64) -> Result<Option<(Bytes, Value)>, Error> {
-        let leaf = self.walk(|children| {
+        let (_, leaf) = self.walk(|children| {
             // Skip whole children until `index` falls inside one, or the
             // last.
             let mut i = 0;
@@ -333,7 +427,7 @@ impl Map {
     /// it would be inserted.
     pub fn rank(&self, key: &[u8]) -> Result<u64, Error> {
         let mut before = 0;
-        let leaf = self.walk(|children| {
+        let (_, leaf) = self.walk(|children| {
             let i = child_for(children, key).unwrap_or(0);
             before += children[..i].iter().map(|child| child.count).sum::<u64>();
             i
@@ -343,16 +437,21 @@ impl Map {
 
     /// Walk from the root to a leaf, taking the child `pick` chooses, and
     /// return the leaf.
-    fn walk(&self, mut pick: impl FnMut(&[Child]) -> usize) -> Result<Arc<Node>, Error> {
+    fn walk(
+        &self,
+        mut pick: impl FnMut(&[Child]) -> usize,
+    ) -> Result<(Cid<Bdasl>, Arc<Node>), Error> {
         let mut tree = self.loader();
+        let mut cid = self.root;
         let (mut node, mut upper, mut depth) = (tree.root(self.root)?, None, 0);
         while let Node::Branch(children) = &*node {
             let i = pick(children);
             upper = upper_of(children, i, &upper);
             depth += 1;
+            cid = children[i].cid;
             node = tree.child(&children[i], &upper, depth)?;
         }
-        Ok(node)
+        Ok((cid, node))
     }
 
     /// The entries with keys in `bounds`, in key order. The path to the first
@@ -393,6 +492,9 @@ impl Map {
     /// The keys whose values differ from this map to `other`, in key order.
     /// Subtrees with the same CID on both sides are skipped unread.
     ///
+    /// The changes are collected from [`Map::diff_iter`], which yields them
+    /// one at a time.
+    ///
     /// ```
     /// use covalence_cas_memory::MemoryCas;
     /// use covalence_cas_trait::Cas;
@@ -410,97 +512,68 @@ impl Map {
     /// # Ok::<(), Error>(())
     /// ```
     pub fn diff(&self, other: &Map) -> Result<Vec<Change>, Error> {
-        let mut changes = Vec::new();
-        if self.root == other.root {
-            return Ok(changes);
-        }
-        let mut trees = [self.loader(), other.loader()];
-        // Pending items of each side, in reverse key order. The item under a
-        // child is the next one after it, so its key bounds the child's keys.
-        let mut sides = [Vec::new(), Vec::new()];
-        for ((tree, items), root) in trees
-            .iter_mut()
-            .zip(&mut sides)
-            .zip([self.root, other.root])
-        {
-            expand(items, &*tree.root(root)?, 0);
-        }
-        // The first subtree skipped on both sides, and its depth in each.
-        let mut shared = None;
-        loop {
-            let [a, b] = &mut sides;
-            let side = match (a.last(), b.last()) {
-                (None, None) => break,
-                (Some(Item::Child(x, dx)), Some(Item::Child(y, dy))) if x.cid == y.cid => {
-                    // A subtree is as high in both trees.
-                    let (cid, ex, ey) = *shared.get_or_insert((x.cid, *dx, *dy));
-                    ensure!(ex + dy == ey + dx, MalformedSnafu { cid });
-                    a.pop();
-                    b.pop();
-                    continue;
-                }
-                (Some(x), Some(y)) => match (x.key().cmp(y.key()), x, y) {
-                    (Ordering::Less, ..) => 0,
-                    (Ordering::Greater, ..) => 1,
-                    // At the same key, open children first, the bigger one
-                    // first.
-                    (_, Item::Child(x, _), Item::Child(y, _)) => usize::from(x.count < y.count),
-                    (_, Item::Child(..), _) => 0,
-                    (_, _, Item::Child(..)) => 1,
-                    (_, Item::Entry(..), Item::Entry(..)) => {
-                        let (Some(Item::Entry(key, old)), Some(Item::Entry(_, new))) =
-                            (a.pop(), b.pop())
-                        else {
-                            unreachable!()
-                        };
-                        if old != new {
-                            let (old, new) = (Some(old), Some(new));
-                            changes.push(Change { key, old, new });
-                        }
-                        continue;
-                    }
-                },
-                (Some(_), None) => 0,
-                (None, Some(_)) => 1,
-            };
-            let items = &mut sides[side];
-            match items.pop() {
-                Some(Item::Child(child, depth)) => {
-                    let upper = items.last().map(|item| item.key().clone());
-                    expand(items, &*trees[side].child(&child, &upper, depth)?, depth);
-                }
-                Some(Item::Entry(key, value)) => {
-                    let (old, new) = if side == 0 {
-                        (Some(value), None)
-                    } else {
-                        (None, Some(value))
-                    };
-                    changes.push(Change { key, old, new });
-                }
-                None => unreachable!(),
+        self.diff_iter(other)?.collect()
+    }
+
+    /// An iterator over the keys whose values differ from this map to
+    /// `other`, in key order, reading nodes as it advances.
+    ///
+    /// It yields the changes [`Map::diff`] returns, and also skips subtrees
+    /// with the same CID on both sides unread.
+    ///
+    /// - The two roots are read now, unless they are equal: then the
+    ///   iterator is empty and reads nothing.
+    /// - It keeps what is left to compare of the nodes on its path in each
+    ///   map, at most a node's items for each level, however many changes
+    ///   there are. Until it loads a leaf of a map, it also keeps the nodes
+    ///   it loaded from that map, to check their levels then.
+    /// - It yields an error, then stops, if a node cannot be loaded or fails
+    ///   a check, or if it finds a subtree it skips at different levels in
+    ///   the two trees.
+    /// - Checks that wait for a tree's height are made at the latest when no
+    ///   change is left, before the iterator ends. Until then, a change it
+    ///   yielded may rest on a node whose level is not checked yet.
+    /// - Dropping it early skips those checks, and what it has not read,
+    ///   which is trusted as elsewhere in this crate; see
+    ///   [Checks](crate#checks).
+    ///
+    /// ```
+    /// use covalence_cas_memory::MemoryCas;
+    /// use covalence_cas_trait::Cas;
+    /// use covalence_lib_dasl::Value;
+    /// use covalence_cas_prolly::{Change, Error, Map};
+    /// let cas = MemoryCas::default().into_dyn();
+    /// let entries = ["a", "b", "c"].map(|key| (key.into(), Value::Null));
+    /// let old = Map::build(cas, entries)?;
+    /// let new = old.remove("a".into())?.insert("c".into(), Value::Integer(1))?;
+    /// let mut changes = old.diff_iter(&new)?;
+    /// let removed = Change {
+    ///     key: "a".into(),
+    ///     old: Some(Value::Null),
+    ///     new: None,
+    /// };
+    /// assert_eq!(changes.next().transpose()?, Some(removed));
+    /// // The rest are the changes `diff` returns after the first.
+    /// let rest = changes.collect::<Result<Vec<_>, Error>>()?;
+    /// assert_eq!(rest, old.diff(&new)?[1..]);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn diff_iter(&self, other: &Map) -> Result<Diff, Error> {
+        let mut diff = Diff {
+            trees: [self.loader(), other.loader()],
+            sides: [Vec::new(), Vec::new()],
+            shared: None,
+            root: self.root,
+            // Equal roots are equal maps: there is nothing to read.
+            done: self.root == other.root,
+        };
+        if !diff.done {
+            let roots = [self.root, other.root];
+            for ((tree, items), root) in diff.trees.iter_mut().zip(&mut diff.sides).zip(roots) {
+                expand(items, &*tree.root(root)?, 0);
             }
         }
-        if let Some((cid, da, db)) = shared {
-            let [a, b] = &mut trees;
-            if a.height().is_none() && b.height().is_none() {
-                // Every leaf was shared: learn one height from its leftmost
-                // path.
-                let top = a.root(self.root)?;
-                a.spine(&top)?;
-            }
-            // `ha - da == hb - db`.
-            match (a.height(), b.height()) {
-                (Some(ha), Some(hb)) => ensure!(ha + db == hb + da, MalformedSnafu { cid }),
-                (Some(ha), None) => {
-                    b.assume_height((ha + db).checked_sub(da).context(MalformedSnafu { cid })?)?
-                }
-                (None, Some(hb)) => {
-                    a.assume_height((hb + da).checked_sub(db).context(MalformedSnafu { cid })?)?
-                }
-                (None, None) => unreachable!("the spine reaches a leaf"),
-            }
-        }
-        Ok(changes)
+        Ok(diff)
     }
 
     /// This map with the entries of `other` added, stored on this map's
@@ -555,13 +628,13 @@ fn empty_root() -> Cid<Bdasl> {
         .0
 }
 
-fn flush(cas: &dyn Cas, builder: &mut Builder) -> Result<(), Error> {
+fn flush(cas: &dyn Cas, builder: &mut Builder<'_>) -> Result<(), Error> {
     builder.drain().try_for_each(|block| store(cas, block))
 }
 
 /// Store the rest of the tree and return its root, skipping one-child
 /// branches at the root.
-fn finish(cas: Arc<dyn Cas>, cache: Arc<Cache>, mut builder: Builder) -> Result<Map, Error> {
+fn finish(cas: Arc<dyn Cas>, cache: Arc<Cache>, mut builder: Builder<'_>) -> Result<Map, Error> {
     let mut root = builder.finish()?;
     flush(&*cas, &mut builder)?;
     while let Node::Branch(children) = &*cache.load(&*cas, root)?
@@ -577,7 +650,7 @@ struct Rewrite<'a, I: Iterator<Item = Edit>> {
     cas: &'a dyn Cas,
     tree: Loader,
     height: usize,
-    builder: Builder,
+    builder: Builder<'a>,
     edits: Peekable<I>,
 }
 
@@ -744,7 +817,130 @@ impl Iterator for Range {
     }
 }
 
-/// An item pending in [`Map::diff`]: an entry, or a child at its depth.
+/// An iterator over the changes from one map to another; see
+/// [`Map::diff_iter`].
+///
+/// It yields an error, then stops, if a node it loads fails, or if it finds
+/// a subtree it skips at different levels in the two trees.
+pub struct Diff {
+    /// The loaders of the first map and the second.
+    trees: [Loader; 2],
+    /// Pending items of each side, in reverse key order. The item under a
+    /// child is the next one after it, so its key bounds the child's keys.
+    sides: [Vec<Item>; 2],
+    /// The first subtree skipped on both sides, and its depth in each.
+    shared: Option<(Cid<Bdasl>, usize, usize)>,
+    /// The first map's root.
+    root: Cid<Bdasl>,
+    done: bool,
+}
+
+impl Diff {
+    /// Walk both trees on to the next change. At the end of both, check
+    /// their heights and return `None`.
+    fn next_change(&mut self) -> Result<Option<Change>, Error> {
+        loop {
+            let [a, b] = &mut self.sides;
+            let side = match (a.last(), b.last()) {
+                (None, None) => break,
+                (Some(Item::Child(x, dx)), Some(Item::Child(y, dy))) if x.cid == y.cid => {
+                    // A subtree is as high in both trees.
+                    let (cid, ex, ey) = *self.shared.get_or_insert((x.cid, *dx, *dy));
+                    ensure!(ex + dy == ey + dx, MalformedSnafu { cid });
+                    a.pop();
+                    b.pop();
+                    continue;
+                }
+                (Some(x), Some(y)) => match (x.key().cmp(y.key()), x, y) {
+                    (Ordering::Less, ..) => 0,
+                    (Ordering::Greater, ..) => 1,
+                    // At the same key, open children first, the bigger one
+                    // first.
+                    (_, Item::Child(x, _), Item::Child(y, _)) => usize::from(x.count < y.count),
+                    (_, Item::Child(..), _) => 0,
+                    (_, _, Item::Child(..)) => 1,
+                    (_, Item::Entry(..), Item::Entry(..)) => {
+                        let (Some(Item::Entry(key, old)), Some(Item::Entry(_, new))) =
+                            (a.pop(), b.pop())
+                        else {
+                            unreachable!()
+                        };
+                        if old != new {
+                            let (old, new) = (Some(old), Some(new));
+                            return Ok(Some(Change { key, old, new }));
+                        }
+                        continue;
+                    }
+                },
+                (Some(_), None) => 0,
+                (None, Some(_)) => 1,
+            };
+            let items = &mut self.sides[side];
+            match items.pop() {
+                Some(Item::Child(child, depth)) => {
+                    let upper = items.last().map(|item| item.key().clone());
+                    let node = self.trees[side].child(&child, &upper, depth)?;
+                    expand(items, &node, depth);
+                }
+                Some(Item::Entry(key, value)) => {
+                    let (old, new) = if side == 0 {
+                        (Some(value), None)
+                    } else {
+                        (None, Some(value))
+                    };
+                    return Ok(Some(Change { key, old, new }));
+                }
+                None => unreachable!(),
+            }
+        }
+        self.check_heights()?;
+        Ok(None)
+    }
+
+    /// Check the trees' heights against the first subtree skipped on both
+    /// sides, which is as high in both. A height that no leaf gave is
+    /// learned here.
+    fn check_heights(&mut self) -> Result<(), Error> {
+        let Some((cid, da, db)) = self.shared else {
+            return Ok(());
+        };
+        let [a, b] = &mut self.trees;
+        if a.height().is_none() && b.height().is_none() {
+            // Every leaf was shared: learn one height from its leftmost
+            // path.
+            let top = a.root(self.root)?;
+            a.spine(&top)?;
+        }
+        // `ha - da == hb - db`.
+        match (a.height(), b.height()) {
+            (Some(ha), Some(hb)) => ensure!(ha + db == hb + da, MalformedSnafu { cid }),
+            (Some(ha), None) => {
+                b.assume_height((ha + db).checked_sub(da).context(MalformedSnafu { cid })?)?
+            }
+            (None, Some(hb)) => {
+                a.assume_height((hb + da).checked_sub(db).context(MalformedSnafu { cid })?)?
+            }
+            (None, None) => unreachable!("the spine reaches a leaf"),
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for Diff {
+    type Item = Result<Change, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let next = self.next_change().transpose();
+        // The end stops the iterator, and so does an error.
+        self.done = !matches!(next, Some(Ok(_)));
+        next
+    }
+}
+
+/// An item pending in a [`Diff`]: an entry, or a child at its depth.
 enum Item {
     Entry(Bytes, Value),
     Child(Child, usize),

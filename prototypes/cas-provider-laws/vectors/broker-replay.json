@@ -1,0 +1,10 @@
+[
+  {"wall": 0, "allow": true, "slot": "left", "basis": "tree", "expect": "first"},
+  {"wall": 1, "allow": true, "slot": "left", "basis": "tree", "expect": "first"},
+  {"wall": 2, "allow": true, "slot": "right", "basis": "tree", "expect": "EALREADY"},
+  {"wall": 3, "allow": true, "slot": "left", "basis": "current", "expect": "EALREADY"},
+  {"wall": 4, "allow": false, "slot": "left", "basis": "tree", "expect": "EACCES"},
+  {"wall": 599, "allow": true, "slot": "left", "basis": "tree", "expect": "first"},
+  {"wall": 600, "allow": true, "slot": "left", "basis": "tree", "expect": "ETIMEDOUT"},
+  {"wall": 5, "allow": true, "slot": "left", "basis": "tree", "expect": "ETIMEDOUT"}
+]

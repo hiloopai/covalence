@@ -1,0 +1,99 @@
+{
+  "cases": [
+    {
+      "count": 0,
+      "height": 0,
+      "keys": "all",
+      "nodes": [
+        1
+      ],
+      "root": "bafyr4igwxhvnbxoq5v24u6xmxozyk7xltf2gl6jdoycjlz7mmvfmfe3tie"
+    },
+    {
+      "count": 1,
+      "height": 0,
+      "keys": "all",
+      "nodes": [
+        1
+      ],
+      "root": "bafyr4ibilvdnmgouht2s7dzd3cjun7tby7wpjbmpjnatq4nitaxodizuae"
+    },
+    {
+      "count": 2,
+      "height": 0,
+      "keys": "all",
+      "nodes": [
+        1
+      ],
+      "root": "bafyr4ih5ul4ii4vw43c7ft7wmw5374aivbofusrofmufwp5kuujpwdngsm"
+    },
+    {
+      "count": 64,
+      "height": 0,
+      "keys": "all",
+      "nodes": [
+        1
+      ],
+      "root": "bafyr4ibhk6n7lgaov75ulcvyjlrellhzw5sqbpxzjos24nmz7wmd26m2te"
+    },
+    {
+      "count": 2000,
+      "height": 1,
+      "keys": "all",
+      "nodes": [
+        33,
+        1
+      ],
+      "root": "bafyr4idaucrnpulmucff2ca3xvtw6uj74fh24sp3fjzhlhyrgblcanwfku"
+    },
+    {
+      "count": 20000,
+      "height": 2,
+      "keys": "all",
+      "nodes": [
+        300,
+        3,
+        1
+      ],
+      "root": "bafyr4ibpspyqimuphtuxyppra4uat5rfwjqdev5r2nomfpkkow6ixfwr6e"
+    },
+    {
+      "count": 1023,
+      "height": 0,
+      "keys": "no-leaf-boundaries",
+      "nodes": [
+        1
+      ],
+      "root": "bafyr4ibitv6l6v4plckilzovtooi4tvmcj456gx3myngo35dntq7e6arqi"
+    },
+    {
+      "count": 1024,
+      "height": 0,
+      "keys": "no-leaf-boundaries",
+      "nodes": [
+        1
+      ],
+      "root": "bafyr4iatlfsat3xdxx72ppr6olurhmpnnivfvwxsta4qs5p5xkgns3kjzi"
+    },
+    {
+      "count": 1025,
+      "height": 1,
+      "keys": "no-leaf-boundaries",
+      "nodes": [
+        2,
+        1
+      ],
+      "root": "bafyr4iegupxv64vbud5plqpsmynkqx467s7scushh65hsuiprmfkckbwue"
+    },
+    {
+      "count": 1100,
+      "height": 1,
+      "keys": "no-leaf-boundaries",
+      "nodes": [
+        2,
+        1
+      ],
+      "root": "bafyr4ibhvglmpvvpmssurzio2icsgrqq53hw6bvaiundjfvgktqgnrvgpu"
+    }
+  ]
+}

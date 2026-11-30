@@ -1,14 +1,17 @@
 //! Whole-value reads, size queries and single-range reads.
 
-use std::{cell::Cell, io::Write};
+use std::{
+    cell::Cell,
+    io::{Read, Write},
+};
 
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::{OptionExt, ResultExt};
 use rusty_s3::S3Action;
 
 use crate::{
-    ChangedSnafu, EXPIRY, Error, IoSnafu, MissingFieldSnafu, MissingLengthSnafu,
-    RangeResponseSnafu, S3Kv, StatusSnafu, body, status_error, timeout,
+    ChangedSnafu, EXPIRY, Error, IoSnafu, MAX_ERROR, MissingFieldSnafu, MissingLengthSnafu,
+    RangeResponseSnafu, S3Kv, StatusSnafu, body, exact_etag, status_error, timeout,
 };
 
 /// The reply to a ranged GET.
@@ -28,6 +31,48 @@ enum Reply {
 }
 
 impl S3Kv {
+    /// Read one small object and the ETag for those exact bytes.
+    ///
+    /// Returns `None` on 404. A successful response must have a strong ETag.
+    /// If the body exceeds `limit` bytes, returns [`Error::ReadLimit`].
+    pub fn read_versioned(&self, key: &[u8], limit: u64) -> Result<Option<(Bytes, String)>, Error> {
+        let object = self.object(key)?;
+        let credentials = self.credentials()?;
+        let (status, (value, etag)) = self.send(|| {
+            let action = self.bucket.get_object(Some(&credentials), &object);
+            let mut response = self.agent.get(action.sign(EXPIRY).as_str()).call()?;
+            let status = response.status().as_u16();
+            let bound = if status == 200 {
+                // One extra byte distinguishes an oversized body from an exact fit.
+                limit.saturating_add(1)
+            } else {
+                MAX_ERROR
+            };
+            let mut value = Vec::new();
+            response
+                .body_mut()
+                .as_reader()
+                .take(bound)
+                .read_to_end(&mut value)?;
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            Ok((status, (value, etag)))
+        })?;
+        match status {
+            200 if value.len() as u64 > limit => Err(Error::ReadLimit { limit }),
+            200 => Ok(Some((
+                value.into(),
+                etag.filter(|value| exact_etag(value))
+                    .context(MissingFieldSnafu { field: "ETag" })?,
+            ))),
+            404 => Ok(None),
+            _ => status_error(status, &value),
+        }
+    }
+
     /// The value under `key`, or `None` if missing.
     pub(crate) fn read(&self, key: &[u8]) -> Result<Option<Bytes>, Error> {
         let mut value = Vec::new();

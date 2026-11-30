@@ -1,0 +1,59 @@
+{
+  "fork": {
+    "parentHex": "d3e400001234567889abcdef00000001",
+    "recoveredFirstChild": true,
+    "changedBasisRefused": true,
+    "changedDestinationRefused": true
+  },
+  "cuts": [
+    {
+      "request": 1,
+      "version": 1,
+      "full": 1,
+      "previous": 0,
+      "originEmpty": false,
+      "previousEmpty": false
+    },
+    {
+      "request": 2,
+      "version": 2,
+      "full": 0,
+      "previous": 1,
+      "originEmpty": true,
+      "previousEmpty": false
+    },
+    {
+      "request": 3,
+      "version": 3,
+      "full": 2,
+      "previous": 0,
+      "originEmpty": false,
+      "previousEmpty": false
+    },
+    {
+      "request": 4,
+      "version": 4,
+      "full": 2,
+      "previous": 2,
+      "originEmpty": false,
+      "previousEmpty": true
+    },
+    {
+      "request": 5,
+      "version": 5,
+      "full": 0,
+      "previous": 2,
+      "originEmpty": true,
+      "previousEmpty": false
+    },
+    {
+      "request": 6,
+      "version": 6,
+      "full": 0,
+      "previous": 0,
+      "originEmpty": true,
+      "previousEmpty": true
+    }
+  ],
+  "faultedDeliveries": [5, 4, 3]
+}

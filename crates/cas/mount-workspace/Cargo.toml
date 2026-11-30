@@ -1,0 +1,32 @@
+[package]
+name = "covalence-cas-mount-workspace"
+description = "Linux mount driver for a local journalled workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "casfs-workspace"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+covalence-cas-fs = { path = "../fs", features = ["fixture"] }
+covalence-cas-memory = { path = "../memory" }
+covalence-cas-mount = { path = "../mount", features = ["local-basis"] }
+covalence-cas-trait = { path = "../trait" }
+covalence-cas-workspace = { path = "../workspace" }
+libc = "0.2"
+rustix = { version = "1.1", features = ["net"] }
+blake3.workspace = true
+covalence-lib-sqlite.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+fuser = { path = "../../../vendor/fuser", version = "=0.19.0", default-features = false }
+
+[lints]
+workspace = true

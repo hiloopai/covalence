@@ -1,0 +1,13 @@
+{
+  "depth": [
+    {"limit": 2, "accepted": false, "discovery_only": true},
+    {"limit": 3, "accepted": false, "discovery_only": true},
+    {"limit": 4, "accepted": true, "discovery_only": true}
+  ],
+  "concealed": {"code": "unavailable", "message": "object unavailable"},
+  "published_on_failure": false,
+  "occupied_preserved": true,
+  "corrupt_input_opens": false,
+  "selected_implies_complete": false,
+  "kernel_with_undeclared_input": false
+}

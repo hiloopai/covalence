@@ -8,6 +8,43 @@ use covalence_lib_dasl::{Error, Value};
 use data_encoding::HEXLOWER;
 use serde_json::{Value as Json, json};
 
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+struct StorageCid {
+    name: String,
+    payload_hex: String,
+    cid: String,
+    wire_hex: String,
+}
+
+/// The same small identity fixtures are checked by the installed Python binding.
+#[test]
+fn storage_cids() {
+    let vectors: Vec<StorageCid> =
+        serde_json::from_str(include_str!("vectors/storage-cids.json")).unwrap();
+    for vector in vectors {
+        let expected: Cid = vector.cid.parse().unwrap();
+        assert_eq!(
+            Cid::from_bytes(&hex(&vector.wire_hex)).unwrap(),
+            expected,
+            "{}",
+            vector.name
+        );
+        assert_eq!(
+            Cid::from(covalence_lib_cid::Blake3::of(&hex(&vector.payload_hex))),
+            expected,
+            "{}",
+            vector.name
+        );
+        assert_eq!(
+            &expected.to_bytes()[..],
+            hex(&vector.wire_hex),
+            "{}",
+            vector.name
+        );
+    }
+}
+
 fn vectors(text: &str) -> Vec<Json> {
     text.lines()
         .map(|line| serde_json::from_str(line).unwrap())

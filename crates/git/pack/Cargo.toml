@@ -1,0 +1,33 @@
+[package]
+name = "covalence-git-pack"
+description = "Git packfiles, read in place"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["gix"]
+# The cached reader for complete local packs, on gitoxide's `gix-pack`.
+gix = ["dep:gix-pack", "dep:gix-hash", "dep:gix-object"]
+
+[dependencies]
+covalence-git-object = { path = "../object" }
+covalence-lib-cid = { path = "../../lib/cid" }
+covalence-lib-data = { path = "../../lib/data" }
+covalence-lib-error.workspace = true
+covalence-lib-git = { path = "../../lib/git" }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+# gitoxide dd39fb66e3b1551c9fe849043e39b357a9799ca1 (release v0.61.0); see
+gix-hash = { version = "=0.28.1", optional = true, features = ["sha1", "sha256"] }
+gix-object = { version = "=0.66.1", optional = true, features = ["sha1", "sha256"] }
+gix-pack = { version = "=0.77.0", optional = true, default-features = false, features = ["sha1", "sha256", "pack-cache-lru-dynamic"] }
+
+[dev-dependencies]
+covalence-git-object = { path = "../object", features = ["testing"] }
+hex = "0.4.3"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

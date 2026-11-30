@@ -1,3 +1,4 @@
+import builtins
 from collections.abc import Iterable, Sequence
 from os import PathLike
 from typing import Any, BinaryIO, Literal, Protocol, Self, TypeAlias, final
@@ -18,6 +19,8 @@ __all__ = [
     "DigestResult",
     "digest_fileobj",
     "Value",
+    "Vfs",
+    "TreeSnapshot",
     "Kv",
     "Cas",
     "Blob",
@@ -30,6 +33,24 @@ __all__ = [
 ]
 
 __version__: str
+
+@final
+class TreeSnapshot:
+    """A captured directory with its original consistency and readable tree."""
+    @property
+    def root(self) -> Cid:
+        """The CID of the captured directory."""
+    @property
+    def consistency(self) -> str:
+        """The original capture guarantee, not strengthened by later reads."""
+
+_TreePath: TypeAlias = str | PathLike[str]
+_TreeSource: TypeAlias = _TreePath | Vfs | TreeSnapshot
+def _tree_capabilities(source: _TreeSource, quiescent: bool) -> str: ...
+def _tree_snapshot(source: _TreeSource, require: str, quiescent: bool) -> TreeSnapshot: ...
+def _tree_hash(path: _TreePath, require: str, quiescent: bool, layout: bool) -> tuple[Literal["file-bytes", "tree-root", "layout-manifest"], Cid, str]: ...
+def _tree_copy(cas: Cas, source: _TreeSource, request_id: str, require: str, quiescent: bool) -> tuple[Cid, str, int, int]: ...
+def _tree_restore(source: Vfs | TreeSnapshot, path: _TreePath) -> None: ...
 
 _BytesLike: TypeAlias = bytes | bytearray
 _DigestAlgorithms: TypeAlias = Literal["sha256", "blake3", "both"]
@@ -509,7 +530,12 @@ class Cas:
         """A new, empty store in memory."""
     @staticmethod
     def sqlite(path: str | PathLike[str] | None = None) -> Cas:
-        """A store in the SQLite database at `path`, or in memory without one."""
+        """Open a SQLite database.
+
+        `None` and `":memory:"` open private in-memory stores. An empty string
+        opens a private temporary database. Paths beginning with `file:` are
+        passed to SQLite as URIs.
+        """
     @staticmethod
     def kv(kv: Kv, prefix: str | None = None, *, compression: Literal["identity", "gzip", "deflate", "zstd", "br"] | None = "identity", level: int = 3) -> Cas:
         """A store of blocks in `kv`, with optional compression.
@@ -546,6 +572,10 @@ class Cas:
         - Never replaces a block `kv` already holds: on `Kv.s3` each write is
           conditional, so concurrent writers of one block race safely.
         """
+    def put_map(self, entries: Sequence[tuple[bytes, Value]]) -> Cid:
+        """Store a Prolly map of strictly increasing byte keys and return its root CID."""
+    def map_get(self, root: Cid, key: bytes) -> Value | None:
+        """Read a checked path in a Prolly map, returning None for an absent key."""
     def put(self, data: _BytesLike) -> Cid:
         """Store `data` and return its raw BLAKE3 CID.
 
@@ -691,3 +721,35 @@ class Cas:
         """What the store says about itself, for debugging: None or a dict."""
     def stats(self) -> _Native:
         """Whatever the store counts, for debugging: None or a dict."""
+
+@final
+class Vfs:
+    """An immutable filesystem tree in a Cas, using the candidate filesystem profile.
+
+    Paths are slash-separated bytes relative to the root. Use b"" for the root.
+    Entry values contain [0, cid, size] for a file, [1, cid, size] for an
+    executable, [2, target_bytes] for a symbolic link, or [3, cid] for a directory.
+    """
+    def __new__(cls, cas: Cas, root: Cid) -> Self: ...
+    @staticmethod
+    def import_dir(cas: Cas, directory: str | PathLike[str]) -> Vfs:
+        """Import a stable local directory into the store on Unix.
+
+        Preserves raw names, empty directories, symbolic link targets and the
+        owner execute bit on regular files. Special files raise UnsupportedError.
+        """
+    @property
+    def root(self) -> Cid:
+        """The CID of the root directory."""
+    def lookup(self, path: bytes) -> Value | None:
+        """Return the entry at path, or None when a name is absent."""
+    def read(self, path: bytes) -> bytes:
+        """Read a whole regular or executable file without following symbolic links."""
+    def list(self, path: bytes, *, after: bytes | None = None, limit: int = 256) -> builtins.list[tuple[bytes, Value]]:
+        """List up to limit (name, entry) pairs in byte order, starting after the given name."""
+    def diff(self, other: Vfs) -> builtins.list[tuple[bytes, Value | None]]:
+        """Return ordered (path, new_entry) edits from this tree to other.
+
+        A removed path has new_entry None. A directory added or removed as a
+        whole contributes one edit.
+        """

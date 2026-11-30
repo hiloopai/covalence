@@ -1,0 +1,28 @@
+[package]
+name = "covalence-app-cli"
+description = "The cov command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cov"
+path = "src/main.rs"
+
+[[bin]]
+name = "cog"
+path = "src/bin/cog.rs"
+
+[dependencies]
+covalence-cas-profile.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-cli.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+covalence-cas-fs = { path = "../../cas/fs", features = ["sqlite-copy"] }
+
+[lints]
+workspace = true

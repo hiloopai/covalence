@@ -15,6 +15,70 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Immutable filesystem trees on a CAS store byte names, file content and
+  executable bits, symlinks, and empty directories. Checked deltas identify
+  their basis and result. Rust exposes the experimental `covalence-cas-fs` API
+  and Python exposes immutable trees as `covalence.Vfs`.
+- Writable Linux workspaces record edits in a local journal and snapshot a
+  specific revision with a full root and optional origin or previous deltas.
+  A retry with the same request ID returns the original receipt. Optional
+  profiles preserve permissions and nanosecond timestamps.
+- Linux FUSE mounts serve immutable trees or writable workspaces. The versioned
+  ioctl and Unix socket interfaces support snapshots and fork handoffs with
+  live authorization. Revocable native mounts guard data replies and
+  invalidate filled pages after revocation. See the [mount documentation].
+- `cov tree hash` and `covalence.tree.hash` hash a Unix directory without a
+  destination store. The optional `sqlite-copy` feature enables verified,
+  retryable copies into local SQLite.
+- Checked storage clients support budgeted closure reads, optional disk cache,
+  prefetch, verified offline copies and standalone export receipts. The
+  `checked-ranges` CID feature verifies BLAKE3 ranges using Bao proofs.
+- The object index assigns stable IDs and local numbers to mutable objects.
+  It supports shared-head group commits, detached three-way merges, publishing
+  named records against retained inputs, citations, assembly evidence, and
+  optional retention and reclamation.
+- The experimental prover checks pinned Metamath-subset proofs and replays
+  their verdicts from verified inputs. Checked export receipts can admit a
+  separate prover session with isolated scratch records.
+- Git crates parse and verify SHA-1 and SHA-256 objects and packfiles, import
+  packed objects into CAS, and query or project checked trees. The OCI CAS
+  checks and retains image bytes for exact export and projects ordered layers
+  with filesystem metadata.
+- Python can verify and retrieve pinned MediaWiki history, Common Crawl
+  captures and regional OpenStreetMap cuts. The experimental wiki crate
+  builds catalogues from a pinned library commit.
+- Prolly maps support streaming differences through `Map::diff_iter`,
+  bounded read-through traversal, and ordered indexing in Python through
+  `Cas.put_map` and `Cas.map_get`.
+- SQLite CAS supports atomic `SqliteCas::put_batch` for up to 128 blocks and
+  16 MiB, alongside the unbounded `Put::put_many` trait method. Pooled readers
+  can opt in to memory mapping with `SqliteCas::set_mmap_size`.
+  `SqliteCas::get_many` returns verified blocks and misses in request order.
+- `S3Kv::from_aws_https` enrolls an HTTPS S3 origin using a pinned CA.
+  `AuthorityEndpoint` and `AuthorityCertificate` report invalid enrollment
+  inputs. `S3Kv::read_versioned` returns `ReadLimit` when the object exceeds its
+  byte limit. `S3Kv::replace_versioned` returns `InvalidETag` for malformed
+  conditional ETags and `false` if the object is deleted during the write.
+
+### Changed
+
+- File-backed SQLite CAS stores pool WAL readers and can combine concurrent
+  writes into one commit. Pooled reads use system calls by default.
+
+### Fixed
+
+- Writable workspaces recover interrupted snapshots that removed a directory
+  and preserve open directory handles across removal. New directories report
+  their initial access time and live subdirectory link count.
+- Busy mounted children retain their registration and tickets until release
+  succeeds. Directory streams can resume from a previously returned position.
+- Immutable mounts reclaim inactive inode identities and reuse decoded
+  directory blocks while retaining per-read authorization.
+
+[mount documentation]: crates/cas/mount/README.md
+
 ## [0.1.0-dev.12] - 2026-11-20
 
 ### Added

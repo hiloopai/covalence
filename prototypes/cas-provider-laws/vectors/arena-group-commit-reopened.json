@@ -1,0 +1,13 @@
+{
+  "arena": 2,
+  "counter": 1,
+  "bound": [[1, 0], [3, 2]],
+  "existing": [2, 3],
+  "counter_check_refused": [true, true],
+  "group": [[20, 2], [21, 3]],
+  "group_published": false,
+  "group_counter": 1,
+  "group_number_3": 2,
+  "first_number_check_published": true,
+  "first_number_check_number_3": 21
+}

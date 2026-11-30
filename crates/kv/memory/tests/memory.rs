@@ -35,6 +35,19 @@ fn put_and_get() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn owned_values_outlive_the_store_and_fresh_stores_are_independent() -> Result<(), Error> {
+    for bytes in [vec![], vec![0, 0xff], vec![0x80; 2_400_000]] {
+        let store = store();
+        store.put(&bytes, bytes.clone().into())?;
+        let owned = store.get(&bytes)?.unwrap();
+        drop(store);
+        assert_eq!(owned, bytes);
+        assert_eq!(MemoryKv::default().get(&bytes)?, None);
+    }
+    Ok(())
+}
+
 /// A new value goes only under a free key, also through `Arc<dyn Kv>`, and
 /// racing writers of one key store once.
 #[test]

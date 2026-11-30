@@ -1,0 +1,170 @@
+use std::{collections::HashMap, io};
+
+use covalence_cas_fs::Path;
+
+use super::errno;
+use crate::backend::{Inode, UNKNOWN_INODE};
+
+struct Identity {
+    path: Path,
+    lookups: u64,
+    opens: u64,
+}
+
+enum Occupant {
+    Live(Identity),
+    // Use the vacant slot itself as a link, so FORGET need not allocate.
+    Free(Option<usize>),
+    Retired,
+}
+
+struct Slot {
+    generation: u64,
+    occupant: Occupant,
+}
+
+pub(super) struct Inodes {
+    slots: Vec<Slot>,
+    numbers: HashMap<Path, usize>,
+    free: Option<usize>,
+    key_bytes: usize,
+    pub(super) limit_paths: usize,
+    pub(super) limit_bytes: usize,
+}
+
+fn index(ino: Inode) -> Option<usize> {
+    usize::try_from(ino.checked_sub(1)?).ok()
+}
+
+impl Inodes {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: vec![Slot {
+                generation: 1,
+                occupant: Occupant::Live(Identity {
+                    path: Path::root(),
+                    lookups: 0,
+                    opens: 0,
+                }),
+            }],
+            numbers: HashMap::from([(Path::root(), 0)]),
+            free: None,
+            key_bytes: 0,
+            limit_paths: 1 << 20,
+            limit_bytes: 128 << 20,
+        }
+    }
+
+    pub(super) fn path(&self, ino: Inode) -> io::Result<(Path, u64)> {
+        if let Some(slot) = index(ino).and_then(|i| self.slots.get(i))
+            && let Occupant::Live(identity) = &slot.occupant
+        {
+            return Ok((identity.path.clone(), slot.generation));
+        }
+        Err(errno(libc::ESTALE))
+    }
+
+    pub(super) fn hint(&self, path: &Path) -> (Inode, u64) {
+        self.numbers.get(path).map_or((UNKNOWN_INODE, 0), |&i| {
+            (i as Inode + 1, self.slots[i].generation)
+        })
+    }
+
+    pub(super) fn lookup(&mut self, path: Path) -> io::Result<(Inode, u64)> {
+        if let Some(&i) = self.numbers.get(&path) {
+            let slot = &mut self.slots[i];
+            let Occupant::Live(identity) = &mut slot.occupant else {
+                unreachable!("path index must point to a live slot");
+            };
+            identity.lookups = identity
+                .lookups
+                .checked_add(1)
+                .ok_or_else(|| errno(libc::EOVERFLOW))?;
+            return Ok((i as Inode + 1, slot.generation));
+        }
+        let bytes = self
+            .key_bytes
+            .checked_add(path.key().len())
+            .ok_or_else(|| errno(libc::ENOSPC))?;
+        if bytes > self.limit_bytes || (self.free.is_none() && self.slots.len() == self.limit_paths)
+        {
+            return Err(errno(libc::ENOSPC));
+        }
+        self.numbers
+            .try_reserve(1)
+            .map_err(|_| errno(libc::ENOMEM))?;
+        let occupant = Occupant::Live(Identity {
+            path: path.clone(),
+            lookups: 1,
+            opens: 0,
+        });
+        let (i, generation) = if let Some(i) = self.free {
+            let slot = &mut self.slots[i];
+            let Occupant::Free(next) = slot.occupant else {
+                unreachable!("free list must point to a vacant slot");
+            };
+            self.free = next;
+            // Slots at u64::MAX are retired, never linked into the free list.
+            slot.generation += 1;
+            slot.occupant = occupant;
+            (i, slot.generation)
+        } else {
+            self.slots.try_reserve(1).map_err(|_| errno(libc::ENOMEM))?;
+            let i = self.slots.len();
+            self.slots.push(Slot {
+                generation: 1,
+                occupant,
+            });
+            (i, 1)
+        };
+        self.numbers.insert(path, i);
+        self.key_bytes = bytes;
+        Ok((i as Inode + 1, generation))
+    }
+
+    pub(super) fn open(&mut self, ino: Inode, generation: u64) -> io::Result<()> {
+        if let Some(slot) = index(ino).and_then(|i| self.slots.get_mut(i))
+            && slot.generation == generation
+            && let Occupant::Live(identity) = &mut slot.occupant
+        {
+            identity.opens = identity
+                .opens
+                .checked_add(1)
+                .ok_or_else(|| errno(libc::EOVERFLOW))?;
+            return Ok(());
+        }
+        Err(errno(libc::ESTALE))
+    }
+
+    pub(super) fn forget(&mut self, ino: Inode, count: u64) {
+        self.release(ino, count, 0);
+    }
+
+    pub(super) fn close(&mut self, ino: Inode) {
+        self.release(ino, 0, 1);
+    }
+
+    fn release(&mut self, ino: Inode, lookups: u64, opens: u64) {
+        let Some(i) = index(ino) else { return };
+        let Some(slot) = self.slots.get_mut(i) else {
+            return;
+        };
+        let Occupant::Live(identity) = &mut slot.occupant else {
+            return;
+        };
+        identity.lookups = identity.lookups.saturating_sub(lookups);
+        identity.opens = identity.opens.saturating_sub(opens);
+        if i != 0 && identity.lookups == 0 && identity.opens == 0 {
+            self.key_bytes -= identity.path.key().len();
+            self.numbers.remove(&identity.path);
+            slot.occupant = if slot.generation == u64::MAX {
+                Occupant::Retired
+            } else {
+                Occupant::Free(self.free.replace(i))
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

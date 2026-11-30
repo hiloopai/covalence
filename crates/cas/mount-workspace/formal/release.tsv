@@ -1,0 +1,9 @@
+true	true	false	false	EAGAIN	true	false
+false	false	false	false	EAGAIN	true	false
+true	true	true	true	EBUSY	true	true
+false	true	false	false	EBUSY	true	true
+true	false	true	true	EBUSY	true	true
+false	false	false	false	EAGAIN	false	true
+false	false	false	false	EAGAIN	false	true
+false	false	true	true	OK	false	false
+false	false	true	true	ENOENT	false	false

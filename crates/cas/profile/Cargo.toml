@@ -1,0 +1,28 @@
+[package]
+name = "covalence-cas-profile"
+description = "Named stores for the legacy S3 CAS layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-kv = { path = "../kv", default-features = false }
+covalence-cas-trait.workspace = true
+covalence-kv-s3.workspace = true
+covalence-kv-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-config.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-rand.workspace = true
+covalence-lib-serde.workspace = true
+data-encoding = "2.11.1"
+
+[dev-dependencies]
+covalence-kv-memory.workspace = true
+
+[lints]
+workspace = true

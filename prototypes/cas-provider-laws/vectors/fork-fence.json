@@ -1,0 +1,6 @@
+{
+  "sameChild": true,
+  "oldWriter": [{"observed": 1, "write": true}, {"observed": 2, "write": false}, {"observed": 1, "write": false}],
+  "replayedFence": 2,
+  "missingJournal": {"atLoss": 0, "afterRetry": 1, "originVersion": 2}
+}

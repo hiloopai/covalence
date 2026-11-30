@@ -60,11 +60,125 @@ fn keyed_by_blake3_digest() -> Result<(), Error> {
 }
 
 #[test]
+fn dropping_the_last_store_finishes_the_wal_checkpoint() -> Result<(), Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cas.db");
+    let wal = dir.path().join("cas.db-wal");
+    let store = SqliteCas::open(&path)?;
+    let key: Cid = store.put("last write".into())?;
+    assert_eq!(store.get(&key)?.unwrap(), "last write");
+    assert!(wal.metadata().unwrap().len() > 0);
+    drop(store);
+    assert!(!wal.exists());
+    assert_eq!(SqliteCas::open(&path)?.get(&key)?.unwrap(), "last write");
+    Ok(())
+}
+
+#[test]
+fn repeated_policy_opens_leave_other_readers_at_the_same_version() -> Result<(), Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cas.db");
+    let _first = SqliteCas::open_with(&path, Sha256Policy::Never)?;
+    let observer = Connection::open(&path).unwrap();
+    let version = || {
+        observer
+            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    drop(SqliteCas::open_with(&path, Sha256Policy::Never)?);
+    assert_eq!(version(), before);
+    drop(SqliteCas::open_with(&path, Sha256Policy::Always)?);
+    assert_ne!(version(), before);
+    assert_eq!(SqliteCas::open(&path)?.policy(), Sha256Policy::Always);
+    Ok(())
+}
+
+#[test]
 fn keeps_data_in_a_file() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cas.db");
     let cid: Cid = SqliteCas::open(&path)?.put("kept".into())?;
     assert_eq!(SqliteCas::open(&path)?.get(&cid)?.unwrap(), "kept");
+    Ok(())
+}
+
+#[test]
+fn batches_check_exact_keys_and_bound_repeated_bytes() -> Result<(), Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.db");
+    let db = SqliteCas::open_with(&path, Sha256Policy::Always)?;
+    let block = covalence_lib_data::Bytes::from(vec![0; 9 << 20]);
+    assert!(db.put_batch(&[block.clone(), block.clone()]).is_err());
+    assert!(!db.has(&raw(&block))?);
+    let [a, b] = db
+        .put_batch(&[block.clone(), "hello".into()])?
+        .try_into()
+        .unwrap();
+    let sha: Cid = Sha256::of(b"hello").into();
+    let drisl = Cid::new(Format::DRISL_BLAKE3, b.digest()).unwrap();
+    let facts = db.get_many(&[drisl, raw(b"missing"), sha, b, b])?;
+    assert_eq!(
+        facts
+            .iter()
+            .map(|f| f.as_ref().map(|f| *f.claim()))
+            .collect::<Vec<_>>(),
+        [Some(drisl), None, Some(sha), Some(b), Some(b)]
+    );
+    assert!(db.get_many(&[a, a]).is_err());
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE blobs SET data = x'00' WHERE length(data) = 5", [])
+        .unwrap();
+    assert!(matches!(db.get_many(&[a, b]), Err(Error::Check { .. })));
+    Ok(())
+}
+
+#[test]
+fn concurrent_puts_ack_only_reopenable_blocks() -> Result<(), Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cas.db");
+    let store = SqliteCas::open_with(&path, Sha256Policy::Always)?;
+    let start = std::sync::Barrier::new(32);
+    let run = || {
+        std::thread::scope(|scope| {
+            (0..32_u8)
+                .map(|i| {
+                    let (store, start) = (&store, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        Put::<Cid>::put(store, vec![i; 8192].into())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    let external = Connection::open(&path).unwrap();
+    external
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON hashes BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        )
+        .unwrap();
+    assert!(run().iter().all(Result::is_err));
+    assert_eq!(
+        external
+            .query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    external.execute_batch("DROP TRIGGER fail").unwrap();
+    let keys = run().into_iter().collect::<Result<Vec<_>, _>>()?;
+    drop(store);
+    let reopened = SqliteCas::open(&path)?;
+    assert!(reopened.missing(&keys)?.is_empty());
+    for (i, key) in keys.iter().enumerate() {
+        let bytes = vec![i as u8; 8192];
+        assert_eq!(reopened.get(key)?.unwrap(), bytes);
+        assert_eq!(reopened.get(&Sha256::of(&bytes))?.unwrap(), bytes);
+    }
     Ok(())
 }
 

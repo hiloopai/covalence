@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+fail() { printf 'block store fixture startup: %s\n' "$1" >&2; exit 2; }
+
+[ "$#" -eq 0 ] || fail 'expected configuration in MOUNT_* variables, not arguments'
+case ${MOUNT_SCOPE:?}:${MOUNT_ROLE:?} in
+    receipt:primary|receipt-full:primary) workspace=00000000000000000000000000000001 ;;
+    receipt-full:peer) workspace=00000000000000000000000000000002 ;;
+    *) fail 'invalid receipt scope or workspace role' ;;
+esac
+case ${MOUNT_ACTION:?}:$MOUNT_SCOPE in
+    fresh:receipt) operation=create-empty ;;
+    fresh:receipt-full) operation=create-acceptance ;;
+    reopen:*) operation=open-existing ;;
+    *) fail 'expected fresh or reopen' ;;
+esac
+for path in "${MOUNT_DAEMON:?}" "${MOUNT_STATE:?}" "${MOUNT_POINT:?}" "${MOUNT_SOCKET:?}"; do
+    case $path in /*) ;; *) fail 'daemon, state, mount and socket paths must be absolute' ;; esac
+done
+[ -f "$MOUNT_DAEMON" ] && [ -x "$MOUNT_DAEMON" ] || fail 'missing executable workspace daemon'
+[ -d "$MOUNT_STATE" ] && [ -d "$MOUNT_POINT" ] || fail 'missing state directory or mountpoint'
+umask 077
+exec "$MOUNT_DAEMON" "$operation" "$MOUNT_STATE" "$workspace" "$MOUNT_POINT" "$MOUNT_SOCKET" 65534 65534

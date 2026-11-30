@@ -1,0 +1,5054 @@
+{
+  "schema": "cas-formal-vectors/v1",
+  "model": "CasSnapshot",
+  "source": "prototypes/cas-provider-laws/SnapshotLaws.lean",
+  "properties": [
+    {
+      "name": "one-receipt-per-cut",
+      "theorem": "CasSnapshot.one_receipt_per_cut",
+      "statement": "No two different receipts finalize the same cut."
+    },
+    {
+      "name": "one-cut-per-request",
+      "theorem": "CasSnapshot.receipt_identifies_one_cut",
+      "statement": "A request ID, and a cut sequence number, names exactly one cut."
+    },
+    {
+      "name": "cursor-never-goes-backwards",
+      "theorem": "CasSnapshot.cursor_never_goes_backwards",
+      "statement": "The authority epoch never decreases, and within an epoch the cursor version never decreases."
+    },
+    {
+      "name": "request-advances-cursor-once",
+      "theorem": "CasSnapshot.retry_cannot_advance_twice",
+      "statement": "No request ID is committed, and so advances the cursor, more than once."
+    },
+    {
+      "name": "same-receipt-for-same-request",
+      "theorem": "CasSnapshot.same_receipt_for_same_request",
+      "statement": "Two successful answers for one request ID carry the same receipt."
+    },
+    {
+      "name": "lost-ack-retry-returns-receipt",
+      "theorem": "CasSnapshot.lost_ack_retry_returns_receipt",
+      "statement": "Sending a committed cut again while authorized, with its replay record not expired, forgotten or rolled back, answers its original receipt."
+    },
+    {
+      "name": "previous-is-last-committed",
+      "theorem": "CasSnapshot.previous_is_last_committed",
+      "statement": "Each receipt's PREVIOUS basis is the tree committed just before it, or the origin; the cursor version counts the receipts."
+    },
+    {
+      "name": "receipt-is-for-request",
+      "theorem": "CasSnapshot.ok_answer",
+      "statement": "A receipt is only ever answered for the request that was asked: same request ID, same options, same cut."
+    },
+    {
+      "name": "unfinished-cut-is-ready",
+      "theorem": "CasSnapshot.pending_cut_is_ready",
+      "statement": "In the current epoch every cut is committed or is the single unfinished one, and the unfinished one expects exactly the authority's cursor version."
+    },
+    {
+      "name": "revision-names-one-tree",
+      "theorem": "CasSnapshot.revision_names_one_tree",
+      "statement": "Two cuts at the same workspace revision captured the same tree."
+    },
+    {
+      "name": "no-receipt-without-authorization",
+      "theorem": "CasSnapshot.finalize_ok",
+      "statement": "The authority answers no receipt, replayed or new, to an unauthorized principal."
+    }
+  ],
+  "reference_check": {
+    "alphabet": [
+      {"op": "write", "tree": 1},
+      {"op": "write", "tree": 0},
+      {"op": "sync"},
+      {"op": "snapshot", "request": 1, "options": 0},
+      {"op": "snapshot", "request": 2, "options": 0},
+      {"op": "snapshot", "request": 1, "options": 1},
+      {"op": "upload"},
+      {"op": "issue_seal"},
+      {"op": "expire_seal"},
+      {"op": "commit", "deliver": true},
+      {"op": "commit", "deliver": false},
+      {"op": "resend", "sent": 0},
+      {"op": "resend", "sent": 1},
+      {"op": "reuse", "sent": 0, "options": 1},
+      {"op": "query", "epoch": 0, "request": 1},
+      {"op": "crash"},
+      {"op": "lose_host"},
+      {"op": "resync"},
+      {"op": "revoke"},
+      {"op": "grant"},
+      {"op": "expire", "epoch": 0, "request": 1},
+      {"op": "forget", "epoch": 0, "request": 1},
+      {"op": "checkpoint"},
+      {"op": "rollback", "checkpoint": 0}
+    ],
+    "depth": 10,
+    "states": 576161,
+    "exhausted": false,
+    "violation": null
+  },
+  "scenarios": [
+    {
+      "name": "revert-table",
+      "title": "The design's table: set the file to B and snapshot, restore A and snapshot. The second receipt has the origin tree, origin basis unchanged, previous basis the first tree.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 2,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 1,
+              "revision": 2,
+              "tree": 0,
+              "origin": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "cursor": 2,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 0, "receipts": 2, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "lost-ack-then-later-snapshot",
+      "title": "The acknowledgement of request 1 is lost. Its retry, and a late duplicate after request 2 committed, both return the original receipt; the cursor advances once per request.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 2},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 2,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 1,
+              "revision": 2,
+              "tree": 2,
+              "origin": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "cursor": 2,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 2,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 2, "receipts": 2, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 2,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 2, "receipts": 2, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 2,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 2, "receipts": 2, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "noop-snapshots",
+      "title": "Three snapshots with no edit between them. The cursor version advances each time. The second and third receipts have the same tree, bases and workspace revision; only the cut sequence number and the cursor version tell the cuts apart.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 2,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 1,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "cursor": 2,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 1, "receipts": 2, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 3, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 2},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 2,
+              "unfinished": {"request": 3, "cut_seq": 2, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 1, "receipts": 2, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 2,
+              "unfinished": {"request": 3, "cut_seq": 2, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 1, "receipts": 2, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 2,
+              "unfinished": {"request": 3, "cut_seq": 2, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 1, "receipts": 2, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 3,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 2,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 1,
+              "previous_version": 2,
+              "cursor": 3,
+              "stamp": 2
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 3,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 3, "root": 1, "receipts": 3, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "restart-at-each-stage",
+      "title": "The daemon restarts after each durable transition of one cut. The same cut is resumed every time, and it gets one receipt.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "changed-options-fail",
+      "title": "A request ID repeated with different options fails at the workspace before and after the commit, and at the authority once it has recorded the request.",
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 1},
+          "expect": {"outcome": "key_reuse"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 1},
+          "expect": {"outcome": "key_reuse"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "reuse", "sent": 0, "options": 1, "request": 1},
+          "expect": {"outcome": "key_reuse"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "one-unfinished-finalization",
+      "title": "A second request is refused as busy while the first is unfinished, and takes its own cut once the first is reconciled.",
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "busy"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 2,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 1,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "cursor": 2,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 1, "receipts": 2, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "writes-after-the-cut",
+      "title": "Edits completed after the cut belong to the successor: the receipt has the tree at the cut, and the next snapshot's previous basis is that tree.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 2},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 2,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 1,
+              "revision": 2,
+              "tree": 2,
+              "origin": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "cursor": 2,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 2,
+              "previous_version": 2,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 2, "receipts": 2, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "replay-needs-authorization",
+      "title": "A lost acknowledgement is retried after the principal's authorization was revoked: denied. After it is granted again the retry returns the original receipt.",
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "revoke"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": false}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {"outcome": "denied"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": false}
+          }
+        },
+        {
+          "do": {"op": "query", "epoch": 0, "request": 1},
+          "expect": {"outcome": "denied"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": false}
+          }
+        },
+        {
+          "do": {"op": "grant"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "expired-then-forgotten",
+      "title": "The replay record expires, then is dropped. A late retry answers expired, then a conflict. It never commits again and the cursor does not move.",
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "expire", "epoch": 0, "request": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {"outcome": "expired"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "query", "epoch": 0, "request": 1},
+          "expect": {"outcome": "expired"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "forget", "epoch": 0, "request": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {"outcome": "conflict", "observed_cursor": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {"outcome": "conflict", "observed_cursor": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "query", "epoch": 0, "request": 1},
+          "expect": {"outcome": "unfinished"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "rollback-invalidates-stale-requests",
+      "title": "The authority is restored to a recovery point under a new epoch. A retry addressed to the old epoch is refused, the workspace resyncs, and its next snapshot commits in the new epoch on the restored predecessor.",
+      "steps": [
+        {
+          "do": {"op": "checkpoint"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "rollback", "checkpoint": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {"outcome": "stale_epoch"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "query", "epoch": 0, "request": 1},
+          "expect": {"outcome": "unfinished"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 2},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {"outcome": "stale_epoch"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "sealed"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resync"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "abandoned"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 3, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 2},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 3, "cut_seq": 2, "stage": "captured"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 3, "cut_seq": 2, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 3, "cut_seq": 2, "stage": "sealed"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 3,
+              "options": 0,
+              "epoch": 1,
+              "cut_seq": 2,
+              "revision": 2,
+              "tree": 2,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 1,
+              "previous": 2,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 1, "root": 2, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "host-loss-after-commit",
+      "title": "The writer host is lost after the authority committed but before the answer arrived. The outcome is still recoverable by request ID; no new cut is ever taken for it.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "lose_host"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "query", "epoch": 0, "request": 1},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "disabled"},
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "host-loss-before-commit",
+      "title": "The writer host is lost before the authority committed. The request is reported unfinished, and the cursor is where it was.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "lose_host"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "query", "epoch": 0, "request": 1},
+          "expect": {"outcome": "unfinished"},
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {"outcome": "disabled"},
+          "after": {
+            "workspace": {
+              "alive": false,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "seal-expires",
+      "title": "The seal's claim expires before the commit and is reacquired under the same cut.",
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "expire_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {"outcome": "disabled"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "name": "power-cycle-keeps-the-cut",
+      "title": "Unsynced edits made after a cut are lost by a power cycle. Everything the cut captured survives, and the receipt has the tree at the cut.",
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 2},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 3},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 3,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "sync"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 3,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 3,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    }
+  ],
+  "counterexamples": [
+    {
+      "mutant": "no-replay-lookup",
+      "safeguard": "The authority consults the replay table before executing a request.",
+      "violates": ["lost-ack-retry-returns-receipt"],
+      "search": {
+        "alphabet": [
+          {"op": "write", "tree": 1},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": false},
+          {"op": "commit", "deliver": true}
+        ],
+        "depth": 7
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "mutant": {"outcome": "conflict", "observed_cursor": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "replay-after-preconditions",
+      "safeguard": "The replay table is consulted before the epoch and cursor preconditions, so a retry still gets its receipt after later snapshots moved the cursor.",
+      "violates": ["lost-ack-retry-returns-receipt"],
+      "search": {
+        "alphabet": [
+          {"op": "write", "tree": 1},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": false},
+          {"op": "commit", "deliver": true}
+        ],
+        "depth": 7
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "mutant": {"outcome": "conflict", "observed_cursor": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "request-id-not-bound",
+      "safeguard": "A request ID is bound to the complete canonical request.",
+      "violates": ["receipt-is-for-request"],
+      "search": {
+        "alphabet": [
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true},
+          {"op": "reuse", "sent": 0, "options": 1}
+        ],
+        "depth": 6
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "reuse", "sent": 0, "options": 1, "request": 1},
+          "expect": {"outcome": "key_reuse"},
+          "mutant": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "options-not-checked-locally",
+      "safeguard": "The workspace refuses a repeated request ID whose options changed.",
+      "violates": ["receipt-is-for-request"],
+      "search": {
+        "alphabet": [
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true},
+          {"op": "snapshot", "request": 1, "options": 1}
+        ],
+        "depth": 6
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 1},
+          "expect": {"outcome": "key_reuse"},
+          "mutant": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "no-epoch-check",
+      "safeguard": "A request must address the authority's current epoch.",
+      "violates": ["one-receipt-per-cut", "request-advances-cursor-once", "same-receipt-for-same-request"],
+      "search": {
+        "alphabet": [
+          {"op": "checkpoint"},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true},
+          {"op": "rollback", "checkpoint": 0},
+          {"op": "resend", "sent": 0}
+        ],
+        "depth": 8
+      },
+      "steps": [
+        {
+          "do": {"op": "checkpoint"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "rollback", "checkpoint": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {"outcome": "stale_epoch"},
+          "mutant": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "no-cursor-check",
+      "safeguard": "The authority checks the expected cursor version before committing.",
+      "violates": ["one-receipt-per-cut", "request-advances-cursor-once", "same-receipt-for-same-request"],
+      "search": {
+        "alphabet": [
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true},
+          {"op": "forget", "epoch": 0, "request": 1},
+          {"op": "resend", "sent": 0}
+        ],
+        "depth": 7
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "forget", "epoch": 0, "request": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {"outcome": "conflict", "observed_cursor": 1},
+          "mutant": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 2,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 2, "root": 0, "receipts": 2, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "fresh-cut-on-retry",
+      "safeguard": "A repeated request ID resumes its recorded cut; it never takes a new one.",
+      "violates": ["one-cut-per-request", "unfinished-cut-is-ready"],
+      "search": {
+        "alphabet": [{"op": "write", "tree": 1}, {"op": "snapshot", "request": 1, "options": 0}],
+        "depth": 4
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "mutant": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "concurrent-finalizations",
+      "safeguard": "A workspace has at most one unfinished finalization.",
+      "violates": ["unfinished-cut-is-ready"],
+      "search": {
+        "alphabet": [
+          {"op": "write", "tree": 1},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "snapshot", "request": 2, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true}
+        ],
+        "depth": 6
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "busy"},
+          "mutant": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "cut-without-sync",
+      "safeguard": "Taking a cut makes everything through the barrier durable before it is acknowledged.",
+      "violates": ["revision-names-one-tree"],
+      "search": {
+        "alphabet": [
+          {"op": "write", "tree": 1},
+          {"op": "write", "tree": 2},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "snapshot", "request": 2, "options": 0},
+          {"op": "crash"},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true}
+        ],
+        "depth": 9
+      },
+      "steps": [
+        {
+          "do": {"op": "write", "tree": 1},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "crash"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 1,
+              "revision": 1,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "write", "tree": 2},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 1,
+              "tree": 1,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 1,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 2, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 1},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 2,
+              "durable_revision": 2,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 2,
+              "revision": 1,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 1,
+              "previous_version": 1,
+              "unfinished": {"request": 2, "cut_seq": 1, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 1, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "rollback-keeps-epoch",
+      "safeguard": "A rollback of acknowledged history changes the authority epoch.",
+      "violates": ["one-receipt-per-cut", "request-advances-cursor-once", "same-receipt-for-same-request"],
+      "search": {
+        "alphabet": [
+          {"op": "checkpoint"},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true},
+          {"op": "rollback", "checkpoint": 0},
+          {"op": "resend", "sent": 0}
+        ],
+        "depth": 8
+      },
+      "steps": [
+        {
+          "do": {"op": "checkpoint"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "rollback", "checkpoint": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resend", "sent": 0, "request": 1},
+          "expect": {"outcome": "stale_epoch"},
+          "mutant": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 1
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "rollback-keeps-epoch",
+      "safeguard": "A rollback of acknowledged history changes the authority epoch.",
+      "violates": ["cursor-never-goes-backwards"],
+      "search": {
+        "alphabet": [
+          {"op": "checkpoint"},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true},
+          {"op": "rollback", "checkpoint": 0},
+          {"op": "resend", "sent": 0}
+        ],
+        "depth": 8
+      },
+      "steps": [
+        {
+          "do": {"op": "checkpoint"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "rollback", "checkpoint": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "rollback-epoch-plus-one",
+      "safeguard": "The epoch after a rollback is one never used before, taken from a source that survives the restore, not from the restored data.",
+      "violates": ["cursor-never-goes-backwards"],
+      "search": {
+        "alphabet": [
+          {"op": "checkpoint"},
+          {"op": "rollback", "checkpoint": 0},
+          {"op": "resync"},
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": true}
+        ],
+        "depth": 9
+      },
+      "steps": [
+        {
+          "do": {"op": "checkpoint"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "rollback", "checkpoint": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "resync"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": true},
+          "expect": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 1,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 1, "root": 0, "receipts": 1, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "rollback", "checkpoint": 0},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 2, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 1,
+              "previous": 0,
+              "previous_version": 1,
+              "unfinished": null
+            },
+            "authority": {"epoch": 1, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        }
+      ]
+    },
+    {
+      "mutant": "no-authorization-check",
+      "safeguard": "Current authorization is checked before a recorded outcome is replayed.",
+      "violates": ["no-receipt-without-authorization"],
+      "search": {
+        "alphabet": [
+          {"op": "snapshot", "request": 1, "options": 0},
+          {"op": "upload"},
+          {"op": "issue_seal"},
+          {"op": "commit", "deliver": false},
+          {"op": "commit", "deliver": true},
+          {"op": "revoke"}
+        ],
+        "depth": 7
+      },
+      "steps": [
+        {
+          "do": {"op": "snapshot", "request": 1, "options": 0},
+          "expect": {"outcome": "ticket", "cut_seq": 0},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "captured"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "upload"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "uploaded"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "issue_seal"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": true}
+          }
+        },
+        {
+          "do": {"op": "revoke"},
+          "expect": {"outcome": "done"},
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": false}
+          }
+        },
+        {
+          "do": {"op": "commit", "deliver": false},
+          "expect": {"outcome": "denied"},
+          "mutant": {
+            "outcome": "ok",
+            "receipt": {
+              "request": 1,
+              "options": 0,
+              "epoch": 0,
+              "cut_seq": 0,
+              "revision": 0,
+              "tree": 0,
+              "origin": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "cursor": 1,
+              "stamp": 0
+            }
+          },
+          "after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 0, "root": 0, "receipts": 0, "authorized": false}
+          },
+          "mutant_after": {
+            "workspace": {
+              "alive": true,
+              "tree": 0,
+              "revision": 0,
+              "durable_revision": 0,
+              "epoch": 0,
+              "previous": 0,
+              "previous_version": 0,
+              "unfinished": {"request": 1, "cut_seq": 0, "stage": "sealed"}
+            },
+            "authority": {"epoch": 0, "cursor": 1, "root": 0, "receipts": 1, "authorized": false}
+          }
+        }
+      ]
+    }
+  ]
+}

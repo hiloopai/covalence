@@ -1,0 +1,80 @@
+{
+  "description": "The two-host acceptance tree: a nested empty directory, an executable, symbolic links, a file name that is not UTF-8, an empty file, a file of several chunks, and a directory wide enough to span several Prolly nodes. Snapshot 1 edits one small file, makes another executable without changing its content, overwrites the large file near its start and near its end, renames a directory, removes a file and attaches a file by an existing content link. Snapshot 2 reverts all of it, one operation at a time.",
+  "profile": "vc.cov.fs.x1.source.c20.f10",
+  "conventions": {
+    "paths": "`path`, `from` and `to` are names joined by `/`. `path_hex` gives the same bytes in hex, for names that are not UTF-8.",
+    "content": "Content is given by exactly one of `text` (the UTF-8 bytes of the string), `hex`, or `generator` with `size`.",
+    "counter32be": "The generator `counter32be` yields the first `size` bytes of the concatenation of the 32-bit big-endian encodings of 0, 1, 2, and so on.",
+    "templates": "An item with `count` stands for `count` items: in `path_template` and `text_template`, `{i:03}` is the index, from 0 to count - 1, as three decimal digits.",
+    "kinds": "`file`, `executable` (both with content), `symlink` (with `target` or `target_hex`) and `directory` (empty)."
+  },
+  "origin": [
+    {"path": "README.md", "kind": "file", "text": "# Acceptance fixture\n"},
+    {"path": "bin/run.sh", "kind": "executable", "text": "#!/bin/sh\necho hello from the fixture\n"},
+    {"path": "bin/latest", "kind": "symlink", "target": "run.sh"},
+    {"path_hex": "636166e92dff2e747874", "kind": "file", "text": "a name that is not UTF-8\n"},
+    {"path": "link-to-binary-name", "kind": "symlink", "target_hex": "636166e92dff2e747874"},
+    {"path": "data/big.bin", "kind": "file", "generator": "counter32be", "size": 3158073},
+    {"path": "docs/guide.md", "kind": "file", "text": "# Guide\n\nRenamed along with its directory.\n"},
+    {"path": "docs/img/logo.svg", "kind": "file", "text": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n"},
+    {"path": "empty/nested", "kind": "directory"},
+    {"path": "obsolete/old.txt", "kind": "file", "text": "to be removed\n"},
+    {"path": "src/.keep", "kind": "file", "text": ""},
+    {"path": "src/lemma.lean", "kind": "file", "text": "theorem lemma : True := trivial -- A\n"},
+    {"path_template": "wide/f{i:03}", "kind": "file", "text_template": "wide file {i:03}\n", "count": 200}
+  ],
+  "ops": {
+    "put": "Set the entry at `path` to a new entry of `kind`, as in `origin`, replacing what is there.",
+    "patch": "Overwrite the bytes of the file at `path` from `offset` on with the given content. The length and the kind of the file do not change.",
+    "rename": "Move the entry at `from`, with everything under it, to `to`. Nothing is left at `from`.",
+    "remove": "Remove the entry at `path`. Its parent directory stays, even if it becomes empty.",
+    "attach": "Set the entry at `path` to a file of `kind` whose content link and size are those of the file at `content_of.path` in the tree `content_of.tree`. No content bytes are read or written."
+  },
+  "steps": {
+    "edit": [
+      {"op": "put", "path": "src/lemma.lean", "kind": "file", "text": "theorem lemma : True := trivial -- B\n"},
+      {"op": "put", "path": "README.md", "kind": "executable", "text": "# Acceptance fixture\n"},
+      {"op": "patch", "path": "data/big.bin", "offset": 100, "text": "EDIT-NEAR-START"},
+      {"op": "patch", "path": "data/big.bin", "offset": 3157973, "text": "EDIT-NEAR-END"}
+    ],
+    "restructure": [
+      {"op": "rename", "from": "docs", "to": "manual"},
+      {"op": "remove", "path": "obsolete/old.txt"},
+      {"op": "attach", "path": "data/big.orig.bin", "kind": "file", "content_of": {"tree": "origin", "path": "data/big.bin"}}
+    ],
+    "revert": [
+      {"op": "put", "path": "src/lemma.lean", "kind": "file", "text": "theorem lemma : True := trivial -- A\n"},
+      {"op": "put", "path": "README.md", "kind": "file", "text": "# Acceptance fixture\n"},
+      {"op": "patch", "path": "data/big.bin", "offset": 100, "hex": "000000190000001a0000001b000000"},
+      {"op": "patch", "path": "data/big.bin", "offset": 3157973, "hex": "0c0bf5000c0bf6000c0bf7000c"},
+      {"op": "rename", "from": "manual", "to": "docs"},
+      {"op": "put", "path": "obsolete/old.txt", "kind": "file", "text": "to be removed\n"},
+      {"op": "remove", "path": "data/big.orig.bin"}
+    ]
+  },
+  "trees": {
+    "origin": {"from": null, "steps": []},
+    "midpoint": {"from": "origin", "steps": ["edit"]},
+    "snapshot1": {"from": "midpoint", "steps": ["restructure"]},
+    "snapshot2": {"from": "snapshot1", "steps": ["revert"]}
+  },
+  "deltas": {
+    "origin_to_snapshot1": ["origin", "snapshot1"],
+    "previous_to_snapshot1": ["origin", "snapshot1"],
+    "origin_to_snapshot2": ["origin", "snapshot2"],
+    "previous_to_snapshot2": ["snapshot1", "snapshot2"],
+    "origin_to_midpoint": ["origin", "midpoint"],
+    "midpoint_to_snapshot1": ["midpoint", "snapshot1"]
+  },
+  "expect": {
+    "same_tree": [["origin", "snapshot2"]],
+    "same_delta": [["origin_to_snapshot1", "previous_to_snapshot1"]],
+    "empty_changes": ["origin_to_snapshot2"],
+    "compose": [["origin_to_midpoint", "midpoint_to_snapshot1", "origin_to_snapshot1"]]
+  },
+  "notes": [
+    "The tree named `origin` is the entries of `origin`. Every other tree is the tree named by `from` with the listed steps applied in order.",
+    "Each delta is [basis, result]. The previous snapshot of the first snapshot is the origin, so `previous_to_snapshot1` is the same record as `origin_to_snapshot1`.",
+    "`expect` lists what must hold of the results: trees with the same root, deltas that are the same record, deltas whose change map is empty, and [first, second, composed] triples where composing the first two gives the third."
+  ]
+}

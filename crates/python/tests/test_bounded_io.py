@@ -5,14 +5,13 @@ import hashlib
 import io
 import os
 import tempfile
-import threading
-import time
-import unittest
-from http.server import ThreadingHTTPServer
+from collections.abc import Callable
 from unittest import mock
 
+import pytest
 from covalence import Cas, Cid, IntegrityError, Kv, StoreError
-from test_api import FakeS3, MultipartFailureS3
+
+from .http_helpers import MultipartFailureS3
 
 PART_BYTES = 8 << 20
 CALLBACK_BYTES = 1 << 20
@@ -120,83 +119,80 @@ class CallbackSink:
         return self.callback(data)
 
 
-class FileObjectCidTests(unittest.TestCase):
+class TestFileObjectCid:
     def test_hashes_one_complete_pass_from_zero_without_storage_or_source_ownership(
         self,
-    ):
+    ) -> None:
         data = b"\x00known raw BLAKE3 bytes\xff"
         source = MeasuredSource(data)
         source.seek(7)
         # This operation needs neither a CAS instance nor storage configuration.
         with mock.patch.dict(os.environ, {}, clear=True):
             cid = Cid.of_fileobj(source, max_bytes=len(data), expected_length=len(data))
-        self.assertEqual(cid, Cid.of(data))
-        self.assertEqual(
-            (cid.codec.name, cid.hash.name, len(cid.digest)), ("raw", "blake3", 32)
-        )
-        self.assertEqual(source.bytes_read, len(data))
-        self.assertEqual(source.tell(), len(data))
-        self.assertEqual((source.closed, source.closes, source.flushes), (False, 0, 0))
+        assert cid == Cid.of(data)
+        assert (cid.codec.name, cid.hash.name, len(cid.digest)) == ("raw", "blake3", 32)
+        assert source.bytes_read == len(data)
+        assert source.tell() == len(data)
+        assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_large_source_hashes_one_pass_in_bounded_read_callbacks(self):
+    def test_large_source_hashes_one_pass_in_bounded_read_callbacks(self) -> None:
         data = bytes(range(256)) * (2 * CALLBACK_BYTES // 256) + b"tail"
         source = MeasuredSource(data)
-        self.assertEqual(Cid.of_fileobj(source, max_bytes=len(data)), Cid.of(data))
-        self.assertEqual(source.bytes_read, len(data))
-        self.assertGreaterEqual(len(source.requests), 3)
-        self.assertTrue(all(0 < count <= CALLBACK_BYTES for count in source.requests))
-        self.assertEqual(source.tell(), len(data))
+        assert Cid.of_fileobj(source, max_bytes=len(data)) == Cid.of(data)
+        assert source.bytes_read == len(data)
+        assert len(source.requests) >= 3
+        assert all((0 < count <= CALLBACK_BYTES for count in source.requests))
+        assert source.tell() == len(data)
 
-    def test_short_bytes_and_bytearray_reads_have_the_same_raw_cid(self):
+    def test_short_bytes_and_bytearray_reads_have_the_same_raw_cid(self) -> None:
         data = bytes(range(256)) * 17 + b"tail"
         for mutable in (False, True):
-            with self.subTest(mutable=mutable):
-                source = ShortSource(data, mutable=mutable)
-                self.assertEqual(
-                    Cid.of_fileobj(
-                        source, max_bytes=len(data), expected_length=len(data)
-                    ),
-                    Cid.of(data),
-                )
-                self.assertEqual(source.tell(), len(data))
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
-                )
+            source = ShortSource(data, mutable=mutable)
+            assert Cid.of_fileobj(
+                source, max_bytes=len(data), expected_length=len(data)
+            ) == Cid.of(data)
+            assert source.tell() == len(data)
+            assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_empty_zero_cap_and_exact_expected_lengths(self):
-        for data, maximum, expected in (
+    @pytest.mark.parametrize(
+        "data, maximum, expected",
+        (
             (b"", 0, None),
             (b"", 0, 0),
             (b"payload", 7, 7),
             (b"payload", 8, 7),
             (b"", U64_MAX, 0),
-        ):
-            with self.subTest(data=data, maximum=maximum, expected=expected):
-                source = OwnedBytes(data)
-                self.assertEqual(
-                    Cid.of_fileobj(source, max_bytes=maximum, expected_length=expected),
-                    Cid.of(data),
-                )
-                self.assertEqual(source.tell(), len(data))
-                self.assertFalse(source.closed)
+        ),
+    )
+    def test_empty_zero_cap_and_exact_expected_lengths(
+        self, data, maximum, expected
+    ) -> None:
+        source = OwnedBytes(data)
+        assert Cid.of_fileobj(
+            source, max_bytes=maximum, expected_length=expected
+        ) == Cid.of(data)
+        assert source.tell() == len(data)
+        assert not source.closed
 
-    def test_too_long_or_short_sources_fail_without_closing_the_caller(self):
-        for data, maximum, expected in (
+    @pytest.mark.parametrize(
+        "data, maximum, expected",
+        (
             (b"payload", 0, None),
             (b"payload", 6, None),
             (b"payload", 7, 6),
             (b"payload", 8, 8),
             (b"", 1, 1),
-        ):
-            with self.subTest(data=data, maximum=maximum, expected=expected):
-                source = OwnedBytes(data)
-                with self.assertRaises(ValueError):
-                    Cid.of_fileobj(source, max_bytes=maximum, expected_length=expected)
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
-                )
+        ),
+    )
+    def test_too_long_or_short_sources_fail_without_closing_the_caller(
+        self, data, maximum, expected
+    ) -> None:
+        source = OwnedBytes(data)
+        with pytest.raises(ValueError):
+            Cid.of_fileobj(source, max_bytes=maximum, expected_length=expected)
+        assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_invalid_bound_relationship_precedes_seek_and_read(self):
+    def test_invalid_bound_relationship_precedes_seek_and_read(self) -> None:
         class Uncalled:
             def read(self, count):
                 raise AssertionError("read must not run")
@@ -204,10 +200,10 @@ class FileObjectCidTests(unittest.TestCase):
             def seek(self, offset, whence=0):
                 raise AssertionError("seek must not run")
 
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             Cid.of_fileobj(Uncalled(), max_bytes=2, expected_length=3)
 
-    def test_hash_read_and_seek_exceptions_preserve_identity(self):
+    def test_hash_read_and_seek_exceptions_preserve_identity(self) -> None:
         class FailingSource(OwnedBytes):
             def __init__(self, phase, failure):
                 super().__init__(b"bytes")
@@ -225,17 +221,16 @@ class FileObjectCidTests(unittest.TestCase):
                 return super().seek(offset, whence)
 
         for phase in ("read", "seek"):
-            with self.subTest(phase=phase):
-                failure = RuntimeError("hash source disconnected")
-                source = FailingSource(phase, failure)
-                with self.assertRaises(RuntimeError) as raised:
-                    Cid.of_fileobj(source, max_bytes=5)
-                self.assertIs(raised.exception, failure)
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
-                )
+            failure = RuntimeError("hash source disconnected")
+            source = FailingSource(phase, failure)
+            with pytest.raises(RuntimeError) as raised:
+                Cid.of_fileobj(source, max_bytes=5)
+            assert raised.value is failure
+            assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_hash_reader_rejects_wrong_types_and_oversized_callback_results(self):
+    def test_hash_reader_rejects_wrong_types_and_oversized_callback_results(
+        self,
+    ) -> None:
         class BadSource(OwnedBytes):
             def __init__(self, result):
                 super().__init__()
@@ -251,202 +246,190 @@ class FileObjectCidTests(unittest.TestCase):
             lambda _n: memoryview(b"x"),
             lambda n: b"x" * (n + 1),
         ):
-            with self.subTest(result=result):
-                source = BadSource(result)
-                with self.assertRaises((TypeError, ValueError)):
-                    Cid.of_fileobj(source, max_bytes=10)
-                self.assertFalse(source.closed)
+            source = BadSource(result)
+            with pytest.raises((TypeError, ValueError)):
+                Cid.of_fileobj(source, max_bytes=10)
+            assert not source.closed
 
-    def test_hash_bounds_are_keyword_only_unsigned_64_bit_values(self):
-        for field in ("max_bytes", "expected_length"):
-            for invalid in (-1, 1 << 64):
-                with (
-                    self.subTest(field=field, invalid=invalid),
-                    self.assertRaises(OverflowError),
-                ):
-                    Cid.of_fileobj(
-                        io.BytesIO(), **{"max_bytes": U64_MAX, field: invalid}
-                    )
-            for invalid in ("1", 1.5):
-                with (
-                    self.subTest(field=field, invalid=invalid),
-                    self.assertRaises(TypeError),
-                ):
-                    Cid.of_fileobj(
-                        io.BytesIO(), **{"max_bytes": U64_MAX, field: invalid}
-                    )
-        with self.assertRaises(TypeError):
+    @pytest.mark.parametrize("field", ("max_bytes", "expected_length"))
+    @pytest.mark.parametrize("invalid", (-1, 1 << 64))
+    def test_hash_bounds_are_keyword_only_unsigned_64_bit_values(
+        self, field, invalid
+    ) -> None:
+        with pytest.raises(OverflowError):
+            Cid.of_fileobj(io.BytesIO(), **{"max_bytes": U64_MAX, field: invalid})
+        for invalid in ("1", 1.5):
+            with pytest.raises(TypeError):
+                Cid.of_fileobj(io.BytesIO(), **{"max_bytes": U64_MAX, field: invalid})
+        with pytest.raises(TypeError):
             Cid.of_fileobj(io.BytesIO(), 0)
 
 
-class BoundedFileObjectTests(unittest.TestCase):
-    def stores(self):
-        return {
-            "memory": Cas.memory(),
-            "sqlite": Cas.sqlite(),
-            "kv-memory": Cas.kv(Kv.memory()),
-        }
+class TestBoundedFileObject:
 
-    def test_upload_resets_source_to_zero_and_leaves_it_open_at_eof(self):
+    def test_upload_resets_source_to_zero_and_leaves_it_open_at_eof(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = b"\x00binary\xff evidence"
-        for name, cas in self.stores().items():
-            with self.subTest(store=name):
-                source = OwnedBytes(data)
-                source.seek(5)
-                cid = cas.put_fileobj(
-                    source, max_bytes=len(data), expected_length=len(data)
-                )
-                self.assertEqual(cid, Cid.of(data))
-                self.assertEqual(cas.get(cid), data)
-                self.assertEqual(source.tell(), len(data))
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
-                )
+        cas = local_cas_factory()
+        source = OwnedBytes(data)
+        source.seek(5)
+        cid = cas.put_fileobj(source, max_bytes=len(data), expected_length=len(data))
+        assert cid == Cid.of(data)
+        assert cas.get(cid) == data
+        assert source.tell() == len(data)
+        assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_upload_accepts_short_bytes_and_bytearray_reads(self):
+    def test_upload_accepts_short_bytes_and_bytearray_reads(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = bytes(range(256)) * 31 + b"tail"
         for mutable in (False, True):
-            for name, cas in self.stores().items():
-                with self.subTest(store=name, mutable=mutable):
-                    source = ShortSource(data, mutable=mutable)
-                    self.assertEqual(
-                        cas.put_fileobj(source, max_bytes=len(data)), Cid.of(data)
-                    )
-                    self.assertEqual(cas.get(Cid.of(data)), data)
-                    self.assertTrue(source.requests)
-                    self.assertTrue(all(count > 0 for count in source.requests))
-                    self.assertEqual(source.tell(), len(data))
-                    self.assertEqual(
-                        (source.closed, source.closes, source.flushes), (False, 0, 0)
-                    )
+            cas = local_cas_factory()
+            source = ShortSource(data, mutable=mutable)
+            assert cas.put_fileobj(source, max_bytes=len(data)) == Cid.of(data)
+            assert cas.get(Cid.of(data)) == data
+            assert source.requests
+            assert all((count > 0 for count in source.requests))
+            assert source.tell() == len(data)
+            assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_source_read_callbacks_are_bounded_to_one_mib(self):
+    def test_source_read_callbacks_are_bounded_to_one_mib(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = b"x" * (2 * CALLBACK_BYTES + 7)
+        cas = local_cas_factory()
         source = MeasuredSource(data)
-        cas = Cas.memory()
-        self.assertEqual(cas.put_fileobj(source, max_bytes=len(data)), Cid.of(data))
-        self.assertTrue(source.requests)
-        self.assertTrue(all(0 < count <= CALLBACK_BYTES for count in source.requests))
-        self.assertEqual(source.tell(), len(data))
+        assert cas.put_fileobj(source, max_bytes=len(data)) == Cid.of(data)
+        assert source.requests
+        assert all((0 < count <= CALLBACK_BYTES for count in source.requests))
+        assert source.tell() == len(data)
 
-    def test_real_binary_files_keep_caller_ownership_and_sink_position(self):
+        sink = PartialSink(CALLBACK_BYTES)
+        requests: list[int] = []
+
+        def write(chunk: bytes) -> int:
+            requests.append(len(chunk))
+            return sink.write(chunk)
+
+        assert cas.get_to(
+            Cid.of(data), CallbackSink(write), max_bytes=len(data)
+        ) == len(data)
+        assert sink.data == data
+        assert requests
+        assert all((0 < count <= CALLBACK_BYTES for count in requests))
+        assert (sink.flushes, sink.closes) == (0, 0)
+
+    def test_real_binary_files_keep_caller_ownership_and_sink_position(self) -> None:
         data = b"native file bytes\x00\xff"
         cas = Cas.memory()
-        with (
-            tempfile.TemporaryFile("w+b") as source,
-            tempfile.TemporaryFile("w+b") as target,
-        ):
+        with tempfile.TemporaryFile("w+b") as source, tempfile.TemporaryFile(
+            "w+b"
+        ) as target:
             source.write(data)
             source.seek(3)
             cid = cas.put_fileobj(
                 source, max_bytes=len(data), expected_length=len(data)
             )
             target.write(b"prefix/")
-            self.assertEqual(cas.get_to(cid, target, max_bytes=len(data)), len(data))
-            self.assertFalse(source.closed)
-            self.assertFalse(target.closed)
-            self.assertEqual(source.tell(), len(data))
+            assert cas.get_to(cid, target, max_bytes=len(data)) == len(data)
+            assert not source.closed
+            assert not target.closed
+            assert source.tell() == len(data)
             target.seek(0)
-            self.assertEqual(target.read(), b"prefix/" + data)
+            assert target.read() == b"prefix/" + data
 
-    def test_missing_and_empty_are_distinct_and_neither_writes(self):
-        for name, cas in self.stores().items():
-            with self.subTest(store=name):
-                source = OwnedBytes()
-                empty = cas.put_fileobj(source, max_bytes=0, expected_length=0)
-                self.assertEqual(empty, Cid.of(b""))
-                sink = PartialSink()
-                self.assertEqual(
-                    cas.get_to(empty, sink, max_bytes=0, expected_length=0), 0
-                )
-                self.assertIsNone(
-                    cas.get_to(Cid.of(b"missing"), sink, max_bytes=3, expected_length=3)
-                )
-                self.assertEqual(
-                    (sink.calls, sink.data, sink.flushes, sink.closes), (0, b"", 0, 0)
-                )
-                self.assertFalse(source.closed)
+    def test_missing_and_empty_are_distinct_and_neither_writes(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
+        cas = local_cas_factory()
+        source = OwnedBytes()
+        empty = cas.put_fileobj(source, max_bytes=0, expected_length=0)
+        assert empty == Cid.of(b"")
+        sink = PartialSink()
+        assert cas.get_to(empty, sink, max_bytes=0, expected_length=0) == 0
+        assert (
+            cas.get_to(Cid.of(b"missing"), sink, max_bytes=3, expected_length=3) is None
+        )
+        assert (sink.calls, sink.data, sink.flushes, sink.closes) == (0, b"", 0, 0)
+        assert not source.closed
 
-    def test_download_handles_partial_writes(self):
+    def test_download_handles_partial_writes(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = bytes(range(256)) * 33
-        for name, cas in self.stores().items():
-            cid = cas.put(data)
-            with self.subTest(store=name):
-                sink = PartialSink()
-                self.assertEqual(
-                    cas.get_to(
-                        cid, sink, max_bytes=len(data), expected_length=len(data)
-                    ),
-                    len(data),
-                )
-                self.assertEqual(sink.data, data)
-                self.assertGreater(sink.calls, 1)
-                self.assertEqual((sink.flushes, sink.closes), (0, 0))
+        cas = local_cas_factory()
+        cid = cas.put(data)
+        sink = PartialSink()
+        assert cas.get_to(
+            cid, sink, max_bytes=len(data), expected_length=len(data)
+        ) == len(data)
+        assert sink.data == data
+        assert sink.calls > 1
+        assert (sink.flushes, sink.closes) == (0, 0)
 
-    def test_download_never_flushes_or_closes_owned_writer(self):
+    def test_download_never_flushes_or_closes_owned_writer(self) -> None:
         cas = Cas.memory()
         data = b"verified"
         sink = OwnedBytes(b"prefix/")
         sink.seek(0, io.SEEK_END)
-        self.assertEqual(
-            cas.get_to(cas.put(data), sink, max_bytes=len(data)), len(data)
-        )
-        self.assertEqual(sink.getvalue(), b"prefix/" + data)
-        self.assertEqual((sink.closed, sink.closes, sink.flushes), (False, 0, 0))
+        assert cas.get_to(cas.put(data), sink, max_bytes=len(data)) == len(data)
+        assert sink.getvalue() == b"prefix/" + data
+        assert (sink.closed, sink.closes, sink.flushes) == (False, 0, 0)
 
-    def test_actual_download_limit_and_exact_expected_length_are_enforced(self):
+    def test_actual_download_limit_and_exact_expected_length_are_enforced(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = b"some bytes"
-        for name, cas in self.stores().items():
-            cid = cas.put(data)
-            for maximum, expected in (
-                (4, None),
-                (len(data), len(data) - 1),
-                (len(data) + 1, len(data) + 1),
-            ):
-                with self.subTest(store=name, maximum=maximum, expected=expected):
-                    sink = PartialSink()
-                    with self.assertRaises(ValueError):
-                        cas.get_to(
-                            cid, sink, max_bytes=maximum, expected_length=expected
-                        )
-                    self.assertLessEqual(len(sink.data), maximum)
-                    self.assertEqual(bytes(sink.data), data[: len(sink.data)])
-                    self.assertEqual((sink.flushes, sink.closes), (0, 0))
+        cas = local_cas_factory()
+        cid = cas.put(data)
+        for maximum, expected in (
+            (4, None),
+            (len(data), len(data) - 1),
+            (len(data) + 1, len(data) + 1),
+        ):
+            sink = PartialSink()
+            with pytest.raises(ValueError):
+                cas.get_to(cid, sink, max_bytes=maximum, expected_length=expected)
+            assert len(sink.data) <= maximum
+            assert bytes(sink.data) == data[: len(sink.data)]
+            assert (sink.flushes, sink.closes) == (0, 0)
 
-    def test_invalid_write_counts_are_rejected_without_implicit_success(self):
+    def test_invalid_write_counts_are_rejected_without_implicit_success(self) -> None:
         cas = Cas.memory()
         cid = cas.put(b"payload")
         for result in (None, True, False, -1, 0, 8, 1.5, "7"):
-            with self.subTest(result=result):
-                calls = []
+            calls = []
 
-                def write(data, calls=calls, result=result):
-                    calls.append(data)
-                    return result
+            def write(data, calls=calls, result=result):
+                calls.append(data)
+                return result
 
-                with self.assertRaises((TypeError, ValueError, OSError)):
-                    cas.get_to(cid, CallbackSink(write), max_bytes=7)
-                self.assertEqual(len(calls), 1)
+            with pytest.raises((TypeError, ValueError, OSError)):
+                cas.get_to(cid, CallbackSink(write), max_bytes=7)
+            assert len(calls) == 1
 
-    def test_writer_exception_identity_survives_native_io(self):
+    def test_writer_exception_identity_survives_native_io(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = b"partial progress"
-        for name, cas in self.stores().items():
-            with self.subTest(store=name):
-                failure = RuntimeError("writer disconnected")
-                sink = PartialSink(2)
+        cas = local_cas_factory()
+        failure = RuntimeError("writer disconnected")
+        sink = PartialSink(2)
 
-                def write(chunk, sink=sink, failure=failure):
-                    if sink.calls:
-                        raise failure
-                    return sink.write(chunk)
+        def write(chunk, sink=sink, failure=failure):
+            if sink.calls:
+                raise failure
+            return sink.write(chunk)
 
-                with self.assertRaises(RuntimeError) as raised:
-                    cas.get_to(cas.put(data), CallbackSink(write), max_bytes=len(data))
-                self.assertIs(raised.exception, failure)
-                self.assertEqual(sink.data, data[:2])
-                self.assertEqual((sink.flushes, sink.closes), (0, 0))
+        with pytest.raises(RuntimeError) as raised:
+            cas.get_to(cas.put(data), CallbackSink(write), max_bytes=len(data))
+        assert raised.value is failure
+        assert sink.data == data[:2]
+        assert (sink.flushes, sink.closes) == (0, 0)
+        assert cas.get(Cid.of(data)) == data
 
-    def test_invalid_bound_relationship_precedes_every_callback(self):
+    def test_invalid_bound_relationship_precedes_every_callback(self) -> None:
         class Uncalled:
             def read(self, count):
                 raise AssertionError("read must not run")
@@ -458,41 +441,39 @@ class BoundedFileObjectTests(unittest.TestCase):
                 raise AssertionError("write must not run")
 
         cas = Cas.memory()
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             cas.put_fileobj(Uncalled(), max_bytes=2, expected_length=3)
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             cas.get_to(Cid.of(b"data"), Uncalled(), max_bytes=2, expected_length=3)
 
-    def test_bounds_are_keyword_only_unsigned_64_bit_values(self):
+    def test_bounds_are_keyword_only_unsigned_64_bit_values(self) -> None:
         cas = Cas.memory()
         cid = cas.put(b"")
         for field in ("max_bytes", "expected_length"):
             for invalid in (-1, 1 << 64):
                 arguments = {"max_bytes": U64_MAX, field: invalid}
-                with self.subTest(field=field, invalid=invalid):
-                    with self.assertRaises(OverflowError):
-                        cas.put_fileobj(io.BytesIO(), **arguments)
-                    with self.assertRaises(OverflowError):
-                        cas.get_to(cid, io.BytesIO(), **arguments)
+                with pytest.raises(OverflowError):
+                    cas.put_fileobj(io.BytesIO(), **arguments)
+                with pytest.raises(OverflowError):
+                    cas.get_to(cid, io.BytesIO(), **arguments)
             for invalid in ("1", 1.5):
                 arguments = {"max_bytes": U64_MAX, field: invalid}
-                with self.subTest(field=field, invalid=invalid):
-                    with self.assertRaises(TypeError):
-                        cas.put_fileobj(io.BytesIO(), **arguments)
-                    with self.assertRaises(TypeError):
-                        cas.get_to(cid, io.BytesIO(), **arguments)
-        self.assertEqual(
-            cas.put_fileobj(io.BytesIO(), max_bytes=U64_MAX, expected_length=0), cid
+                with pytest.raises(TypeError):
+                    cas.put_fileobj(io.BytesIO(), **arguments)
+                with pytest.raises(TypeError):
+                    cas.get_to(cid, io.BytesIO(), **arguments)
+        assert (
+            cas.put_fileobj(io.BytesIO(), max_bytes=U64_MAX, expected_length=0) == cid
         )
-        self.assertEqual(
-            cas.get_to(cid, io.BytesIO(), max_bytes=U64_MAX, expected_length=0), 0
-        )
-        with self.assertRaises(TypeError):
+        assert cas.get_to(cid, io.BytesIO(), max_bytes=U64_MAX, expected_length=0) == 0
+        with pytest.raises(TypeError):
             cas.put_fileobj(io.BytesIO(), 0)
-        with self.assertRaises(TypeError):
+        with pytest.raises(TypeError):
             cas.get_to(cid, io.BytesIO(), 0)
 
-    def test_source_limit_and_expected_length_publish_no_block(self):
+    def test_source_limit_and_expected_length_publish_no_block(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         data = b"payload"
         for maximum, expected in (
             (0, None),
@@ -500,19 +481,14 @@ class BoundedFileObjectTests(unittest.TestCase):
             (len(data), len(data) - 1),
             (len(data) + 1, len(data) + 1),
         ):
-            for name, cas in self.stores().items():
-                with self.subTest(store=name, maximum=maximum, expected=expected):
-                    source = OwnedBytes(data)
-                    with self.assertRaises(ValueError):
-                        cas.put_fileobj(
-                            source, max_bytes=maximum, expected_length=expected
-                        )
-                    self.assertFalse(cas.has(Cid.of(data)))
-                    self.assertEqual(
-                        (source.closed, source.closes, source.flushes), (False, 0, 0)
-                    )
+            cas = local_cas_factory()
+            source = OwnedBytes(data)
+            with pytest.raises(ValueError):
+                cas.put_fileobj(source, max_bytes=maximum, expected_length=expected)
+            assert not cas.has(Cid.of(data))
+            assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_bad_read_returns_are_rejected_before_publication(self):
+    def test_bad_read_returns_are_rejected_before_publication(self) -> None:
         class BadSource(OwnedBytes):
             def __init__(self, result):
                 super().__init__()
@@ -529,48 +505,42 @@ class BoundedFileObjectTests(unittest.TestCase):
             lambda _n: memoryview(b"x"),
             lambda n: b"x" * (n + 1),
         ):
-            with self.subTest(result=result):
-                cas = Cas.memory()
-                source = BadSource(result)
-                with self.assertRaises((TypeError, ValueError)):
-                    cas.put_fileobj(source, max_bytes=10)
-                self.assertEqual(cas.stats(), {"blocks": 0, "bytes": 0})
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
-                )
+            cas = Cas.memory()
+            source = BadSource(result)
+            with pytest.raises((TypeError, ValueError)):
+                cas.put_fileobj(source, max_bytes=10)
+            assert cas.stats() == {"blocks": 0, "bytes": 0}
+            assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_read_and_seek_exception_identity_is_preserved(self):
-        for phase in ("read", "seek"):
-            with self.subTest(phase=phase):
-                failure = OSError("source unavailable")
+    @pytest.mark.parametrize("phase", ("read", "seek"))
+    def test_read_and_seek_exception_identity_is_preserved(self, phase) -> None:
+        failure = OSError("source unavailable")
 
-                class FailingSource(OwnedBytes):
-                    def __init__(self, data, phase, failure):
-                        super().__init__(data)
-                        self.phase = phase
-                        self.failure = failure
+        class FailingSource(OwnedBytes):
+            def __init__(self, data, phase, failure):
+                super().__init__(data)
+                self.phase = phase
+                self.failure = failure
 
-                    def read(self, count):
-                        if self.phase == "read":
-                            raise self.failure
-                        return super().read(count)
+            def read(self, count):
+                if self.phase == "read":
+                    raise self.failure
+                return super().read(count)
 
-                    def seek(self, offset, whence=0):
-                        if self.phase == "seek":
-                            raise self.failure
-                        return super().seek(offset, whence)
+            def seek(self, offset, whence=0):
+                if self.phase == "seek":
+                    raise self.failure
+                return super().seek(offset, whence)
 
-                cas = Cas.memory()
-                source = FailingSource(b"bytes", phase, failure)
-                with self.assertRaises(OSError) as raised:
-                    cas.put_fileobj(source, max_bytes=5)
-                self.assertIs(raised.exception, failure)
-                self.assertEqual(cas.stats(), {"blocks": 0, "bytes": 0})
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
-                )
+        cas = Cas.memory()
+        source = FailingSource(b"bytes", phase, failure)
+        with pytest.raises(OSError) as raised:
+            cas.put_fileobj(source, max_bytes=5)
+        assert raised.value is failure
+        assert cas.stats() == {"blocks": 0, "bytes": 0}
+        assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_invalid_seek_results_are_rejected_before_reading(self):
+    def test_invalid_seek_results_are_rejected_before_reading(self) -> None:
         class InvalidSeek(OwnedBytes):
             def __init__(self, result):
                 super().__init__(b"payload")
@@ -586,15 +556,14 @@ class BoundedFileObjectTests(unittest.TestCase):
                 return super().read(count)
 
         for result in (None, True, False, 1, -1, 0.0, "0"):
-            with self.subTest(result=result):
-                cas = Cas.memory()
-                source = InvalidSeek(result)
-                with self.assertRaises((TypeError, ValueError, OverflowError)):
-                    cas.put_fileobj(source, max_bytes=7)
-                self.assertEqual(source.reads, 0)
-                self.assertEqual(cas.stats(), {"blocks": 0, "bytes": 0})
+            cas = Cas.memory()
+            source = InvalidSeek(result)
+            with pytest.raises((TypeError, ValueError, OverflowError)):
+                cas.put_fileobj(source, max_bytes=7)
+            assert source.reads == 0
+            assert cas.stats() == {"blocks": 0, "bytes": 0}
 
-    def test_second_rewind_exception_is_preserved_before_publication(self):
+    def test_second_rewind_exception_is_preserved_before_publication(self) -> None:
         failure = RuntimeError("second rewind failed")
 
         class FailingRewind(ChangedOnRewind):
@@ -605,133 +574,111 @@ class BoundedFileObjectTests(unittest.TestCase):
 
         cas = Cas.memory()
         source = FailingRewind(b"payload", b"payload")
-        with self.assertRaises(RuntimeError) as raised:
+        with pytest.raises(RuntimeError) as raised:
             cas.put_fileobj(source, max_bytes=7)
-        self.assertIs(raised.exception, failure)
-        self.assertEqual(cas.stats(), {"blocks": 0, "bytes": 0})
-        self.assertFalse(source.closed)
+        assert raised.value is failure
+        assert cas.stats() == {"blocks": 0, "bytes": 0}
+        assert not source.closed
 
-    def test_second_pass_changes_never_publish_a_new_block(self):
+    def test_second_pass_changes_never_publish_a_new_block(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         first = b"first content"
         for second in (b"other content", first + b"!", first[:-1], b""):
-            for name, cas in self.stores().items():
-                with self.subTest(store=name, second=second):
-                    source = ChangedOnRewind(first, second)
-                    with self.assertRaises((IntegrityError, ValueError, OSError)):
-                        cas.put_fileobj(
-                            source, max_bytes=len(first) + 1, expected_length=len(first)
-                        )
-                    self.assertTrue(source.changed)
-                    self.assertGreater(source.second_reads, 0)
-                    self.assertFalse(cas.has(Cid.of(first)))
-                    self.assertFalse(cas.has(Cid.of(second)))
-                    self.assertEqual(
-                        (source.closed, source.closes, source.flushes), (False, 0, 0)
-                    )
+            cas = local_cas_factory()
+            source = ChangedOnRewind(first, second)
+            with pytest.raises((IntegrityError, ValueError, OSError)):
+                cas.put_fileobj(
+                    source, max_bytes=len(first) + 1, expected_length=len(first)
+                )
+            assert source.changed
+            assert source.second_reads > 0
+            assert not cas.has(Cid.of(first))
+            assert not cas.has(Cid.of(second))
+            assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
 
-    def test_deduplication_still_checks_the_entire_second_pass(self):
+    def test_deduplication_still_checks_the_entire_second_pass(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
         first = b"already present"
         for second in (b"changed content", first + b"!", first[:-1]):
-            for name, cas in self.stores().items():
-                with self.subTest(store=name, second=second):
-                    cid = cas.put(first)
-                    source = ChangedOnRewind(first, second)
-                    with self.assertRaises((IntegrityError, ValueError, OSError)):
-                        cas.put_fileobj(
-                            source, max_bytes=len(first) + 1, expected_length=len(first)
-                        )
-                    self.assertTrue(source.changed)
-                    self.assertGreater(source.second_reads, 0)
-                    self.assertEqual(cas.get(cid), first)
-                    self.assertFalse(cas.has(Cid.of(second)))
-
-    def test_empty_first_pass_cannot_grow_before_storage_or_deduplication(self):
-        for present in (False, True):
-            for name, cas in self.stores().items():
-                with self.subTest(store=name, present=present):
-                    empty = Cid.of(b"")
-                    if present:
-                        cas.put(b"")
-                    source = ChangedOnRewind(b"", b"grew")
-                    with self.assertRaises(ValueError):
-                        cas.put_fileobj(source, max_bytes=4, expected_length=0)
-                    self.assertTrue(source.changed)
-                    self.assertEqual(cas.has(empty), present)
-                    if present:
-                        self.assertEqual(cas.get(empty), b"")
-                    self.assertFalse(cas.has(Cid.of(b"grew")))
-                    self.assertFalse(source.closed)
-
-    def test_deduplicated_source_callback_failure_is_not_skipped(self):
-        for name, cas in self.stores().items():
-            with self.subTest(store=name):
-                data = b"already present"
-                cid = cas.put(data)
-                failure = RuntimeError("second pass disconnected")
-
-                class FailingSecondPass(ChangedOnRewind):
-                    def read(self, count, failure=failure):
-                        if self.changed:
-                            raise failure
-                        return super().read(count)
-
-                source = FailingSecondPass(data, data)
-                with self.assertRaises(RuntimeError) as raised:
-                    cas.put_fileobj(source, max_bytes=len(data))
-                self.assertIs(raised.exception, failure)
-                self.assertEqual(cas.get(cid), data)
-                self.assertFalse(source.closed)
-
-    def test_valid_deduplication_finishes_the_second_source_pass(self):
-        data = b"already present"
-        for name, cas in self.stores().items():
-            with self.subTest(store=name):
-                cid = cas.put(data)
-                source = ChangedOnRewind(data, data)
-                self.assertEqual(cas.put_fileobj(source, max_bytes=len(data)), cid)
-                self.assertTrue(source.changed)
-                self.assertGreater(source.second_reads, 0)
-                self.assertEqual(source.tell(), len(data))
-                self.assertEqual(
-                    (source.closed, source.closes, source.flushes), (False, 0, 0)
+            cas = local_cas_factory()
+            cid = cas.put(first)
+            source = ChangedOnRewind(first, second)
+            with pytest.raises((IntegrityError, ValueError, OSError)):
+                cas.put_fileobj(
+                    source, max_bytes=len(first) + 1, expected_length=len(first)
                 )
+            assert source.changed
+            assert source.second_reads > 0
+            assert cas.get(cid) == first
+            assert not cas.has(Cid.of(second))
 
-    def test_corrupt_existing_kv_bytes_are_never_overwritten_or_trusted(self):
+    @pytest.mark.parametrize("present", (False, True))
+    def test_empty_first_pass_cannot_grow_before_storage_or_deduplication(
+        self, local_cas_factory: Callable[[], Cas], present
+    ) -> None:
+        cas = local_cas_factory()
+        empty = Cid.of(b"")
+        if present:
+            cas.put(b"")
+        source = ChangedOnRewind(b"", b"grew")
+        with pytest.raises(ValueError):
+            cas.put_fileobj(source, max_bytes=4, expected_length=0)
+        assert source.changed
+        assert cas.has(empty) == present
+        if present:
+            assert cas.get(empty) == b""
+        assert not cas.has(Cid.of(b"grew"))
+        assert not source.closed
+
+    def test_deduplicated_source_callback_failure_is_not_skipped(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
+        cas = local_cas_factory()
+        data = b"already present"
+        cid = cas.put(data)
+        failure = RuntimeError("second pass disconnected")
+
+        class FailingSecondPass(ChangedOnRewind):
+            def read(self, count, failure=failure):
+                if self.changed:
+                    raise failure
+                return super().read(count)
+
+        source = FailingSecondPass(data, data)
+        with pytest.raises(RuntimeError) as raised:
+            cas.put_fileobj(source, max_bytes=len(data))
+        assert raised.value is failure
+        assert cas.get(cid) == data
+        assert not source.closed
+
+    def test_valid_deduplication_finishes_the_second_source_pass(
+        self, local_cas_factory: Callable[[], Cas]
+    ) -> None:
+        data = b"already present"
+        cas = local_cas_factory()
+        cid = cas.put(data)
+        source = ChangedOnRewind(data, data)
+        assert cas.put_fileobj(source, max_bytes=len(data)) == cid
+        assert source.changed
+        assert source.second_reads > 0
+        assert source.tell() == len(data)
+        assert (source.closed, source.closes, source.flushes) == (False, 0, 0)
+
+    def test_corrupt_existing_kv_bytes_are_never_overwritten_or_trusted(self) -> None:
         kv = Kv.memory()
         cas = Cas.kv(kv)
         data = b"valid bytes"
         cid = Cid.of(data)
         key = key_for(cid)
         kv.put(key, b"wrong bytes")
-        self.assertEqual(cas.put_fileobj(io.BytesIO(data), max_bytes=len(data)), cid)
-        self.assertEqual(kv.get(key), b"wrong bytes")
+        assert cas.put_fileobj(io.BytesIO(data), max_bytes=len(data)) == cid
+        assert kv.get(key) == b"wrong bytes"
         sink = OwnedBytes()
-        with self.assertRaises(IntegrityError):
+        with pytest.raises(IntegrityError):
             cas.get_to(cid, sink, max_bytes=len(data), expected_length=len(data))
-        self.assertEqual((sink.closed, sink.closes, sink.flushes), (False, 0, 0))
-
-
-class RangedS3(FakeS3):
-    def serve(self, body):
-        # Count the controlled pre-response phase, not handler teardown after the client has
-        # already received its bytes and may legitimately issue its next serial request.
-        with self.server.lock:
-            self.server.pending_headers += 1
-            self.server.peak_before_headers = max(
-                self.server.peak_before_headers, self.server.pending_headers
-            )
-        try:
-            time.sleep(0.02)
-        finally:
-            with self.server.lock:
-                self.server.pending_headers -= 1
-        self.server.headers.append((self.command, self.headers.get("Range")))
-        if self.command == "GET" and self.headers.get("Range") is None:
-            self.send_response(400)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        return super().serve(body)
+        assert (sink.closed, sink.closes, sink.flushes) == (False, 0, 0)
 
 
 class DigestSink:
@@ -755,181 +702,143 @@ class DigestSink:
         self.flushes += 1
 
 
-class S3BoundedDownloadTests(unittest.TestCase):
-    def setUp(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), RangedS3)
-        self.server.objects, self.server.requests, self.server.denied = {}, [], set()
-        self.server.headers = []
-        self.server.pending_headers, self.server.peak_before_headers = 0, 0
-        self.server.lock = threading.Lock()
-        self.server.live, self.server.peak, self.server.delay = 0, 0, 0.01
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
-        environment = {
-            "HOME": directory.name,
-            "AWS_EC2_METADATA_DISABLED": "true",
-            "AWS_ENDPOINT_URL": endpoint,
-            "AWS_ACCESS_KEY_ID": "test-key",
-            "AWS_SECRET_ACCESS_KEY": "test-secret",
-        }
-        patch = mock.patch.dict(os.environ, environment, clear=True)
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.cas = Cas.kv(Kv.s3("s3://bucket/p", region="us-east-1", concurrency=1))
+@pytest.mark.usefixtures("ranged_s3")
+class TestS3BoundedDownload:
 
-    def seed(self, data, *, cid=None):
-        key = Cid.of(data) if cid is None else cid
-        path = "/bucket/p/" + key_for(key).decode("ascii")
-        self.server.objects[path] = data
-        return key
-
-    def assert_ranged_only(self):
-        self.assertTrue(self.server.headers)
-        self.assertTrue(
-            all(
-                method == "GET" and value is not None
-                for method, value in self.server.headers
-            )
-        )
-        for method, _path, query in self.server.requests:
-            self.assertEqual(method, "GET")
-            self.assertIn("range", query["X-Amz-SignedHeaders"][0].split(";"))
-        self.assertEqual(self.server.peak_before_headers, 1)
-
-    def test_s3_streams_bounded_chunks_over_signed_serial_ranges(self):
+    def test_s3_streams_bounded_chunks_over_signed_serial_ranges(
+        self, ranged_s3, s3_cas
+    ) -> None:
         data = bytes(range(256)) * (3 * PART_BYTES // 256) + b"tail"
-        cid = self.seed(data)
+        cid = seed(ranged_s3, data)
         sink = DigestSink()
-        self.assertEqual(
-            self.cas.get_to(cid, sink, max_bytes=len(data), expected_length=len(data)),
-            len(data),
-        )
-        self.assertEqual(sink.length, len(data))
-        self.assertEqual(sink.digest.digest(), hashlib.sha256(data).digest())
-        self.assertGreaterEqual(len(sink.chunks), 4)
-        self.assertLessEqual(max(sink.chunks), CALLBACK_BYTES)
-        self.assertEqual((sink.flushes, sink.closes), (0, 0))
-        self.assertEqual(
-            [value for _method, value in self.server.headers],
-            [
-                f"bytes={index * PART_BYTES}-{(index + 1) * PART_BYTES - 1}"
-                for index in range(4)
-            ],
-        )
-        self.assert_ranged_only()
+        assert s3_cas.get_to(
+            cid, sink, max_bytes=len(data), expected_length=len(data)
+        ) == len(data)
+        assert sink.length == len(data)
+        assert sink.digest.digest() == hashlib.sha256(data).digest()
+        assert len(sink.chunks) >= 4
+        assert max(sink.chunks) <= CALLBACK_BYTES
+        assert (sink.flushes, sink.closes) == (0, 0)
+        assert [value for _method, value in ranged_s3.headers] == [
+            f"bytes={index * PART_BYTES}-{(index + 1) * PART_BYTES - 1}"
+            for index in range(4)
+        ]
+        assert_ranged_only(ranged_s3)
 
-    def test_s3_actual_bytes_cannot_exceed_the_caller_sink_limit(self):
+    def test_s3_actual_bytes_cannot_exceed_the_caller_sink_limit(
+        self, ranged_s3, s3_cas
+    ) -> None:
         data = b"x" * (2 * PART_BYTES + 11)
-        cid = self.seed(data)
+        cid = seed(ranged_s3, data)
         maximum = PART_BYTES + 5
         sink = DigestSink()
-        with self.assertRaises(ValueError):
-            self.cas.get_to(cid, sink, max_bytes=maximum)
-        self.assertLessEqual(sink.length, maximum)
-        self.assertTrue(all(length <= CALLBACK_BYTES for length in sink.chunks))
-        self.assertEqual((sink.flushes, sink.closes), (0, 0))
-        self.assert_ranged_only()
+        with pytest.raises(ValueError):
+            s3_cas.get_to(cid, sink, max_bytes=maximum)
+        assert sink.length <= maximum
+        assert all((length <= CALLBACK_BYTES for length in sink.chunks))
+        assert (sink.flushes, sink.closes) == (0, 0)
+        assert_ranged_only(ranged_s3)
 
-    def test_s3_corrupt_or_truncated_existing_object_fails_integrity(self):
+    def test_s3_corrupt_or_truncated_existing_object_fails_integrity(
+        self, ranged_s3, s3_cas
+    ) -> None:
         expected = b"valid content"
         cid = Cid.of(expected)
         for data in (b"wrong content", expected[:-1]):
-            with self.subTest(data=data):
-                self.seed(data, cid=cid)
-                sink = DigestSink()
-                with self.assertRaises(IntegrityError):
-                    self.cas.get_to(
-                        cid,
-                        sink,
-                        max_bytes=len(expected),
-                        expected_length=len(expected),
-                    )
-                self.assertEqual((sink.flushes, sink.closes), (0, 0))
-        self.assert_ranged_only()
+            seed(ranged_s3, data, cid=cid)
+            sink = DigestSink()
+            with pytest.raises(IntegrityError):
+                s3_cas.get_to(
+                    cid,
+                    sink,
+                    max_bytes=len(expected),
+                    expected_length=len(expected),
+                )
+            assert (sink.flushes, sink.closes) == (0, 0)
+        assert_ranged_only(ranged_s3)
 
-    def test_s3_invalid_bound_relationship_performs_no_http_or_callback(self):
+    def test_s3_invalid_bound_relationship_performs_no_http_or_callback(
+        self, ranged_s3, s3_cas
+    ) -> None:
         sink = DigestSink()
-        with self.assertRaises(ValueError):
-            self.cas.get_to(Cid.of(b"unused"), sink, max_bytes=1, expected_length=2)
-        self.assertEqual(sink.length, 0)
-        self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.server.headers, [])
+        with pytest.raises(ValueError):
+            s3_cas.get_to(Cid.of(b"unused"), sink, max_bytes=1, expected_length=2)
+        assert sink.length == 0
+        assert ranged_s3.requests == []
+        assert ranged_s3.headers == []
 
-    def test_s3_empty_and_missing_never_invoke_the_writer(self):
-        empty = self.seed(b"")
+    def test_s3_empty_and_missing_never_invoke_the_writer(
+        self, ranged_s3, s3_cas
+    ) -> None:
+        empty = seed(ranged_s3, b"")
         sink = DigestSink()
-        self.assertEqual(
-            self.cas.get_to(empty, sink, max_bytes=0, expected_length=0), 0
-        )
+        assert s3_cas.get_to(empty, sink, max_bytes=0, expected_length=0) == 0
         missing = Cid.of(b"missing")
-        self.assertIsNone(self.cas.get_to(missing, sink, max_bytes=0))
-        self.assertIsNone(
-            self.cas.get_to(missing, sink, max_bytes=7, expected_length=7)
-        )
-        self.assertEqual(
-            (sink.length, sink.chunks, sink.flushes, sink.closes), (0, [], 0, 0)
-        )
-        self.assert_ranged_only()
+        assert s3_cas.get_to(missing, sink, max_bytes=0) is None
+        assert s3_cas.get_to(missing, sink, max_bytes=7, expected_length=7) is None
+        assert (sink.length, sink.chunks, sink.flushes, sink.closes) == (0, [], 0, 0)
+        assert_ranged_only(ranged_s3)
 
-    def test_s3_second_pass_source_error_retains_multipart_cleanup_failure(self):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), MultipartFailureS3)
-        server.requests = []
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+    def test_s3_second_pass_source_error_retains_multipart_cleanup_failure(
+        self, http_server
+    ) -> None:
+        server = http_server(MultipartFailureS3)
         os.environ["AWS_ENDPOINT_URL"] = f"http://127.0.0.1:{server.server_address[1]}"
         cas = Cas.kv(Kv.s3("s3://bucket/p", region="us-east-1", concurrency=1))
         data = b"x" * (PART_BYTES + 1)
         for denied in (False, True):
-            with self.subTest(abort_denied=denied):
-                server.requests.clear()
-                server.abort_denied = denied
-                failure = RuntimeError("file-object source disconnected")
+            server.requests.clear()
+            server.abort_denied = denied
+            failure = RuntimeError("file-object source disconnected")
 
-                class FailingSecondPass(ChangedOnRewind):
-                    def read(self, count, failure=failure):
-                        if self.changed:
-                            raise failure
-                        return super().read(count)
+            class FailingSecondPass(ChangedOnRewind):
+                def read(self, count, failure=failure):
+                    if self.changed:
+                        raise failure
+                    return super().read(count)
 
-                source = FailingSecondPass(data, data)
-                with self.assertRaises(
-                    StoreError if denied else RuntimeError
-                ) as raised:
-                    cas.put_fileobj(
-                        source, max_bytes=len(data), expected_length=len(data)
-                    )
-                if denied:
-                    self.assertIs(raised.exception.__cause__, failure)
-                    self.assertIn("failed-source-upload", str(raised.exception))
-                    self.assertIn("403", str(raised.exception))
-                else:
-                    self.assertIs(raised.exception, failure)
-                self.assertEqual(
-                    [method for method, _path in server.requests], ["POST", "DELETE"]
-                )
-                self.assertEqual(
-                    (source.closed, source.flushes, source.closes), (False, 0, 0)
-                )
+            source = FailingSecondPass(data, data)
+            with pytest.raises(StoreError if denied else RuntimeError) as raised:
+                cas.put_fileobj(source, max_bytes=len(data), expected_length=len(data))
+            if denied:
+                assert raised.value.__cause__ is failure
+                assert "failed-source-upload" in str(raised.value)
+                assert "403" in str(raised.value)
+            else:
+                assert raised.value is failure
+            assert [method for method, _path in server.requests] == ["POST", "DELETE"]
+            assert (source.closed, source.flushes, source.closes) == (False, 0, 0)
 
-    def test_s3_file_object_upload_never_replaces_existing_corrupt_bytes(self):
+    def test_s3_file_object_upload_never_replaces_existing_corrupt_bytes(
+        self, ranged_s3, s3_cas
+    ) -> None:
         data = b"valid content"
         cid = Cid.of(data)
-        self.seed(b"wrong content", cid=cid)
+        seed(ranged_s3, b"wrong content", cid=cid)
         source = OwnedBytes(data)
-        self.assertEqual(self.cas.put_fileobj(source, max_bytes=len(data)), cid)
-        self.assertEqual(source.tell(), len(data))
-        self.assertFalse(source.closed)
-        self.assertEqual(list(self.server.objects.values()), [b"wrong content"])
-        with self.assertRaises(IntegrityError):
-            self.cas.get_to(
+        assert s3_cas.put_fileobj(source, max_bytes=len(data)) == cid
+        assert source.tell() == len(data)
+        assert not source.closed
+        assert list(ranged_s3.objects.values()) == [b"wrong content"]
+        with pytest.raises(IntegrityError):
+            s3_cas.get_to(
                 cid, DigestSink(), max_bytes=len(data), expected_length=len(data)
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
+def seed(server, data, *, cid=None):
+    key = Cid.of(data) if cid is None else cid
+    path = "/bucket/p/" + key_for(key).decode("ascii")
+    server.objects[path] = data
+    return key
+
+
+def assert_ranged_only(server):
+    assert server.headers
+    assert all(
+        (method == "GET" and value is not None for method, value in server.headers)
+    )
+    for method, _path, query in server.requests:
+        assert method == "GET"
+        assert "range" in query["X-Amz-SignedHeaders"][0].split(";")
+    assert server.peak_before_headers == 1

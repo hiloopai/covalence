@@ -1,0 +1,30 @@
+[package]
+name = "covalence-cas-object-index"
+description = "Versioned global object identities and arena-local numbers on a CAS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+retention = ["dep:covalence-lib-rand", "dep:covalence-lib-sqlite", "dep:covalence-cas-sqlite"]
+
+[dependencies]
+covalence-cas-prolly = { path = "../prolly" }
+covalence-cas-sqlite = { workspace = true, optional = true }
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-rand = { workspace = true, optional = true }
+covalence-lib-sqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+tempfile = "3"
+serde_json = "1"
+
+[lints]
+workspace = true

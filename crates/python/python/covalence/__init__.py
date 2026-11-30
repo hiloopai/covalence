@@ -1,5 +1,6 @@
 """Python bindings for Covalence."""
 import abc
+import os as _os
 
 from . import config
 
@@ -18,6 +19,7 @@ from ._native import (
     StoreError,
     UnsupportedError,
     Value,
+    Vfs,
     __version__,
     digest_fileobj,
 )
@@ -59,7 +61,14 @@ __all__ = [
     "StoreError",
     "UnsupportedError",
     "Value",
+    "Vfs",
     "__version__",
     "config",
     "digest_fileobj",
 ]
+
+if _os.name == "posix":
+    from . import tree as tree
+    from ._native import TreeSnapshot as TreeSnapshot
+
+    __all__ += ["TreeSnapshot", "tree"]

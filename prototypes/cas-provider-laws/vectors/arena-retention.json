@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "name": "shared-import-first",
+      "guards": ["job", "job"],
+      "release": [0, 1],
+      "collect": [false, true]
+    },
+    {
+      "name": "shared-import-second",
+      "guards": ["job", "job"],
+      "release": [1, 0],
+      "collect": [false, true]
+    },
+    {
+      "name": "shared-pdf-first",
+      "guards": ["snapshot", "snapshot"],
+      "release": [0, 1],
+      "collect": [false, true]
+    },
+    {
+      "name": "shared-pdf-second",
+      "guards": ["snapshot", "snapshot"],
+      "release": [1, 0],
+      "collect": [false, true]
+    },
+    {
+      "name": "backup-guards",
+      "guards": ["job", "backup"],
+      "release": [0, 1],
+      "collect": [false, true]
+    },
+    {
+      "name": "reader-guards",
+      "guards": ["job", "reader"],
+      "release": [0, 1],
+      "collect": [false, true]
+    }
+  ]
+}

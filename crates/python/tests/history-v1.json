@@ -1,0 +1,31 @@
+{
+  "manifest": {
+    "derived": {
+      "cursor": {
+        "boundary": "end-of-part",
+        "pages": 1,
+        "revisions": 4
+      },
+      "roots": {
+        "history": "bafyr4ifgqj73blq5brud6rzyaroiu75wa7nzbvqrewyiu7laoic4bfleru"
+      }
+    },
+    "input_schema": "http://www.mediawiki.org/xml/export-0.11/",
+    "raw_root": "bafkr4ifsezly5nun63apcap7t5cdiz5ytz76e26vwrm46vg4abxyrhflau",
+    "schema": "covalence.history/v1",
+    "source": {
+      "attribution": "Synthetic test, CC0",
+      "sha256": "8c5b8bed975256554840a9ca841758f829acbad2959b8dfc435e67f0245ab727",
+      "size": 264,
+      "upstream": "urn:example:history-text",
+      "version": "sample-1"
+    },
+    "translation": "wikipedia.main-slot/v1"
+  },
+  "revision_sha256": [
+    null,
+    null,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "aa6b618e756b4771c3fe5cfa46af132415ce5fff3bd6871a8e6583001ec1d757"
+  ]
+}

@@ -18,18 +18,127 @@ jobs:
     uses: ./.github/workflows/ci-lake.yml
   kernel-checker:
     uses: ./.github/workflows/ci-kernel-checker.yml
+  independent-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: bash crates/cas/mount/clients/independent/check.sh
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       # Codec matrices share dependencies; full debug types exhaust runner disk.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Free disk for the Nix shell and workspace build
+        run: |
+          sudo rm --recursive --force -- /usr/local/lib/android
+          df -h "$RUNNER_TEMP"
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Check, build, and test
         run: nix develop --no-update-lock-file --command ./bin/glu ci
+      - name: Test the local storage experiment
+        run: nix develop --no-update-lock-file --command cargo test --locked -p covalence-experiments-sqlite-append-log
+      - name: Replay dual-cursor workspace snapshots
+        run: nix develop --no-update-lock-file --command prototypes/cas-provider-laws/replay/workspace_vectors/run.sh
+  mounted-replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p covalence-cas-mount-workspace --bin casfs-workspace
+      - name: Exercise the vendored FUSE session shutdown
+        run: |
+          test -c /dev/fuse || sudo modprobe fuse
+          test_bin=$(cargo test --manifest-path vendor/fuser/Cargo.toml --test eager_shutdown \
+            --no-run --message-format=json | jq -er 'select(.target.name == "eager_shutdown" and .executable != null) | .executable')
+          sudo unshare -m --propagation private "$test_bin" --test-threads=1
+      - name: Replay the formal fork trace on a mounted broker
+        run: |
+          test -c /dev/fuse || sudo modprobe fuse
+          # The client drops to nobody; the runner checkout can be mode 0700.
+          stage=$(mktemp -d /tmp/covalence-replay.XXXXXX)
+          chmod 755 "$stage"
+          fixture=crates/cas/mount-workspace/tests/mounted_fork.py
+          cp --parents "$fixture" crates/cas/mount/clients/{workspace,socket_checks}.py "$stage"
+          sudo unshare -m --propagation private python3 "$stage/$fixture" target/debug/casfs-workspace socket prototypes/cas-provider-laws/vectors/broker-replay.json
+          sudo unshare -m --propagation private python3 "$stage/$fixture" target/debug/casfs-workspace socket concurrent-forks
+          for transport in ioctl socket; do
+            for scenario in busy-release revoked-redeem; do
+              sudo unshare -m --propagation private python3 "$stage/$fixture" target/debug/casfs-workspace "$transport" "$scenario"
+            done
+          done
+      - name: Check new file and directory timestamps through FUSE
+        run: |
+          fixture=$(mktemp /tmp/mounted-timestamps.XXXXXX.py)
+          install -m 644 crates/cas/mount-workspace/tests/mounted_timestamps.py "$fixture"
+          sudo unshare -m --propagation private python3 "$fixture" --daemon target/debug/casfs-workspace create-times
+      - name: Seek through edits on an owner-only mount with metadata caching requested
+        run: |
+          sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_cookie_cache.py target/debug/casfs-workspace
+      - name: Check private, group and public file reads across chmod
+        run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_worker_modes.py target/debug/casfs-workspace
+      - name: Check split reads and data syscall errno across revocation
+        run: |
+          cargo build --locked -p covalence-cas-mount --example casfs-fixture-revocation
+          fixture=$(mktemp /tmp/mounted-revocation.XXXXXX.py)
+          install -m 644 crates/cas/mount/tests/mounted_revocation.py "$fixture"
+          sudo unshare -m --propagation private python3 -B "$fixture" \
+            target/debug/examples/casfs-fixture-revocation \
+            prototypes/cas-provider-laws/vectors/revocation-delivery.json
+      - name: Map files replaced by rename and run Git on a revocable no-cache mount
+        run: |
+          fixture=$(mktemp /tmp/mounted-mmap.XXXXXX.py)
+          install -m 644 crates/cas/mount/tests/mounted_mmap.py "$fixture"
+          sudo unshare -m --propagation private python3 -B "$fixture" \
+            target/debug/examples/casfs-fixture-revocation
+      - name: Evict filled pages within the sweep bound under load and on a busy teardown
+        run: |
+          fixture=$(mktemp /tmp/mounted-sweep.XXXXXX.py)
+          install -m 644 crates/cas/mount/tests/mounted_page_sweep.py "$fixture"
+          sudo unshare -m --propagation private python3 -B "$fixture" \
+            target/debug/examples/casfs-fixture-revocation \
+            prototypes/cas-provider-laws/vectors/revocation-delivery.json
+      - name: Refuse an unsupported FUSE ABI before opening a control socket
+        run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_admission.py target/debug/casfs-workspace
+  mounted-lookup-scale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p covalence-cas-mount --example casfs-fixture-source
+      - name: Scan 100,000 distinct names on an immutable mount
+        run: |
+          test -c /dev/fuse || sudo modprobe fuse
+          # The client drops to nobody; the runner checkout can be mode 0700.
+          stage=$(mktemp -d /tmp/covalence-lookup.XXXXXX)
+          chmod 755 "$stage"
+          cp crates/cas/mount-workspace/tests/mounted_compat.py "$stage/"
+          sudo unshare -m --propagation private python3 -B crates/cas/mount/tests/mounted_lookup_scale.py \
+            target/release/examples/casfs-fixture-source "$stage/mounted_compat.py"
+      - name: Bound decoder calls on the same lookup fixture
+        env:
+          RUSTFLAGS: -C instrument-coverage
+          LLVM_PROFILE_FILE: /dev/null
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          rustup component add llvm-tools-preview
+          cargo build --locked -p covalence-cas-mount --example casfs-fixture-source
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-profdata"
+          stage=$(mktemp -d /tmp/covalence-decodes.XXXXXX)
+          chmod 755 "$stage"
+          cp crates/cas/mount-workspace/tests/mounted_compat.py "$stage/"
+          sudo unshare -m --propagation private python3 -B crates/cas/mount/tests/mounted_lookup_scale.py \
+            target/debug/examples/casfs-fixture-source "$stage/mounted_compat.py" "$profdata"

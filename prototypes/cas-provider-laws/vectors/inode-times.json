@@ -1,0 +1,32 @@
+[
+  {"op": "stat", "wall": 100, "ok": true, "mtime": 0, "ctime": 0},
+  {"op": "create", "wall": 100, "ok": true, "mtime": 100, "ctime": 100},
+  {"op": "write", "wall": 100, "ok": true, "mtime": 101, "ctime": 101},
+  {"op": "stat", "wall": 100, "ok": true, "mtime": 101, "ctime": 101},
+  {"op": "empty-write", "wall": 110, "ok": true, "mtime": 101, "ctime": 101},
+  {"op": "truncate", "wall": 77, "ok": true, "mtime": 102, "ctime": 102},
+  {"op": "chmod", "wall": 90, "ok": true, "mtime": 102, "ctime": 103},
+  {"op": "same-mode-dir-chmod", "wall": 90, "ok": true, "mtime": 102, "ctime": 104},
+  {"op": "same-owner-chown", "wall": 90, "ok": true, "mtime": 102, "ctime": 105},
+  {"op": "rename", "wall": 111, "ok": true, "mtime": 102, "ctime": 111},
+  {"op": "parent-edit", "wall": 110, "ok": true, "mtime": 112, "ctime": 112},
+  {"op": "unsupported-link", "wall": 161, "ok": true, "mtime": 112, "ctime": 112},
+  {"op": "failed-edit", "wall": 170, "ok": true, "mtime": 112, "ctime": 112},
+  {"op": "same-name-rename", "wall": 210, "ok": true, "mtime": 112, "ctime": 112},
+  {"op": "unlink", "wall": 190, "ok": true, "mtime": 112, "ctime": 190},
+  {
+    "op": "write",
+    "wall": 9223372036854775807,
+    "ok": true,
+    "mtime": 9223372036854775807,
+    "ctime": 9223372036854775807
+  },
+  {
+    "op": "write",
+    "wall": 70,
+    "ok": false,
+    "mtime": 9223372036854775807,
+    "ctime": 9223372036854775807
+  },
+  {"op": "stat", "wall": 90, "ok": true, "mtime": 9223372036854775807, "ctime": 9223372036854775807}
+]

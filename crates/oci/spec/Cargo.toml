@@ -1,0 +1,22 @@
+[package]
+name = "covalence-oci-spec"
+description = "OCI digests, descriptors, manifests and names"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-lib-cid = { path = "../../lib/cid", default-features = false }
+covalence-lib-error.workspace = true
+covalence-lib-serde = { path = "../../lib/serde" }
+data-encoding = "2.11.1"
+serde_json = "1.0.151"
+
+[dev-dependencies]
+covalence-lib-cid = { path = "../../lib/cid" }
+serde_json = "1.0.151"
+
+[lints]
+workspace = true

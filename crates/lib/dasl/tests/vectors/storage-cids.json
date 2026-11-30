@@ -1,0 +1,20 @@
+[
+  {
+    "name": "empty",
+    "payload_hex": "",
+    "cid": "bafkr4ifpcne3t5pzugtkaqcn5i3nzskjtpfslsnnyejlpte2spfoihzsmi",
+    "wire_hex": "01551e20af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+  },
+  {
+    "name": "hello",
+    "payload_hex": "68656c6c6f",
+    "cid": "bafkr4ihkr4ld3m4gqkjf4reryxsy2s5tkbxprqkow6fin2iiyvreuzzab4",
+    "wire_hex": "01551e20ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+  },
+  {
+    "name": "binary",
+    "payload_hex": "00017f80feff",
+    "cid": "bafkr4id2cgo7vsqft44dma2xddo6hz6lshpwg4xyxyrhbg33wps62ll7mq",
+    "wire_hex": "01551e207a119dfaca059f3836035718dde3e7cb91df6372f8be22709b7bb3e5ed2d7f64"
+  }
+]

@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "rows": [
+    {
+      "path": [100, 47, 101],
+      "prefix": [10, 0, 10],
+      "abstract_cost": 7,
+      "score": 5,
+      "abstract_fuel_trials": [{"fuel": 6, "result": null}, {"fuel": 7, "result": 5}, {"fuel": 8, "result": 5}]
+    },
+    {
+      "path": [100, 47, 102],
+      "prefix": [10, 0, 10],
+      "abstract_cost": 7,
+      "score": 4,
+      "abstract_fuel_trials": [{"fuel": 6, "result": null}, {"fuel": 7, "result": 4}, {"fuel": 8, "result": 4}]
+    },
+    {
+      "path": [100, 47, 101],
+      "prefix": [10, 0, 10],
+      "abstract_cost": 7,
+      "score": 5,
+      "abstract_fuel_trials": [{"fuel": 6, "result": null}, {"fuel": 7, "result": 5}, {"fuel": 8, "result": 5}]
+    },
+    {
+      "path": [100, 47, 101],
+      "prefix": [0, 0, 10],
+      "abstract_cost": 7,
+      "score": 3,
+      "abstract_fuel_trials": [{"fuel": 6, "result": null}, {"fuel": 7, "result": 3}, {"fuel": 8, "result": 3}]
+    },
+    {
+      "path": [255, 47, 101, 47, 128],
+      "prefix": [],
+      "abstract_cost": 6,
+      "score": 0,
+      "abstract_fuel_trials": [{"fuel": 5, "result": null}, {"fuel": 6, "result": 0}, {"fuel": 7, "result": 0}]
+    },
+    {
+      "path": [],
+      "prefix": [],
+      "abstract_cost": 1,
+      "score": 0,
+      "abstract_fuel_trials": [{"fuel": 0, "result": null}, {"fuel": 1, "result": 0}, {"fuel": 2, "result": 0}]
+    },
+    {
+      "path": [101, 47],
+      "prefix": [10],
+      "abstract_cost": 4,
+      "score": 2,
+      "abstract_fuel_trials": [{"fuel": 3, "result": null}, {"fuel": 4, "result": 2}, {"fuel": 5, "result": 2}]
+    }
+  ]
+}

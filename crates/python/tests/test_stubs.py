@@ -1,15 +1,14 @@
 """The installed type stubs match the runtime, and type-check typical use."""
 
 import importlib.util
-from pathlib import Path
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
-import unittest
+from pathlib import Path
 
 import covalence
+import pytest
 
 TESTS = Path(__file__).resolve().parent
 
@@ -18,7 +17,7 @@ def mypy(module, script):
     """A command running mypy's `module`, or None if mypy is not installed.
 
     Uses mypy from this interpreter if it has it, else the `script` on PATH
-    (as in the Nix dev shell, where glu's test venv cannot import mypy).
+    when mypy was installed separately.
     """
     if importlib.util.find_spec("mypy") is not None:
         return [sys.executable, "-m", module]
@@ -26,25 +25,25 @@ def mypy(module, script):
     return None if path is None else [path]
 
 
-class StubTests(unittest.TestCase):
-    def run_mypy(self, module, script, *args):
+class TestStub:
+    def run_mypy(self, cwd: Path, module, script, *args):
         command = mypy(module, script)
         if command is None:
-            self.skipTest("mypy is not installed; the Nix dev shell provides it")
+            pytest.skip("mypy is not installed")
         # A mypy outside this venv still imports the installed covalence.
         site_packages = str(Path(covalence.__file__).resolve().parent.parent)
         env = {**os.environ, "PYTHONPATH": site_packages}
-        with tempfile.TemporaryDirectory() as cwd:
-            result = subprocess.run(
-                [*command, *args], cwd=cwd, env=env, capture_output=True, text=True
-            )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = subprocess.run(
+            [*command, *args], cwd=cwd, env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
-    def test_stubtest(self):
-        self.run_mypy("mypy.stubtest", "stubtest", "covalence")
+    def test_stubtest(self, tmp_path: Path) -> None:
+        self.run_mypy(tmp_path, "mypy.stubtest", "stubtest", "covalence")
 
-    def test_strict_usage(self):
+    def test_strict_usage(self, tmp_path: Path) -> None:
         self.run_mypy(
+            tmp_path,
             "mypy",
             "mypy",
             "--strict",
@@ -54,7 +53,3 @@ class StubTests(unittest.TestCase):
             sys.executable,
             str(TESTS / "typed_usage.py"),
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

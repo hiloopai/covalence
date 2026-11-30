@@ -1,0 +1,67 @@
+{
+  "opens": [
+    {
+      "mode": "off",
+      "write": false,
+      "broker_admits": true,
+      "direct": true,
+      "keep": false,
+      "track_pages": false
+    },
+    {
+      "mode": "off",
+      "write": true,
+      "broker_admits": true,
+      "direct": true,
+      "keep": false,
+      "track_pages": false
+    },
+    {
+      "mode": "workspace",
+      "write": false,
+      "broker_admits": false,
+      "direct": true,
+      "keep": false,
+      "track_pages": true
+    },
+    {
+      "mode": "workspace",
+      "write": true,
+      "broker_admits": false,
+      "direct": true,
+      "keep": false,
+      "track_pages": true
+    },
+    {
+      "mode": "immutable",
+      "write": false,
+      "broker_admits": false,
+      "direct": false,
+      "keep": true,
+      "track_pages": false
+    },
+    {
+      "mode": "immutable",
+      "write": true,
+      "broker_admits": false,
+      "direct": true,
+      "keep": false,
+      "track_pages": false
+    }
+  ],
+  "bound_ms": 250,
+  "hits": [
+    {"age_ms": 0, "hit": true, "reply_ttl_ms": 230},
+    {"age_ms": 229, "hit": true, "reply_ttl_ms": 1},
+    {"age_ms": 230, "hit": true, "reply_ttl_ms": 0},
+    {"age_ms": 249, "hit": true, "reply_ttl_ms": 0},
+    {"age_ms": 250, "hit": false, "reply_ttl_ms": 0},
+    {"age_ms": 251, "hit": false, "reply_ttl_ms": 0}
+  ],
+  "changes": [
+    {"op": "remove", "before_ack": false, "after_refill": false, "after_ack": true},
+    {"op": "attach", "before_ack": false, "after_refill": false, "after_ack": true},
+    {"op": "cut", "before_ack": false, "after_refill": false, "after_ack": true},
+    {"op": "fork", "before_ack": false, "after_refill": false, "after_ack": true}
+  ]
+}

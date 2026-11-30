@@ -1,0 +1,9 @@
+{
+  "description": "File layout at each cutoff: one byte below, exactly at and one byte above the chunk size and each index level. Each case is the first `size` bytes of the `counter32be` stream of scenario.json, stored under `profile`.",
+  "generator": "counter32be",
+  "cases": [
+    {"profile": "vc.cov.fs.x1.source.c4.f2", "sizes": [0, 1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 1023, 1024, 1025]},
+    {"profile": "vc.cov.fs.x1.source.c2.f1", "sizes": [3, 4, 5, 7, 8, 9, 15, 16, 17, 33]},
+    {"profile": "vc.cov.fs.x1.source.c20.f10", "sizes": [1048575, 1048576, 1048577]}
+  ]
+}

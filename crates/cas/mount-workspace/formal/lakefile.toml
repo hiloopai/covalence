@@ -1,0 +1,5 @@
+name = "busy-release"
+defaultTargets = ["BusyRelease"]
+
+[[lean_lib]]
+name = "BusyRelease"

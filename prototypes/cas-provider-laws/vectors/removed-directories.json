@@ -1,0 +1,816 @@
+{
+  "bounds": {
+    "names": 2,
+    "pathDepth": 2,
+    "handles": 1,
+    "maxInodes": 4,
+    "reference": [
+      {"origin": [], "depth": 6, "states": 22553, "exhausted": false, "violation": false},
+      {"origin": ["a", "a/b"], "depth": 6, "states": 246744, "exhausted": false, "violation": false}
+    ],
+    "mutants": [
+      {
+        "mutant": "keep-entries-of-dropped",
+        "safeguard": "the reopen sweep deletes the entries recorded in a directory it drops",
+        "origin": [],
+        "trace": "keep-entries-of-dropped",
+        "length": 4,
+        "states": 193,
+        "recovery": [
+          {"origin": [], "depth": 5, "states": 3988, "exhausted": false, "violation": false},
+          {
+            "origin": ["a", "a/b"],
+            "depth": 5,
+            "states": 46924,
+            "exhausted": false,
+            "violation": false
+          }
+        ]
+      },
+      {
+        "mutant": "drop-held-ancestors",
+        "safeguard": "the fold drops whole detached trees and keeps a kept directory's entries",
+        "origin": ["a", "a/b"],
+        "trace": "removed-parent-with-held-child",
+        "length": 3,
+        "states": 249,
+        "recovery": [
+          {"origin": [], "depth": 5, "states": 3946, "exhausted": false, "violation": false},
+          {
+            "origin": ["a", "a/b"],
+            "depth": 5,
+            "states": 46201,
+            "exhausted": false,
+            "violation": false
+          }
+        ]
+      },
+      {
+        "mutant": "forget-removed-entries",
+        "safeguard": "the fold keeps the recorded entries of a kept unreachable directory",
+        "origin": ["a", "a/a"],
+        "trace": "held-removed-directory",
+        "length": 4,
+        "states": 1189,
+        "recovery": [
+          {"origin": [], "depth": 5, "states": 3948, "exhausted": false, "violation": false},
+          {
+            "origin": ["a", "a/b"],
+            "depth": 5,
+            "states": 46335,
+            "exhausted": false,
+            "violation": false
+          }
+        ]
+      }
+    ]
+  },
+  "traces": [
+    {
+      "name": "keep-entries-of-dropped",
+      "why": "Without the safeguard, reopen drops the removed a but keeps the entry a/a recorded in it, and the next snapshot's build fails. The fixed journal drops both.",
+      "origin": [],
+      "steps": [
+        {"op": "mkdir", "path": "a", "result": "ok", "tree": ["a"], "held": []},
+        {"op": "mkdir", "path": "a/a", "result": "ok", "tree": ["a", "a/a"], "held": []},
+        {"op": "remove", "path": "a", "result": "ok", "tree": [], "held": []},
+        {"op": "reopen", "result": "ok", "tree": [], "held": []}
+      ]
+    },
+    {
+      "name": "removed-subtree-with-recorded-removal",
+      "why": "The dropped directory a still records the removal of a/a.",
+      "origin": [],
+      "steps": [
+        {"op": "mkdir", "path": "a", "result": "ok", "tree": ["a"], "held": []},
+        {"op": "mkdir", "path": "a/a", "result": "ok", "tree": ["a", "a/a"], "held": []},
+        {"op": "rmdir", "path": "a/a", "result": "ok", "tree": ["a"], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ok", "tree": [], "held": []},
+        {"op": "reopen", "result": "ok", "tree": [], "held": []}
+      ]
+    },
+    {
+      "name": "orphan-binding",
+      "why": "Without the safeguard, reopen leaves the numbered entry b of the dropped a, b having moved to the root. The fixed repair deletes it.",
+      "origin": ["a", "a/b"],
+      "steps": [
+        {"op": "rename", "from": "a/b", "to": "b", "result": "ok", "tree": ["a", "b"], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ok", "tree": ["b"], "held": []},
+        {"op": "reopen", "result": "ok", "tree": ["b"], "held": []}
+      ]
+    },
+    {
+      "name": "removed-parent-with-held-child",
+      "why": "Without the safeguard, the fold drops the removed a while a/b is held under it, so the held one's parent is missing. The fixed journal keeps both.",
+      "origin": ["a", "a/b"],
+      "steps": [
+        {
+          "op": "hold",
+          "path": "a/b",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/b"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "remove",
+          "path": "a",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        }
+      ]
+    },
+    {
+      "name": "held-removed-directory",
+      "why": "Without the safeguard, the held, removed a lists a again after the snapshot. The fixed journal lists the same names before and after.",
+      "origin": ["a", "a/a"],
+      "steps": [
+        {
+          "op": "hold",
+          "path": "a",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/a"],
+          "held": [{"handle": 0, "linked": true, "names": ["a"], "nlink": 3}]
+        },
+        {
+          "op": "rmdir",
+          "path": "a/a",
+          "result": "ok",
+          "tree": ["a"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "rmdir",
+          "path": "a",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        }
+      ]
+    },
+    {
+      "name": "walk-1",
+      "why": "A deterministic walk of the fixed journal.",
+      "origin": ["a", "a/b"],
+      "steps": [
+        {"op": "snapshot", "result": "ok", "tree": ["a", "a/b"], "held": []},
+        {
+          "op": "hold",
+          "path": "a/b",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/b"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {"op": "release", "handle": 0, "result": "ok", "tree": ["a", "a/b"], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ENOTEMPTY", "tree": ["a", "a/b"], "held": []},
+        {"op": "remove", "path": "a/b", "result": "ok", "tree": ["a"], "held": []},
+        {"op": "rename", "from": "a", "to": "a/a", "result": "EINVAL", "tree": ["a"], "held": []},
+        {"op": "rename", "from": "a", "to": "a/c", "result": "EINVAL", "tree": ["a"], "held": []},
+        {"op": "mkdir", "path": "c", "result": "ok", "tree": ["a", "c"], "held": []},
+        {"op": "mkdir", "path": "a/c", "result": "ok", "tree": ["a", "a/c", "c"], "held": []},
+        {"op": "mkdir", "path": "a/a", "result": "ok", "tree": ["a", "a/a", "a/c", "c"], "held": []},
+        {"op": "remove", "path": "a", "result": "ok", "tree": ["c"], "held": []},
+        {"op": "rename", "from": "c", "to": "c/a", "result": "EINVAL", "tree": ["c"], "held": []},
+        {"op": "mkdir", "path": "a", "result": "ok", "tree": ["a", "c"], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ok", "tree": ["a"], "held": []},
+        {"op": "mkdir", "path": "a/c", "result": "ok", "tree": ["a", "a/c"], "held": []},
+        {"op": "reopen", "result": "ok", "tree": ["a", "a/c"], "held": []},
+        {
+          "op": "hold",
+          "path": "a/c",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/c"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "remove",
+          "path": "a",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "b",
+          "result": "ENOENT",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "b",
+          "result": "ok",
+          "tree": ["b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "b/b",
+          "result": "ok",
+          "tree": ["b", "b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": ["b", "b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "remove",
+          "path": "b",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "a",
+          "result": "ok",
+          "tree": ["a"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "a/c",
+          "result": "ok",
+          "tree": ["a", "a/c"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rename",
+          "from": "a",
+          "to": "b",
+          "result": "ok",
+          "tree": ["b", "b/c"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir_in",
+          "handle": 0,
+          "name": "a",
+          "result": "ENOENT",
+          "tree": ["b", "b/c"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "remove",
+          "path": "b",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir_in",
+          "handle": 0,
+          "name": "b",
+          "result": "ENOENT",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rename",
+          "from": "b",
+          "to": "c",
+          "result": "ENOENT",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "hold",
+          "path": "a",
+          "handle": 1,
+          "result": "ENOENT",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "a",
+          "result": "ok",
+          "tree": ["a"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rmdir",
+          "path": "a",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        }
+      ]
+    },
+    {
+      "name": "walk-2",
+      "why": "A deterministic walk of the fixed journal.",
+      "origin": ["a", "a/a", "b"],
+      "steps": [
+        {"op": "remove", "path": "b", "result": "ok", "tree": ["a", "a/a"], "held": []},
+        {"op": "snapshot", "result": "ok", "tree": ["a", "a/a"], "held": []},
+        {"op": "mkdir", "path": "a/a/b", "result": "ok", "tree": ["a", "a/a", "a/a/b"], "held": []},
+        {"op": "remove", "path": "a/a/b", "result": "ok", "tree": ["a", "a/a"], "held": []},
+        {
+          "op": "hold",
+          "path": "a",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/a"],
+          "held": [{"handle": 0, "linked": true, "names": ["a"], "nlink": 3}]
+        },
+        {
+          "op": "remove",
+          "path": "a/a",
+          "result": "ok",
+          "tree": ["a"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "rmdir",
+          "path": "a",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {"op": "reopen", "result": "ok", "tree": [], "held": []},
+        {"op": "hold", "path": "a", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rename", "from": "b", "to": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "hold", "path": "b", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "mkdir", "path": "c", "result": "ok", "tree": ["c"], "held": []},
+        {"op": "mkdir", "path": "c/a", "result": "ok", "tree": ["c", "c/a"], "held": []},
+        {"op": "mkdir", "path": "c/a/c", "result": "ok", "tree": ["c", "c/a", "c/a/c"], "held": []},
+        {"op": "mkdir", "path": "a", "result": "ok", "tree": ["a", "c", "c/a", "c/a/c"], "held": []},
+        {
+          "op": "mkdir",
+          "path": "c",
+          "result": "EEXIST",
+          "tree": ["a", "c", "c/a", "c/a/c"],
+          "held": []
+        },
+        {"op": "rmdir", "path": "c/a/c", "result": "ok", "tree": ["a", "c", "c/a"], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ok", "tree": ["c", "c/a"], "held": []},
+        {"op": "mkdir", "path": "c/c", "result": "ok", "tree": ["c", "c/a", "c/c"], "held": []},
+        {"op": "mkdir", "path": "c/a", "result": "EEXIST", "tree": ["c", "c/a", "c/c"], "held": []},
+        {
+          "op": "rename",
+          "from": "c/c",
+          "to": "c/b",
+          "result": "ok",
+          "tree": ["c", "c/a", "c/b"],
+          "held": []
+        },
+        {
+          "op": "rename",
+          "from": "c",
+          "to": "b",
+          "result": "ok",
+          "tree": ["b", "b/a", "b/b"],
+          "held": []
+        },
+        {"op": "reopen", "result": "ok", "tree": ["b", "b/a", "b/b"], "held": []},
+        {
+          "op": "hold",
+          "path": "b/b",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["b", "b/a", "b/b"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "remove",
+          "path": "b/b",
+          "result": "ok",
+          "tree": ["b", "b/a"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "hold",
+          "path": "b",
+          "handle": 1,
+          "result": "ok",
+          "tree": ["b", "b/a"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["a"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 1,
+          "name": "a",
+          "result": "ok",
+          "tree": ["b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": [], "nlink": 2}
+          ]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": ["b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": [], "nlink": 2}
+          ]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": ["b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": [], "nlink": 2}
+          ]
+        },
+        {
+          "op": "mkdir",
+          "path": "b/b",
+          "result": "ok",
+          "tree": ["b", "b/b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["b"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "rename",
+          "from": "b/b",
+          "to": "b",
+          "result": "ENOTEMPTY",
+          "tree": ["b", "b/b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["b"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 1,
+          "name": "b",
+          "result": "ok",
+          "tree": ["b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": [], "nlink": 2}
+          ]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": ["b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": [], "nlink": 2}
+          ]
+        },
+        {
+          "op": "release",
+          "handle": 1,
+          "result": "ok",
+          "tree": ["b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        }
+      ]
+    },
+    {
+      "name": "walk-3",
+      "why": "A deterministic walk of the fixed journal.",
+      "origin": [],
+      "steps": [
+        {"op": "mkdir", "path": "b", "result": "ok", "tree": ["b"], "held": []},
+        {
+          "op": "hold",
+          "path": "b",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["b"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "rmdir",
+          "path": "b",
+          "result": "ok",
+          "tree": [],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "c",
+          "result": "ok",
+          "tree": ["c"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": ["c"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": ["c"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {"op": "reopen", "result": "ok", "tree": ["c"], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ok", "tree": [], "held": []},
+        {"op": "mkdir", "path": "a", "result": "ok", "tree": ["a"], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ok", "tree": [], "held": []},
+        {"op": "snapshot", "result": "ok", "tree": [], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "hold", "path": "c", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rmdir", "path": "b", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "remove", "path": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "mkdir", "path": "c", "result": "ok", "tree": ["c"], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ok", "tree": [], "held": []},
+        {"op": "rename", "from": "c", "to": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "rmdir", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "snapshot", "result": "ok", "tree": [], "held": []},
+        {"op": "remove", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "hold", "path": "b", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "mkdir", "path": "b", "result": "ok", "tree": ["b"], "held": []},
+        {"op": "reopen", "result": "ok", "tree": ["b"], "held": []},
+        {"op": "rmdir", "path": "b", "result": "ok", "tree": [], "held": []},
+        {"op": "mkdir", "path": "b", "result": "ok", "tree": ["b"], "held": []},
+        {"op": "mkdir", "path": "b/b", "result": "ok", "tree": ["b", "b/b"], "held": []},
+        {"op": "rmdir", "path": "b/b", "result": "ok", "tree": ["b"], "held": []}
+      ]
+    },
+    {
+      "name": "walk-4",
+      "why": "A deterministic walk of the fixed journal.",
+      "origin": ["a", "a/b", "a/b/c", "b"],
+      "steps": [
+        {"op": "rmdir", "path": "a/b/c", "result": "ok", "tree": ["a", "a/b", "b"], "held": []},
+        {
+          "op": "hold",
+          "path": "b",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/b", "b"],
+          "held": [{"handle": 0, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "rmdir",
+          "path": "b",
+          "result": "ok",
+          "tree": ["a", "a/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "hold",
+          "path": "a",
+          "handle": 1,
+          "result": "ok",
+          "tree": ["a", "a/b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["b"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "rmdir",
+          "path": "a",
+          "result": "ENOTEMPTY",
+          "tree": ["a", "a/b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["b"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "release",
+          "handle": 1,
+          "result": "ok",
+          "tree": ["a", "a/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir",
+          "path": "a/b/b",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "mkdir_in",
+          "handle": 0,
+          "name": "c",
+          "result": "ENOENT",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "b",
+          "result": "ENOENT",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 0,
+          "name": "a",
+          "result": "ENOENT",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "rename",
+          "from": "a",
+          "to": "a",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [{"handle": 0, "linked": false, "names": [], "nlink": 0}]
+        },
+        {
+          "op": "hold",
+          "path": "a/b/b",
+          "handle": 1,
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": [], "nlink": 2}
+          ]
+        },
+        {
+          "op": "mkdir_in",
+          "handle": 1,
+          "name": "c",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["c"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "rename",
+          "from": "a/b/b/c",
+          "to": "a/b",
+          "result": "ENOTEMPTY",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["c"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["c"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "rmdir",
+          "path": "a/b",
+          "result": "ENOTEMPTY",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["c"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "snapshot",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["c"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "mkdir",
+          "path": "a/c",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c", "a/c"],
+          "held": [
+            {"handle": 0, "linked": false, "names": [], "nlink": 0},
+            {"handle": 1, "linked": true, "names": ["c"], "nlink": 3}
+          ]
+        },
+        {
+          "op": "release",
+          "handle": 0,
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c", "a/c"],
+          "held": [{"handle": 1, "linked": true, "names": ["c"], "nlink": 3}]
+        },
+        {
+          "op": "mkdir",
+          "path": "a/b",
+          "result": "EEXIST",
+          "tree": ["a", "a/b", "a/b/b", "a/b/b/c", "a/c"],
+          "held": [{"handle": 1, "linked": true, "names": ["c"], "nlink": 3}]
+        },
+        {
+          "op": "rmdir_in",
+          "handle": 1,
+          "name": "c",
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/c"],
+          "held": [{"handle": 1, "linked": true, "names": [], "nlink": 2}]
+        },
+        {
+          "op": "release",
+          "handle": 1,
+          "result": "ok",
+          "tree": ["a", "a/b", "a/b/b", "a/c"],
+          "held": []
+        },
+        {
+          "op": "mkdir",
+          "path": "a/c",
+          "result": "EEXIST",
+          "tree": ["a", "a/b", "a/b/b", "a/c"],
+          "held": []
+        },
+        {
+          "op": "mkdir",
+          "path": "a/b",
+          "result": "EEXIST",
+          "tree": ["a", "a/b", "a/b/b", "a/c"],
+          "held": []
+        },
+        {"op": "remove", "path": "a", "result": "ok", "tree": [], "held": []},
+        {"op": "hold", "path": "c", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "remove", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "hold", "path": "a", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "hold", "path": "c", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "remove", "path": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "remove", "path": "c", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "reopen", "result": "ok", "tree": [], "held": []},
+        {"op": "rmdir", "path": "a", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "hold", "path": "c", "handle": 0, "result": "ENOENT", "tree": [], "held": []},
+        {"op": "snapshot", "result": "ok", "tree": [], "held": []},
+        {"op": "rmdir", "path": "b", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "reopen", "result": "ok", "tree": [], "held": []},
+        {"op": "rename", "from": "b", "to": "b", "result": "ENOENT", "tree": [], "held": []},
+        {"op": "mkdir", "path": "c", "result": "ok", "tree": ["c"], "held": []}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+[package]
+name = "covalence-cas-checked-test-vectors"
+description = "Acceptance vectors for scoped and checked CAS reads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+covalence-cas-checked = { path = ".." }
+covalence-lib-cid.workspace = true
+
+[lints]
+workspace = true

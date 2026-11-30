@@ -1,0 +1,60 @@
+[package]
+name = "covalence-cas-mount"
+description = "Linux mount and control interface for checked CAS trees"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["fuse"]
+fuse = ["dep:fuser", "dep:libc", "dep:nix", "dep:rustix", "dep:covalence-cas-checked", "dep:covalence-cas-fs", "dep:covalence-cas-trait", "dep:covalence-lib-data"]
+http-demo = ["fuse", "dep:ureq"]
+local-basis = ["fuse", "dep:covalence-cas-sqlite"]
+
+[[bin]]
+name = "casfs-readonly-http"
+path = "src/bin/readonly_http.rs"
+required-features = ["http-demo"]
+
+[[bin]]
+name = "casfs-volatile"
+path = "src/bin/volatile.rs"
+required-features = ["fuse"]
+
+[[example]]
+name = "casfs-fixture-source"
+path = "tests/fixtures/source_compat.rs"
+required-features = ["fuse"]
+
+[[example]]
+name = "casfs-fixture-revocation"
+path = "tests/fixtures/revocation.rs"
+required-features = ["fuse"]
+
+[dependencies]
+tracing.workspace = true
+covalence-lib-cid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+covalence-cas-checked = { path = "../checked", optional = true }
+covalence-cas-fs = { path = "../fs", optional = true }
+covalence-cas-sqlite = { workspace = true, optional = true }
+covalence-cas-trait = { workspace = true, optional = true }
+covalence-lib-data = { workspace = true, optional = true }
+fuser = { path = "../../../vendor/fuser", version = "=0.19.0", default-features = false, optional = true }
+libc = { version = "0.2", optional = true }
+nix = { version = "0.31", features = ["signal", "poll"], optional = true }
+rustix = { version = "1.1", features = ["net", "fs", "process", "time"], optional = true }
+ureq = { version = "=3.4.2", default-features = false, optional = true }
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+serde_json = "1.0.151"
+tempfile = "3.27.0"

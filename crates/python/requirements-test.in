@@ -1,0 +1,3 @@
+# Test tools only; the native package has no Python runtime dependencies.
+pytest==9.1.1
+mypy==1.18.2

@@ -22,3 +22,15 @@ module-name = "covalence._native"
 features = ["extension-module"]
 # The third-party licenses CI generates (about.toml); not in Git, so name it.
 include = [{ path = "python/covalence/THIRD-PARTY-LICENSES.md", format = ["sdist", "wheel"] }]
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers", "-ra"]
+xfail_strict = true
+filterwarnings = ["error"]
+faulthandler_timeout = 120
+markers = [
+    "native: writes to a real S3 provider; requires COVALENCE_TEST_S3 and credentials",
+    "interop: exchanges SQLite data with an explicitly prebuilt native peer",
+]

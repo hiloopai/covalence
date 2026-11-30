@@ -1,0 +1,479 @@
+{
+  "witness": ["checker", "theory", "syntax", "import", "proof", "commit"],
+  "check": [
+    {
+      "case": "accepted",
+      "absent": [],
+      "pins": true,
+      "kernel": true,
+      "expect": {"outcome": "accepted"}
+    },
+    {
+      "case": "rejected",
+      "absent": [],
+      "pins": true,
+      "kernel": false,
+      "expect": {"outcome": "rejected"}
+    },
+    {
+      "case": "mismatch",
+      "absent": [],
+      "pins": false,
+      "kernel": true,
+      "expect": {"outcome": "mismatch"}
+    },
+    {
+      "case": "missing-proof",
+      "absent": ["proof"],
+      "pins": true,
+      "kernel": true,
+      "expect": {"outcome": "missing", "missing": ["proof"]}
+    },
+    {
+      "case": "missing-beats-reject",
+      "absent": ["import"],
+      "pins": true,
+      "kernel": false,
+      "expect": {"outcome": "missing", "missing": ["import"]}
+    },
+    {
+      "case": "missing-beats-mismatch",
+      "absent": ["syntax"],
+      "pins": false,
+      "kernel": true,
+      "expect": {"outcome": "missing", "missing": ["syntax"]}
+    },
+    {
+      "case": "two-missing",
+      "absent": ["proof", "import"],
+      "pins": true,
+      "kernel": true,
+      "expect": {"outcome": "missing", "missing": ["import", "proof"]}
+    },
+    {
+      "case": "missing-commit",
+      "absent": ["commit"],
+      "pins": true,
+      "kernel": true,
+      "expect": {"outcome": "missing", "missing": ["commit"]}
+    }
+  ],
+  "retention": [
+    {"case": "retained", "retained": true, "kernel": true, "expect": {"outcome": "accepted"}},
+    {
+      "case": "retained-rejected",
+      "retained": true,
+      "kernel": false,
+      "expect": {"outcome": "rejected"}
+    },
+    {
+      "case": "unretained",
+      "retained": false,
+      "kernel": true,
+      "expect": {"outcome": "missing", "missing": ["proof", "commit"]}
+    }
+  ],
+  "promote": [
+    {
+      "case": "certified",
+      "observed": true,
+      "present": true,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "promoted"
+    },
+    {
+      "case": "unrelated-candidate",
+      "observed": true,
+      "present": true,
+      "binding": "other-candidate",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "unbound"
+    },
+    {
+      "case": "unrelated-base",
+      "observed": true,
+      "present": true,
+      "binding": "other-base",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "unbound"
+    },
+    {
+      "case": "invalid-proof",
+      "observed": true,
+      "present": true,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": false,
+      "unmoved": true,
+      "expect": "rejected"
+    },
+    {
+      "case": "code-edit",
+      "observed": true,
+      "present": true,
+      "binding": "exact",
+      "edit": "code",
+      "proof": true,
+      "unmoved": true,
+      "expect": "unsupported"
+    },
+    {
+      "case": "missing-certificate",
+      "observed": true,
+      "present": false,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "missing"
+    },
+    {
+      "case": "unrelated-and-invalid",
+      "observed": true,
+      "present": true,
+      "binding": "other-candidate",
+      "edit": "theory",
+      "proof": false,
+      "unmoved": true,
+      "expect": "unbound"
+    },
+    {
+      "case": "moved-during-certification",
+      "observed": true,
+      "present": true,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": false,
+      "expect": "moved"
+    },
+    {
+      "case": "stale-head",
+      "observed": false,
+      "present": true,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "stale"
+    },
+    {
+      "case": "stale-and-missing",
+      "observed": false,
+      "present": false,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "stale"
+    },
+    {
+      "case": "stale-and-unrelated",
+      "observed": false,
+      "present": true,
+      "binding": "other-candidate",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "stale"
+    },
+    {
+      "case": "stale-and-unrelated-base",
+      "observed": false,
+      "present": true,
+      "binding": "other-base",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": true,
+      "expect": "stale"
+    },
+    {
+      "case": "stale-and-invalid",
+      "observed": false,
+      "present": true,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": false,
+      "unmoved": true,
+      "expect": "stale"
+    },
+    {
+      "case": "stale-and-code-edit",
+      "observed": false,
+      "present": true,
+      "binding": "exact",
+      "edit": "code",
+      "proof": true,
+      "unmoved": true,
+      "expect": "stale"
+    },
+    {
+      "case": "moved-and-missing",
+      "observed": true,
+      "present": false,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": false,
+      "expect": "missing"
+    },
+    {
+      "case": "moved-and-unrelated",
+      "observed": true,
+      "present": true,
+      "binding": "other-base",
+      "edit": "theory",
+      "proof": true,
+      "unmoved": false,
+      "expect": "unbound"
+    },
+    {
+      "case": "moved-and-invalid",
+      "observed": true,
+      "present": true,
+      "binding": "exact",
+      "edit": "theory",
+      "proof": false,
+      "unmoved": false,
+      "expect": "rejected"
+    }
+  ],
+  "refs": [
+    {
+      "case": "bootstrap-then-promote",
+      "ops": [
+        {"op": "install", "name": "checker", "target": 0},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 1}
+      ],
+      "results": ["ok 1", "promoted 2"],
+      "final": [{"name": "checker", "kind": "checker", "target": 1, "generation": 2}]
+    },
+    {
+      "case": "publish-refuses-checker",
+      "ops": [
+        {"op": "install", "name": "checker", "target": 0},
+        {"op": "publish", "name": "checker", "expected": 0, "target": 10},
+        {"op": "publish", "name": "checker", "expected": 1, "target": 1},
+        {"op": "publish", "name": "checker", "expected": 2, "target": 2},
+        {"op": "reopen"},
+        {"op": "publish", "name": "checker", "expected": 1, "target": 1}
+      ],
+      "results": ["ok 1", "protected", "protected", "protected", "reopened", "protected"],
+      "final": [{"name": "checker", "kind": "checker", "target": 0, "generation": 1}]
+    },
+    {
+      "case": "install-once",
+      "ops": [
+        {"op": "install", "name": "checker", "target": 0},
+        {"op": "install", "name": "checker", "target": 1},
+        {"op": "reopen"},
+        {"op": "install", "name": "checker", "target": 2},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 1},
+        {"op": "install", "name": "checker", "target": 0}
+      ],
+      "results": ["ok 1", "stale 1", "reopened", "stale 1", "promoted 2", "stale 2"],
+      "final": [{"name": "checker", "kind": "checker", "target": 1, "generation": 2}]
+    },
+    {
+      "case": "uncertified-promote-refused",
+      "ops": [
+        {"op": "install", "name": "checker", "target": 0},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 2}
+      ],
+      "results": ["ok 1", "refused"],
+      "final": [{"name": "checker", "kind": "checker", "target": 0, "generation": 1}]
+    },
+    {
+      "case": "stale-promote",
+      "ops": [
+        {"op": "install", "name": "checker", "target": 0},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 1},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 1},
+        {"op": "reopen"},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 2}
+      ],
+      "results": ["ok 1", "promoted 2", "stale 2", "reopened", "stale 2"],
+      "final": [{"name": "checker", "kind": "checker", "target": 1, "generation": 2}]
+    },
+    {
+      "case": "data-ref-is-not-a-checker",
+      "ops": [
+        {"op": "publish", "name": "library", "expected": 0, "target": 0},
+        {"op": "install", "name": "library", "target": 0},
+        {"op": "promote", "name": "library", "head": {"target": 0, "generation": 1}, "candidate": 1},
+        {"op": "publish", "name": "library", "expected": 1, "target": 10}
+      ],
+      "results": ["ok 1", "stale 1", "stale 0", "ok 2"],
+      "final": [{"name": "library", "kind": "data", "target": 10, "generation": 2}]
+    },
+    {
+      "case": "names-are-independent",
+      "ops": [
+        {"op": "install", "name": "checker", "target": 0},
+        {"op": "publish", "name": "library", "expected": 0, "target": 10},
+        {"op": "publish", "name": "library", "expected": 1, "target": 11},
+        {"op": "promote", "name": "checker", "head": {"target": 0, "generation": 1}, "candidate": 1},
+        {"op": "publish", "name": "library", "expected": 2, "target": 10}
+      ],
+      "results": ["ok 1", "ok 1", "ok 2", "promoted 2", "ok 3"],
+      "final": [
+        {"name": "checker", "kind": "checker", "target": 1, "generation": 2},
+        {"name": "library", "kind": "data", "target": 10, "generation": 3}
+      ]
+    }
+  ],
+  "collect": [
+    {
+      "case": "alone",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "retain", "handle": 0, "claim": 0},
+        {"op": "collect", "handle": 0}
+      ],
+      "expect": {"results": ["ok", "ok", "ok"], "acked": [0], "kept": [0], "stale": []}
+    },
+    {
+      "case": "second-handle-busy",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "open", "handle": 1},
+        {"op": "retain", "handle": 1, "claim": 0},
+        {"op": "collect", "handle": 0},
+        {"op": "close", "handle": 1},
+        {"op": "collect", "handle": 0}
+      ],
+      "expect": {"results": ["ok", "ok", "ok", "busy", "ok", "ok"], "acked": [0], "kept": [0], "stale": []}
+    },
+    {
+      "case": "reader-closes-then-collect",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "open", "handle": 1},
+        {"op": "close", "handle": 1},
+        {"op": "collect", "handle": 0}
+      ],
+      "expect": {"results": ["ok", "ok", "ok", "ok"], "acked": [], "kept": [], "stale": []}
+    },
+    {
+      "case": "retain-after-collect",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "collect", "handle": 0},
+        {"op": "open", "handle": 1},
+        {"op": "retain", "handle": 1, "claim": 1},
+        {"op": "close", "handle": 1},
+        {"op": "collect", "handle": 0}
+      ],
+      "expect": {"results": ["ok", "ok", "ok", "ok", "ok", "ok"], "acked": [1], "kept": [1], "stale": []}
+    }
+  ],
+  "collect-mutant": [
+    {
+      "case": "claim-after-root-capture",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "open", "handle": 1},
+        {"op": "begin", "handle": 0},
+        {"op": "retain", "handle": 1, "claim": 0},
+        {"op": "finish", "handle": 0}
+      ],
+      "mutant": {"results": ["ok", "ok", "ok", "ok", "ok"], "acked": [0], "kept": [], "stale": [1]},
+      "reference": {"results": ["ok", "ok", "busy", "ok", "idle"], "acked": [0], "kept": [0], "stale": []}
+    },
+    {
+      "case": "handle-outlives-swap",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "open", "handle": 1},
+        {"op": "begin", "handle": 0},
+        {"op": "finish", "handle": 0},
+        {"op": "retain", "handle": 1, "claim": 0}
+      ],
+      "mutant": {"results": ["ok", "ok", "ok", "ok", "ok"], "acked": [0], "kept": [], "stale": [1]},
+      "reference": {"results": ["ok", "ok", "busy", "idle", "ok"], "acked": [0], "kept": [0], "stale": []}
+    }
+  ],
+  "collect-fault": [
+    {
+      "case": "displaced-before-swap",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "retain", "handle": 0, "claim": 0},
+        {"op": "collect", "handle": 0, "fault": "before-swap"},
+        {"op": "retain", "handle": 0, "claim": 1},
+        {"op": "collect", "handle": 0}
+      ],
+      "expect": {
+        "results": ["ok", "ok", "displaced", "ok", "ok"],
+        "acked": [0, 1],
+        "kept": [0, 1],
+        "stale": []
+      }
+    },
+    {
+      "case": "committed-after-swap",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "retain", "handle": 0, "claim": 0},
+        {"op": "collect", "handle": 0, "fault": "after-swap"},
+        {"op": "retain", "handle": 0, "claim": 1},
+        {"op": "open", "handle": 1},
+        {"op": "retain", "handle": 1, "claim": 1},
+        {"op": "collect", "handle": 1}
+      ],
+      "expect": {
+        "results": ["ok", "ok", "committed", "closed", "ok", "ok", "ok"],
+        "acked": [0, 1],
+        "kept": [0, 1],
+        "stale": []
+      }
+    },
+    {
+      "case": "busy-outranks-fault",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "open", "handle": 1},
+        {"op": "collect", "handle": 0, "fault": "after-swap"},
+        {"op": "close", "handle": 1},
+        {"op": "collect", "handle": 0, "fault": "before-swap"},
+        {"op": "collect", "handle": 0, "fault": "after-swap"},
+        {"op": "retain", "handle": 0, "claim": 2}
+      ],
+      "expect": {
+        "results": ["ok", "ok", "busy", "ok", "displaced", "committed", "closed"],
+        "acked": [],
+        "kept": [],
+        "stale": []
+      }
+    },
+    {
+      "case": "refused-then-reopen-fails",
+      "ops": [
+        {"op": "open", "handle": 0},
+        {"op": "retain", "handle": 0, "claim": 0},
+        {"op": "open", "handle": 1},
+        {"op": "collect", "handle": 0, "fault": "refused-reopen"},
+        {"op": "retain", "handle": 0, "claim": 1},
+        {"op": "retain", "handle": 1, "claim": 1},
+        {"op": "close", "handle": 1},
+        {"op": "open", "handle": 2},
+        {"op": "collect", "handle": 2, "fault": "refused-reopen"},
+        {"op": "open", "handle": 3},
+        {"op": "collect", "handle": 3}
+      ],
+      "expect": {
+        "results": ["ok", "ok", "ok", "failed", "closed", "ok", "ok", "ok", "failed", "ok", "ok"],
+        "acked": [0, 1],
+        "kept": [0, 1],
+        "stale": []
+      }
+    }
+  ]
+}

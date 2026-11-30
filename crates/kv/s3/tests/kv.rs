@@ -267,6 +267,115 @@ fn response(status: &str, body: &str) -> String {
 }
 
 #[test]
+fn versioned_replacement_classifies_conditional_responses() {
+    let (endpoint, server) = fake(vec![
+        response("404 Not Found", "<Error><Code>NoSuchKey</Code></Error>"),
+        response("404 Not Found", "<Error><Code>NoSuchBucket</Code></Error>"),
+        response("404 Not Found", "<Error><Code>AccessDenied</Code></Error>"),
+        response("404 Not Found", "not found"),
+        response("409 Conflict", ""),
+        response("412 Precondition Failed", ""),
+        response("200 OK", ""),
+    ]);
+    let kv = kv(&endpoint, "s3://test", SECRET);
+    let replace = || kv.replace_versioned(b"root", Bytes::from_static(b"new"), "\"old\"");
+
+    assert!(!replace().unwrap());
+    for expected in [Some("NoSuchBucket"), Some("AccessDenied"), None] {
+        let error = replace().unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Status { status: 404, code } if code.as_deref() == expected
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(!replace().unwrap());
+    assert!(!replace().unwrap());
+    assert!(replace().unwrap());
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 7);
+    for request in requests {
+        assert!(request.starts_with("PUT /test/root?"), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nif-match: \"old\"\r\n"),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn versioned_reads_obey_the_byte_limit() {
+    const ETAG: &str = "\"current\"";
+    let cases = [
+        (2, "ab"),
+        (2, "abc"),
+        (2, "abcd"),
+        (0, ""),
+        (0, "a"),
+        (u64::MAX, "ab"),
+    ];
+    let (endpoint, server) = fake(
+        cases
+            .iter()
+            .map(|&(_, body)| {
+                response("200 OK", body).replace(
+                    "Connection: close",
+                    &format!("ETag: {ETAG}\r\nConnection: close"),
+                )
+            })
+            .collect(),
+    );
+    let kv = kv(&endpoint, "s3://test", SECRET);
+    for (limit, body) in cases {
+        let result = kv.read_versioned(b"root", limit);
+        if body.len() as u64 <= limit {
+            let (bytes, etag) = result.unwrap().unwrap();
+            assert_eq!(bytes.as_ref(), body.as_bytes());
+            assert_eq!(etag, ETAG);
+        } else {
+            assert!(
+                matches!(result, Err(Error::ReadLimit { limit: actual }) if actual == limit),
+                "{result:?}"
+            );
+        }
+    }
+    assert_eq!(server.join().unwrap().len(), cases.len());
+}
+
+#[test]
+fn versioned_reads_classify_errors_at_small_limits() {
+    let mut responses = vec![response(
+        "404 Not Found",
+        "<Error><Code>NoSuchKey</Code></Error>",
+    )];
+    // The store retries a 500 before returning its status.
+    responses.extend(std::iter::repeat_n(
+        response(
+            "500 Internal Server Error",
+            "<Error><Code>InternalError</Code></Error>",
+        ),
+        4,
+    ));
+    let (endpoint, server) = fake(responses);
+    let kv = kv(&endpoint, "s3://test", SECRET);
+    assert_eq!(kv.read_versioned(b"root", 2).unwrap(), None);
+    let error = kv.read_versioned(b"root", 2).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Status { status: 500, code } if code.as_deref() == Some("InternalError")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(server.join().unwrap().len(), 5);
+}
+
+#[test]
 fn locations() {
     for (s, bucket, prefix) in [
         ("s3://b", "b", ""),

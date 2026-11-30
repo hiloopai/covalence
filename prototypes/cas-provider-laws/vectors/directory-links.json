@@ -1,0 +1,8 @@
+[
+  {"command": ["stat"], "links": [4, 4, 2, 3]},
+  {"command": ["mkdir", "right", "new"], "links": [4, 4, 3, 3]},
+  {"command": ["rename", "left", "move", "right", "target"], "links": [4, 3, 4, 3]},
+  {"command": ["rename", "right", "new", "right", "target"], "links": [4, 3, 3, 3]},
+  {"command": ["rmdir", "right", "target"], "links": [4, 3, 2, 3]},
+  {"command": ["rmdir", "left/base", "nested"], "links": [4, 3, 2, 2]}
+]

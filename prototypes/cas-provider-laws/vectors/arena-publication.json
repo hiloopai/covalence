@@ -1,0 +1,11 @@
+{
+  "parent_order": [21, 22],
+  "detached": [1, 1],
+  "lost_ack": null,
+  "winner": 1,
+  "conflict": null,
+  "replayed": 2,
+  "retry": 1,
+  "generation": 4,
+  "identities": [1, 2]
+}

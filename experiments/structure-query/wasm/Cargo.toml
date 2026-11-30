@@ -1,0 +1,18 @@
+[package]
+name = "covalence-experiments-structure-query-wasm"
+description = "WebAssembly exports for the structure-query guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lib]
+name = "covalence_structure_query_export"
+crate-type = ["cdylib"]
+
+[dependencies]
+covalence-experiments-structure-query-guest = { path = "../guest" }
+
+[lints.rust]
+unsafe_code = "deny"

@@ -1,0 +1,23 @@
+{
+  "admission": [
+    "stale_base",
+    "stale_generation",
+    "missing_dependency",
+    "installed",
+    "invalid_plan",
+    "invalid_plan",
+    "missing_dependency"
+  ],
+  "binding": [
+    "unbound",
+    "null",
+    "missing",
+    "corrupt",
+    "unsupported",
+    "mismatch",
+    "malformed",
+    "verified",
+    "malformed"
+  ],
+  "claim": ["root", "profile", "rule", "version", "context", "rejected", "verified"]
+}

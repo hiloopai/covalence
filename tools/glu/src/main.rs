@@ -164,17 +164,24 @@ fn test_python() -> Result<(), Error> {
     if venv.symlink_metadata().is_ok() {
         fs::remove_dir_all(&venv).context(FilesystemSnafu)?;
     }
-    subprocess(
-        "Python",
-        "python3",
-        [
-            OsStr::new("-I"),
-            OsStr::new("-m"),
-            OsStr::new("venv"),
-            venv.as_os_str(),
-        ],
-        &root(),
-    )?;
+    let has_test_tools = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "from importlib.util import find_spec; import sys; \
+             sys.exit(not (sys.prefix == sys.base_prefix and find_spec('pytest') and find_spec('mypy')))",
+        ])
+        .current_dir(root())
+        .status()
+        .context(SpawnSnafu)?
+        .success();
+    let mut create = Command::new("python3");
+    create.args(["-I", "-m", "venv"]).arg(&venv);
+    if has_test_tools {
+        // The pinned Nix interpreter supplies the test dependencies offline.
+        create.arg("--system-site-packages");
+    }
+    run_command("Python", create.current_dir(root()))?;
     let python = venv.join("bin/python");
     subprocess(
         "pip",
@@ -188,23 +195,75 @@ fn test_python() -> Result<(), Error> {
             OsStr::new("install"),
             OsStr::new("--no-index"),
             OsStr::new("--no-deps"),
+            OsStr::new("--force-reinstall"),
             wheels[0].as_os_str(),
         ],
         &venv,
     )?;
-    subprocess(
-        "Python tests",
-        &python,
-        [
-            OsStr::new("-I"),
-            OsStr::new("-m"),
-            OsStr::new("unittest"),
-            OsStr::new("discover"),
-            OsStr::new("-v"),
-            OsStr::new("-s"),
-            root().join("crates/python/tests").as_os_str(),
-        ],
-        &venv,
+    if !has_test_tools {
+        run_command(
+            "pip",
+            Command::new(&python)
+                .args([
+                    "-I",
+                    "-m",
+                    "pip",
+                    "--disable-pip-version-check",
+                    "install",
+                    "--require-hashes",
+                    "--only-binary=:all:",
+                    "-r",
+                ])
+                .arg(root().join("crates/python/requirements-test.txt"))
+                .current_dir(&venv),
+        )?;
+    }
+    run_command("Python tests", &mut pytest_command(&python, &venv, "tests"))?;
+    run_command(
+        "Python unittest discovery",
+        Command::new(&python)
+            .args(["-I", "-m", "unittest", "discover", "-s"])
+            .arg(root().join("crates/python/tests"))
+            .arg("-t")
+            .arg(root().join("crates/python"))
+            .current_dir(&venv),
+    )?;
+    test_storage_interop(&python, &venv)
+}
+
+fn pytest_command(python: &Path, cwd: &Path, suite: &str) -> Command {
+    let mut command = Command::new(python);
+    command
+        .args(["-I", "-m", "pytest", "-c"])
+        .arg(root().join("crates/python/pyproject.toml"))
+        .arg("-v")
+        .arg(root().join("crates/python").join(suite))
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .current_dir(cwd);
+    command
+}
+
+fn test_storage_interop(python: &Path, cwd: &Path) -> Result<(), Error> {
+    let target = artifacts().join("storage-interop");
+    cargo([
+        OsStr::new("build"),
+        OsStr::new("--locked"),
+        OsStr::new("-p"),
+        OsStr::new("covalence-cas-sqlite"),
+        OsStr::new("--example"),
+        OsStr::new("storage_peer"),
+        OsStr::new("--target-dir"),
+        target.as_os_str(),
+    ])?;
+    let peer = fs::canonicalize(
+        target
+            .join("debug/examples")
+            .join(format!("storage_peer{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .context(FilesystemSnafu)?;
+    run_command(
+        "SQLite interoperability tests",
+        pytest_command(python, cwd, "interop").env("COVALENCE_STORAGE_PEER", peer),
     )
 }
 
@@ -415,7 +474,21 @@ fn package() -> Result<(), Error> {
 }
 
 fn test_rust() -> Result<(), Error> {
-    cargo(["test", "--workspace", "--locked"])?;
+    cargo([
+        "test",
+        "--workspace",
+        "--locked",
+        "--features",
+        "covalence-cas-fs/sqlite-copy",
+    ])?;
+    cargo([
+        "test",
+        "--locked",
+        "-p",
+        "covalence-cas-object-index",
+        "--features",
+        "retention",
+    ])?;
     let minimal = [
         "test",
         "-p",

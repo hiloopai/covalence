@@ -1,0 +1,23 @@
+[
+  {"op": "forget", "arg": 1, "name": 0, "lookups": 0, "opens": 0, "generation": 0},
+  {"op": "lookup", "arg": 1, "name": 1, "lookups": 1, "opens": 0, "generation": 1},
+  {"op": "lookup", "arg": 1, "name": 1, "lookups": 2, "opens": 0, "generation": 1},
+  {"op": "open", "arg": 1, "name": 1, "lookups": 2, "opens": 1, "generation": 1},
+  {"op": "lookup", "arg": 2, "name": 1, "lookups": 2, "opens": 1, "generation": 1},
+  {"op": "forget", "arg": 1, "name": 1, "lookups": 1, "opens": 1, "generation": 1},
+  {"op": "forget", "arg": 99, "name": 1, "lookups": 0, "opens": 1, "generation": 1},
+  {"op": "lookup", "arg": 2, "name": 1, "lookups": 0, "opens": 1, "generation": 1},
+  {"op": "lookup", "arg": 1, "name": 1, "lookups": 1, "opens": 1, "generation": 1},
+  {"op": "close", "arg": 0, "name": 1, "lookups": 1, "opens": 0, "generation": 1},
+  {"op": "lookup", "arg": 2, "name": 1, "lookups": 1, "opens": 0, "generation": 1},
+  {"op": "forget", "arg": 1, "name": 0, "lookups": 0, "opens": 0, "generation": 1},
+  {"op": "lookup", "arg": 2, "name": 2, "lookups": 1, "opens": 0, "generation": 2},
+  {"op": "open", "arg": 1, "name": 2, "lookups": 1, "opens": 0, "generation": 2},
+  {"op": "open", "arg": 2, "name": 2, "lookups": 1, "opens": 1, "generation": 2},
+  {"op": "close", "arg": 0, "name": 2, "lookups": 1, "opens": 0, "generation": 2},
+  {"op": "forget", "arg": 1, "name": 0, "lookups": 0, "opens": 0, "generation": 2},
+  {"op": "lookup", "arg": 1, "name": 1, "lookups": 1, "opens": 0, "generation": 3},
+  {"op": "open", "arg": 3, "name": 1, "lookups": 1, "opens": 1, "generation": 3},
+  {"op": "forget", "arg": 1, "name": 1, "lookups": 0, "opens": 1, "generation": 3},
+  {"op": "close", "arg": 0, "name": 0, "lookups": 0, "opens": 0, "generation": 3}
+]

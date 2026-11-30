@@ -1,7 +1,11 @@
 mod config;
 mod digest;
 mod errors;
+mod maps;
 mod streams;
+#[cfg(unix)]
+mod tree;
+mod vfs;
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -965,31 +969,76 @@ impl PyBlobFact {
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 struct PyCas {
     inner: Arc<dyn Cas>,
+    #[cfg(unix)]
+    sqlite_path: Option<PathBuf>,
 }
 
 #[pymethods]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl PyCas {
+    /// Store a Prolly map of strictly increasing byte keys and return its root CID.
+    fn put_map(
+        &self,
+        py: Python<'_>,
+        entries: Vec<(PyBackedBytes, PyRef<'_, PyValue>)>,
+    ) -> PyResult<PyCid> {
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(k, v)| (Bytes::from_owner(k), v.inner.clone()))
+            .collect();
+        py.detach(|| covalence_cas_prolly::Map::build(self.inner.clone(), entries))
+            .map(|map| map.root().into())
+            .map_err(maps::error)
+    }
+
+    /// Read a checked path in a Prolly map, returning None for an absent key.
+    fn map_get(&self, py: Python<'_>, root: &PyCid, key: &[u8]) -> PyResult<Option<PyValue>> {
+        let map = covalence_cas_prolly::Map::open(self.inner.clone(), root.dasl()?);
+        py.detach(|| map.get(key))
+            .map(|v| v.map(|inner| PyValue { inner }))
+            .map_err(maps::error)
+    }
+
     /// A new, empty store in memory.
     #[staticmethod]
     fn memory() -> Self {
         Self {
             inner: MemoryCas::default().into_dyn(),
+            #[cfg(unix)]
+            sqlite_path: None,
         }
     }
 
-    /// A store in the SQLite database at `path`, or in memory without one.
+    /// Open a SQLite database.
+    ///
+    /// `None` and `":memory:"` open private in-memory stores. An empty string
+    /// opens a private temporary database. Paths beginning with `file:` are
+    /// passed to SQLite as URIs.
     #[staticmethod]
     #[pyo3(signature = (path = None))]
     fn sqlite(py: Python<'_>, path: Option<PathBuf>) -> PyResult<Self> {
+        let open_path = path.as_deref();
+        #[cfg(unix)]
+        let sqlite_path = open_path
+            .filter(|path| {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                !bytes.is_empty() && bytes != b":memory:" && !bytes.starts_with(b"file:")
+            })
+            .map(std::path::absolute)
+            .transpose()?;
+        #[cfg(unix)]
+        let open_path = sqlite_path.as_deref().or(open_path);
+
         let store = py
-            .detach(|| match path {
+            .detach(|| match open_path {
                 Some(path) => SqliteCas::open(path),
                 None => SqliteCas::open_in_memory(),
             })
             .map_err(raise)?;
         Ok(Self {
             inner: store.into_dyn(),
+            #[cfg(unix)]
+            sqlite_path,
         })
     }
 
@@ -1053,6 +1102,8 @@ impl PyCas {
         };
         Ok(Self {
             inner: store.with_compression(compression).into_dyn(),
+            #[cfg(unix)]
+            sqlite_path: None,
         })
     }
 
@@ -1539,6 +1590,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyValue>()?;
     m.add_class::<PyKv>()?;
     m.add_class::<PyCas>()?;
+    m.add_class::<vfs::PyVfs>()?;
+    m.add_class::<vfs::PyTreeSnapshot>()?;
+    #[cfg(unix)]
+    tree::register(m)?;
     m.add_class::<PyBlob>()?;
     m.add_class::<PyBlobFact>()?;
     config::add(m)?;
@@ -1677,6 +1732,8 @@ mod tests {
             let data = |data: &[u8]| PyBytes::new(py, data).extract::<PyBackedBytes>().unwrap();
             let cas = PyCas {
                 inner: Rekeying.into_dyn(),
+                #[cfg(unix)]
+                sqlite_path: None,
             };
             assert!(cas.put(py, data(b"")).is_ok());
             let error = cas.put(py, data(b"data")).err().unwrap();

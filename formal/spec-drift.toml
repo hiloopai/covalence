@@ -1,0 +1,105 @@
+# Paths whose behaviour the formal models describe, for formal/spec_drift.py.
+#
+# Globs: `*` and `?` stay inside one path segment, `**` crosses segments.
+# A changed path is counted under the first guard it matches.
+
+[[guard]]
+area = "storage"
+# Block stores, checked reads, segment and journal layouts, key-value backends.
+paths = [
+  "Cargo.toml", "Cargo.lock", "crates/cas/*/Cargo.toml", "crates/kv/*/Cargo.toml",
+  "crates/blob/*/Cargo.toml", "crates/git/*/Cargo.toml", "crates/oci/*/Cargo.toml",
+  "crates/lib/git/Cargo.toml", "crates/lib/cid/Cargo.toml", "crates/lib/dasl/Cargo.toml",
+  "crates/lib/sqlite/Cargo.toml", "crates/python/Cargo.toml", "crates/python/pyproject.toml",
+  "crates/python/src/streams/**", "crates/python/src/lib.rs",
+  "crates/cas/checked/src/**",
+  "crates/cas/kv/src/**",
+  "crates/cas/memory/src/**",
+  "crates/cas/sqlite/src/**",
+  "crates/cas/sqlite/examples/**",
+  "experiments/sqlite-append-log/Cargo.toml",
+  "experiments/sqlite-append-log/src/**",
+  "crates/cas/trait/src/**",
+  "crates/cas/set/src/**",
+  "crates/cas/rosetta/src/**",
+  "crates/kv/*/src/**",
+  "crates/blob/*/src/**",
+  "crates/lib/sqlite/src/**",
+  "crates/**/migrations/**",
+  "crates/**/*.sql",
+]
+
+[[guard]]
+area = "format"
+# Identifiers, canonical encodings and tree formats: a change is a new format.
+paths = [
+  "crates/lib/cid/src/**",
+  "crates/lib/git/src/**",
+  "crates/lib/dasl/src/**",
+  "crates/cas/fs/src/**",
+  "crates/cas/prolly/src/**",
+  "crates/cas/profile/src/**",
+  "crates/cas/oci/src/**",
+  "crates/oci/spec/src/**",
+  "crates/git/object/src/**",
+  "crates/git/pack/src/**",
+  "crates/**/SPEC.md",
+]
+
+[[guard]]
+area = "protocol"
+# Workspace cuts, receipts, cursors, overlays, Git import and queries.
+paths = [
+  "crates/cas/object-index/src/**",
+  "crates/app/wiki/src/**",
+  "crates/app/prover/src/**",
+  "crates/cas/workspace/src/**",
+  "crates/cas/query/src/**",
+  "crates/git/import/src/**",
+  "crates/git/fs/src/**",
+  "crates/git/query/src/**",
+]
+
+[[guard]]
+area = "vfs"
+# Mount semantics: what a file operation or an ioctl on a mounted tree does.
+paths = [
+  "crates/cas/mount/src/**",
+  "crates/python/src/vfs.rs", "crates/python/python/covalence/**/*.py",
+  "crates/cas/mount-workspace/src/**",
+]
+
+[[guard]]
+area = "auth"
+# Grants, scopes, leases, seals and anything that decides access.
+paths = [
+  "crates/**/src/**/auth*",
+  "crates/**/src/**/auth/**",
+  "crates/**/src/**/grant*",
+  "crates/**/src/**/lease*",
+  "crates/**/src/**/seal*",
+  "crates/**/src/**/scope*",
+]
+
+[models]
+# A pull request that changes any of these has updated the models.
+paths = [
+  "formal/**/*.lean",
+  "prototypes/cas-provider-laws/**/*.lean",
+  "crates/**/formal/**/*.lean",
+]
+
+[exempt]
+# Guarded directories also hold files with no behaviour.
+paths = [
+  "crates/**/README.md",
+  "crates/**/CHANGELOG.md",
+  "crates/**/benches/**",
+]
+
+[claims]
+# Repositories whose pull requests may carry the model update for a change here.
+companions = ["hiloopai/covalence"]
+# Where "Formal: no semantic change — <name>" looks the name up.
+lean = ["prototypes/cas-provider-laws", "crates/cas/fs/formal"]
+vectors = ["prototypes/cas-provider-laws/vectors"]

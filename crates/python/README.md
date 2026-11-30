@@ -5,6 +5,9 @@ stores, from Python.
 
 `covalence.config` also provides application directories and TOML configuration.
 
+The experimental [`covalence.history` client](https://github.com/hiloopai/covalence/blob/main/crates/python/history.md) retains a pinned
+source part and indexes it for checked historical reads.
+
 ```pycon
 >>> from covalence import Cid, Value
 >>> cid = Cid.of(b"payload", "sha256")
@@ -345,6 +348,33 @@ finished; the original descriptor remains open. Duplicates share a file
 position, so the caller must also keep the original descriptor exclusively
 owned during the operation.
 
+## Filesystem trees
+
+`Vfs.import_dir(cas, directory)` imports a stable Unix directory into the
+experimental [source-tree profile](https://github.com/hiloopai/covalence/blob/main/crates/cas/fs/README.md). It keeps byte names,
+empty directories, file contents, owner execute bits and symbolic link targets.
+Reopen a tree with `Vfs(cas, root)` to read it after the source directory changes.
+
+```pycon
+>>> from pathlib import Path
+>>> from tempfile import TemporaryDirectory
+>>> from covalence import Cas, Vfs
+>>> cas = Cas.memory()
+>>> with TemporaryDirectory() as directory:
+...     path = Path(directory) / "message"
+...     _ = path.write_bytes(b"first")
+...     first = Vfs.import_dir(cas, directory)
+...     _ = path.write_bytes(b"second")
+...     second = Vfs.import_dir(cas, directory)
+>>> first.read(b"message"), second.read(b"message")
+(b'first', b'second')
+>>> [name for name, _ in first.list(b"")]
+[b'message']
+>>> first.diff(second) == [(b"message", second.lookup(b"message"))]
+True
+
+```
+
 ## Blobs and facts
 
 - `Blob` is bytes read whole or by range:
@@ -386,7 +416,8 @@ owned during the operation.
 ## Developing
 
 - `glu build` builds the `covalence` wheel into `target/glu/wheels/`.
-- `glu test` installs it in a fresh venv and runs `tests/`.
+- `glu test` installs it and the test requirements in a fresh venv, then runs
+  [pytest boundary tests](https://github.com/hiloopai/covalence/blob/main/crates/python/tests/README.md) and the separate prebuilt SQLite interop lane.
 - Classes are named after the Rust types they wrap.
 
 ## Documentation
@@ -406,7 +437,7 @@ stub; this package writes its stub by hand and checks it against `__doc__`:
   `covalence._native.Name`. `_native` itself is not documented.
 - Every class, method, property and exception in `covalence.__all__` has a
   docstring. Examples are `>>>` doctests. `tests/test_docs.py` runs them,
-  and this README's, with `doctest.DocTestSuite` and `DocFileSuite`.
+  and this README's, as individually parametrized pytest cases through `doctest.DocTestRunner`.
 - [`docs/python`](https://github.com/hiloopai/covalence/tree/main/docs/python)
   builds the docstrings into HTML with Sphinx, for Read the Docs.
 
@@ -428,3 +459,38 @@ To publish `0.1.0-dev.12`:
 ```sh
 git tag v0.1.0-dev.12 && git push origin v0.1.0-dev.12
 ```
+## Tree capture and transfer on Unix
+
+```python
+from covalence import Cas, tree
+
+identity = tree.hash("source-dir")
+receipt = tree.copy_to(Cas.sqlite("a.db"), "source-dir", "import-1")
+```
+
+`identity.kind` distinguishes a tree root, flat file bytes, and a layout
+manifest. Hashing a directory keeps its distinct blocks in memory and opens no
+destination store. Both commands report their source consistency; a host scan
+is **not point-in-time**, even when the directory happens not to change.
+The versioned source profile is `tree.PROFILE`.
+
+Use `tree.snapshot(source, require="point-in-time")` to refuse a live scan.
+A readable, verified `Vfs` root supplies an immutable cut. To use a host path
+in strict mode, pass `quiescent=True` only if you guarantee the entire source
+is unchanged throughout capture. This adapter has no automatic host snapshot
+provider or mounted-workspace journal connector. It does not turn a read-only
+mount or matching scans into evidence of an atomic cut.
+
+Copy accepts a host path, the returned `TreeSnapshot`, or a `Vfs` from a
+different store. The destination is file-backed `Cas.sqlite`; the private
+`:memory:` selector cannot supply a durable receipt. Reuse the same ID, source
+selector and capture options to recover the original receipt after a lost
+reply, even if the source has moved. Recovery verifies the saved destination
+closure and fails if it is missing or damaged. Use a new ID to measure actual
+reuse. Durable here means a verified closure followed by a synchronized local
+SQLite commit, not replication or retention.
+On macOS, tree copies to databases in the same directory run one at a time.
+`tree.restore(Vfs(Cas.sqlite("b.db"), receipt.root), "fresh-dir")` restores
+from a second store once that store holds the closure. The source profile
+preserves raw names, bytes, symlink targets, empty directories and the owner
+execute bit, not arbitrary mode bits or other Unix metadata.

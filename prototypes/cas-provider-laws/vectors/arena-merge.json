@@ -1,0 +1,21 @@
+{
+  "pins": [10, 11, 12, 20, 1],
+  "aliases": [1, 2],
+  "remaps": [[2, 1, 2], [1, 2, 1]],
+  "pending": {"draft": 2, "missing": [3]},
+  "delete_edit": [{"conflict": [1, null, 3]}, {"conflict": [1, 3, null]}],
+  "non_map": {"conflict": [1, 2, 3]},
+  "relation_reads": [
+    [{"status": "absent", "gets": 1}, {"status": "absent", "gets": 1}],
+    [{"status": "missing", "gets": 1}, {"status": "missing", "gets": 1}],
+    [{"status": "denied", "gets": 1}, {"status": "denied", "gets": 1}]
+  ],
+  "manual": [
+    {"inputs": [null, 2, 2], "outcome": {"value": 2}},
+    {"inputs": [1, 1, 2], "outcome": {"value": 2}},
+    {"inputs": [1, 2, 1], "outcome": {"value": 2}},
+    {"inputs": [1, null, 2], "outcome": {"conflict": [1, null, 2]}},
+    {"inputs": [null, 2, 3], "outcome": {"conflict": [null, 2, 3]}},
+    {"inputs": [1, null, null], "outcome": {"value": null}}
+  ]
+}

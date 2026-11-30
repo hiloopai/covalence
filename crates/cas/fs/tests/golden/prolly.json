@@ -1,0 +1,18 @@
+{
+  "description": "Prolly maps of several levels. The golden file gives each map's root, the number of levels above the leaves, and the number of nodes at each level from the leaves up.",
+  "value": "Each key maps to the index i it was made from, as a DRISL unsigned integer.",
+  "maps": [
+    {
+      "keys": "all",
+      "description": "For each count n, the keys made from the indexes 0 to n - 1.",
+      "key_template": "key{i:05}",
+      "counts": [0, 1, 2, 64, 2000, 20000]
+    },
+    {
+      "keys": "no-leaf-boundaries",
+      "description": "For each count n, the first n keys, taking the indexes 0, 1, 2 and so on in turn, whose hash does not end a leaf: keys k for which the first four bytes of BLAKE3(00 ‖ k), read as a big-endian integer, are not below 0x04000000. No key of such a map ends a leaf by its hash, so a leaf ends only when it holds 1024 entries.",
+      "key_template": "cap{i:06}",
+      "counts": [1023, 1024, 1025, 1100]
+    }
+  ]
+}

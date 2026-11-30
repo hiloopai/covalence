@@ -1,0 +1,20 @@
+{
+  "cache": [
+    {"case": "good", "hit": true},
+    {"case": "wrong", "hit": false},
+    {"case": "absent", "hit": false},
+    {"case": "revoked", "hit": false},
+    {"case": "other-partition", "hit": false}
+  ],
+  "archive": [
+    {"case": "all", "published": true},
+    {"case": "missing", "published": false},
+    {"case": "different", "published": false},
+    {"case": "interrupted", "published": false}
+  ],
+  "inventory": [
+    {"case": "orphan", "source": [0, 1], "unreachable": {"keys": [1], "bytes": 28}},
+    {"case": "zero", "source": [0], "unreachable": {"keys": [], "bytes": 0}},
+    {"case": "unknown", "source": null, "unreachable": null}
+  ]
+}

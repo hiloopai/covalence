@@ -82,4 +82,3 @@ def read_required(path: str | PathLike[str]) -> dict[str, _TomlValue]:
     FileNotFoundError, invalid TOML raises ValueError and other read failures
     raise OSError. No files or directories are created.
     """
-

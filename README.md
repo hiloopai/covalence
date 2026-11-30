@@ -8,6 +8,8 @@ JavaScript bindings.
   as S3.
 - Blobs: bytes read whole or by range, measured in one pass or checked
   against a CID.
+- Prolly maps stored in a content-addressed store, strict Git object parsing,
+  and OCI digests and manifests.
 
 Status: pre-alpha. APIs may change without notice.
 
@@ -71,6 +73,20 @@ For a quick check, run `python3 -I -B tools/glu/check_changelog.py`.
 The check runs offline; human review still needs to verify release coverage,
 accuracy and the significance of each entry.
 
+## Tree API
+
+On Unix, hash a directory locally or copy it to a SQLite store:
+
+```sh
+cov tree hash ./source-dir
+cov tree copy ./source-dir --to sqlite:./store.db --request-id import-1
+```
+
+The commands report the capture guarantee and payload writes. An ordinary
+scan is not point-in-time. `--point-in-time` refuses a host scan unless the
+caller asserts `--quiescent` for the entire capture. See the
+[tree API](crates/python/README.md#tree-capture-and-transfer-on-unix).
+
 ## Layout
 
 Content addressing:
@@ -84,13 +100,29 @@ Content addressing:
 Stores:
 
 - `crates/cas/trait`: the content-addressed storage traits.
+- [`crates/cas/checked`](crates/cas/checked/README.md): experimental scoped I/O,
+  checked ranges and streams.
 - `crates/cas/memory`: an in-memory store.
 - `crates/cas/sqlite`: a SQLite store.
 - `crates/cas/kv`: a content-addressed store over a key-value store.
-- `crates/cas/prolly`: Prolly maps on a CAS (not published yet).
+- `crates/cas/prolly`: Prolly maps on a CAS (not published yet). The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
+- [`crates/cas/fs`](crates/cas/fs/README.md): filesystem trees, chunked files
+  and deltas between trees, on a CAS. Experimental format.
+- [`crates/cas/workspace`](crates/cas/workspace/README.md): writable
+  workspaces over those trees, with a local journal and snapshots.
+  Experimental.
 - `crates/kv/trait`: the key-value store trait.
 - `crates/kv/memory`: an in-memory key-value store.
 - `crates/kv/s3`: a key-value store on S3.
+
+Formats:
+
+- `crates/lib/git`: strict Git object parsing.
+- `crates/git/object`: the Git object model: formats, IDs and read access by ID.
+- `crates/git/pack`: Git packfiles and pack indexes, read in place.
+- `crates/oci/spec`: OCI digests, descriptors, manifests and repository names.
+- [`crates/cas/oci`](crates/cas/oci/README.md): exact OCI image storage and
+  layered filesystem projections.
 
 Bindings:
 
@@ -117,6 +149,7 @@ Tools:
 
 - [`crates/lean/cache`](crates/lean/cache/README.md): record successful Lake
   builds and share artifacts through S3, preserving Lake's hash validation.
+- `crates/app/cli`: the `cov` command-line tool, an early skeleton (`cog` is short for `cov git`).
 - `tools/glu`: Rust development command dispatcher.
 - `.context/`: local design notes, ignored by Git.
 
@@ -125,3 +158,8 @@ Tools:
 Covalence is available under [CC0 1.0](LICENSE-CC0), the [MIT License](LICENSE-MIT)
 or the [Apache License 2.0](LICENSE-APACHE), at your option
 (`CC0-1.0 OR MIT OR Apache-2.0`).
+
+Code under `vendor/` and in directories with their own license or notice
+files keeps its own terms, including [fuser](vendor/fuser/LICENSE) under MIT
+and the [OCI reference fixtures](crates/cas/oci/tests/reference/LICENSE.containerd)
+under Apache-2.0.

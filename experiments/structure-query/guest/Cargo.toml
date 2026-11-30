@@ -1,0 +1,17 @@
+[package]
+name = "covalence-experiments-structure-query-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[dependencies]
+covalence-cas-memory = { path = "../../../crates/cas/memory" }
+covalence-cas-prolly = { path = "../../../crates/cas/prolly" }
+covalence-cas-trait = { path = "../../../crates/cas/trait" }
+covalence-lib-cid = { path = "../../../crates/lib/cid" }
+covalence-lib-dasl = { path = "../../../crates/lib/dasl" }
+
+[lints]
+workspace = true

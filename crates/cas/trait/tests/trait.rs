@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io,
+    io::{self, Read, Write},
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
     sync::{Arc, RwLock},
@@ -107,6 +107,71 @@ fn default_async_streams_are_unsupported_without_touching_store_or_stream() {
         get.as_mut().poll(&mut context),
         Poll::Ready(Err(Error::Unsupported { op: Op::Get }))
     ));
+}
+
+struct Aborted;
+
+impl Read for Aborted {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("source aborted"))
+    }
+}
+
+struct StopAfterByte(Vec<u8>);
+
+impl Write for StopAfterByte {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.0.is_empty() {
+            return Err(io::Error::other("sink aborted"));
+        }
+        self.0.extend_from_slice(&bytes[..1]);
+        Ok(1)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        panic!("caller owns flushing")
+    }
+}
+
+/// Memory and SQLite use these default synchronous transfer methods.
+#[test]
+fn default_streams_check_lengths_failures_and_owned_facts() {
+    let store = Map::default().into_dyn();
+    let claim = Blake3::of(b"hello");
+    assert!(matches!(
+        store.put_from(claim, &mut &b"wrong"[..], 5),
+        Err(Error::Check { .. })
+    ));
+    assert!(matches!(
+        store.put_from(claim, &mut &b"he"[..], 5),
+        Err(Error::Io { .. })
+    ));
+    let mut source = (&b"he"[..]).chain(Aborted);
+    assert!(matches!(
+        store.put_from(claim, &mut source, 5),
+        Err(Error::Io { .. })
+    ));
+    assert!(!store.has(&claim.into()).unwrap());
+    assert!(!store.has(&key(b"wrong")).unwrap());
+
+    let mut source = &b"hello tail"[..];
+    let cid = store.put_from(claim, &mut source, 5).unwrap();
+    assert_eq!(cid, claim.into());
+    assert_eq!(source, b" tail");
+    let mut sink = StopAfterByte(Vec::new());
+    assert!(matches!(
+        store.get_to(&cid, &mut sink),
+        Err(Error::Io { .. })
+    ));
+    assert_eq!(sink.0, b"h");
+    let mut output = Vec::new();
+    assert_eq!(store.get_to(&cid, &mut output).unwrap(), Some(5));
+    assert_eq!(output, b"hello");
+    assert_eq!(store.get_to(&key(b"missing"), &mut output).unwrap(), None);
+    assert_eq!(output, b"hello");
+    let fact = store.get_fact(&cid).unwrap().unwrap();
+    drop(store);
+    assert_eq!(fact.bytes(), "hello");
 }
 
 /// A store that returns the same fact for every key.

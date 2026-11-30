@@ -1,0 +1,28 @@
+[package]
+name = "covalence-git-import"
+description = "Git objects imported into a CAS under their exact object IDs"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-prolly = { path = "../../cas/prolly" }
+covalence-cas-trait = { path = "../../cas/trait" }
+covalence-git-object = { path = "../object" }
+covalence-git-pack = { path = "../pack" }
+covalence-lib-cid = { path = "../../lib/cid" }
+covalence-lib-dasl = { path = "../../lib/dasl" }
+covalence-lib-data = { path = "../../lib/data" }
+covalence-lib-error.workspace = true
+hex = "0.4.3"
+
+[dev-dependencies]
+covalence-cas-memory = { path = "../../cas/memory" }
+covalence-cas-sqlite.workspace = true
+covalence-git-object = { path = "../object", features = ["testing"] }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
