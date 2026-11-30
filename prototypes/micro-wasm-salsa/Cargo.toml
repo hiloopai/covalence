@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "covalence-proto-micro-wasm-salsa"
+version = "0.1.0"
+edition = "2024"
+license = "CC0-1.0 OR MIT OR Apache-2.0"
+
+[[bin]]
+name = "micro-wasm-salsa"
+path = "src/main.rs"
+
+[dependencies]
+covalence-lib-cli = { path = "../../crates/lib/cli" }
+covalence-cas-trait = { path = "../../crates/cas/trait" }
+covalence-cas-memory = { path = "../../crates/cas/memory" }
+covalence-cas-prolly = { path = "../../crates/cas/prolly" }
+covalence-lib-cid = { path = "../../crates/lib/cid" }
+covalence-lib-dasl = { path = "../../crates/lib/dasl" }
+covalence-lib-data = { path = "../../crates/lib/data" }
+covalence-lib-error = { path = "../../crates/lib/error" }
+salsa = "=0.28.7"
+wasmtime = { version = "=51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "pooling-allocator", "threads"] }
+wat = "=1.263.0"
