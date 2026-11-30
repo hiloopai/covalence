@@ -117,6 +117,8 @@ Stores:
 - `crates/kv/trait`: the key-value store trait.
 - `crates/kv/memory`: an in-memory key-value store.
 - `crates/kv/s3`: a key-value store on S3.
+- [`crates/kv/object-store`](crates/kv/object-store/README.md): a key-value
+  adapter for Apache Arrow's `object_store` backends.
 
 Formats:
 
