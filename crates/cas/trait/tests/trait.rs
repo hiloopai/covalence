@@ -8,7 +8,8 @@ use std::{
 };
 
 use covalence_cas_trait::{
-    AsyncGet, AsyncGetExt, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, ready,
+    AsyncGet, AsyncGetExt, AsyncPut, AsyncPutDrisl, Cas, CasFuture, Error, Get, GetExt, Op, Put,
+    ready,
 };
 use covalence_lib_cid::{Blake3, Cid, Fact, Format};
 use covalence_lib_dasl::Value;
@@ -89,6 +90,26 @@ impl AsyncPut for Untouched {
 }
 
 impl Cas for Untouched {}
+
+#[test]
+fn async_typed_writes_validate_before_using_the_store() -> Result<(), Error> {
+    let link = Value::Link(Blake3::of(b"target").into());
+    let bytes: Bytes = link.encode()?.into();
+    assert!(matches!(
+        block_on(Untouched.aput_drisl(bytes.clone())),
+        Err(Error::InvalidDrisl { .. })
+    ));
+    assert!(matches!(
+        block_on(Untouched.aput_bdasl(Bytes::from_static(&[0x18, 0x00]))),
+        Err(Error::InvalidDrisl { .. })
+    ));
+
+    let store = Map::default();
+    let cid = block_on(store.aput_bdasl(bytes.clone()))?;
+    assert_eq!(cid, link.cid()?);
+    assert_eq!(block_on(store.aget(&key(&bytes)))?, Some(bytes));
+    Ok(())
+}
 
 /// Async streaming has no in-memory default: it is unsupported, also through
 /// `Arc<dyn Cas>`, and neither the store nor the stream is touched.

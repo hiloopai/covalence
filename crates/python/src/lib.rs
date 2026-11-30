@@ -26,7 +26,7 @@ use covalence_kv_memory::MemoryKv;
 use covalence_kv_s3::{AwsOptions, S3Kv, S3Location};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Cid64, Fact, Format, Multicodec};
-use covalence_lib_dasl::{Builder, Error, Event, Value};
+use covalence_lib_dasl::{Builder, DecodeProfile, Error, Event, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_python::pyo3;
 use pyo3::{
@@ -549,11 +549,21 @@ impl PyValue {
 
     /// Decode exactly one DRISL value.
     ///
-    /// Invalid DRISL raises ValueError.
+    /// `profile` is `"lenient"` by default. `"strict"` requires SHA-256 links,
+    /// and `"bdasl"` also allows BLAKE3 links. Invalid input raises ValueError.
     #[staticmethod]
-    fn decode(py: Python<'_>, data: PyBackedBytes) -> PyResult<Self> {
+    #[pyo3(signature = (data, *, profile="lenient"))]
+    fn decode(py: Python<'_>, data: PyBackedBytes, profile: &str) -> PyResult<Self> {
+        let profile = match profile {
+            "strict" => DecodeProfile::Strict,
+            "bdasl" => DecodeProfile::Bdasl,
+            "lenient" => DecodeProfile::Lenient,
+            _ => return Err(PyValueError::new_err("expected strict, bdasl, or lenient")),
+        };
         Ok(Self {
-            inner: py.detach(|| Value::decode(&data)).map_err(raise)?,
+            inner: py
+                .detach(|| Value::decode_with_profile(&data, profile))
+                .map_err(raise)?,
         })
     }
 
@@ -1165,10 +1175,24 @@ impl PyCas {
 
     /// Store the DRISL encoding of `value` and return its DRISL CID.
     ///
+    /// `profile` is `"strict"` by default. Pass `"bdasl"` to allow BLAKE3 links.
     /// The CID is hashed with BLAKE3, so it is `Value(value).cid()`.
-    fn put_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<PyCid> {
+    #[pyo3(signature = (value, *, profile="strict"))]
+    fn put_value(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        profile: &str,
+    ) -> PyResult<PyCid> {
+        let profile = match profile {
+            "strict" => DecodeProfile::Strict,
+            "bdasl" => DecodeProfile::Bdasl,
+            _ => return Err(PyValueError::new_err("expected strict or bdasl")),
+        };
         let value = PyValue::new(value)?;
-        let data = py.detach(|| value.inner.encode()).map_err(raise)?;
+        let data = py
+            .detach(|| value.inner.encode_with_profile(profile))
+            .map_err(raise)?;
         let key = self.store(py, data.into())?;
         PyCid::new_cid(Multicodec::DAG_CBOR, key.hash(), key.digest())
     }

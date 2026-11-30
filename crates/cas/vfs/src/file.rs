@@ -52,7 +52,7 @@ use std::{
 
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, Fact, Format};
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::{OptionExt, ensure};
 
@@ -84,6 +84,9 @@ type Item = (u64, Cid<Bdasl>);
 /// Store `bytes` as a block of `codec`, checking that the store finds it by
 /// its CID.
 pub(crate) fn put(cas: &dyn Cas, codec: Codec, bytes: Bytes) -> Result<Cid<Bdasl>, Error> {
+    if codec == Codec::Drisl {
+        Value::decode_with_profile(&bytes, DecodeProfile::Bdasl)?;
+    }
     let fact = Fact::<Blake3>::of(bytes);
     let cid = Cid::<Bdasl>::from(*fact.claim()).with_codec(codec);
     let key = cas.put_fact(fact.widen())?;

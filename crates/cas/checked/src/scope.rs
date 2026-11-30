@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use covalence_lib_cid::range::{CheckedRange, verify_iroh};
-use covalence_lib_cid::{Cid, Fact};
+use covalence_lib_cid::{Cid, Codec, Fact};
+use covalence_lib_dasl::{DecodeProfile, Value};
 
 use crate::stream::Spool;
 use crate::{CheckedStream, Error, Evidence, Provider, Query, Unchecked, Vouched};
@@ -386,13 +387,39 @@ impl View {
     /// Stage exactly one complete byte stream, even when the block already exists.
     ///
     /// No stage is attempted until the byte bound, actual EOF, length, digest
-    /// and current write lease have all been checked.
+    /// and current write lease have all been checked. DRISL blocks must pass
+    /// the strict profile.
     pub fn stage(
+        &self,
+        key: Cid,
+        len: u64,
+        source: impl Read,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
+        self.stage_with_profile(key, len, source, max_bytes, DecodeProfile::Strict)
+    }
+
+    /// Stage a complete byte stream, admitting BLAKE3 links in DRISL blocks.
+    ///
+    /// This applies the BDASL profile and the same stream and lease checks as
+    /// [`Self::stage`].
+    pub fn stage_bdasl(
+        &self,
+        key: Cid,
+        len: u64,
+        source: impl Read,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
+        self.stage_with_profile(key, len, source, max_bytes, DecodeProfile::Bdasl)
+    }
+
+    fn stage_with_profile(
         &self,
         key: Cid,
         len: u64,
         mut source: impl Read,
         max_bytes: usize,
+        profile: DecodeProfile,
     ) -> Result<(), Error> {
         let query = self.query(Operation::Stage, key, max_bytes)?;
         if len > max_bytes as u64 {
@@ -415,7 +442,15 @@ impl View {
             spool.write_all(&buffer[..count])?;
         }
         let fact = spool.finish(key, len)?;
+        let validation = if key.codec() == Codec::Drisl.code() {
+            Value::decode_with_profile(fact.bytes(), profile)
+                .map(drop)
+                .map_err(|_| Error::MalformedRecord)
+        } else {
+            Ok(())
+        };
         query.authorize()?;
+        validation?;
         self.provider.stage(&query, fact)
     }
 }

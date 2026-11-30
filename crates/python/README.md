@@ -262,6 +262,8 @@ True
   block race safely and the first one's bytes stay.
 - `put_value(value)` stores the DRISL encoding of a `Value` (or what
   `Value(...)` takes) and returns its DRISL CID, which is `value.cid()`.
+  It accepts SHA-256 links by default. Pass `profile="bdasl"` to allow BLAKE3
+  links in the value.
 - `get` returns the bytes and `get_fact` a `BlobFact`, both checked against
   the CID; a failed check raises `IntegrityError`.
 - `has` and `missing(cids)` say which CIDs the store holds bytes for,

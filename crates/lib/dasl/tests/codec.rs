@@ -4,7 +4,7 @@ use std::{
 };
 
 use covalence_lib_cid::{Bdasl, Cid, Codec, Format, HashFn};
-use covalence_lib_dasl::{Error, MAX_DEPTH, Value};
+use covalence_lib_dasl::{DecodeProfile, Error, MAX_DEPTH, Value};
 use data_encoding::HEXLOWER;
 
 fn hex(text: &str) -> Vec<u8> {
@@ -86,6 +86,20 @@ fn links() {
             matches!(Value::decode(&bytes), Err(Error::Malformed { .. })),
             "{bytes:02x?}"
         );
+    }
+}
+
+#[test]
+fn strict_reports_malformed_blake3_link_positions() {
+    let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, b"target");
+    let link = Value::Link(cid).encode().unwrap();
+    let map_key = [&[0xa1][..], &link, &[0x01]].concat();
+    let trailing_value = [&[0x00][..], &link].concat();
+    for bytes in [map_key, trailing_value] {
+        assert!(matches!(
+            Value::decode_with_profile(&bytes, DecodeProfile::Strict),
+            Err(Error::Malformed { .. })
+        ));
     }
 }
 

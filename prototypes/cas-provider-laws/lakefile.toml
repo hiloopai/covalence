@@ -10,7 +10,7 @@ roots = [
   "SnapshotLaws", "SnapshotOverlay", "DualCursor", "RefLaws",
   "ObjectIndex", "BoardContract", "ArenaPublication", "ArenaGroupCommit", "ArenaMerge", "WikiCatalogue", "ProverArena",
   "ArenaRetention",
-  "CheckedExport", "MirroredProvider",
+  "CheckedExport", "MirroredProvider", "DrislAdmission",
   "MountCache", "KernelLease", "InodeLifecycle", "InodeTimes",
   "CacheCompaction",
   "ModelCheck", "HistoryText", "HistoryInput", "HistoryParts", "BrokerReplay", "SnapshotVectors", "DualCursorVectors", "OrderedRead", "OrderedReadVectors",

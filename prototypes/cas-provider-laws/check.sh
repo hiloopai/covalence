@@ -27,4 +27,11 @@ for model in $(./.lake/build/bin/cas-vectors --list); do
   echo "vectors/$model.json up to date"
 done
 
+drisl_vectors=../../crates/lib/dasl/tests/vectors/lean-profile-examples.jsonl
+./.lake/build/bin/cas-vectors drisl-admission | diff --unified "$drisl_vectors" - || {
+  echo "$drisl_vectors is stale: run 'lake exe cas-vectors drisl-admission > $drisl_vectors'" >&2
+  exit 1
+}
+echo "$drisl_vectors up to date"
+
 echo "ok"

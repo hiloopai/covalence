@@ -172,7 +172,7 @@ class _ReleaseIndex(_Index):
                     link = base_ref if base_depth == 0 else base_ref[0]
                     patch = [link, prefix, suffix, middle]
                     if len(Value(patch).encode()) < len(text):
-                        return [self.cas.put_value(patch), digest, base_depth + 1]
+                        return [self.cas.put_value(patch, profile='bdasl'), digest, base_depth + 1]
         return self.cas.put(text)
 
     def _base(self, rid, parent):
@@ -215,5 +215,5 @@ def ingest(
     root = _project(index, data)
     pin = {f.name: getattr(source, f.name) for f in fields(Source)}
     cid = cas.put_value([_SCHEMA, pin, previous, root, checkpoint_interval,
-                         index.pages, index.revisions])
+                         index.pages, index.revisions], profile='bdasl')
     return Release(cid, source, previous, root, checkpoint_interval, index.pages, index.revisions)

@@ -21,7 +21,7 @@ use std::{
 use covalence_lib_serde::serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use data_encoding::BASE64_NOPAD;
 
-use crate::{Error, Event, Value, check};
+use crate::{DecodeProfile, Error, Event, Value, check};
 
 const RESERVED: [&str; 2] = ["$link", "$bytes"];
 
@@ -35,7 +35,7 @@ struct Open {
 impl Value {
     /// Write as JSON, with map keys in DRISL order.
     pub fn to_json(&self) -> Result<String, Error> {
-        check(self)?;
+        check(self, DecodeProfile::Lenient)?;
         let mut out = String::new();
         let mut open: Vec<Open> = Vec::new();
         for event in self.events() {
@@ -107,7 +107,7 @@ impl Value {
             .deserialize(&mut deserializer)
             .and_then(|value| deserializer.end().map(|()| value))
             .map_err(|source| error.take().unwrap_or_else(|| json(source)))?;
-        check(&value)?;
+        check(&value, DecodeProfile::Lenient)?;
         Ok(value)
     }
 }

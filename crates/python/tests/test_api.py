@@ -914,7 +914,7 @@ class TestRealS3:
         assert (cas.get(cid), cas.get_fact(cid)) == (b"two", BlobFact.of(b"two"))
         assert cas.put(b"two") == cid
         value = Value({"a": [cid]})
-        assert cas.put_value(value) == value.cid()
+        assert cas.put_value(value, profile="bdasl") == value.cid()
         assert cas.get_fact(value.cid()).value() == value
         assert cas.missing([cid, value.cid(), Cid.of(b"three")]) == [Cid.of(b"three")]
         assert cas.get(Cid.of(b"three")) is None
@@ -1176,15 +1176,25 @@ class TestCas:
         native = {"a": [1, b"x", Cid.of(b"one")], "b": None}
         value = Value(native)
         for name, cas in self.stores().items():
-            cid = cas.put_value(value)
+            with pytest.raises(ValueError, match="BLAKE3"):
+                cas.put_value(value)
+            assert not cas.has(value.cid())
+            cid = cas.put_value(value, profile="bdasl")
             # The DRISL CID of the value, not the raw CID of its bytes.
             assert cid == value.cid()
             assert (cid.codec, cid.hash) == (Codec("dag-cbor"), Hash("blake3"))
             assert cid != Cid.of(value.encode())
-            assert cas.put_value(native) == cid
+            assert cas.put_value(native, profile="bdasl") == cid
             assert cas.get(cid) == value.encode()
             assert cas.get_fact(cid).value() == value
             assert cas.has(cid)
+            assert Value.decode(value.encode()) == value
+            assert Value.decode(value.encode(), profile="bdasl") == value
+            with pytest.raises(ValueError, match="BLAKE3"):
+                Value.decode(value.encode(), profile="strict")
+            strict = Value([Cid.of(b"one", "sha256")])
+            assert cas.put_value(strict) == strict.cid()
+            assert Value.decode(strict.encode(), profile="strict") == strict
             with pytest.raises(ValueError):
                 cas.put_value(1.5)
             with pytest.raises(TypeError):

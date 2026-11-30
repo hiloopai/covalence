@@ -342,10 +342,11 @@ class Value:
     def encode(self) -> bytes:
         """The DRISL encoding."""
     @staticmethod
-    def decode(data: _BytesLike) -> Value:
+    def decode(data: _BytesLike, *, profile: Literal["lenient", "strict", "bdasl"] = "lenient") -> Value:
         """Decode exactly one DRISL value.
 
-        Invalid DRISL raises ValueError.
+        `profile` is `"lenient"` by default. `"strict"` requires SHA-256 links,
+        and `"bdasl"` also allows BLAKE3 links. Invalid input raises ValueError.
         """
     def to_json(self) -> str:
         """The value as ATProto JSON.
@@ -605,9 +606,10 @@ class Cas:
         them in one transaction; others store them one at a time. On an
         error, some may be stored.
         """
-    def put_value(self, value: _NativeInput) -> Cid:
+    def put_value(self, value: _NativeInput, *, profile: Literal["strict", "bdasl"] = "strict") -> Cid:
         """Store the DRISL encoding of `value` and return its DRISL CID.
 
+        `profile` is `"strict"` by default. Pass `"bdasl"` to allow BLAKE3 links.
         The CID is hashed with BLAKE3, so it is `Value(value).cid()`.
         """
     def put_file(self, path: str | PathLike[str]) -> Cid:

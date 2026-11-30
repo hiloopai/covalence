@@ -110,8 +110,8 @@ class Writes:
     def put(self, data):
         return self._after(self.cas.put(data))
 
-    def put_value(self, value):
-        return self._after(self.cas.put_value(value))
+    def put_value(self, value, *, profile='strict'):
+        return self._after(self.cas.put_value(value, profile=profile))
 
 
 def test_incremental_reuse_and_reopen_after_interruption(tmp_path):

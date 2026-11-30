@@ -32,6 +32,7 @@ import OciPlatform
 import OciLayers
 import OciRosetta
 import OciRecipe
+import DrislAdmission
 
 /-!
 # Vector generator
@@ -39,7 +40,8 @@ import OciRecipe
 `lake exe cas-vectors <model>` prints the JSON vectors of one model on standard
 output; the files under `vectors/` are this output, checked in. An optional
 second argument overrides the depth of the bounded check of the reference
-protocol. `--list` prints the model names.
+protocol. `--list` prints the models whose output is in `vectors/`.
+`drisl-admission` writes JSON lines for the DASL crate's test fixtures.
 -/
 
 /-- Models with vectors, and the search depth of each reference check. -/
@@ -82,6 +84,10 @@ def main (args : List String) : IO UInt32 := do
   | ["--list"] =>
     for (name, _, _) in models do
       IO.println name
+    return 0
+  | ["drisl-admission"] =>
+    for vector in DrislAdmission.vectors do
+      IO.println vector.compact
     return 0
   | [name] =>
     match models.find? (·.1 == name) with

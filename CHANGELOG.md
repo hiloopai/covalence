@@ -17,6 +17,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust and Python expose strict, BDASL and lenient DRISL decoding. Lenient is
+  the compatibility default for this release. Its deprecation is planned for
+  the next minor version, when default decoding will tighten. Select `bdasl`
+  for BLAKE3-linked data and `strict` for SHA-256 DASL data. Rust CAS clients
+  can admit validated blocks with `PutDrisl` and `AsyncPutDrisl`.
 - Immutable filesystem trees on a CAS store byte names, file content and
   executable bits, symlinks, and empty directories. Checked deltas identify
   their basis and result. Python exposes immutable trees as `covalence.Vfs`.
@@ -87,6 +92,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - The DASL documentation now specifies the DRISL nesting limit of 126 levels
   and the `TooDeep` error at 127.
+- **Breaking:** Checked staging and Python
+  `Cas.put_value` require strict DRISL by default. For values with BLAKE3
+  links, use `View::stage_bdasl` in Rust or pass `profile="bdasl"` in Python.
+  The encoded bytes and CIDs are compatible with existing reads.
 - File-backed SQLite CAS stores pool WAL readers and can combine concurrent
   writes into one commit. Pooled reads use system calls by default.
 - Rust callers can construct a BDASL CID from an existing digest in a

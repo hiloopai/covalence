@@ -11,9 +11,10 @@ use covalence_cas_checked::{
 use covalence_cas_kv::Compression;
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::{Sha256Policy, SqliteCas};
-use covalence_cas_trait::{Cas, Put};
+use covalence_cas_trait::{Cas, Put, PutDrisl};
 use covalence_kv_memory::MemoryKv;
 use covalence_lib_cid::{Blake3, Cid, Fact, Format, Multicodec, Sha256};
+use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 
 use covalence_cas_checked_test_vectors::{Case, VECTORS, exercise};
@@ -320,6 +321,80 @@ fn a_read_query_cannot_stage_and_a_wrong_fact_cannot_write() {
     view.stage(record_key, 1, record.bytes().as_ref(), 64)
         .unwrap();
     assert_eq!(view.get(record_key, 64).unwrap(), Some(record));
+}
+
+#[test]
+fn typed_writes_validate_before_storing_and_raw_writes_keep_their_bytes() {
+    let stores: [Arc<dyn Cas>; 3] = [
+        Arc::new(MemoryCas::default()),
+        Arc::new(SqliteCas::open_in_memory().unwrap()),
+        Arc::new(covalence_cas_kv::KvCas::new(Arc::new(MemoryKv::default()))),
+    ];
+    let link = Value::Link(Blake3::of(b"link target").into());
+    let bytes: Bytes = link.encode().unwrap().into();
+    let raw = Fact::<Blake3>::of(bytes.clone()).widen();
+    let typed = raw.clone().with_codec(Multicodec::DAG_CBOR).unwrap();
+    for store in stores {
+        assert!(store.put_drisl(bytes.clone()).is_err());
+        let overlong = Bytes::from_static(&[0x18, 0x00]);
+        assert!(store.put_bdasl(overlong.clone()).is_err());
+        assert!(!store.has(&Blake3::of(&overlong).into()).unwrap());
+        assert!(!store.has(typed.claim()).unwrap());
+        let scope = scope("first", Instant::now() + Duration::from_secs(60));
+        let view = View::new(
+            scope,
+            Arc::new(allow),
+            Arc::new(Legacy::local(store.clone())),
+        );
+        assert!(matches!(
+            view.stage(
+                *typed.claim(),
+                bytes.len() as u64,
+                bytes.as_ref(),
+                bytes.len()
+            ),
+            Err(Error::MalformedRecord)
+        ));
+        assert!(!store.has(typed.claim()).unwrap());
+        let invalid = Fact::<Blake3>::of(overlong.clone())
+            .widen()
+            .with_codec(Multicodec::DAG_CBOR)
+            .unwrap();
+        assert!(matches!(
+            view.stage_bdasl(
+                *invalid.claim(),
+                overlong.len() as u64,
+                overlong.as_ref(),
+                overlong.len()
+            ),
+            Err(Error::MalformedRecord)
+        ));
+        assert!(!store.has(invalid.claim()).unwrap());
+        view.stage_bdasl(
+            *typed.claim(),
+            bytes.len() as u64,
+            bytes.as_ref(),
+            bytes.len(),
+        )
+        .unwrap();
+        let fact = view.get(*typed.claim(), bytes.len()).unwrap().unwrap();
+        assert_eq!(Value::from_fact(&fact).unwrap(), link);
+
+        let opaque = Bytes::from_static(b"\xffopaque bytes");
+        let raw = Fact::<Blake3>::of(opaque.clone()).widen();
+        view.stage(
+            *raw.claim(),
+            opaque.len() as u64,
+            opaque.as_ref(),
+            opaque.len(),
+        )
+        .unwrap();
+        assert_eq!(view.get(*raw.claim(), opaque.len()).unwrap(), Some(raw));
+        assert_eq!(
+            Cid::from(store.put_bdasl(bytes.clone()).unwrap()),
+            *typed.claim()
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,39 @@
+{"category": "sparse bitmap", "name": "empty page", "drisl": "8182004100", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "nonzero padding", "drisl": "8182004181", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "overlong mask", "drisl": "818200420100", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "duplicate page", "drisl": "828200410182004102", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "descending unsigned pages", "drisl": "828220410182014102", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "empty mask", "drisl": "81820040", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "non-integer page", "drisl": "8182f44101", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "non-byte mask", "drisl": "81820001", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "missing mask", "drisl": "818100", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse bitmap", "name": "extra page field", "drisl": "8183004101f6", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "duplicate keys", "drisl": "822020", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "out of signed order", "drisl": "820020", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "boolean key", "drisl": "81f4", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "byte string key", "drisl": "814101", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "null key", "drisl": "81f6", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "array key", "drisl": "8180", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse integer set", "name": "integer root", "drisl": "00", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "reversed interval", "drisl": "81820100", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "adjacent ranges", "drisl": "82820000820101", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "overlapping ranges", "drisl": "82820001820102", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "descending ranges", "drisl": "82820303820000", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "missing endpoint", "drisl": "818101", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "integer interval", "drisl": "8101", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "non-integer endpoint", "drisl": "818200f4", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "extra endpoint", "drisl": "8183000102", "strict": true, "bdasl": true, "lenient": true}
+{"category": "sparse range set", "name": "boolean root", "drisl": "f5", "strict": true, "bdasl": true, "lenient": true}
+{"category": "Prolly node", "name": "null node", "drisl": "f6", "strict": true, "bdasl": true, "lenient": true}
+{"category": "JSON object envelope", "name": "noncanonical JSON spelling", "drisl": "46534a017b207d", "strict": true, "bdasl": true, "lenient": true}
+{"category": "JSON object envelope", "name": "permuted JSON keys", "drisl": "584b534a017b202261223a207b2278223a393030373139393235343734303939332e312c2262223a2d30652d382c22246279746573223a225c7544454144227d2c20227a223a5b312c325d207d", "strict": true, "bdasl": true, "lenient": true}
+{"category": "JSON object envelope", "name": "unknown envelope version", "drisl": "45534a027b7d", "strict": true, "bdasl": true, "lenient": true}
+{"category": "projection", "name": "portable JSON byte string", "drisl": "40", "strict": true, "bdasl": true, "lenient": true}
+{"category": "projection", "name": "i64 JSON SHA-256 link", "drisl": "d82a582500015512200000000000000000000000000000000000000000000000000000000000000000", "strict": true, "bdasl": true, "lenient": true}
+{"category": "link restrictions", "name": "SHA-512 link", "drisl": "d82a5845000155134000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "strict": false, "bdasl": false, "lenient": false}
+{"category": "link restrictions", "name": "BLAKE3 link", "drisl": "d82a58250001711e20a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "strict": false, "bdasl": true, "lenient": true}
+{"category": "link restrictions", "name": "CIDv0 link", "drisl": "d82a58230012200000000000000000000000000000000000000000000000000000000000000000", "strict": false, "bdasl": false, "lenient": false}
+{"category": "link restrictions", "name": "unsupported codec", "drisl": "d82a582500017012200000000000000000000000000000000000000000000000000000000000000000", "strict": false, "bdasl": false, "lenient": false}
+{"category": "link restrictions", "name": "wrong SHA-256 digest length", "drisl": "d82a5824000155121f00000000000000000000000000000000000000000000000000000000000000", "strict": false, "bdasl": false, "lenient": false}
+{"category": "link restrictions", "name": "BLAKE3 link in nested array", "drisl": "8181d82a58250001551e20a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "strict": false, "bdasl": true, "lenient": true}
+{"category": "link restrictions", "name": "BLAKE3 link in map value", "drisl": "a16161d82a58250001711e20a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "strict": false, "bdasl": true, "lenient": true}

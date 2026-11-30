@@ -291,7 +291,7 @@ class OsmHistory:
             shard = cas.put_value(part)
             shards.append(shard)
             index.extend((key, Value([shard, offset])) for offset, (key, _) in enumerate(part))
-        root = cas.put_value([cas.put_map(index), shards])
+        root = cas.put_value([cas.put_map(index), shards], profile='bdasl')
         return Projection({'history': str(root)}, dict(boundary='end-of-archive', through=self.through,
                                                        objects=len(records), versions=versions))
 

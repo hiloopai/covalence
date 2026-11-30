@@ -115,8 +115,8 @@ use std::{
     sync::Arc,
 };
 
-use covalence_lib_cid::{Blake3, Cid, CidFormat, Claim, Fact};
-use covalence_lib_dasl::Value;
+use covalence_lib_cid::{Bdasl, Blake3, Cid, CidFormat, Claim, Codec, Fact};
+use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::{ByteStream, Bytes, MaybeSend, MaybeSync};
 use covalence_lib_error::{
     BoxError,
@@ -282,6 +282,8 @@ pub trait Put<K = Cid> {
     /// the same multihash as the fact's claim when the store keys by the claim's hash. The
     /// claim already holds, so a store may skip hashing. [`Put::put`] by
     /// default.
+    ///
+    /// Use [`PutDrisl`] when the input is a DRISL block to admit.
     fn put_fact(&self, fact: Fact<K>) -> Result<K, Error>
     where
         K: Claim,
@@ -304,12 +306,78 @@ pub trait AsyncPut<K = Cid>: MaybeSend + MaybeSync {
 
     /// Store `fact`'s bytes and return the key [`AsyncPut::aput`] would, as
     /// [`Put::put_fact`]. [`AsyncPut::aput`] by default.
+    ///
+    /// Use [`AsyncPutDrisl`] when the input is a DRISL block to admit.
     fn aput_fact(&self, fact: Fact<K>) -> CasFuture<'_, K>
     where
         K: Claim,
     {
         self.aput(fact.bytes().clone())
     }
+}
+
+/// Admit DRISL blocks to a byte store and return their typed BLAKE3 CIDs.
+pub trait PutDrisl: Put {
+    /// Check strict DRISL before storing the block.
+    fn put_drisl(&self, bytes: Bytes) -> Result<Cid<Bdasl>, Error> {
+        put_drisl(self, bytes, DecodeProfile::Strict)
+    }
+
+    /// Check BDASL before storing a block in a format that allows BLAKE3 links.
+    fn put_bdasl(&self, bytes: Bytes) -> Result<Cid<Bdasl>, Error> {
+        put_drisl(self, bytes, DecodeProfile::Bdasl)
+    }
+}
+
+impl<T: Put + ?Sized> PutDrisl for T {}
+
+/// Admit DRISL blocks to an async byte store and return their typed BLAKE3 CIDs.
+pub trait AsyncPutDrisl: AsyncPut {
+    /// Check strict DRISL before storing the block.
+    fn aput_drisl(&self, bytes: Bytes) -> CasFuture<'_, Cid<Bdasl>> {
+        aput_drisl(self, bytes, DecodeProfile::Strict)
+    }
+
+    /// Check BDASL before storing a block in a format that allows BLAKE3 links.
+    fn aput_bdasl(&self, bytes: Bytes) -> CasFuture<'_, Cid<Bdasl>> {
+        aput_drisl(self, bytes, DecodeProfile::Bdasl)
+    }
+}
+
+impl<T: AsyncPut + ?Sized> AsyncPutDrisl for T {}
+
+fn put_drisl(
+    store: &(impl Put + ?Sized),
+    bytes: Bytes,
+    profile: DecodeProfile,
+) -> Result<Cid<Bdasl>, Error> {
+    let (fact, cid) = drisl_fact(bytes, profile)?;
+    check_drisl_key(cid, store.put_fact(fact)?)
+}
+
+fn aput_drisl(
+    store: &(impl AsyncPut + ?Sized),
+    bytes: Bytes,
+    profile: DecodeProfile,
+) -> CasFuture<'_, Cid<Bdasl>> {
+    Box::pin(async move {
+        let (fact, cid) = drisl_fact(bytes, profile)?;
+        check_drisl_key(cid, store.aput_fact(fact).await?)
+    })
+}
+
+fn drisl_fact(bytes: Bytes, profile: DecodeProfile) -> Result<(Fact, Cid<Bdasl>), Error> {
+    Value::decode_with_profile(&bytes, profile)?;
+    let fact = Fact::<Blake3>::of(bytes);
+    let cid = Cid::<Bdasl>::from(*fact.claim()).with_codec(Codec::Drisl);
+    Ok((fact.widen(), cid))
+}
+
+fn check_drisl_key(cid: Cid<Bdasl>, stored: Cid) -> Result<Cid<Bdasl>, Error> {
+    if !stored.same_multihash(&cid.into()) {
+        return Err(Error::Mismatch);
+    }
+    Ok(cid)
 }
 
 /// Checked blocking reads, for every [`Get`]. Stores cannot override them.
@@ -643,6 +711,13 @@ pub enum Error {
         /// The check that failed.
         #[snafu(source(from(covalence_lib_cid::Error, Box::new)))]
         source: Box<covalence_lib_cid::Error>,
+    },
+    /// A DRISL block fails the wire profile checked before storage.
+    #[snafu(context(false), display("{source}"))]
+    InvalidDrisl {
+        /// The wire validation error.
+        #[snafu(source(from(covalence_lib_dasl::Error, Box::new)))]
+        source: Box<covalence_lib_dasl::Error>,
     },
     /// The store does not support `op`.
     #[snafu(display("unsupported: {op:?}"))]

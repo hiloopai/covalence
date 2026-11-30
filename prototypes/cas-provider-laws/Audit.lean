@@ -1,5 +1,6 @@
 import CheckedExport
 import MirroredProvider
+import DrislAdmission
 import ObjectIndex
 import BoardContract
 import ArenaPublication
@@ -71,6 +72,7 @@ elab "#assert_standard_axioms " ns:ident : command => do
 
 #assert_standard_axioms CheckedExport
 #assert_standard_axioms MirroredProvider
+#assert_standard_axioms DrislAdmission
 #assert_standard_axioms CacheCompaction
 #assert_standard_axioms OrderedRead
 #assert_standard_axioms BrokerReplay

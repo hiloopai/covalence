@@ -46,12 +46,28 @@ both decoding and encoding return `Error::TooDeep`.
   - unsorted or duplicate map keys;
   - tags other than 42, and CIDs that are not DASL CIDs;
   - trailing bytes.
+- `Value::decode_with_profile` selects the rules for links in the value:
+  - `Strict` requires CIDv1, raw or DRISL, with a 32-byte SHA-256 digest.
+  - `Bdasl` additionally accepts 32-byte BLAKE3 digests for those codecs.
+  - `Lenient` is the compatibility default and currently accepts the same
+    wire values as `Bdasl`.
+- All three profiles share the canonical wire rules, the signed integer
+  range and the nesting limit. Typed record layouts and projections are
+  checked by their own decoders.
+- `Value::encode_with_profile` and `Value::encode_to_with_profile` check the
+  chosen profile before emitting bytes. `Value::encode` and `Value::encode_to`
+  emit canonical BDASL.
 - `Value::events` lists a value's events in the order `encode` writes them.
   `Event::encode` writes one event.
-- `Builder` checks events and builds the value. `decode` reads bytes as events
-  into a `Builder`, so both reject the same input.
+- `Builder` checks event structure and builds the value. The byte decoder
+  also checks the wire syntax and link profile.
 - `Value::links` lists links in the order `encode` writes them. `Links::new`
   lists the links in any sequence of events.
+
+`Lenient` is the compatibility default for this release. Its deprecation is
+planned for the next minor version, when default decoding will tighten.
+Select `DecodeProfile::Bdasl` explicitly when reading BLAKE3-linked data and
+`DecodeProfile::Strict` when reading SHA-256 DASL data.
 
 ## CIDs and facts
 
@@ -62,6 +78,8 @@ both decoding and encoding return `Error::TooDeep`.
   - raw bytes are `Value::Bytes`;
   - other codecs give `Error::Codec`.
 - `Value::from_cid_bytes` checks bytes against a CID first.
+- `Value::from_fact_with_profile` chooses the rules for links inside DRISL
+  facts and returns raw facts as `Value::Bytes`.
 
 ## JSON
 

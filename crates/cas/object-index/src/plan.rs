@@ -11,6 +11,7 @@ use std::{
 
 use covalence_cas_trait::{AsyncGet, AsyncPut, CasFuture, Get, Op, Put, ready};
 use covalence_lib_cid::{Blake3, Fact};
+use covalence_lib_dasl::DecodeProfile;
 
 use super::*;
 use covalence_cas_trait::Error as StoreError;
@@ -62,14 +63,15 @@ pub struct StagedBlock {
 }
 
 impl StagedBlock {
-    /// Check a block's digest and, for DRISL, its canonical encoding.
+    /// Check a block's digest and, for DRISL, its canonical BDASL encoding.
     pub fn new(cid: Cid<Bdasl>, bytes: Bytes) -> Result<Self, PlanError> {
         let fact = Fact::new(cid, bytes).map_err(|_| PlanError::InvalidBlock { cid })?;
         if !is_content_format(cid.format()) {
             return Err(PlanError::InvalidBlock { cid });
         }
         if cid.codec() == Codec::Drisl.code() {
-            Value::from_fact(&fact).map_err(|_| PlanError::InvalidBlock { cid })?;
+            Value::from_fact_with_profile(&fact, DecodeProfile::Bdasl)
+                .map_err(|_| PlanError::InvalidBlock { cid })?;
         }
         Ok(Self {
             cid,

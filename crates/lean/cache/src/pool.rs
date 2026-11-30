@@ -25,7 +25,7 @@ use covalence_cas_prolly::Map;
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Cid, Codec, Packed32, Sha256, storage};
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 
 use crate::{
@@ -240,10 +240,13 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
                 .get_fact(cid)
                 .map_err(cas_error("read map node"))?
                 .ok_or_else(|| invalid(format!("map node {cid} is missing")))?;
-            let value = Value::from_fact(&fact).map_err(|source| Error::Dasl {
-                operation: "decode map node".into(),
-                source,
-            })?;
+            let value =
+                Value::from_fact_with_profile(&fact, DecodeProfile::Bdasl).map_err(|source| {
+                    Error::Dasl {
+                        operation: "decode map node for transfer".into(),
+                        source,
+                    }
+                })?;
             let children = value
                 .links()
                 .filter(|link| link.codec() == Codec::Drisl.code())

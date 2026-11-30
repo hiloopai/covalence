@@ -6,7 +6,7 @@ use std::{num::NonZeroU64, ops::Bound, sync::Arc};
 use covalence_cas_prolly::{Edit, Map, NodeEncoder};
 use covalence_cas_trait::{Cas, GetExt, map};
 use covalence_lib_cid::{Bdasl, Cid, Codec, Format, HashFn, O256};
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
 
@@ -134,11 +134,33 @@ fn store_with(
     encoder: &NodeEncoder<'_>,
 ) -> Result<Cid<Bdasl>, Error> {
     let bytes = encoder(value)?;
+    Value::decode_with_profile(&bytes, DecodeProfile::Bdasl)?;
     let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &bytes);
     if !cas.put(bytes.into())?.same_multihash(&cid.into()) {
         return Err(Error::Rekeyed);
     }
     Ok(cid)
+}
+
+#[cfg(test)]
+mod tests {
+    use covalence_cas_memory::MemoryCas;
+
+    use super::*;
+
+    #[test]
+    fn custom_encoder_cannot_store_malformed_drisl() {
+        let cas = MemoryCas::default();
+        let bytes = [0x18, 0x00]; // Nonminimal encoding of zero.
+        assert!(matches!(
+            store_with(&cas, &Value::Null, &|_| Ok(bytes.to_vec())),
+            Err(Error::Codec {
+                source: covalence_lib_dasl::Error::Malformed { .. }
+            })
+        ));
+        let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &bytes);
+        assert!(!cas.has(&cid.into()).unwrap());
+    }
 }
 
 fn load(cas: &dyn Cas, cid: Cid<Bdasl>) -> Result<Value, Error> {

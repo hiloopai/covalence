@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use covalence_lib_cid::{Bdasl, Cid, CidFormat, Packed32, Packed64, storage};
-use covalence_lib_dasl::{Error, Value};
+use covalence_lib_cid::{Bdasl, Cid, CidFormat, Multicodec, Packed32, Packed64, storage};
+use covalence_lib_dasl::{DecodeProfile, Error, Value};
 use data_encoding::HEXLOWER;
 use serde_json::{Value as Json, json};
 
@@ -201,4 +201,100 @@ fn dasl_vectors() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(checked, 440);
+}
+
+#[test]
+fn signed_i64_wire_profiles_match_model_vectors() {
+    let mut counts = [0; 4];
+    for vector in vectors(include_str!("vectors/dasl-vectors.jsonl")) {
+        let Some(wire) = field(&vector, "drisl") else {
+            continue;
+        };
+        let bytes = hex(wire);
+        let lenient = Value::decode_with_profile(&bytes, DecodeProfile::Lenient);
+        let bdasl = Value::decode_with_profile(&bytes, DecodeProfile::Bdasl);
+        let strict = Value::decode_with_profile(&bytes, DecodeProfile::Strict);
+
+        if let Some(expected) = field(&vector, "error") {
+            for result in [lenient, bdasl, strict] {
+                assert_eq!(error_class(&result.unwrap_err()), expected, "{vector}");
+            }
+            counts[0] += 1;
+            continue;
+        }
+
+        let expected = lenient.unwrap();
+        assert_eq!(bdasl.unwrap(), expected, "{vector}");
+        let model_has_blake3_link = vector["links"].as_array().unwrap().iter().any(|link| {
+            link.as_str().unwrap().parse::<Cid<Bdasl>>().unwrap().hash() == Multicodec::BLAKE3
+        });
+        if model_has_blake3_link {
+            assert!(matches!(strict, Err(Error::LinkProfile { .. })), "{vector}");
+            counts[1] += 1;
+        } else {
+            assert_eq!(strict.unwrap(), expected, "{vector}");
+            counts[2] += 1;
+        }
+        assert_eq!(
+            expected.encode_with_profile(DecodeProfile::Bdasl).unwrap(),
+            bytes
+        );
+        counts[3] += 1;
+    }
+    assert_eq!(counts, [310, 4, 63, 67]);
+}
+
+#[test]
+fn wire_profiles_match_lean_admission_inventory() {
+    let examples = vectors(include_str!("vectors/lean-profile-examples.jsonl"));
+    let mut inputs = BTreeSet::new();
+    let mut counts = std::collections::BTreeMap::new();
+    for example in &examples {
+        let input = field(example, "drisl").unwrap();
+        assert!(inputs.insert(input), "duplicate wire input: {example}");
+        let wire = hex(input);
+        let category = field(example, "category").unwrap();
+        let count = counts.entry(category).or_insert([0; 4]);
+        count[0] += 1;
+        for (index, (profile, field)) in [
+            (DecodeProfile::Strict, "strict"),
+            (DecodeProfile::Bdasl, "bdasl"),
+            (DecodeProfile::Lenient, "lenient"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let decoded = Value::decode_with_profile(&wire, profile);
+            let expected = example[field].as_bool().unwrap();
+            assert_eq!(decoded.is_ok(), expected, "{profile:?}: {example}");
+            match decoded {
+                Ok(value) => {
+                    assert_eq!(
+                        value.encode_with_profile(profile).unwrap(),
+                        wire,
+                        "{example}"
+                    );
+                    count[index + 1] += 1;
+                }
+                Err(Error::LinkProfile { .. })
+                    if profile == DecodeProfile::Strict && example["bdasl"] == true => {}
+                Err(Error::Cid { .. }) if example["bdasl"] == false => {}
+                Err(error) => panic!("{profile:?}: unexpected {error:?} for {example}"),
+            }
+        }
+    }
+    assert_eq!(examples.len(), 39);
+    assert_eq!(
+        counts,
+        [
+            ("sparse bitmap", [10, 10, 10, 10]),
+            ("sparse integer set", [7, 7, 7, 7]),
+            ("sparse range set", [9, 9, 9, 9]),
+            ("Prolly node", [1, 1, 1, 1]),
+            ("JSON object envelope", [3, 3, 3, 3]),
+            ("projection", [2, 2, 2, 2]),
+            ("link restrictions", [7, 0, 3, 3]),
+        ]
+        .into(),
+    );
 }

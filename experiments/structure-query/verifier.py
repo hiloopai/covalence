@@ -6,7 +6,7 @@ import struct
 
 import wasmtime
 
-MODULE_CID = "bafkreidvywu454ozybkoz5aecxf5p22r2j2jko2ddqkmobzb62gobdntwe"
+MODULE_CID = "bafkreidtvhgjn4modhr5s5dyogfmv6qomudobvnmkwajdgz2ntdzaqujv4"
 MAX_INPUT = 4 << 20
 MAX_BLOCKS = 4096
 MAX_REQUEST = 4096

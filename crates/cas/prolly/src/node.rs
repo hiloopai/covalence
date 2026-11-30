@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use covalence_lib_cid::{Bdasl, Cid, Codec, Format, HashFn};
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::OptionExt;
 
@@ -144,6 +144,7 @@ impl Node {
             (field.to_owned(), Value::List(items)),
         ]);
         let bytes = encoder(&Value::Map(record))?;
+        Value::decode_with_profile(&bytes, DecodeProfile::Bdasl)?;
         let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &bytes);
         Ok((cid, bytes.into()))
     }
