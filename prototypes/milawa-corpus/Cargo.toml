@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "covalence-proto-milawa-corpus"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "CC0-1.0 OR MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "milawa-corpus"
+path = "src/main.rs"
+
+[dependencies]
+covalence-cas-prolly = { path = "../../crates/cas/prolly" }
+covalence-cas-set = { path = "../../crates/cas/set" }
+covalence-cas-trait = { path = "../../crates/cas/trait" }
+covalence-cas-memory = { path = "../../crates/cas/memory" }
+covalence-lib-cid = { path = "../../crates/lib/cid" }
+covalence-lib-dasl = { path = "../../crates/lib/dasl" }
+covalence-lib-data = { path = "../../crates/lib/data" }
+covalence-lib-error = { path = "../../crates/lib/error" }
+covalence-lib-cli = { path = "../../crates/lib/cli" }
+tempfile = "3"
