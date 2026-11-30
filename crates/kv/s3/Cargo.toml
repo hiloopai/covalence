@@ -12,6 +12,10 @@ categories = ["database-implementations"]
 publish = true
 
 [dependencies]
+async-trait = "0.1"
+covalence-kv-object-store = { workspace = true, features = ["aws"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 aws-config = { version = "1.12", default-features = false, features = ["credentials-process", "rt-tokio", "sso"] }
 aws-credential-types = "1.2"
 aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http"] }
@@ -25,7 +29,8 @@ percent-encoding = "2"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 rusty-s3 = "0.10"
 sha2.workspace = true
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+tokio-util = "0.7"
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 url = "2"
 

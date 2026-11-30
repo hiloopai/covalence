@@ -1,32 +1,7 @@
-//! A key-value store on S3.
-//!
-//! [`S3Kv`] keeps the values of a key-value store as objects in an
-//! [Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html)
-//! bucket, or one on any server speaking the S3 API. An [`S3Location`] names
-//! the bucket and a key prefix within it.
-//!
-//! - [`S3Kv::new`] takes an endpoint, a region and fixed [`Credentials`]
-//!   (re-exported from `rusty-s3`).
-//! - [`S3Kv::from_aws`] finds the region, endpoint and credentials as the AWS
-//!   SDKs do.
-//! - Every request blocks, including those of the async methods.
-//!
-//! ```
-//! use covalence_kv_s3::{Credentials, Error, S3Kv, S3Location};
-//! use covalence_kv_trait::Kv;
-//! let location: S3Location = "s3://bucket/some/prefix".parse()?;
-//! assert_eq!(location.to_string(), "s3://bucket/some/prefix/");
-//! let credentials = Credentials::new("key", "secret");
-//! let store = S3Kv::new("http://localhost:9000", "us-east-1", location, credentials)?;
-//! // Keys that request URLs would rewrite fail before any request is sent.
-//! let Err(covalence_kv_trait::Error::Backend { source }) = store.get(b"a//b") else {
-//!     panic!("expected a backend error");
-//! };
-//! assert!(matches!(source.downcast_ref(), Some(Error::Key { .. })));
-//! # Ok::<(), Error>(())
-//! ```
+#![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 
+mod async_http;
 mod error;
 mod list;
 mod read;
@@ -48,7 +23,7 @@ use std::{
     path::Path,
     str::FromStr,
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -63,8 +38,8 @@ use aws_credential_types::provider::{
     ProvideCredentials, SharedCredentialsProvider, error::CredentialsError,
 };
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
-use covalence_kv_trait::{Kv, KvFuture, ready};
-use covalence_lib_data::Bytes;
+use covalence_kv_trait::{Kv, KvFuture};
+use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::{OptionExt, ResultExt, Snafu};
 pub use rusty_s3::Credentials;
 use rusty_s3::{Bucket, BucketError, UrlStyle};
@@ -438,18 +413,19 @@ impl Drop for Runtime {
 }
 
 /// Where requests get their credentials.
+#[derive(Clone)]
 enum Source {
     /// The same credentials for every request.
     Static(Credentials),
     /// An AWS credential provider, asked again as its credentials near expiry.
-    Provider(Box<Cached>),
+    Provider(Arc<Cached>),
 }
 
 /// An AWS credential provider and its last answer.
 struct Cached {
     runtime: Runtime,
     provider: SharedCredentialsProvider,
-    last: Mutex<Option<(Credentials, Option<SystemTime>)>>,
+    last: tokio::sync::Mutex<Option<(Credentials, Option<SystemTime>)>>,
 }
 
 impl Cached {
@@ -461,26 +437,34 @@ impl Cached {
         Self {
             runtime,
             provider,
-            last: Mutex::new(seed),
+            last: tokio::sync::Mutex::new(seed),
         }
     }
 
     /// The last credentials, or new ones if there are none or they expire
     /// within [`REFRESH`].
     fn get(&self) -> Result<Credentials, Error> {
-        let mut last = self
-            .last
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        Ok(self.lease()?.0)
+    }
+
+    fn lease(&self) -> Result<(Credentials, Option<SystemTime>), Error> {
+        block_on(self.runtime.get(), self.lease_async())?
+    }
+
+    async fn lease_async(&self) -> Result<(Credentials, Option<SystemTime>), Error> {
+        let mut last = self.last.lock().await;
         let fresh = |expiry: &Option<SystemTime>| {
             expiry.is_none_or(|expiry| SystemTime::now() + REFRESH < expiry)
         };
         if let Some((credentials, expiry)) = &*last
             && fresh(expiry)
         {
-            return Ok(credentials.clone());
+            return Ok((credentials.clone(), *expiry));
         }
-        let aws = block_on(self.runtime.get(), self.provider.provide_credentials())?
+        let aws = self
+            .provider
+            .provide_credentials()
+            .await
             .context(CredentialsSnafu)?;
         let credentials = match aws.session_token() {
             Some(token) => {
@@ -489,7 +473,7 @@ impl Cached {
             None => Credentials::new(aws.access_key_id(), aws.secret_access_key()),
         };
         *last = Some((credentials.clone(), aws.expiry()));
-        Ok(credentials)
+        Ok((credentials, aws.expiry()))
     }
 }
 
@@ -555,8 +539,8 @@ impl Cached {
 ///   sends or may receive (per part, when completing a multipart upload).
 /// - Redirects are not followed: the request fails with [`Error::Status`].
 ///
-/// Every request blocks: the async methods finish theirs before returning a
-/// ready future, so do not await them on an async runtime thread.
+/// Async methods yield while waiting for S3. Synchronous methods block
+/// while requests are in progress.
 ///
 /// ```no_run
 /// use covalence_kv_s3::{AwsOptions, S3Kv};
@@ -573,6 +557,7 @@ impl Cached {
 /// ```
 pub struct S3Kv {
     bucket: Bucket,
+    async_store: async_http::Store,
     prefix: String,
     credentials: Source,
     agent: ureq::Agent,
@@ -657,10 +642,13 @@ impl S3Kv {
         tls: TlsConfig,
     ) -> Result<Self, Error> {
         let url = url::Url::parse(endpoint).context(EndpointSnafu { endpoint })?;
+        let async_store =
+            async_http::store(&url, &style, region, &location, credentials.clone(), &tls)?;
         let bucket =
             Bucket::new(url, style, location.bucket, region.to_owned()).context(BucketSnafu)?;
         Ok(Self {
             bucket,
+            async_store,
             prefix: location.prefix,
             credentials,
             agent: agent(IDLE_CONNECTIONS, ADDRESS_REUSE, tls),
@@ -794,16 +782,7 @@ impl S3Kv {
     pub fn credential_lease(&self) -> Result<(Credentials, Option<SystemTime>), Error> {
         match &self.credentials {
             Source::Static(credentials) => Ok((credentials.clone(), None)),
-            Source::Provider(cached) => {
-                let credentials = cached.get()?;
-                let expiry = cached
-                    .last
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .as_ref()
-                    .and_then(|(_, expiry)| *expiry);
-                Ok((credentials, expiry))
-            }
+            Source::Provider(cached) => cached.lease(),
         }
     }
 
@@ -878,7 +857,7 @@ impl S3Kv {
             .ok_or_else(|| Error::Credentials {
                 source: CredentialsError::not_loaded("no credential provider configured"),
             })?;
-        let source = Source::Provider(Box::new(Cached::new(runtime, provider, seed)));
+        let source = Source::Provider(Arc::new(Cached::new(runtime, provider, seed)));
         Self::with_source(&endpoint, style, &region, location, source, tls)
     }
 
@@ -1170,37 +1149,111 @@ impl Kv for S3Kv {
     }
 
     fn aget<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, Option<Bytes>> {
-        ready(self.get(key))
+        Box::pin(async move {
+            self.object(key)?;
+            self.async_store
+                .aget(key)
+                .await
+                .map_err(async_http::storage_error)
+        })
     }
 
-    /// Query the size before returning a ready future.
-    ///
-    /// This blocks just like [`Kv::size`]; keep it off async runtime threads.
     fn asize<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, Option<u64>> {
-        ready(self.size(key))
+        Box::pin(async move {
+            self.object(key)?;
+            self.async_store
+                .asize(key)
+                .await
+                .map_err(async_http::storage_error)
+        })
     }
 
-    /// Fetch the range before returning a ready future.
-    ///
-    /// This blocks just like [`Kv::get_range`]; keep it off async runtime threads.
     fn aget_range<'a>(
         &'a self,
         key: &'a [u8],
         start: u64,
         len: u64,
     ) -> KvFuture<'a, Option<Bytes>> {
-        ready(self.get_range(key, start, len))
+        Box::pin(async move {
+            self.object(key)?;
+            let range = self
+                .async_store
+                .aget_range(key, start, len)
+                .await
+                .map_err(async_http::storage_error)?;
+            if range.is_some() || len == 0 {
+                return Ok(range);
+            }
+            // HEAD's bare 404 is only a hint. Confirm any possible miss
+            // using GET before returning it from a nonempty range read.
+            if self
+                .async_store
+                .aget_stream(key)
+                .await
+                .map_err(async_http::storage_error)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            self.async_store
+                .aget_range(key, start, len)
+                .await?
+                .map(Some)
+                .ok_or_else(|| {
+                    Error::Status {
+                        status: 404,
+                        code: None,
+                    }
+                    .into()
+                })
+        })
     }
 
     fn aput<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, ()> {
-        ready(self.put(key, value))
+        Box::pin(async move {
+            let len = value.len() as u64;
+            let stream = Box::pin(futures_util::stream::once(async { Ok(value) }));
+            self.write_stream(key, stream, len, false)
+                .await
+                .map(|_| ())
+                .map_err(async_http::storage_error)
+        })
     }
 
-    /// Write before returning a ready future, as [`Kv::put_new`] does.
-    ///
-    /// This blocks just like [`Kv::put_new`]; keep it off async runtime threads.
     fn aput_new<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, bool> {
-        ready(self.put_new(key, value))
+        Box::pin(async move {
+            let len = value.len() as u64;
+            let stream = Box::pin(futures_util::stream::once(async { Ok(value) }));
+            self.write_stream(key, stream, len, true)
+                .await
+                .map_err(async_http::storage_error)
+        })
+    }
+
+    fn aput_new_from<'a>(
+        &'a self,
+        key: &'a [u8],
+        stream: ByteStream<'static>,
+        len: u64,
+    ) -> KvFuture<'a, bool> {
+        Box::pin(async move {
+            self.write_stream(key, stream, len, true)
+                .await
+                .map_err(async_http::storage_error)
+        })
+    }
+
+    fn aget_stream<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> KvFuture<'a, Option<(u64, ByteStream<'static>)>> {
+        Box::pin(async move {
+            self.object(key)?;
+            self.async_store
+                .aget_stream(key)
+                .await
+                .map_err(async_http::storage_error)
+        })
     }
 
     /// Ask with HEAD, as [`Kv::size`] does.
@@ -1209,7 +1262,7 @@ impl Kv for S3Kv {
     }
 
     fn aexists<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, bool> {
-        ready(self.exists(key))
+        Box::pin(async move { Ok(self.asize(key).await?.is_some()) })
     }
 }
 
@@ -1279,7 +1332,6 @@ mod tests {
     fn enrolled_authority_requires_an_https_origin() {
         for endpoint in [
             "http://store.example",
-            "https://someone@store.example",
             "https://store.example/other",
             "https://store.example/?query",
             "https://store.example/#fragment",
@@ -1289,6 +1341,12 @@ mod tests {
                 Err(Error::AuthorityEndpoint)
             ));
         }
+        let mut with_user = url::Url::parse("https://store.example").unwrap();
+        with_user.set_username("example").unwrap();
+        assert!(matches!(
+            authority_origin(with_user.as_str()),
+            Err(Error::AuthorityEndpoint)
+        ));
         let origin = authority_origin("https://store.example:9443").unwrap();
         assert_eq!(origin.as_str(), "https://store.example:9443/");
     }

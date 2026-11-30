@@ -1042,7 +1042,8 @@ fn empty_ranges_use_head() {
     ));
     let heads = server.join().unwrap();
     assert_eq!(heads.len(), 2);
-    assert!(heads.iter().all(|head| head.starts_with("HEAD /test/a?")));
+    assert!(heads[0].starts_with("HEAD /test/a?"));
+    assert!(heads[1].starts_with("HEAD /test/a HTTP/"));
 }
 
 /// Offsets past `i64::MAX`, the largest S3 size, are clamped or asked by
@@ -2058,4 +2059,118 @@ fn part_parallelism_does_not_shrink_a_shared_connection_pool() {
         accepted <= 8,
         "opened {accepted} connections for eight shared readers"
     );
+}
+
+#[test]
+fn async_loopback_streams_and_multipart_make_progress_on_one_worker() {
+    use covalence_lib_data::{ByteStream, Bytes};
+    use futures_util::{StreamExt, stream};
+
+    let root = tempfile::tempdir().unwrap();
+    let server = serve(root.path());
+    let store = kv(&server.endpoint, "s3://test/prefix", SECRET)
+        .part_size(5 << 20)
+        .concurrency(2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let payload = Bytes::from(vec![42; (5 << 20) + 17]);
+        let tasks = (0..32).map(|index| {
+            let store = &store;
+            let payload = payload.clone();
+            async move {
+                let key = format!("entry-{index}");
+                let stream_key = format!("stream-{index}");
+                let key = key.as_bytes();
+                let stream_key = stream_key.as_bytes();
+                store.aput(key, "abcdef".into()).await.unwrap();
+                assert_eq!(store.aget(key).await.unwrap().unwrap(), "abcdef");
+                assert_eq!(store.aget_range(key, 2, 2).await.unwrap().unwrap(), "cd");
+
+                let stream: ByteStream<'static> = Box::pin(stream::iter([
+                    Ok(payload.slice(..5 << 20)),
+                    Ok(payload.slice(5 << 20..)),
+                ]));
+                assert!(
+                    store
+                        .aput_new_from(stream_key, stream, payload.len() as u64)
+                        .await
+                        .unwrap()
+                );
+                let replacement: ByteStream<'static> =
+                    Box::pin(stream::once(async { Ok(Bytes::from_static(b"x")) }));
+                assert!(
+                    !store
+                        .aput_new_from(stream_key, replacement, 1)
+                        .await
+                        .unwrap()
+                );
+                let (len, mut stream) = store.aget_stream(stream_key).await.unwrap().unwrap();
+                assert_eq!(len, payload.len() as u64);
+                let mut read = 0;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.unwrap();
+                    assert_eq!(chunk, payload.slice(read..read + chunk.len()));
+                    read += chunk.len();
+                }
+                assert_eq!(read, payload.len());
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            futures_util::future::join_all(tasks),
+        )
+        .await
+        .expect("32 async S3 flows must finish on one worker");
+    });
+    assert!(server.peak.load(std::sync::atomic::Ordering::Relaxed) > 1);
+    let requests = server.answered.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .filter(|line| line.starts_with("POST ") && line.contains("uploadId="))
+            .count()
+            >= 32
+    );
+}
+
+#[test]
+fn async_s3_confirms_absence_before_mapping_get_errors() {
+    let missing = "<Error><Code>NoSuchKey</Code></Error>";
+    let cases = [
+        (missing.to_owned(), true, None),
+        (String::new(), false, None),
+        (
+            "<Error><Code>NoSuchBucket</Code></Error>".to_owned(),
+            false,
+            None,
+        ),
+        (
+            "<Error><Code>AccessDenied</Code></Error>".to_owned(),
+            false,
+            Some(FailureKind::Denied),
+        ),
+        (format!("{missing}{}", " ".repeat(65536)), false, None),
+        ("<Error><Code>NoSuchKey</Code>".to_owned(), false, None),
+    ];
+    for (body, absent, classification) in cases {
+        let get = response("404 Not Found", &body);
+        let head = response("404 Not Found", "");
+        let (endpoint, server) = fake(vec![get.clone(), get.clone(), head, get]);
+        let store = kv(&endpoint, "s3://test", SECRET);
+        for result in [
+            block_on(store.aget(b"k")).map(|found| found.is_none()),
+            block_on(store.aget_stream(b"k")).map(|found| found.is_none()),
+            block_on(store.aget_range(b"k", 0, 1)).map(|found| found.is_none()),
+        ] {
+            if absent {
+                assert!(result.unwrap());
+            } else {
+                assert_eq!(FailureKind::of(&result.unwrap_err()), classification);
+            }
+        }
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
 }

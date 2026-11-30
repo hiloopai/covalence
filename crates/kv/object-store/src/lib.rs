@@ -7,14 +7,15 @@ use std::{
     sync::LazyLock,
 };
 
-use covalence_kv_trait::{Error as KvError, Kv, KvFuture};
-use covalence_lib_data::Bytes;
+use covalence_kv_trait::{Error as KvError, Kv, KvFuture, Op};
+use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use object_store::{
     Attributes, GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions,
-    path::Path,
+    PutPayload, path::Path,
 };
+use tokio_util::context::TokioContext;
 
 /// The exact upstream API version accepted by [`ObjectStoreKv`].
 pub use object_store;
@@ -96,12 +97,25 @@ static RUNTIME: LazyLock<Result<tokio::runtime::Runtime, io::Error>> = LazyLock:
         .build()
 });
 
+fn runtime() -> Result<&'static tokio::runtime::Runtime, KvError> {
+    RUNTIME.as_ref().map_err(|error| {
+        Error::Runtime {
+            message: error.to_string(),
+        }
+        .into()
+    })
+}
+
 fn sync<T>(future: impl Future<Output = Result<T, KvError>>) -> Result<T, KvError> {
-    let runtime = RUNTIME.as_ref().map_err(|error| Error::Runtime {
-        message: error.to_string(),
-    })?;
+    let runtime = runtime()?;
     let _entered = runtime.enter();
     futures_executor::block_on(future)
+}
+
+fn asynchronous<'a, T: 'a>(
+    future: impl Future<Output = Result<T, KvError>> + Send + 'a,
+) -> KvFuture<'a, T> {
+    Box::pin(async move { TokioContext::new(future, runtime()?.handle().clone()).await })
 }
 
 /// A key-value adapter retaining the full upstream object store.
@@ -115,6 +129,8 @@ pub struct ObjectStoreKv<S: ObjectStore> {
     store: S,
     attributes: Attributes,
     attributes_min_size: u64,
+    part_size: u64,
+    concurrency: usize,
 }
 
 impl<S: ObjectStore> ObjectStoreKv<S> {
@@ -124,6 +140,8 @@ impl<S: ObjectStore> ObjectStoreKv<S> {
             store,
             attributes: Attributes::new(),
             attributes_min_size: 0,
+            part_size: PART,
+            concurrency: 1,
         }
     }
 
@@ -135,6 +153,19 @@ impl<S: ObjectStore> ObjectStoreKv<S> {
     pub fn with_attributes(mut self, attributes: Attributes, min_size: u64) -> Self {
         self.attributes = attributes;
         self.attributes_min_size = min_size;
+        self
+    }
+
+    /// Set multipart part size and the maximum number of uploads in flight.
+    ///
+    /// Defaults to 8 MiB parts and one upload at a time. Zero counts as one.
+    /// Values no larger than the part size use a single PUT. The caller must
+    /// choose sizes within the backend's part-size and part-count limits.
+    /// Multipart uploads buffer at most `concurrency` parts in this adapter;
+    /// the backend may allocate additional buffers.
+    pub fn with_multipart(mut self, part_size: u64, concurrency: usize) -> Self {
+        self.part_size = part_size.max(1);
+        self.concurrency = concurrency.max(1);
         self
     }
 
@@ -215,17 +246,42 @@ impl<S: ObjectStore> ObjectStoreKv<S> {
         Ok(())
     }
 
-    async fn write_from(
+    async fn write_bytes(&self, path: &Path, value: Bytes) -> Result<(), KvError> {
+        let len = value.len() as u64;
+        if len <= self.part_size {
+            self.write(path, value, PutMode::Overwrite).await
+        } else {
+            let mut offset = 0;
+            self.multipart(path, len, |count| {
+                let end = offset + count as usize;
+                let part = value.slice(offset..end);
+                offset = end;
+                Ok(part)
+            })
+            .await
+        }
+    }
+
+    async fn write_from<R: Read + ?Sized>(
         &self,
         path: &Path,
-        reader: &mut dyn Read,
+        reader: &mut R,
         len: u64,
     ) -> Result<(), KvError> {
-        if len <= PART {
+        if len <= self.part_size {
             return self
                 .write(path, part(reader, len)?, PutMode::Overwrite)
                 .await;
         }
+        self.multipart(path, len, |count| part(reader, count)).await
+    }
+
+    async fn multipart(
+        &self,
+        path: &Path,
+        len: u64,
+        mut part: impl FnMut(u64) -> Result<Bytes, KvError>,
+    ) -> Result<(), KvError> {
         let options = PutMultipartOptions {
             attributes: self.put_attributes(len),
             ..Default::default()
@@ -235,21 +291,32 @@ impl<S: ObjectStore> ObjectStoreKv<S> {
             .put_multipart_opts(path, options)
             .await
             .map_err(backend)?;
+        let mut pending = FuturesUnordered::<object_store::UploadPart>::new();
         let result = async {
             let mut remaining = len;
             while remaining != 0 {
-                let count = remaining.min(PART);
-                upload
-                    .put_part(part(reader, count)?.into())
-                    .await
-                    .map_err(backend)?;
+                if pending.len() == self.concurrency {
+                    pending
+                        .next()
+                        .await
+                        .expect("nonempty uploads")
+                        .map_err(backend)?;
+                }
+                let count = remaining.min(self.part_size);
+                pending.push(upload.put_part(part(count)?.into()));
                 remaining -= count;
+            }
+            while let Some(result) = pending.next().await {
+                result.map_err(backend)?;
             }
             upload.complete().await.map_err(backend)?;
             Ok(())
         }
         .await;
         if let Err(cause) = result {
+            // Finish in-flight requests before aborting: a late part must not
+            // race cleanup. Preserve the first failure if others fail too.
+            while pending.next().await.is_some() {}
             if let Err(source) = upload.abort().await {
                 return Err(Error::Abort {
                     cause: Box::new(cause),
@@ -260,6 +327,49 @@ impl<S: ObjectStore> ObjectStoreKv<S> {
             return Err(cause);
         }
         Ok(())
+    }
+
+    async fn stream(&self, path: &Path) -> Result<Option<(u64, ByteStream<'static>)>, KvError> {
+        let Some(result) = missing(self.store.get(path).await)? else {
+            return Ok(None);
+        };
+        let size = result.meta.size;
+        if result.range != (0..size) {
+            return Err(Error::Response.into());
+        }
+        let handle = runtime()?.handle().clone();
+        let stream = futures_util::stream::unfold(
+            Some((result.into_stream(), size, handle)),
+            |state| async move {
+                let (mut stream, remaining, handle) = state?;
+                match TokioContext::new(stream.next(), handle.clone()).await {
+                    Some(Ok(bytes)) if bytes.len() as u64 <= remaining => {
+                        let left = remaining - bytes.len() as u64;
+                        Some((Ok(bytes), Some((stream, left, handle))))
+                    }
+                    Some(Ok(_)) => Some((Err(io::ErrorKind::InvalidData.into()), None)),
+                    Some(Err(error)) => Some((Err(io::Error::other(error)), None)),
+                    None if remaining != 0 => {
+                        Some((Err(io::ErrorKind::UnexpectedEof.into()), None))
+                    }
+                    None => None,
+                }
+            },
+        );
+        Ok(Some((size, Box::pin(stream))))
+    }
+
+    async fn create(&self, path: &Path, len: u64, payload: PutPayload) -> Result<bool, KvError> {
+        let options = PutOptions {
+            mode: PutMode::Create,
+            attributes: self.put_attributes(len),
+            ..Default::default()
+        };
+        match self.store.put_opts(path, payload, options).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(error) => Err(backend(error)),
+        }
     }
 
     async fn read_to(&self, path: &Path, writer: &mut dyn Write) -> Result<Option<u64>, KvError> {
@@ -289,7 +399,7 @@ impl<S: ObjectStore> ObjectStoreKv<S> {
     }
 }
 
-fn part(reader: &mut dyn Read, len: u64) -> Result<Bytes, KvError> {
+fn part<R: Read + ?Sized>(reader: &mut R, len: u64) -> Result<Bytes, KvError> {
     let mut bytes = Vec::new();
     let read = reader
         .take(len)
@@ -317,7 +427,7 @@ impl<S: ObjectStore> Kv for ObjectStoreKv<S> {
     }
 
     fn put(&self, key: &[u8], value: Bytes) -> Result<(), KvError> {
-        sync(self.write(&path(key)?, value, PutMode::Overwrite))
+        sync(self.write_bytes(&path(key)?, value))
     }
 
     fn put_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> Result<(), KvError> {
@@ -329,11 +439,11 @@ impl<S: ObjectStore> Kv for ObjectStoreKv<S> {
     }
 
     fn aget<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, Option<Bytes>> {
-        Box::pin(async move { self.read(&path(key)?).await })
+        asynchronous(async move { self.read(&path(key)?).await })
     }
 
     fn asize<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, Option<u64>> {
-        Box::pin(async move { self.read_size(&path(key)?).await })
+        asynchronous(async move { self.read_size(&path(key)?).await })
     }
 
     fn aget_range<'a>(
@@ -342,11 +452,60 @@ impl<S: ObjectStore> Kv for ObjectStoreKv<S> {
         start: u64,
         len: u64,
     ) -> KvFuture<'a, Option<Bytes>> {
-        Box::pin(async move { self.read_range(&path(key)?, start, len).await })
+        asynchronous(async move { self.read_range(&path(key)?, start, len).await })
     }
 
     fn aput<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, ()> {
-        Box::pin(async move { self.write(&path(key)?, value, PutMode::Overwrite).await })
+        asynchronous(async move { self.write_bytes(&path(key)?, value).await })
+    }
+
+    fn aput_new<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, bool> {
+        asynchronous(async move {
+            self.create(&path(key)?, value.len() as u64, value.into())
+                .await
+        })
+    }
+
+    fn aput_new_from<'a>(
+        &'a self,
+        key: &'a [u8],
+        mut stream: ByteStream<'static>,
+        len: u64,
+    ) -> KvFuture<'a, bool> {
+        asynchronous(async move {
+            // The portable multipart API can only publish by overwriting.
+            if len > self.part_size || len > isize::MAX as u64 {
+                return Err(Op::PutNew.unsupported());
+            }
+            let path = path(key)?;
+            let mut remaining = len;
+            let mut chunks = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|source| KvError::Io { source })?;
+                remaining =
+                    remaining
+                        .checked_sub(chunk.len() as u64)
+                        .ok_or_else(|| KvError::Io {
+                            source: io::ErrorKind::InvalidData.into(),
+                        })?;
+                if !chunk.is_empty() {
+                    chunks.push(chunk);
+                }
+            }
+            if remaining != 0 {
+                return Err(KvError::Io {
+                    source: io::ErrorKind::UnexpectedEof.into(),
+                });
+            }
+            self.create(&path, len, chunks.into_iter().collect()).await
+        })
+    }
+
+    fn aget_stream<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> KvFuture<'a, Option<(u64, ByteStream<'static>)>> {
+        asynchronous(async move { self.stream(&path(key)?).await })
     }
 
     fn exists(&self, key: &[u8]) -> Result<bool, KvError> {
@@ -354,6 +513,6 @@ impl<S: ObjectStore> Kv for ObjectStoreKv<S> {
     }
 
     fn aexists<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, bool> {
-        Box::pin(async move { Ok(self.asize(key).await?.is_some()) })
+        asynchronous(async move { Ok(self.read_size(&path(key)?).await?.is_some()) })
     }
 }

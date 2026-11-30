@@ -522,3 +522,27 @@ fn mismatch_reports_failed_cleanup() {
         "{error}"
     );
 }
+
+#[test]
+fn async_checked_cas_streams_over_s3() {
+    use futures_util::{StreamExt, stream};
+    let root = tempfile::tempdir().unwrap();
+    let server = serve(root.path());
+    let store = s3(&server.endpoint, SECRET, "streams");
+    let bytes = Bytes::from_static(b"checked S3 bytes");
+    let hash = Blake3::of(&bytes);
+    let source = Box::pin(stream::iter([Ok(bytes.clone())]));
+    block_on(async {
+        let cid = store
+            .aput_from(hash, source, bytes.len() as u64)
+            .await
+            .unwrap();
+        let (len, mut body) = store.aget_stream(&cid).await.unwrap().unwrap();
+        assert_eq!(len, bytes.len() as u64);
+        let mut output = Vec::new();
+        while let Some(chunk) = body.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(output, bytes);
+    });
+}

@@ -33,6 +33,7 @@ tempfile = "3"
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
+futures-util = "0.3"
 covalence-kv-memory.workspace = true
 covalence-kv-s3.workspace = true
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }

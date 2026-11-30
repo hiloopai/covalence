@@ -1052,6 +1052,7 @@ dependencies = [
  "covalence-lib-error",
  "data-encoding",
  "flate2",
+ "futures-util",
  "hyper-util",
  "pollster",
  "s3s",
@@ -1547,25 +1548,30 @@ dependencies = [
  "object_store",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
 name = "covalence-kv-s3"
 version = "0.1.0-dev.12"
 dependencies = [
+ "async-trait",
  "aws-config",
  "aws-credential-types",
  "aws-sigv4",
  "aws-smithy-http-client",
+ "covalence-kv-object-store",
  "covalence-kv-trait",
  "covalence-lib-data",
  "covalence-lib-error",
  "data-encoding",
+ "futures-util",
  "hyper",
  "hyper-util",
  "instant-xml",
  "percent-encoding",
  "pollster",
+ "reqwest",
  "roxmltree",
  "rusty-s3",
  "s3s",
@@ -1573,6 +1579,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "ureq",
  "url",
 ]
@@ -4910,6 +4917,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

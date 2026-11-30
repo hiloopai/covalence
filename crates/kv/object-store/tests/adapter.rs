@@ -240,6 +240,32 @@ async fn async_operations_poll_non_clone_upstream_and_keep_semantics() {
 }
 
 #[test]
+fn async_transfers_drive_timers_without_a_caller_tokio_runtime() {
+    let store = ObjectStoreKv::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_millis(2),
+            wait_put_per_call: Duration::from_millis(2),
+            ..Default::default()
+        },
+    ))
+    .with_multipart(3, 2);
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    futures_executor::block_on(async {
+        // More than one part exercises the async multipart path too.
+        store.aput(b"key", "0123456789".into()).await.unwrap();
+        assert_eq!(store.aget(b"key").await.unwrap().unwrap(), "0123456789");
+        assert_eq!(store.asize(b"key").await.unwrap(), Some(10));
+        assert!(store.aexists(b"key").await.unwrap());
+        assert_eq!(
+            store.aget_range(b"key", 8, 99).await.unwrap().unwrap(),
+            "89"
+        );
+    });
+    assert!(tokio::runtime::Handle::try_current().is_err());
+}
+
+#[test]
 fn sync_bridge_drives_upstream_timers_inside_either_tokio_runtime() {
     for mut builder in [
         tokio::runtime::Builder::new_current_thread(),
@@ -354,7 +380,7 @@ impl Write for Failing {
 
 #[test]
 fn streams_with_non_send_io_and_preserves_objects_on_reader_failures() {
-    streams(&memory());
+    streams(&memory().with_multipart(4 * 1024 * 1024, 3));
 }
 
 #[cfg(feature = "fs")]
@@ -394,4 +420,42 @@ fn local_filesystem_follows_symlinks_outside_its_root() {
         std::fs::read(outside.path().join("created")).unwrap(),
         b"through symlink"
     );
+}
+
+#[tokio::test]
+async fn streamed_create_checks_eof_and_never_overwrites() {
+    use covalence_lib_data::{ByteStream, Bytes};
+    use futures_util::{StreamExt, stream};
+
+    fn chunks(items: Vec<io::Result<Bytes>>) -> ByteStream<'static> {
+        Box::pin(stream::iter(items))
+    }
+
+    let store = memory().with_multipart(4, 1);
+    let left = store.aput_new_from(b"key", chunks(vec![Ok("ab".into()), Ok("cd".into())]), 4);
+    let right = store.aput_new_from(b"key", chunks(vec![Ok("efgh".into())]), 4);
+    let (left, right) = futures_util::join!(left, right);
+    let left = left.unwrap();
+    assert_ne!(left, right.unwrap());
+    let (len, mut body) = store.aget_stream(b"key").await.unwrap().unwrap();
+    assert_eq!(len, 4);
+    let mut value = Vec::new();
+    while let Some(part) = body.next().await {
+        value.extend_from_slice(&part.unwrap());
+    }
+    assert_eq!(value, if left { b"abcd" } else { b"efgh" });
+    assert!(store.aget_stream(b"missing").await.unwrap().is_none());
+
+    let failure = io::Error::other("source failed after yielding its advertised length");
+    for source in [
+        chunks(vec![Ok("ab".into())]),
+        chunks(vec![Ok("abcd".into()), Ok("e".into())]),
+        chunks(vec![Ok("abcd".into()), Err(failure)]),
+    ] {
+        assert!(matches!(
+            store.aput_new_from(b"invalid", source, 4).await,
+            Err(KvError::Io { .. })
+        ));
+        assert!(store.aget(b"invalid").await.unwrap().is_none());
+    }
 }

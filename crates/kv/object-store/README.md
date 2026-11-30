@@ -42,17 +42,24 @@ storage class only for larger objects.
 - Size and existence use metadata requests. Ranges use a metadata request
   followed by a bounded range request, clipped at the end of the object.
   Version or ETag conditions are forwarded when present in the metadata.
-- Async methods poll upstream futures directly. Backends that use Tokio,
-  including network backends, need a Tokio runtime supplied by the caller.
+- Async methods poll upstream futures in the shared Tokio runtime's context.
+  Callers can use other executors; no Tokio runtime is needed on their thread.
 - Sync methods block on a shared Tokio runtime. Run them on blocking workers
   when using an async application. Readers and writers need not be `Send`.
-- `put_from` holds one 8 MiB part at a time and uses multipart uploads for
-  larger values. Failed reads abort before completing the upload, preserving
-  any previous object. Backend multipart size and part-count limits apply;
-  backends may buffer parts internally. Failed uploads are aborted, and an
-  abort failure retains both errors. Configure upstream lifecycle cleanup for
-  uploads interrupted by process termination.
-- `get_to` forwards upstream stream chunks without collecting the value.
+- Uploads default to one 8 MiB part at a time and use multipart uploads for
+  larger values. `with_multipart` configures part size and bounded concurrency.
+  `put_from` reads parts incrementally; owned values use slices without copying.
+  Failed reads abort before completing the upload, preserving any previous
+  object. Backend multipart size and part-count limits apply; backends may
+  buffer parts internally. In-flight parts finish before failed uploads are
+  aborted, and an abort failure retains both errors. Configure lifecycle cleanup
+  for uploads interrupted by process termination or async future cancellation.
+- `get_to` and `aget_stream` forward upstream chunks without collecting
+  the value.
+- `aput_new_from` buffers at most one configured part and publishes it with
+  the backend's atomic create operation after checking the length and EOF.
+  The generic adapter returns `Unsupported` above that size because the
+  upstream multipart interface has no portable create-only mode.
 
 `object_store::local::LocalFileSystem` is **not a filesystem sandbox**. It
 follows symlinks, including links outside its configured root. The adapter

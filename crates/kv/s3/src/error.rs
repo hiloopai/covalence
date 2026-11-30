@@ -3,6 +3,10 @@
 use std::{error::Error as StdError, io::ErrorKind};
 
 use aws_credential_types::provider::error::CredentialsError;
+use covalence_kv_object_store::{
+    Error as AdapterError,
+    object_store::client::{HttpError, HttpErrorKind},
+};
 use roxmltree::{Document, Node};
 
 use crate::Error;
@@ -34,6 +38,21 @@ impl FailureKind {
         loop {
             if let Some(error) = error.downcast_ref::<Error>() {
                 return Self::from_s3(error);
+            }
+            if let Some(AdapterError::Abort { cause, .. }) = error.downcast_ref::<AdapterError>() {
+                error = cause.as_ref();
+                continue;
+            }
+            if let Some(http) = error.downcast_ref::<HttpError>() {
+                if http.kind() == HttpErrorKind::Timeout {
+                    return Some(Self::Unavailable);
+                }
+                if std::iter::successors(http.source(), |&source| source.source())
+                    .filter_map(|source| source.downcast_ref::<std::io::Error>())
+                    .any(|source| unavailable_io(source.kind()))
+                {
+                    return Some(Self::Unavailable);
+                }
             }
             error = error.source()?;
         }
@@ -68,24 +87,24 @@ impl FailureKind {
             } => Some(Self::Unavailable),
             Error::Http { source } => match source {
                 ureq::Error::Timeout(_) => Some(Self::Unavailable),
-                ureq::Error::Io(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionRefused
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::UnexpectedEof
-                    ) =>
-                {
-                    Some(Self::Unavailable)
-                }
+                ureq::Error::Io(error) if unavailable_io(error.kind()) => Some(Self::Unavailable),
                 _ => None,
             },
             Error::Abort { cause, .. } => Self::from_s3(cause),
             _ => None,
         }
     }
+}
+
+fn unavailable_io(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+    )
 }
 
 pub(crate) fn xml(body: &[u8]) -> Option<Document<'_>> {
