@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = ["fuse"]
-fuse = ["dep:fuser", "dep:libc", "dep:nix", "dep:rustix", "dep:covalence-cas-checked", "dep:covalence-cas-fs", "dep:covalence-cas-trait", "dep:covalence-lib-data"]
+fuse = ["dep:fuser", "dep:libc", "dep:nix", "dep:rustix", "dep:covalence-cas-checked", "dep:covalence-cas-vfs", "dep:covalence-cas-trait", "dep:covalence-lib-data"]
 http-demo = ["fuse", "dep:ureq"]
 local-basis = ["fuse", "dep:covalence-cas-sqlite"]
 
@@ -39,7 +39,7 @@ covalence-lib-cid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 covalence-cas-checked = { path = "../checked", optional = true }
-covalence-cas-fs = { path = "../fs", optional = true }
+covalence-cas-vfs = { workspace = true, optional = true }
 covalence-cas-sqlite = { workspace = true, optional = true }
 covalence-cas-trait = { workspace = true, optional = true }
 covalence-lib-data = { workspace = true, optional = true }

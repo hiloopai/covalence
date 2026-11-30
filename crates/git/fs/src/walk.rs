@@ -1,6 +1,6 @@
 use std::{collections::HashMap, hash::Hash};
 
-use covalence_cas_fs::Path;
+use covalence_cas_vfs::Path;
 use covalence_lib_data::Bytes;
 
 use crate::{Error, native};

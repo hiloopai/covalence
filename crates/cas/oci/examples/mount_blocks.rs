@@ -2,9 +2,9 @@
 
 use std::{fs, io, path::PathBuf, sync::Arc};
 
-use covalence_cas_fs::{Path, closure};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_oci::Projection;
+use covalence_cas_vfs::{Path, closure};
 use covalence_lib_error::BoxError;
 use covalence_oci_spec::{Digest, media_type};
 use serde_json::json;

@@ -1,15 +1,15 @@
 use std::sync::Mutex;
 
-use covalence_cas_fs::file as codec;
 use covalence_cas_trait::{
     AsyncGet, AsyncPut, Cas, CasFuture, Error as CasError, Get, Op, Put, ready,
 };
+use covalence_cas_vfs::file as codec;
 use covalence_lib_cid::{Blake3, Cid, Fact};
 use covalence_lib_data::Bytes;
 
 use crate::{Error, Operation, View};
 
-pub use covalence_cas_fs::{Content, FileLink, ManifestCid, Profile};
+pub use covalence_cas_vfs::{Content, FileLink, ManifestCid, Profile};
 
 /// Limits for a checked file read or flat association.
 #[derive(Clone, Copy, Debug)]
@@ -111,8 +111,8 @@ impl Association {
     }
 }
 
-fn file_error(error: covalence_cas_fs::Error) -> Error {
-    use covalence_cas_fs::Error as FileError;
+fn file_error(error: covalence_cas_vfs::Error) -> Error {
+    use covalence_cas_vfs::Error as FileError;
     match error {
         FileError::Cas {
             source: CasError::Backend { source },

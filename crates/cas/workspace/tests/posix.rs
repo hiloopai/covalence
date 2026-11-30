@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{read_all, snapshot_both};
-use covalence_cas_fs::{Entry, Path, Profile, Tree, file};
+use covalence_cas_vfs::{Entry, Path, Profile, Tree, file};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Attr, Basis, CutState, Durability, Error, Ino, Kind, Outcome, ROOT,
     SnapshotRequest, Store, Workspace, WorkspaceId,

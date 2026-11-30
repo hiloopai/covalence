@@ -26,10 +26,10 @@ use std::{
     sync::Arc,
 };
 
-use covalence_cas_fs::{Delta, Tree, apply, closure, fixture::Scenario};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Delta, Tree, apply, closure, fixture::Scenario};
 use covalence_cas_workspace::{Overlay, Receipt, Store, WorkspaceId, receipt};
 
 use common::{apply_step, snapshot_both};

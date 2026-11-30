@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use covalence_cas_fs::{Entry, Path};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_oci::{Error, Projection, Rootfs};
 use covalence_cas_prolly::Map;
 use covalence_cas_trait::GetExt;
+use covalence_cas_vfs::{Entry, Path};
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_dasl::Value;
 use covalence_oci_spec::{Algorithm, Digest, media_type};
@@ -76,7 +76,7 @@ fn a_one_file_change_has_a_one_path_overlay_and_replays() {
         panic!("overlay links")
     };
     let delta_cid = *delta;
-    let delta = covalence_cas_fs::Delta::load(&*cas, delta_cid).unwrap();
+    let delta = covalence_cas_vfs::Delta::load(&*cas, delta_cid).unwrap();
     let edits = delta
         .edits(cas.clone())
         .unwrap()

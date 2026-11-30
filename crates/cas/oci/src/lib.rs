@@ -27,7 +27,7 @@ pub enum Error {
     #[snafu(context(false), display("{source}"))]
     Filesystem {
         /// The filesystem error.
-        source: covalence_cas_fs::Error,
+        source: covalence_cas_vfs::Error,
     },
     /// A metadata map failed an operation.
     #[snafu(context(false), display("{source}"))]

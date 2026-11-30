@@ -12,9 +12,9 @@ use std::{
     time::Instant,
 };
 
-use covalence_cas_fs::{Profile, Tree};
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Profile, Tree};
 use covalence_git_fs::{export, project};
 use covalence_git_object::{Kind, MemoryObjects, ObjectFormat, Objects, Oid, to_hex};
 use covalence_lib_error::BoxError;

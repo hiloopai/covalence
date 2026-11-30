@@ -19,7 +19,7 @@ extension-module = ["covalence-lib-python/extension-module"]
 blake3.workspace = true
 covalence-blob-trait.workspace = true
 covalence-blob-verify.workspace = true
-covalence-cas-fs = { path = "../cas/fs" }
+covalence-cas-vfs.workspace = true
 covalence-cas-kv.workspace = true
 covalence-cas-memory.workspace = true
 covalence-cas-prolly = { path = "../cas/prolly" }
@@ -38,7 +38,7 @@ tempfile = "3"
 toml = "1.1"
 
 [target.'cfg(unix)'.dependencies]
-covalence-cas-fs = { path = "../cas/fs", features = ["sqlite-copy"] }
+covalence-cas-vfs = { workspace = true, features = ["sqlite-copy"] }
 
 [lints]
 workspace = true

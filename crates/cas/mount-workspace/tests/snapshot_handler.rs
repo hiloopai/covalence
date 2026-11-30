@@ -2,7 +2,6 @@
 
 use std::{io, sync::Arc};
 
-use covalence_cas_fs::{Profile, Tree};
 use covalence_cas_mount::{
     backend::{
         Apply, Backend, Basis, ControlError, Durability, Edit, Outcome, Overlay, Receipt,
@@ -11,6 +10,7 @@ use covalence_cas_mount::{
     control::{Engine, FRAME_SIZE, SNAPSHOT},
 };
 use covalence_cas_mount_workspace::Adapter;
+use covalence_cas_vfs::{Profile, Tree};
 use covalence_cas_workspace::{ROOT, Store, Workspace, WorkspaceId};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

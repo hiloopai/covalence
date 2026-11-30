@@ -1,9 +1,9 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 
-use covalence_cas_fs::{Path, Profile, Tree};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Path, Profile, Tree};
 use covalence_cas_workspace::{
     Basis, CutState, Durability, Outcome, ROOT, SnapshotRequest, Store, WorkspaceId,
 };

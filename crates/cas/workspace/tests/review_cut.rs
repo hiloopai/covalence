@@ -6,8 +6,8 @@ use std::{
     thread,
 };
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree};
 use covalence_cas_sqlite::SqliteCas;
+use covalence_cas_vfs::{Delta, Path, Profile, Tree};
 use covalence_cas_workspace::{
     Basis, Commit, CutState, Durability, Error, Ino, Kind, Outcome, ROOT, Receipt, SnapshotRequest,
     Store, Workspace, WorkspaceId,

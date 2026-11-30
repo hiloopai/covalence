@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use covalence_cas_fs::{InodeTimes, Profile, Timestamp};
+use covalence_cas_vfs::{InodeTimes, Profile, Timestamp};
 
 use crate::{Error, TimeUpdate};
 

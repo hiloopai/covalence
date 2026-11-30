@@ -1,6 +1,6 @@
 //! Immutable mounts of the candidate Covalence source-tree profile.
 //!
-//! Directory entries and file indexes are read by `covalence-cas-fs`; there
+//! Directory entries and file indexes are read by `covalence-cas-vfs`; there
 //! is no mount-specific encoding. The tree reader caches decoding, never
 //! authorization. Even a cached block must pass the scoped
 //! [`View::get`] check; an unchecked or provider-vouched reply is not enough.
@@ -10,8 +10,8 @@ use std::io;
 use std::sync::Mutex;
 
 use covalence_cas_checked::{Error as CheckedError, View};
-use covalence_cas_fs::{Content, Entry, Path, Profile, Tree, file};
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Op, Put, ready};
+use covalence_cas_vfs::{Content, Entry, Path, Profile, Tree, file};
 use covalence_lib_cid::{Cid32, Fact, Format};
 use covalence_lib_data::Bytes;
 
@@ -70,7 +70,7 @@ fn errno(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
-fn read_error(error: covalence_cas_fs::Error) -> io::Error {
+fn read_error(error: covalence_cas_vfs::Error) -> io::Error {
     let mut cause: Option<&(dyn StdError + 'static)> = Some(&error);
     while let Some(source) = cause {
         if let Some(error) = source.downcast_ref::<io::Error>()
@@ -239,7 +239,7 @@ impl Backend for ReadOnly {
     fn lookup(&self, parent: Inode, name: &[u8]) -> io::Result<Node> {
         let (parent, _) = self.path(parent)?;
         let path = parent.join(name).map_err(|_| {
-            errno(if name.len() > covalence_cas_fs::MAX_NAME {
+            errno(if name.len() > covalence_cas_vfs::MAX_NAME {
                 libc::ENAMETOOLONG
             } else {
                 libc::EINVAL
@@ -304,7 +304,7 @@ impl Backend for ReadOnly {
             .tree
             .list(&path, after, limit)
             .map_err(|error| match error {
-                covalence_cas_fs::Error::NotADirectory { .. } => errno(libc::ENOTDIR),
+                covalence_cas_vfs::Error::NotADirectory { .. } => errno(libc::ENOTDIR),
                 other => read_error(other),
             })?;
         let entries = rows

@@ -1,6 +1,6 @@
 mod common;
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree, closure};
+use covalence_cas_vfs::{Delta, Path, Profile, Tree, closure};
 use covalence_cas_workspace::{
     Basis, Commit, Durability, Kind, ROOT, SnapshotRequest, Store, WorkspaceId,
 };

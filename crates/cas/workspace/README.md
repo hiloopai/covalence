@@ -27,7 +27,7 @@ without undoing later assignments that survived. Local timestamp receipts use
 - A [CID](https://dasl.ing/cid.html) names bytes by their hash and a codec
   saying how to read them. A content-addressed store (CAS) keeps *blocks*
   under their CIDs; any `covalence-cas-trait` store works.
-- Trees, files and deltas are those of `covalence-cas-fs`: a tree is a
+- Trees, files and deltas are those of `covalence-cas-vfs`: a tree is a
   directory named by the root CID of its Prolly map, read under a *profile*
   that fixes every encoding choice. Every tree and overlay of a workspace
   uses the workspace's profile.
@@ -43,7 +43,7 @@ without undoing later assignments that survived. Local timestamp receipts use
 ## Using it
 
 ```rust
-use covalence_cas_fs::{Profile, Tree};
+use covalence_cas_vfs::{Profile, Tree};
 use covalence_cas_workspace::{Basis, Durability, Kind, Outcome, ROOT, SnapshotRequest, Store, WorkspaceId};
 
 # fn main() -> Result<(), covalence_cas_workspace::Error> {
@@ -58,7 +58,7 @@ workspace.write(file.ino, 0, b"hello\n")?;
 let request = SnapshotRequest { request_id: [1; 16], basis: Basis::Both, durability: Durability::Local };
 let Outcome::Committed(receipt) = workspace.snapshot(request)? else { unreachable!() };
 let tree = Tree::open(store.cas().clone(), Profile::CANDIDATE, receipt.tree);
-assert_eq!(tree.read(&covalence_cas_fs::Path::parse("hello.txt")?)?, "hello\n");
+assert_eq!(tree.read(&covalence_cas_vfs::Path::parse("hello.txt")?)?, "hello\n");
 // The first previous basis is the origin, so both overlays are the same delta.
 assert_eq!(receipt.origin, receipt.previous);
 // Retrying the request replays its receipt.

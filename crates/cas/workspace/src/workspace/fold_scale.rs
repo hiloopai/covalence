@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use covalence_cas_fs::{Path, Profile, Tree};
+use covalence_cas_vfs::{Path, Profile, Tree};
 
 use crate::{
     ApplyEdit, ApplyRequest, Basis, Commit, Durability, Error, Kind, ROOT, SnapshotRequest, Store,

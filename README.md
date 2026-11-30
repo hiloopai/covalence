@@ -106,7 +106,7 @@ Stores:
 - `crates/cas/sqlite`: a SQLite store.
 - `crates/cas/kv`: a content-addressed store over a key-value store.
 - `crates/cas/prolly`: Prolly maps on a CAS (not published yet). The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
-- [`crates/cas/fs`](crates/cas/fs/README.md): filesystem trees, chunked files
+- [`crates/cas/vfs`](crates/cas/vfs/README.md): filesystem trees, chunked files
   and deltas between trees, on a CAS. Experimental format.
 - [`crates/cas/workspace`](crates/cas/workspace/README.md): writable
   workspaces over those trees, with a local journal and snapshots.

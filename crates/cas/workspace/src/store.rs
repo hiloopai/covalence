@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use covalence_cas_fs::Profile;
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::Profile;
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_sqlite::Connection;
 
@@ -56,13 +56,13 @@ impl StoreInner {
     pub(crate) fn localize(
         &self,
         roots: impl IntoIterator<Item = Cid<Bdasl>>,
-    ) -> Result<covalence_cas_fs::closure::Copied, Error> {
-        covalence_cas_fs::closure::copy(&*self.cas, &*self.local, roots).map_err(
-            |error| match error.missing_block() {
+    ) -> Result<covalence_cas_vfs::closure::Copied, Error> {
+        covalence_cas_vfs::closure::copy(&*self.cas, &*self.local, roots).map_err(|error| {
+            match error.missing_block() {
                 Some(block) => Error::Incomplete { block },
                 None => error.into(),
-            },
-        )
+            }
+        })
     }
 
     /// Check that `blocks.sqlite` alone holds the closure of `roots`,
@@ -71,7 +71,7 @@ impl StoreInner {
         &self,
         roots: impl IntoIterator<Item = Cid<Bdasl>>,
     ) -> Result<(), Error> {
-        covalence_cas_fs::closure::copy(&*self.local, &*self.local, roots)
+        covalence_cas_vfs::closure::copy(&*self.local, &*self.local, roots)
             .map(|_| ())
             .map_err(|error| match error.missing_block() {
                 Some(block) => Error::Incomplete { block },
@@ -82,7 +82,7 @@ impl StoreInner {
     /// Check the tree `root` in `blocks.sqlite` alone: every directory a
     /// canonical map, every file complete with its recorded length.
     pub(crate) fn verify_tree(&self, profile: Profile, root: Cid<Bdasl>) -> Result<(), Error> {
-        covalence_cas_fs::Tree::open(self.local.clone(), profile, root)
+        covalence_cas_vfs::Tree::open(self.local.clone(), profile, root)
             .verify()
             .map_err(|error| match error.missing_block() {
                 Some(block) => Error::Incomplete { block },
@@ -95,9 +95,9 @@ impl StoreInner {
     pub(crate) fn verify_file(
         &self,
         profile: Profile,
-        content: covalence_cas_fs::Content,
+        content: covalence_cas_vfs::Content,
     ) -> Result<(), Error> {
-        covalence_cas_fs::file::verify(&*self.local, profile, content).map_err(|error| match error
+        covalence_cas_vfs::file::verify(&*self.local, profile, content).map_err(|error| match error
             .missing_block()
         {
             Some(block) => Error::Incomplete { block },
@@ -286,8 +286,8 @@ impl Store {
         }
         // Check the origin before recording it.
         let root_times = |link| {
-            let tree = covalence_cas_fs::Tree::open(self.inner.cas.clone(), profile, link);
-            tree.list(&covalence_cas_fs::Path::root(), None, 1)
+            let tree = covalence_cas_vfs::Tree::open(self.inner.cas.clone(), profile, link);
+            tree.list(&covalence_cas_vfs::Path::root(), None, 1)
                 .and_then(|_| tree.directory_metadata())
                 .map_err(|source| Error::InvalidLink {
                     link,

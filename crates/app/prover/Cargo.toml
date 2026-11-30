@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 covalence-cas-checked = { path = "../../cas/checked" }
-covalence-cas-fs = { path = "../../cas/fs" }
+covalence-cas-vfs.workspace = true
 covalence-cas-memory.workspace = true
 covalence-cas-object-index = { path = "../../cas/object-index" }
 covalence-cas-sqlite.workspace = true

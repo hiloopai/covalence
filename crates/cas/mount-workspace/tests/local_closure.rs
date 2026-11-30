@@ -1,12 +1,12 @@
 #![cfg(target_os = "linux")]
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree, file};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_mount::backend::{
     Apply, Backend, Basis, ControlError, Durability, Edit, Outcome, Snapshot,
 };
 use covalence_cas_mount_workspace::Adapter;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Delta, Path, Profile, Tree, file};
 use covalence_cas_workspace::{Store, WorkspaceId};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;

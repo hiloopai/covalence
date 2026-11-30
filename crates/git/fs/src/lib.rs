@@ -6,10 +6,10 @@
 //! exposing it as an ordinary file or an empty directory. Raw Git objects are unchanged.
 //! An empty root is supported, but nested empty directories are outside this profile.
 //! Names reserved for Git metadata are refused in both directions. For additional mount
-//! limits (such as POSIX path length), use [`covalence_cas_fs::project::check`].
+//! limits (such as POSIX path length), use [`covalence_cas_vfs::project::check`].
 //!
 //! ```
-//! use covalence_cas_fs::{Path, Profile};
+//! use covalence_cas_vfs::{Path, Profile};
 //! use covalence_cas_memory::MemoryCas;
 //! use covalence_cas_trait::Cas;
 //! use covalence_git_fs::{export, project};
@@ -32,8 +32,8 @@ mod walk;
 
 use std::{collections::HashMap, sync::Arc};
 
-use covalence_cas_fs::{self as fs, Entry, Path, Profile, Tree, file};
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{self as fs, Entry, Path, Profile, Tree, file};
 use covalence_git_object::{
     self as git, Absence, Kind, Lookup, MemoryObjects, Mode, ObjectFormat, Objects, Oid, TreeEntry,
 };

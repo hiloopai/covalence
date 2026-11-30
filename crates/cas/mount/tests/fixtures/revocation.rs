@@ -81,10 +81,10 @@ fn checked(
     };
 
     use covalence_cas_checked::{Error, Legacy, Operation, Scope, View};
-    use covalence_cas_fs::{Path as CasPath, Profile, Tree};
     use covalence_cas_memory::MemoryCas;
     use covalence_cas_mount::readonly::ReadOnly;
     use covalence_cas_trait::Cas as _;
+    use covalence_cas_vfs::{Path as CasPath, Profile, Tree};
     use covalence_lib_cid::{Blake3, Cid32};
 
     let cas = MemoryCas::default().into_dyn();

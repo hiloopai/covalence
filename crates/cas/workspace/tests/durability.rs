@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use std::collections::BTreeMap;
 
-use covalence_cas_fs::{Content, Delta, Entry, Path, Profile, Tree, apply, closure, file};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::{Cas, Get};
+use covalence_cas_vfs::{Content, Delta, Entry, Path, Profile, Tree, apply, closure, file};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Basis, Closure, Commit, Cut, CutState, Durability, DurabilityClass,
     Error, Kind, LocalClosure, Outcome, ROOT, Receipt, SnapshotRequest, Store, Workspace,
@@ -53,7 +53,7 @@ fn origin(cas: Arc<dyn Cas>) -> Tree {
 
 /// Restore `receipt` from `store` alone: the full tree, then each overlay
 /// on its basis, each onto a store that starts empty.
-fn restore(store: &Store, receipt: &Receipt) -> Result<(), covalence_cas_fs::Error> {
+fn restore(store: &Store, receipt: &Receipt) -> Result<(), covalence_cas_vfs::Error> {
     let fresh: Arc<dyn Cas> = MemoryCas::default().into_dyn();
     closure::copy(&**store.cas(), &*fresh, [receipt.tree])?;
     Tree::open(fresh, receipt.profile, receipt.tree).verify()?;

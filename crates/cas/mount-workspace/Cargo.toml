@@ -12,7 +12,7 @@ name = "casfs-workspace"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-covalence-cas-fs = { path = "../fs", features = ["fixture"] }
+covalence-cas-vfs = { workspace = true, features = ["fixture"] }
 covalence-cas-memory = { path = "../memory" }
 covalence-cas-mount = { path = "../mount", features = ["local-basis"] }
 covalence-cas-trait = { path = "../trait" }

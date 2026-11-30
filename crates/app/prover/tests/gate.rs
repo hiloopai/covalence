@@ -254,7 +254,7 @@ fn retained_verdict_survives_head_move_and_arena_close() {
     // The retained closure alone, copied to an empty store, also reproduces it.
     let authority = Authority::open(dir.path()).unwrap();
     let isolated = MemoryCas::default().into_dyn();
-    covalence_cas_fs::closure::copy(&*authority.cas(), &*isolated, [receipt_cid]).unwrap();
+    covalence_cas_vfs::closure::copy(&*authority.cas(), &*isolated, [receipt_cid]).unwrap();
     assert!(replay(isolated, v1).unwrap().reproduced());
 }
 

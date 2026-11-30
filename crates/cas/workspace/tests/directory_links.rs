@@ -1,6 +1,6 @@
 //! Replay the Lean model's directory-link observations over basis and journal entries.
 
-use covalence_cas_fs::{Path, Profile, Tree};
+use covalence_cas_vfs::{Path, Profile, Tree};
 use covalence_cas_workspace::{Kind, ROOT, Store, WorkspaceId};
 use serde_json::Value;
 

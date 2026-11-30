@@ -262,7 +262,7 @@ fn isolated(dir: &Path, claim: &str, empty: &Path) -> Result<Json> {
     let c = authority.claim(claim)?.ok_or("no such claim")?;
     fs::create_dir_all(empty)?;
     let target = SqliteCas::open(empty.join("blocks.sqlite"))?;
-    let copied = covalence_cas_fs::closure::copy(&*authority.cas(), &target, [c.receipt])?;
+    let copied = covalence_cas_vfs::closure::copy(&*authority.cas(), &target, [c.receipt])?;
     drop(authority);
     let target = target.into_dyn();
     let mut out = replay_claim(target.clone(), c.root)?;

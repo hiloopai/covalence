@@ -2,8 +2,8 @@
 
 use std::io;
 
-use covalence_cas_fs::{Content, Profile, file};
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Content, Profile, file};
 
 use crate::{
     Error,

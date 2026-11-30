@@ -17,7 +17,7 @@ pub const RECEIPT_TYPE: &str = "vc.cov.ws.x1.receipt";
 /// The `$type` of a timestamp-profile receipt record.
 pub const TIMESTAMP_RECEIPT_TYPE: &str = "vc.cov.ws.x2.receipt";
 
-fn receipt_type(profile: covalence_cas_fs::Profile) -> &'static str {
+fn receipt_type(profile: covalence_cas_vfs::Profile) -> &'static str {
     if profile.has_modes() {
         "vc.cov.ws.x3.receipt"
     } else if profile.has_timestamps() {

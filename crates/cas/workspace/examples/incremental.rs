@@ -62,7 +62,7 @@
 //!   split into directory nodes and change-map nodes (those reachable from
 //!   the overlays' change maps). A non-empty raw block that the upstream
 //!   already held is a rewrite of unchanged payload.
-//! - Overlays: each overlay's traversal (`covalence_cas_fs::changes`) is run
+//! - Overlays: each overlay's traversal (`covalence_cas_vfs::changes`) is run
 //!   again on its own with a cold cache, counting the directory nodes it
 //!   reads.
 //!
@@ -97,9 +97,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use covalence_cas_fs::{Delta, Entry, Path, Profile, Tree, changes, file};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error as CasError, Get, Put, ready};
+use covalence_cas_vfs::{Delta, Entry, Path, Profile, Tree, changes, file};
 use covalence_cas_workspace::{
     Basis, Commit, Durability, Ino, Outcome, Receipt, RequestId, SnapshotRequest, Store, Workspace,
     WorkspaceId,

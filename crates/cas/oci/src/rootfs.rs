@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree};
 use covalence_cas_prolly::{Edit, Map};
 use covalence_cas_trait::{Cas, GetExt};
+use covalence_cas_vfs::{Delta, Path, Profile, Tree};
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, Fact, Format};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;

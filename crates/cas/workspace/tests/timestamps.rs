@@ -2,7 +2,7 @@ mod common;
 
 use std::time::SystemTime;
 
-use covalence_cas_fs::{Delta, InodeTimes, Path, Profile, Timestamp, Tree, closure};
+use covalence_cas_vfs::{Delta, InodeTimes, Path, Profile, Timestamp, Tree, closure};
 use covalence_cas_workspace::{
     Basis, Commit, Durability, Error, Kind, ROOT, SnapshotRequest, Store, TimeUpdate, WorkspaceId,
     fault::{Action, Faults},

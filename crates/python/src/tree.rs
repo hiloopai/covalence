@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use covalence_cas_fs::host::{self, Require, Source};
+use covalence_cas_vfs::host::{self, Require, Source};
 use covalence_lib_python::pyo3;
 use pyo3::prelude::*;
 
@@ -20,7 +20,7 @@ enum PySource {
 }
 
 enum Owned {
-    Immutable(covalence_cas_fs::Tree),
+    Immutable(covalence_cas_vfs::Tree),
     Captured(host::Snapshot),
     Host(PathBuf),
 }

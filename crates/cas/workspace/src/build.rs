@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use covalence_cas_fs::{
+use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{
     Content, Entry, FileLink, InodeMetadata, InodeTimes, Path, Profile, Tree, file,
 };
-use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_data::Bytes;
 use covalence_lib_sqlite::Connection;

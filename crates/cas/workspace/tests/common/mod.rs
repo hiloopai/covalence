@@ -2,7 +2,7 @@
 //! scenario through a workspace with ordinary file operations.
 #![allow(dead_code)]
 
-use covalence_cas_fs::{Path, fixture::Built};
+use covalence_cas_vfs::{Path, fixture::Built};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Attr, Basis, Durability, Error, Ino, Kind, Outcome, ROOT, Receipt,
     SnapshotRequest, Workspace,
@@ -32,7 +32,7 @@ pub fn content(item: &Json) -> Vec<u8> {
         (Some(Json::String(text)), None, None) => text.as_bytes().to_vec(),
         (None, Some(Json::String(hex)), None) => unhex(hex),
         (None, None, Some(Json::String(name))) if name == "counter32be" => {
-            covalence_cas_fs::fixture::counter32be(item["size"].as_u64().unwrap() as usize)
+            covalence_cas_vfs::fixture::counter32be(item["size"].as_u64().unwrap() as usize)
         }
         _ => panic!("no content in {item}"),
     }

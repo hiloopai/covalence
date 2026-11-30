@@ -5,9 +5,9 @@ mod common;
 
 use std::{path::Path, sync::Arc};
 
-use covalence_cas_fs::{Delta, Tree, apply, closure, fixture::Scenario};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Delta, Tree, apply, closure, fixture::Scenario};
 use covalence_cas_workspace::{DurabilityClass, Store, WorkspaceId};
 
 use common::{apply_step, snapshot_both};

@@ -10,8 +10,8 @@ use covalence_cas_checked::offline::{Archive, SourceInventory, Unreachable, copy
 use covalence_cas_checked::{
     Error, Evidence, Legacy, Operation, Prefetch, Provider, Query, Scope, View, WalkLimits,
 };
-use covalence_cas_fs::closure;
 use covalence_cas_sqlite::SqliteCas;
+use covalence_cas_vfs::closure;
 use covalence_lib_cid::{Blake3, Cid, Fact, Format, Multicodec};
 use covalence_lib_error::BoxError;
 use covalence_lib_sqlite::{Connection, rusqlite::OpenFlags};

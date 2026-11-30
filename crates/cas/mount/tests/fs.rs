@@ -496,10 +496,10 @@ fn immutable_data_is_direct_and_access_is_rechecked_on_every_read() {
 #[test]
 fn immutable_forget_and_batch_forget_do_not_retarget_a_stale_handle() {
     use covalence_cas_checked::{Legacy, Scope, View};
-    use covalence_cas_fs::{Path, Profile, Tree};
     use covalence_cas_memory::MemoryCas;
     use covalence_cas_mount::readonly::ReadOnly;
     use covalence_cas_trait::Cas as _;
+    use covalence_cas_vfs::{Path, Profile, Tree};
     use std::time::Instant;
 
     let cas = MemoryCas::default().into_dyn();

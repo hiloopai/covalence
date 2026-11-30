@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use covalence_cas_fs::host::{self, Kind, Require, Source};
+use covalence_cas_vfs::host::{self, Kind, Require, Source};
 use covalence_lib_cli::clap::{self, Args, Subcommand};
 use covalence_lib_error::miette::{IntoDiagnostic, Result, miette};
 

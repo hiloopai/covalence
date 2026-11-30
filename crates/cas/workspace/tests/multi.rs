@@ -3,7 +3,7 @@
 
 use std::thread;
 
-use covalence_cas_fs::{Path, Profile, Tree};
+use covalence_cas_vfs::{Path, Profile, Tree};
 use covalence_cas_workspace::{
     Basis, Durability, Error, Kind, Outcome, ROOT, Receipt, SnapshotRequest, Store, Workspace,
     WorkspaceId,

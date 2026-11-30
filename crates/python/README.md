@@ -351,7 +351,7 @@ owned during the operation.
 ## Filesystem trees
 
 `Vfs.import_dir(cas, directory)` imports a stable Unix directory into the
-experimental [source-tree profile](https://github.com/hiloopai/covalence/blob/main/crates/cas/fs/README.md). It keeps byte names,
+experimental [source-tree profile](https://github.com/hiloopai/covalence/blob/main/crates/cas/vfs/README.md). It keeps byte names,
 empty directories, file contents, owner execute bits and symbolic link targets.
 Reopen a tree with `Vfs(cas, root)` to read it after the source directory changes.
 

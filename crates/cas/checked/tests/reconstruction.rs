@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use covalence_cas_checked::concat::{Limits, Part, Recipe, Source, concat};
 use covalence_cas_checked::file::{self, Association, Content, Limits as FileLimits, Profile};
 use covalence_cas_checked::{Error, Legacy, Operation, Scope, View};
-use covalence_cas_fs::file as codec;
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::{Cas, Put};
+use covalence_cas_vfs::file as codec;
 use covalence_lib_cid::{Blake3, Cid};
 use covalence_lib_data::Bytes;
 

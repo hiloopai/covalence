@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use covalence_cas_fs::{InodeTimes, Profile};
+use covalence_cas_vfs::{InodeTimes, Profile};
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_data::Bytes;
 use covalence_lib_sqlite::{

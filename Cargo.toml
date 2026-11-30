@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lib/error", "crates/lib/cli", "tools/glu", "crates/lib/serde", "crates/lib/config", "crates/lib/data", "crates/lib/python", "crates/python", "crates/lib/cid", "crates/lib/sqlite", "crates/lib/dasl", "crates/cas/trait", "crates/cas/memory", "crates/lib/rand", "crates/cas/sqlite", "crates/cas/prolly", "crates/kv/trait", "crates/kv/memory", "crates/kv/s3", "crates/cas/kv", "crates/blob/trait", "crates/blob/verify", "crates/lean/cache", "crates/lean/kernel-checker", "crates/lean/ltar", "crates/js", "crates/app/cli", "crates/app/wiki", "crates/app/prover", "crates/cas/object-index", "crates/cas/fs", "crates/cas/workspace", "crates/cas/oci", "crates/oci/spec", "crates/lib/git", "crates/cas/profile", "crates/git/object", "crates/git/pack", "crates/git/import", "crates/git/fs", "crates/git/query", "crates/git/bench", "crates/cas/set", "crates/cas/rosetta", "crates/cas/query", "crates/cas/checked", "crates/cas/checked/test-vectors", "crates/cas/mount", "crates/cas/mount-workspace", "experiments/structure-query/guest", "experiments/structure-query/wasm", "experiments/sqlite-append-log"]
+members = ["crates/lib/error", "crates/lib/cli", "tools/glu", "crates/lib/serde", "crates/lib/config", "crates/lib/data", "crates/lib/python", "crates/python", "crates/lib/cid", "crates/lib/sqlite", "crates/lib/dasl", "crates/cas/trait", "crates/cas/memory", "crates/lib/rand", "crates/cas/sqlite", "crates/cas/prolly", "crates/kv/trait", "crates/kv/memory", "crates/kv/s3", "crates/cas/kv", "crates/blob/trait", "crates/blob/verify", "crates/lean/cache", "crates/lean/kernel-checker", "crates/lean/ltar", "crates/js", "crates/app/cli", "crates/app/wiki", "crates/app/prover", "crates/cas/object-index", "crates/cas/vfs", "crates/cas/workspace", "crates/cas/oci", "crates/oci/spec", "crates/lib/git", "crates/cas/profile", "crates/git/object", "crates/git/pack", "crates/git/import", "crates/git/fs", "crates/git/query", "crates/git/bench", "crates/cas/set", "crates/cas/rosetta", "crates/cas/query", "crates/cas/checked", "crates/cas/checked/test-vectors", "crates/cas/mount", "crates/cas/mount-workspace", "experiments/structure-query/guest", "experiments/structure-query/wasm", "experiments/sqlite-append-log"]
 resolver = "3"
 exclude = ["vendor/fuser"]
 
@@ -41,6 +41,7 @@ covalence-lib-sqlite = { path = "crates/lib/sqlite", version = "=0.1.0-dev.12" }
 
 # Unpublished crates.
 covalence-cas-profile = { path = "crates/cas/profile" }
+covalence-cas-vfs = { path = "crates/cas/vfs" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

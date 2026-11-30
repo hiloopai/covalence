@@ -400,7 +400,7 @@ mod linux {
         let profile = FsProfile::new(chunk_bits, 10).unwrap();
         let fs = {
             let db = SqliteCas::open(&path).unwrap();
-            covalence_cas_fs::file::store(&db, profile, payload).unwrap()
+            covalence_cas_vfs::file::store(&db, profile, payload).unwrap()
         };
         let limits = FileLimits {
             blocks: RESTORE_READ / (1 << chunk_bits) + 16,

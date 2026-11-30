@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use covalence_cas_fs::{Entry, Error, Path, Profile, Tree, changes};
+use covalence_cas_vfs::{Entry, Error, Path, Profile, Tree, changes};
 use covalence_lib_python::pyo3;
 use pyo3::{
     exceptions::{PyFileNotFoundError, PyNotADirectoryError},
@@ -73,7 +73,7 @@ impl PyVfs {
         #[cfg(unix)]
         {
             let tree = py
-                .detach(|| covalence_cas_fs::host::import_dir(&cas.inner, &directory))
+                .detach(|| covalence_cas_vfs::host::import_dir(&cas.inner, &directory))
                 .map_err(host_error)?;
             Ok(Self { tree })
         }
@@ -144,8 +144,8 @@ impl PyVfs {
 }
 
 #[cfg(unix)]
-pub(super) fn host_error(error: covalence_cas_fs::host::Error) -> PyErr {
-    use covalence_cas_fs::host::Error::*;
+pub(super) fn host_error(error: covalence_cas_vfs::host::Error) -> PyErr {
+    use covalence_cas_vfs::host::Error::*;
     match error {
         Io { source } => source.into(),
         Tree { source } => fs_error(source),
@@ -162,7 +162,7 @@ pub(super) fn host_error(error: covalence_cas_fs::host::Error) -> PyErr {
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 pub(super) struct PyTreeSnapshot {
     #[cfg(unix)]
-    pub(super) inner: covalence_cas_fs::host::Snapshot,
+    pub(super) inner: covalence_cas_vfs::host::Snapshot,
 }
 
 #[pymethods]

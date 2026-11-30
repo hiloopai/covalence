@@ -5,9 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use covalence_cas_fs::{Content, Entry, Path, Tree, file};
 use covalence_cas_prolly::Map;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Content, Entry, Path, Tree, file};
 use covalence_lib_data::Bytes;
 use covalence_oci_spec::{Algorithm, Digest, media_type};
 use sha2::Digest as _;
@@ -89,7 +89,7 @@ fn path(bytes: &[u8]) -> Result<Path, Error> {
         .split(|&byte| byte == b'/')
         .filter(|part| !matches!(*part, b"" | b"."))
         .collect();
-    if parts.len() > 128 || parts.iter().any(|part| !covalence_cas_fs::is_name(part)) {
+    if parts.len() > 128 || parts.iter().any(|part| !covalence_cas_vfs::is_name(part)) {
         return Err(archive("invalid, traversing or too-deep member path"));
     }
     Path::from_names(parts).map_err(Into::into)
@@ -204,7 +204,7 @@ fn whiteout(path: &Path, entry: &tar::Entry<'_, &mut File>) -> Result<Option<(Pa
     if name == OPAQUE {
         Ok(Some((parent, false)))
     } else {
-        if target.starts_with(WHITEOUT) || !covalence_cas_fs::is_name(target) {
+        if target.starts_with(WHITEOUT) || !covalence_cas_vfs::is_name(target) {
             return Err(archive("invalid whiteout target"));
         }
         Ok(Some((parent.join(target)?, true)))

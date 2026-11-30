@@ -9,12 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use covalence_cas_fs::{Profile, Tree};
 use covalence_cas_mount::{
     backend::{Apply, Backend, Basis, ControlError, Durability, Edit, Kind, Outcome, Snapshot},
     control::{Engine, FRAME_SIZE, SNAPSHOT},
 };
 use covalence_cas_mount_workspace::Adapter;
+use covalence_cas_vfs::{Profile, Tree};
 use covalence_cas_workspace::{ROOT, Store, WorkspaceId};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -77,7 +77,7 @@ fn a_spool_directory_barrier_failure_is_not_a_file_dir_or_snapshot_ack() -> Resu
 
 #[test]
 fn rmdir_after_unlink_preserves_the_remaining_basis_entry() -> Result {
-    use covalence_cas_fs::Path as TreePath;
+    use covalence_cas_vfs::Path as TreePath;
 
     let temp = tempfile::tempdir()?;
     let store = Store::open(temp.path(), None)?;
@@ -221,12 +221,12 @@ fn process_kill_replays_identical_frame_and_preserves_post_cut_sync() -> Result 
     let at_cut = Tree::open(store.cas().clone(), Profile::CANDIDATE, first.tree.cast()?);
     assert!(
         at_cut
-            .lookup(&covalence_cas_fs::Path::parse("after")?)?
+            .lookup(&covalence_cas_vfs::Path::parse("after")?)?
             .is_none()
     );
     assert_eq!(
         at_cut
-            .read(&covalence_cas_fs::Path::parse("before")?)?
+            .read(&covalence_cas_vfs::Path::parse("before")?)?
             .as_ref(),
         b"inside cut"
     );
@@ -299,8 +299,8 @@ fn unsupported_durability_and_edits_do_not_capture_or_advance() -> Result {
 
 #[test]
 fn cut_keeps_unlinked_references_and_forwards_the_journals_actual_receipt() -> Result {
-    use covalence_cas_fs::Delta;
     use covalence_cas_mount::backend::{Retention, SOURCE_PROFILE};
+    use covalence_cas_vfs::Delta;
     let temp = tempfile::tempdir()?;
     let store = Store::open(temp.path(), None)?;
     let origin = Tree::empty(store.cas().clone(), Profile::CANDIDATE)?;
@@ -364,7 +364,7 @@ fn cut_keeps_unlinked_references_and_forwards_the_journals_actual_receipt() -> R
             assert_eq!(result.root(), raw.tree);
             assert_eq!(
                 result
-                    .read(&covalence_cas_fs::Path::parse(b"\xff")?)?
+                    .read(&covalence_cas_vfs::Path::parse(b"\xff")?)?
                     .as_ref(),
                 [id]
             );

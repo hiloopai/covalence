@@ -55,7 +55,7 @@ pub enum Error {
     #[snafu(context(false), display("{source}"))]
     Closure {
         /// The closure failure.
-        source: covalence_cas_fs::Error,
+        source: covalence_cas_vfs::Error,
     },
     /// The authority's SQLite tables failed.
     #[snafu(context(false), display("{source}"))]

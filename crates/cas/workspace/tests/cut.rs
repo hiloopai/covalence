@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree};
+use covalence_cas_vfs::{Delta, Path, Profile, Tree};
 use covalence_cas_workspace::{
     Basis, Commit, CutState, Durability, Error, Ino, Kind, Outcome, ROOT, Receipt, SnapshotRequest,
     Store, Workspace, WorkspaceId,
@@ -52,7 +52,7 @@ fn fresh_checkpoint_keeps_successor_and_both_bases_after_undo() {
     let result = committed(first.snapshot(request(1, Basis::Both)).unwrap()).tree;
     let w2 = tempfile::tempdir().unwrap();
     let to = Store::open(w2.path(), None).unwrap();
-    covalence_cas_fs::closure::copy(
+    covalence_cas_vfs::closure::copy(
         from.cas().as_ref(),
         to.cas().as_ref(),
         [info.origin, result],

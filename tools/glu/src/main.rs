@@ -479,7 +479,7 @@ fn test_rust() -> Result<(), Error> {
         "--workspace",
         "--locked",
         "--features",
-        "covalence-cas-fs/sqlite-copy",
+        "covalence-cas-vfs/sqlite-copy",
     ])?;
     cargo([
         "test",

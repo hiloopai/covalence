@@ -7,7 +7,7 @@
 mod common;
 
 use common::snapshot_both;
-use covalence_cas_fs::{Path, Profile, Tree};
+use covalence_cas_vfs::{Path, Profile, Tree};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Basis, CutState, Durability, Error, Ino, Kind, ROOT, SnapshotRequest,
     Store, TimeUpdate, Workspace, WorkspaceId,

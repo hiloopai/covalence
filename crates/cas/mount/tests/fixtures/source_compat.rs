@@ -7,11 +7,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
 
     use covalence_cas_checked::{Error, Legacy, Operation, Scope, View};
-    use covalence_cas_fs::{Entry, Path, Profile, Tree};
     use covalence_cas_memory::MemoryCas;
     use covalence_cas_mount::readonly::ReadOnly;
     use covalence_cas_mount::service::{serve, stop_fd};
     use covalence_cas_trait::Cas as _;
+    use covalence_cas_vfs::{Entry, Path, Profile, Tree};
     use covalence_lib_cid::Cid32;
 
     let stop = stop_fd()?;
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reuse a subtree to vary path identities without two million payloads.
     let entries = (0..count.min(1000))
         .map(|i| Ok((Path::parse(format!("n{i:04}"))?, blank.clone())))
-        .collect::<Result<Vec<_>, covalence_cas_fs::Error>>()?;
+        .collect::<Result<Vec<_>, covalence_cas_vfs::Error>>()?;
     let group = Tree::build(cas.clone(), profile, entries)?.root();
     let mut entries = Vec::new();
     if count > 1000 && !count.is_multiple_of(1000) {
@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if count >= 100_000 {
         let wide = (0..100_000)
             .map(|i| Ok((Path::parse(format!("n{i:05}"))?, blank.clone())))
-            .collect::<Result<Vec<_>, covalence_cas_fs::Error>>()?;
+            .collect::<Result<Vec<_>, covalence_cas_vfs::Error>>()?;
         entries.push((
             Path::parse("wide")?,
             Entry::directory(Tree::build(cas.clone(), profile, wide)?.root()),

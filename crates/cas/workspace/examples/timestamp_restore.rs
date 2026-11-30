@@ -2,8 +2,8 @@
 
 use std::{path::Path, sync::Arc};
 
-use covalence_cas_fs::{Delta, Tree, closure};
 use covalence_cas_sqlite::SqliteCas;
+use covalence_cas_vfs::{Delta, Tree, closure};
 use covalence_cas_workspace::{
     Basis, Durability, Outcome, SnapshotRequest, Store, WorkspaceId, receipt,
 };

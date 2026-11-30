@@ -1,7 +1,7 @@
 use std::io;
 
-use covalence_cas_fs::{Path, Profile, Timestamp};
 use covalence_cas_mount::backend as mount;
+use covalence_cas_vfs::{Path, Profile, Timestamp};
 use covalence_cas_workspace as ws;
 
 pub(super) fn control(error: ws::Error) -> mount::ControlError {

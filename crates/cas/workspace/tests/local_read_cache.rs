@@ -1,6 +1,6 @@
-use covalence_cas_fs::{Path, Profile, Tree, file};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Path, Profile, Tree, file};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Basis, Durability, Error, Outcome, ROOT, SnapshotRequest, Store,
     WorkspaceId,

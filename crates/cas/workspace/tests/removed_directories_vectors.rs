@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::snapshot_both;
-use covalence_cas_fs::{Entry, Path, Profile, Tree};
+use covalence_cas_vfs::{Entry, Path, Profile, Tree};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Error, Ino, Kind, ROOT, Store, Workspace, WorkspaceId,
 };

@@ -4,9 +4,9 @@
 mod common;
 
 use common::{read_all, snapshot_both};
-use covalence_cas_fs::{Entry, Path, Profile, Tree, file};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Entry, Path, Profile, Tree, file};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Basis, Durability, Error, Kind, Outcome, ROOT, SnapshotRequest, Store,
     Workspace, WorkspaceId,
@@ -801,7 +801,7 @@ fn a_rename_of_a_missing_path_onto_itself_is_not_found() {
     let origin = build(&store, &[("a", b"a")]);
     assert!(matches!(
         origin.rename(&p("missing"), &p("missing")),
-        Err(covalence_cas_fs::Error::NotFound { .. })
+        Err(covalence_cas_vfs::Error::NotFound { .. })
     ));
     let workspace = workspace(&store, &origin);
     let edits = vec![ApplyEdit::Rename {

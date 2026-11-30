@@ -4,8 +4,8 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree, closure};
 use covalence_cas_memory::MemoryCas;
+use covalence_cas_vfs::{Delta, Path, Profile, Tree, closure};
 use covalence_cas_workspace::{
     Basis, Commit, Cut, CutState, Durability, DurabilityClass, Error, Outcome, Overlay, ROOT,
     Receipt, RequestId, SnapshotRequest, Store, Workspace, WorkspaceId, receipt,

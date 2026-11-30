@@ -684,7 +684,7 @@ pub fn closure(cas: &dyn Cas, root: Cid<Bdasl>) -> Result<(u64, u64), Error> {
         };
         blocks += 1;
         bytes += fact.bytes().len() as u64;
-        for link in covalence_cas_fs::closure::links(cid, fact.bytes())? {
+        for link in covalence_cas_vfs::closure::links(cid, fact.bytes())? {
             if seen.insert(link) {
                 pending.push(link);
             }
@@ -1274,7 +1274,7 @@ impl Authority {
             if let Some(id) = id {
                 next.set_id(id)?;
             }
-            covalence_cas_fs::closure::copy(&old, &next, roots.iter().copied())?;
+            covalence_cas_vfs::closure::copy(&old, &next, roots.iter().copied())?;
             (stats(&old)?, stats(&next)?, Some(staged))
         };
         reaches(staged)?;

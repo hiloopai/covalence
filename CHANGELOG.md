@@ -19,8 +19,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - Immutable filesystem trees on a CAS store byte names, file content and
   executable bits, symlinks, and empty directories. Checked deltas identify
-  their basis and result. Rust exposes the experimental `covalence-cas-fs` API
-  and Python exposes immutable trees as `covalence.Vfs`.
+  their basis and result. Python exposes immutable trees as `covalence.Vfs`.
+  **Breaking:** Update the experimental Rust crate to `covalence-cas-vfs` in
+  Cargo manifests and use `covalence_cas_vfs` in Rust imports.
 - Writable Linux workspaces record edits in a local journal and snapshot a
   specific revision with a full root and optional origin or previous deltas.
   A retry with the same request ID returns the original receipt. Optional

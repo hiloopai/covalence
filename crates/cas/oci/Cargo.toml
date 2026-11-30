@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
-covalence-cas-fs = { path = "../fs" }
+covalence-cas-vfs.workspace = true
 covalence-cas-prolly = { path = "../prolly" }
 covalence-cas-trait.workspace = true
 covalence-lib-cid.workspace = true

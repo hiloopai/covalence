@@ -5,10 +5,10 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use covalence_cas_fs::Path;
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_oci::{Image, ImageError, Limits, import, import_with_referrers};
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, ready};
+use covalence_cas_vfs::Path;
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;

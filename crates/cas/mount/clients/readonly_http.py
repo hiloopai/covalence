@@ -1,7 +1,7 @@
 """Exercise a real read-only FUSE mount against a separate loopback HTTP fixture.
 
 Build casfs-readonly-http with --features http-demo. Run this script on Linux
-with the binary and `crates/cas/fs/tests/golden/acceptance.golden.json` as arguments.
+with the binary and `crates/cas/vfs/tests/golden/acceptance.golden.json` as arguments.
 The origin serves untrusted fixture bytes. A local checked view checks a direct
 grant per CID before releasing even a cached fact.
 """

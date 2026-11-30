@@ -6,9 +6,9 @@ mod common;
 
 use std::{path::Path as FsPath, process::Command, sync::Arc};
 
-use covalence_cas_fs::{Delta, Path, Profile, Tree, apply, closure};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{Delta, Path, Profile, Tree, apply, closure};
 use covalence_cas_workspace::{
     ApplyEdit, ApplyRequest, Basis, Durability, Error, Kind, Outcome, ROOT, Receipt,
     SnapshotRequest, Store, Workspace, WorkspaceId,
@@ -30,7 +30,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// The origin: a few files and directories, one of them over a chunk.
-fn origin(store: &Store) -> covalence_cas_fs::Tree {
+fn origin(store: &Store) -> covalence_cas_vfs::Tree {
     let big: Vec<u8> = (0..(1 << 20) + 4096).map(|i| (i % 251) as u8).collect();
     Tree::empty(store.cas().clone(), Profile::CANDIDATE)
         .unwrap()

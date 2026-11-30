@@ -22,9 +22,9 @@ class Globs(unittest.TestCase):
         self.assertFalse(spec_drift.matches("crates/kv/a/b/src/lib.rs", ["crates/kv/*/src/**"]))
 
     def test_double_star_crosses_segments_and_matches_none(self):
-        self.assertTrue(spec_drift.matches("crates/cas/fs/SPEC.md", ["crates/**/SPEC.md"]))
+        self.assertTrue(spec_drift.matches("crates/cas/vfs/SPEC.md", ["crates/**/SPEC.md"]))
         self.assertTrue(spec_drift.matches("crates/SPEC.md", ["crates/**/SPEC.md"]))
-        self.assertFalse(spec_drift.matches("crates/cas/fs/SPEC.md.orig", ["crates/**/SPEC.md"]))
+        self.assertFalse(spec_drift.matches("crates/cas/vfs/SPEC.md.orig", ["crates/**/SPEC.md"]))
 
 
 class Verdicts(unittest.TestCase):
@@ -34,7 +34,7 @@ class Verdicts(unittest.TestCase):
     def test_guarded_change_alone_fails(self):
         self.assertFalse(verdict([GUARDED]))
         self.assertFalse(verdict(["crates/cas/mount/src/fuse.rs"], "Fixes a typo."))
-        self.assertFalse(verdict(["crates/cas/fs/SPEC.md"]))
+        self.assertFalse(verdict(["crates/cas/vfs/SPEC.md"]))
 
     def test_every_guard_area_is_reachable(self):
         for path in ("crates/cas/sqlite/src/lib.rs", "crates/lib/cid/src/lib.rs",
@@ -51,7 +51,7 @@ class Verdicts(unittest.TestCase):
 
     def test_model_change_passes(self):
         self.assertTrue(verdict([GUARDED, "prototypes/cas-provider-laws/SnapshotLaws.lean"]))
-        self.assertTrue(verdict([GUARDED, "crates/cas/fs/formal/FsDeltaLaws.lean"]))
+        self.assertTrue(verdict([GUARDED, "crates/cas/vfs/formal/FsDeltaLaws.lean"]))
 
     def test_documentation_and_generated_output_are_not_model_changes(self):
         for path in ("formal/SPEC-DELTA.md", "formal/spec-drift.toml",

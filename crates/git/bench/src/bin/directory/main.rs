@@ -4,8 +4,8 @@ mod store;
 
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
-use covalence_cas_fs::{Content, Entry};
 use covalence_cas_prolly::Map;
+use covalence_cas_vfs::{Content, Entry};
 use covalence_lib_cid::Blake3;
 use covalence_lib_cli::clap::{self, Parser, ValueEnum};
 use covalence_lib_data::Bytes;

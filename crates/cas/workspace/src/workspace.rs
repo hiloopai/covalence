@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use covalence_cas_fs::{
+use covalence_cas_vfs::{
     Entry, FileLink, InodeMetadata, MAX_NAME, MAX_TARGET, Path, Profile, Timestamp, Tree, diff,
     file, is_name,
 };
@@ -63,7 +63,7 @@ pub(crate) struct Inner {
     snapshots: Mutex<()>,
     /// The request whose cut this process verified the closure for, and
     /// what that copied, for its receipt.
-    verified: Mutex<Option<(RequestId, covalence_cas_fs::closure::Copied)>>,
+    verified: Mutex<Option<(RequestId, covalence_cas_vfs::closure::Copied)>>,
     /// Held while the workspace is open: an exclusive lock on `lock`.
     _lock: File,
 }
@@ -2241,7 +2241,7 @@ impl Workspace {
     /// A missing block fails with [`Error::Incomplete`], and a malformed
     /// tree or file with [`Error::Fs`], changing nothing. Reads every
     /// block of both closures.
-    pub fn verify_closure(&self, copy: bool) -> Result<covalence_cas_fs::closure::Copied, Error> {
+    pub fn verify_closure(&self, copy: bool) -> Result<covalence_cas_vfs::closure::Copied, Error> {
         let (origin, previous) = {
             let live = self.live();
             (self.inner.meta.origin, live.state.previous)
@@ -2251,7 +2251,7 @@ impl Workspace {
             store.localize([origin, previous])?
         } else {
             store.check_local([origin, previous])?;
-            covalence_cas_fs::closure::Copied::default()
+            covalence_cas_vfs::closure::Copied::default()
         };
         for root in [origin, previous] {
             store.verify_tree(self.inner.meta.profile, root)?;

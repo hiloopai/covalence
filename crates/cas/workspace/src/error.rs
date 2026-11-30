@@ -91,7 +91,7 @@ pub enum Error {
         /// The link.
         link: Cid<Bdasl>,
         /// Why it is invalid.
-        source: Box<covalence_cas_fs::Error>,
+        source: Box<covalence_cas_vfs::Error>,
     },
     /// Another writer holds a newer fence (`ESTALE`).
     #[snafu(display("writer fence {fence} is stale"))]
@@ -120,8 +120,8 @@ pub enum Error {
     #[snafu(context(false), display("{source}"))]
     Fs {
         /// The error.
-        #[snafu(source(from(covalence_cas_fs::Error, Box::new)))]
-        source: Box<covalence_cas_fs::Error>,
+        #[snafu(source(from(covalence_cas_vfs::Error, Box::new)))]
+        source: Box<covalence_cas_vfs::Error>,
     },
     /// A block store failed (`EIO`).
     #[snafu(context(false), display("{source}"))]

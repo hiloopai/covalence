@@ -27,7 +27,7 @@ use std::{
     sync::Mutex,
 };
 
-use covalence_cas_fs::{Path as TreePath, Profile, Tree};
+use covalence_cas_vfs::{Path as TreePath, Profile, Tree};
 use covalence_cas_workspace::{
     Basis, Durability, Error, Kind, Outcome, ROOT, Receipt, SnapshotRequest, Store, Workspace,
     WorkspaceId, fault::Faults,

@@ -30,13 +30,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use covalence_cas_fs::{Path as TreePath, Profile, Tree};
 use covalence_cas_mount::backend::{
     Backend, Basis, DirectoryPage, Durability, Info, Inode, Kind, Node, Outcome, Snapshot,
 };
 use covalence_cas_mount::fs::MountFs;
 use covalence_cas_mount::memory::Memory;
 use covalence_cas_mount_workspace::Adapter;
+use covalence_cas_vfs::{Path as TreePath, Profile, Tree};
 use covalence_cas_workspace::{Store, WorkspaceId};
 use fuser::{Config, Session, SessionACL};
 

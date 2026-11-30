@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use covalence_cas_fs::{Delta, Path as TreePath, Profile, Timestamp, Tree};
+use covalence_cas_vfs::{Delta, Path as TreePath, Profile, Timestamp, Tree};
 use covalence_cas_workspace::{
     Basis, CutState, Durability, DurabilityClass, Error, Kind, Outcome, ROOT, Receipt,
     SnapshotRequest, Store, TimeUpdate, Workspace, WorkspaceId,

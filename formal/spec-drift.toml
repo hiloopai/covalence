@@ -36,7 +36,7 @@ paths = [
   "crates/lib/cid/src/**",
   "crates/lib/git/src/**",
   "crates/lib/dasl/src/**",
-  "crates/cas/fs/src/**",
+  "crates/cas/vfs/src/**",
   "crates/cas/prolly/src/**",
   "crates/cas/profile/src/**",
   "crates/cas/oci/src/**",
@@ -101,5 +101,5 @@ paths = [
 # Repositories whose pull requests may carry the model update for a change here.
 companions = ["hiloopai/covalence"]
 # Where "Formal: no semantic change — <name>" looks the name up.
-lean = ["prototypes/cas-provider-laws", "crates/cas/fs/formal"]
+lean = ["prototypes/cas-provider-laws", "crates/cas/vfs/formal"]
 vectors = ["prototypes/cas-provider-laws/vectors"]

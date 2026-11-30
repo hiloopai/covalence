@@ -3,7 +3,7 @@
 
 use std::{fmt, time::SystemTime};
 
-use covalence_cas_fs::{Path, Profile};
+use covalence_cas_vfs::{Path, Profile};
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_data::Bytes;
 
@@ -135,7 +135,7 @@ pub enum TimeUpdate {
     /// Use the transaction's wall time, shared by both fields.
     Now,
     /// Use an exact timestamp supplied by the caller.
-    Explicit(covalence_cas_fs::Timestamp),
+    Explicit(covalence_cas_vfs::Timestamp),
 }
 
 /// Information about a workspace.
@@ -458,7 +458,7 @@ pub enum Commit {
 /// root.
 ///
 /// Setting an entry replaces whatever is at its path, directories included,
-/// and creates missing parent directories, as `covalence_cas_fs::Tree::edit`
+/// and creates missing parent directories, as `covalence_cas_vfs::Tree::edit`
 /// does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyEdit {

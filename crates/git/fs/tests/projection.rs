@@ -1,8 +1,8 @@
 use std::{collections::BTreeSet, path::Path as HostPath};
 
-use covalence_cas_fs::{self as fs, Entry, Path, Profile, Tree, project::Destination};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
+use covalence_cas_vfs::{self as fs, Entry, Path, Profile, Tree, project::Destination};
 use covalence_git_fs::{Error, export, project};
 use covalence_git_object::{
     self as git, Absence, Kind, Lookup, MemoryObjects, Mode, Object, ObjectFormat, Objects, Oid,

@@ -6,10 +6,10 @@ pub fn run_driver(
     use std::{path::Path, sync::Arc};
 
     use crate::Adapter;
-    use covalence_cas_fs::{Profile, Tree, closure, fixture::Scenario};
     use covalence_cas_memory::MemoryCas;
     use covalence_cas_mount::service::{serve, serve_pinned_probe};
     use covalence_cas_trait::Cas;
+    use covalence_cas_vfs::{Profile, Tree, closure, fixture::Scenario};
     use covalence_cas_workspace::{Store, WorkspaceId};
 
     let args: Vec<_> = args.into_iter().collect();
@@ -252,11 +252,11 @@ mod tests {
     #[test]
     fn broker_denial_is_independent_of_writer_fence() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{Adapter, broker::Domain, replay::Authority};
-        use covalence_cas_fs::{Profile, Tree};
         use covalence_cas_mount::{
             backend::{Backend, KernelCache},
             service::ChildMount,
         };
+        use covalence_cas_vfs::{Profile, Tree};
         use covalence_cas_workspace::{Store, WorkspaceId};
         use std::{
             io,

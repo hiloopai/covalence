@@ -2,7 +2,7 @@
 //! the chunks the edit touches, not the file, whether the edit overwrites,
 //! appends or truncates.
 
-use covalence_cas_fs::{Path, Profile, Tree};
+use covalence_cas_vfs::{Path, Profile, Tree};
 use covalence_cas_workspace::{
     Basis, Durability, Outcome, ROOT, Receipt, SnapshotRequest, Store, Workspace, WorkspaceId,
 };

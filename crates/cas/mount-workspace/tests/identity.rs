@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use covalence_cas_fs::{Profile, Tree};
 use covalence_cas_mount::control::{Engine, FRAME_SIZE, GET_INFO, INFO_V2};
 use covalence_cas_mount_workspace::Adapter;
+use covalence_cas_vfs::{Profile, Tree};
 use covalence_cas_workspace::{Store, WorkspaceId};
 use std::sync::Arc;
 

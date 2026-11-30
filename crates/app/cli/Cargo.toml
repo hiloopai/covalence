@@ -22,7 +22,7 @@ covalence-lib-error.workspace = true
 covalence-lib-cli.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-covalence-cas-fs = { path = "../../cas/fs", features = ["sqlite-copy"] }
+covalence-cas-vfs = { workspace = true, features = ["sqlite-copy"] }
 
 [lints]
 workspace = true

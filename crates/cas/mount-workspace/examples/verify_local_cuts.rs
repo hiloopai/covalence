@@ -2,9 +2,9 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use covalence_cas_fs::{Delta, Tree, closure};
     use covalence_cas_memory::MemoryCas;
     use covalence_cas_trait::Cas;
+    use covalence_cas_vfs::{Delta, Tree, closure};
     use covalence_cas_workspace::{Store, WorkspaceId};
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [state, left, right] = args.as_slice() else {

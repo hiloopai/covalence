@@ -8,7 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-covalence-cas-fs = { path = "../../cas/fs" }
+covalence-cas-vfs.workspace = true
 covalence-cas-trait = { path = "../../cas/trait" }
 covalence-git-object = { path = "../object" }
 covalence-lib-data = { path = "../../lib/data" }

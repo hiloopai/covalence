@@ -5,9 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use covalence_cas_fs::{Entry, Path};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_oci::{Error, Metadata, Projection, Rootfs};
+use covalence_cas_vfs::{Entry, Path};
 use covalence_lib_data::Bytes;
 use covalence_lib_serde::Deserialize;
 use covalence_oci_spec::{Digest, media_type::OCI_LAYER};

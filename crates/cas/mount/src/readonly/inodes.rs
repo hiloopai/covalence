@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io};
 
-use covalence_cas_fs::Path;
+use covalence_cas_vfs::Path;
 
 use super::errno;
 use crate::backend::{Inode, UNKNOWN_INODE};
