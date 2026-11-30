@@ -99,6 +99,7 @@ Content addressing:
 
 Stores:
 
+- [`crates/git/gix`](crates/git/gix/README.md): a native Git object-store reader.
 - `crates/cas/trait`: the content-addressed storage traits.
 - [`crates/cas/checked`](crates/cas/checked/README.md): experimental scoped I/O,
   checked ranges and streams.

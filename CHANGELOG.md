@@ -56,6 +56,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - The experimental prover checks pinned Metamath-subset proofs and replays
   their verdicts from verified inputs. Checked export receipts can admit a
   separate prover session with isolated scratch records.
+- Optional `covalence-git-gix` CAS reader for loose and packed Git SHA-1 and
+  SHA-256 objects, using gitoxide without invoking Git.
 - Git crates parse and verify SHA-1 and SHA-256 objects and packfiles, import
   packed objects into CAS, and query or project checked trees. The OCI CAS
   checks and retains image bytes for exact export and projects ordered layers
