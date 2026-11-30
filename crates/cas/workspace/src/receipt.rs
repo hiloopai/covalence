@@ -1,12 +1,12 @@
 //! The DRISL encoding of a receipt.
 //!
-//! A receipt is the record `{"$type": "vc.cov.ws.x1.receipt", ...}` with
-//! the fields of [`Receipt`]; an absent overlay is `null`.
+//! A receipt is a BDASL record with the fields of [`Receipt`]. The `$type`
+//! identifies its filesystem profile family, and an absent overlay is `null`.
 
 use std::collections::BTreeMap;
 
 use covalence_lib_cid::{Bdasl, Cid};
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 
 use crate::{Closure, DurabilityClass, Error, Overlay, Receipt, WorkspaceId};
@@ -20,6 +20,8 @@ pub const TIMESTAMP_RECEIPT_TYPE: &str = "vc.cov.ws.x2.receipt";
 fn receipt_type(profile: covalence_cas_vfs::Profile) -> &'static str {
     if profile.has_modes() {
         "vc.cov.ws.x3.receipt"
+    } else if profile == covalence_cas_vfs::Profile::TIMESTAMPS_32K {
+        "vc.cov.ws.x2.receipt.c15.f10"
     } else if profile.has_timestamps() {
         TIMESTAMP_RECEIPT_TYPE
     } else {
@@ -132,9 +134,11 @@ pub fn encode(receipt: &Receipt) -> Result<Vec<u8>, Error> {
         ("pin".to_owned(), Value::String(receipt.pin.clone())),
         ("closure".to_owned(), closure_value(&receipt.closure)?),
     ]);
-    Value::Map(record).encode().map_err(|_| Error::Invalid {
-        reason: "a receipt cannot be encoded",
-    })
+    Value::Map(record)
+        .encode_with_profile(DecodeProfile::Bdasl)
+        .map_err(|_| Error::Invalid {
+            reason: "a receipt cannot be encoded",
+        })
 }
 
 /// The receipt in DRISL `bytes`.

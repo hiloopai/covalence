@@ -1,7 +1,7 @@
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::Cas;
 use covalence_cas_vfs::{Edit, Entry, InodeTimes, Path, Profile, Timestamp, Tree, closure};
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 use proptest::prelude::*;
 
 fn ts(s: i64, n: u32) -> Timestamp {
@@ -130,4 +130,97 @@ fn malformed_timestamp_leaf_is_rejected_by_typed_decoder() {
         ]));
         assert!(closure::shape(p, leaf.cid().unwrap(), &leaf.encode().unwrap()).is_err());
     }
+}
+
+#[test]
+fn timestamp_32k_geometry_and_profile_binding() -> Result<(), Box<dyn std::error::Error>> {
+    use covalence_cas_vfs::{FileLink, file};
+    use covalence_lib_cid::Blake3;
+
+    let small = Profile::TIMESTAMPS_32K;
+    let legacy = Profile::TIMESTAMPS;
+    assert_eq!("vc.cov.fs.x2.times.c15.f10".parse::<Profile>()?, small);
+    assert_eq!(small.to_string(), "vc.cov.fs.x2.times.c15.f10");
+    assert_eq!(legacy.to_string(), "vc.cov.fs.x2.times.c20.f10");
+
+    let cas = MemoryCas::default().into_dyn();
+    for (profile, wrong) in [(small, legacy), (legacy, small)] {
+        let tree = Tree::empty(cas.clone(), profile)?;
+        let root_bytes = cas.get(&tree.root().cast()?)?.unwrap();
+        Value::decode_with_profile(&root_bytes, DecodeProfile::Strict)?;
+        assert!(closure::decode(wrong, None, tree.root(), &root_bytes).is_err());
+        assert!(
+            Tree::open(cas.clone(), wrong, tree.root())
+                .verify()
+                .is_err()
+        );
+
+        let chunk = profile.chunk_size() as usize;
+        let bytes: Vec<_> = (0..8 * 1024 * 1024)
+            .map(|offset| (offset / chunk) as u8)
+            .collect();
+        let path = Path::parse("nested/data")?;
+        let tree = tree.write(&path, &bytes, false)?;
+        let content = tree.content(&path)?;
+        let cid = content.link.cid();
+        let manifest = cas.get(&cid.cast()?)?.unwrap();
+        assert!(Value::decode_with_profile(&manifest, DecodeProfile::Strict).is_err());
+        Value::decode_with_profile(&manifest, DecodeProfile::Bdasl)?;
+        let node = closure::decode(profile, Some(closure::Kind::Index), cid, &manifest)?;
+        let closure::Record::Index(children) = node.record() else {
+            panic!("expected one level of indexed leaves");
+        };
+        assert_eq!(children.len(), bytes.len() / chunk);
+        assert_eq!(manifest.len(), if profile == small { 11_557 } else { 411 });
+        for (index, child) in children.iter().enumerate() {
+            assert_eq!(child.length, chunk as u64);
+            let expected = Blake3::of(&bytes[index * chunk..][..chunk]);
+            assert_eq!(child.link, FileLink::Flat(expected));
+        }
+
+        let offset = (3 * chunk + 4_096) as u64;
+        let mut extents = Vec::new();
+        file::locate(&*cas, profile, content, offset, 4_096, &mut |extent| {
+            extents.push(extent);
+            Ok(())
+        })?;
+        assert_eq!(extents.len(), 1);
+        assert_eq!(extents[0].chunk, children[3].link.as_flat().unwrap());
+        assert_eq!(extents[0].range, 4_096..8_192);
+        assert_eq!(extents[0].chunk_offset, (3 * chunk) as u64);
+        assert_eq!(extents[0].chunk_len, chunk as u64);
+        if profile == small {
+            assert_eq!(manifest.len() as u64 + extents[0].chunk_len, 44_325);
+        }
+        tree.verify()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn timestamp_32k_index_level_transitions() -> Result<(), Box<dyn std::error::Error>> {
+    use covalence_cas_vfs::file;
+
+    let profile = Profile::TIMESTAMPS_32K;
+    let cas = MemoryCas::default().into_dyn();
+    let chunk = profile.chunk_size() as usize;
+    for (size, nodes, offset) in [
+        (chunk, 0, chunk - 1),
+        (chunk + 1, 1, chunk),
+        (
+            chunk * profile.fanout() + 4096,
+            2,
+            chunk * profile.fanout() - 1,
+        ),
+    ] {
+        let bytes = vec![1; size];
+        let content = file::store(&*cas, profile, &bytes)?;
+        assert_eq!(content.link.as_flat().is_some(), nodes == 0);
+        assert_eq!(file::resolve(&*cas, profile, content.link)?, content);
+        assert_eq!(
+            file::read(&*cas, profile, content, offset as u64, 4)?,
+            bytes[offset..(offset + 4).min(size)]
+        );
+    }
+    Ok(())
 }

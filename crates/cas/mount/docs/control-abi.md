@@ -20,9 +20,9 @@ same errno. Errors have no response body.
   workspace ID, immutable/private mode, origin, revision and permitted controls.
   Profile code `1` is `vc.cov.fs.x1.source.c20.f10`; `2` is `mount.memory.v1`,
   a volatile test profile; `3` is `vc.cov.fs.x2.times.c20.f10`;
-  `4` is `vc.cov.fs.x3.worker.c20.f10`. Other profile
-  IDs have code `0`. A zero workspace ID
-  denotes an immutable origin without a workspace. GET_INFO accepts a zero request ID.
+  `4` is `vc.cov.fs.x3.worker.c20.f10`; `5` is `vc.cov.fs.x2.times.c15.f10`.
+  Other profile IDs have code `0`. A zero workspace ID denotes an immutable
+  origin without a workspace. GET_INFO accepts a zero request ID.
   A capability bit means this backend permits the control, not that all
   inputs, roots, durability classes or future fences will be accepted.
 - **FORK:** register a directory with `SCM_RIGHTS`, then submit its handle

@@ -49,6 +49,7 @@ struct cov_frame { uint8_t bytes[CASFS_FRAME_SIZE]; };
 #define CASFS_PROFILE_MEMORY_V1 2u /* volatile fixtures only */
 #define CASFS_PROFILE_TIMES_V2  3u /* vc.cov.fs.x2.times.c20.f10 */
 #define CASFS_PROFILE_WORKER_V3 4u /* vc.cov.fs.x3.worker.c20.f10 */
+#define CASFS_PROFILE_TIMES_32K_V2 5u /* vc.cov.fs.x2.times.c15.f10 */
 #define CASFS_READ_ONLY 0u
 #define CASFS_PRIVATE_COW 1u
 #define CASFS_CAP_FORK 1u

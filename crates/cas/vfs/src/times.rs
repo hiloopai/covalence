@@ -89,6 +89,7 @@ const TIMED_ENTRY: i64 = 4;
 const DIR_TIMES: i64 = 5;
 const WORKER_ENTRY: i64 = 6;
 const WORKER_DIR: i64 = 7;
+const DIR_TIMES_32K: i64 = 8;
 
 /// Portable attributes inline on a leaf, or at the empty key of a directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,7 +170,11 @@ impl Stored {
                     record.check(profile, false)?;
                     return Ok(record);
                 }
-                [Value::Integer(DIR_TIMES), times] if metadata_key && !profile.has_modes() => {
+                [Value::Integer(tag), times]
+                    if metadata_key
+                        && !profile.has_modes()
+                        && *tag == directory_times_tag(profile) =>
+                {
                     return Ok(Self::DirectoryTimes(InodeMetadata {
                         times: InodeTimes::decode(times).ok_or_else(malformed)?,
                         mode: None,
@@ -229,7 +234,7 @@ impl Stored {
         }
     }
 
-    pub(crate) fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self, profile: Profile) -> Value {
         match self {
             Self::DirectoryTimes(InodeMetadata {
                 times,
@@ -251,9 +256,10 @@ impl Stored {
                 Value::Integer((*p).into()),
                 times.encode(),
             ]),
-            Self::DirectoryTimes(m) => {
-                Value::List(vec![Value::Integer(DIR_TIMES), m.times.encode()])
-            }
+            Self::DirectoryTimes(m) => Value::List(vec![
+                Value::Integer(directory_times_tag(profile)),
+                m.times.encode(),
+            ]),
             Self::Entry(entry, m) if m.times == InodeTimes::default() => entry.to_value(),
             Self::Entry(entry, m) => Value::List(vec![
                 Value::Integer(TIMED_ENTRY),
@@ -261,6 +267,15 @@ impl Stored {
                 m.times.encode(),
             ]),
         }
+    }
+}
+
+// Bind directory identity to the profile even when every file fits in one leaf.
+fn directory_times_tag(profile: Profile) -> i64 {
+    if profile == Profile::TIMESTAMPS_32K {
+        DIR_TIMES_32K
+    } else {
+        DIR_TIMES
     }
 }
 

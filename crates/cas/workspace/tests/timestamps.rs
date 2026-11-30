@@ -8,7 +8,7 @@ use covalence_cas_workspace::{
     fault::{Action, Faults},
     receipt,
 };
-use covalence_lib_dasl::Value;
+use covalence_lib_dasl::{DecodeProfile, Value};
 
 fn assign(seconds: i64, nanos: u32) -> TimeUpdate {
     TimeUpdate::Explicit(Timestamp::new(seconds, nanos).unwrap())
@@ -165,10 +165,14 @@ fn a_frozen_cut_excludes_later_explicit_times() {
 
 #[test]
 fn signed_times_survive_journal_and_fresh_full_and_both_overlay_restores() {
+    check_signed_times_restore(Profile::TIMESTAMPS);
+    check_signed_times_restore(Profile::TIMESTAMPS_32K);
+}
+
+fn check_signed_times_restore(profile: Profile) {
     let state = tempfile::tempdir().unwrap();
     let faults = Faults::new();
     let store = Store::open_with(&state, None, faults.clone()).unwrap();
-    let profile = Profile::TIMESTAMPS;
     let origin = Tree::empty(store.cas().clone(), profile).unwrap().root();
     let id = WorkspaceId([1; 16]);
     let ws = store.create(id, profile, origin, true).unwrap();
@@ -234,10 +238,26 @@ fn signed_times_survive_journal_and_fresh_full_and_both_overlay_restores() {
     assert_eq!(second.previous.unwrap().basis, first.tree);
     let encoded = receipt::encode(&second).unwrap();
     assert_eq!(receipt::decode(&encoded).unwrap(), second);
-    let Value::Map(mut wrong) = Value::decode(&encoded).unwrap() else {
+    assert!(Value::decode_with_profile(&encoded, DecodeProfile::Strict).is_err());
+    let Value::Map(mut wrong) = Value::decode_with_profile(&encoded, DecodeProfile::Bdasl).unwrap()
+    else {
         panic!()
     };
-    wrong.insert("$type".into(), Value::String(receipt::RECEIPT_TYPE.into()));
+    let kind = if profile == Profile::TIMESTAMPS_32K {
+        "vc.cov.ws.x2.receipt.c15.f10"
+    } else {
+        receipt::TIMESTAMP_RECEIPT_TYPE
+    };
+    assert_eq!(wrong["$type"], Value::String(kind.into()));
+    let wrong_profile = if profile == Profile::TIMESTAMPS {
+        Profile::TIMESTAMPS_32K
+    } else {
+        Profile::TIMESTAMPS
+    };
+    let mut wrong_kind = wrong.clone();
+    wrong_kind.insert("$type".into(), Value::String(receipt::RECEIPT_TYPE.into()));
+    assert!(receipt::decode(&Value::Map(wrong_kind).encode().unwrap()).is_err());
+    wrong.insert("profile".into(), Value::String(wrong_profile.to_string()));
     assert!(receipt::decode(&Value::Map(wrong).encode().unwrap()).is_err());
 
     for overlay in [None, second.origin, second.previous] {
@@ -256,6 +276,10 @@ fn signed_times_survive_journal_and_fresh_full_and_both_overlay_restores() {
             second.tree
         };
         assert_eq!(root_cid, second.tree);
+        assert!(matches!(
+            fresh.create(id, wrong_profile, root_cid, true),
+            Err(Error::InvalidLink { .. })
+        ));
         Tree::open(fresh.cas().clone(), profile, root_cid)
             .verify()
             .unwrap();
@@ -295,4 +319,45 @@ fn signed_times_survive_journal_and_fresh_full_and_both_overlay_restores() {
         assert_eq!(after.ctime, after.mtime);
         assert_eq!(after.atime, expected.atime);
     }
+}
+
+#[test]
+fn base_read_provider_is_bounded_to_unchanged_authenticated_content() {
+    let state = tempfile::tempdir().unwrap();
+    let store = Store::open(state.path(), None).unwrap();
+    let profile = Profile::TIMESTAMPS_32K;
+    let path = Path::parse("file").unwrap();
+    let tree = Tree::empty(store.cas().clone(), profile)
+        .unwrap()
+        .write(&path, b"example", false)
+        .unwrap();
+    let content = tree.content(&path).unwrap();
+    let ws = store
+        .create(WorkspaceId([7; 16]), profile, tree.root(), true)
+        .unwrap();
+    let file = ws.lookup(ROOT, b"file").unwrap().ino;
+    let got = ws
+        .read_with_base(file, 5, 4096, |claim, range| {
+            assert_eq!(claim, content);
+            assert_eq!(range, 5..7);
+            Ok(Some(b"le".as_slice().into()))
+        })
+        .unwrap();
+    assert_eq!(got.as_ref(), b"le");
+    assert!(
+        ws.read_with_base(file, 5, 4096, |_, _| Ok(Some(b"e".as_slice().into())))
+            .is_err()
+    );
+    assert!(
+        ws.read_with_base(file, 7, 4096, |_, _| panic!(
+            "EOF must use the authenticated size"
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    ws.write(file, 0, b"E").unwrap();
+    let got = ws
+        .read_with_base(file, 0, 7, |_, _| panic!("modified files use the journal"))
+        .unwrap();
+    assert_eq!(got.as_ref(), b"Example");
 }

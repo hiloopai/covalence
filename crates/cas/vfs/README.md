@@ -243,6 +243,11 @@ is the six integers for access, modification and change time, in that order.
   directory path followed by a single NUL edits its times before its children.
   Adding or moving a directory uses its ordinary link, including its times.
 
+`vc.cov.fs.x2.times.c15.f10` uses 32 KiB leaves, a fan-out of 1,024, and
+`[8, times]` for directory times in trees and change maps. The directory
+marker distinguishes its roots even when all files fit in one leaf. The
+timestamp record and entry rules are otherwise the same.
+
 These records add no links apart from the entry's ordinary content link.
 Source projection (including Git export) ignores times. Source-profile trees
 and deltas keep their existing encodings.

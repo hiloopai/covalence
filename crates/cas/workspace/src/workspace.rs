@@ -13,8 +13,8 @@ use std::{
 };
 
 use covalence_cas_vfs::{
-    Entry, FileLink, InodeMetadata, MAX_NAME, MAX_TARGET, Path, Profile, Timestamp, Tree, diff,
-    file, is_name,
+    Content, Entry, FileLink, InodeMetadata, MAX_NAME, MAX_TARGET, Path, Profile, Timestamp, Tree,
+    diff, file, is_name,
 };
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_data::Bytes;
@@ -1094,6 +1094,22 @@ impl Workspace {
     /// Up to `size` bytes of the file `ino` from `offset`: fewer at the end
     /// of the file. Base bytes are checked against their content link.
     pub fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Bytes, Error> {
+        self.read_with_base(ino, offset, size, |_, _| Ok(None))
+    }
+
+    /// Read with an optional provider for unchanged bytes of the authenticated base file.
+    ///
+    /// The provider receives its content identity and the range clipped to the authenticated
+    /// file size, while the journal holds the file state stable. It must verify those bytes
+    /// against that identity and return exactly the requested range. Returning `None` uses
+    /// the usual block reads. A provider failure ends the read.
+    pub fn read_with_base(
+        &self,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+        read_base: impl FnOnce(Content, std::ops::Range<u64>) -> Result<Option<Bytes>, Error>,
+    ) -> Result<Bytes, Error> {
         let mut live = self.live();
         let key = (ino, offset, size);
         if let Some(bytes) = live.cache.as_ref().and_then(|c| c.ranges.get(&key)) {
@@ -1111,6 +1127,19 @@ impl Workspace {
             }
         }
         let state = file_state(&live.db, &inode, layer)?;
+        if let Some(content) = state.base.filter(|_| !state.changed()) {
+            let end = offset.saturating_add(u64::from(size)).min(content.size);
+            if offset < end
+                && let Some(bytes) = read_base(content, offset..end)?
+            {
+                if bytes.len() as u64 != end - offset {
+                    return Err(Error::Corrupt {
+                        reason: "base provider returned the wrong length".into(),
+                    });
+                }
+                return Ok(bytes);
+            }
+        }
         let cas = self.inner.store.cas.clone();
         let spool = &mut live.spool;
         let bytes = state.read(

@@ -974,5 +974,5 @@ fn expand(items: &mut Vec<Item>, node: &Node, depth: usize) {
 }
 
 // Native additions stay below the sources used by the CID-pinned WASM verifier.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "live", not(target_arch = "wasm32")))]
 pub mod live;

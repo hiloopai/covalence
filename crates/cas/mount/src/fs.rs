@@ -51,7 +51,8 @@ use fuser::{
 };
 
 use crate::backend::{
-    Backend, Info, Inode, Kind, MEMORY_PROFILE, Node, SOURCE_PROFILE, TIMESTAMP_PROFILE, TimeUpdate,
+    Backend, Info, Inode, Kind, MEMORY_PROFILE, Node, SOURCE_PROFILE, TIMESTAMP_32K_PROFILE,
+    TIMESTAMP_PROFILE, TimeUpdate,
 };
 
 mod hot_ops;
@@ -425,7 +426,10 @@ impl MountFs {
     }
 
     fn check_scope(&self, admission: Admission) -> Result<()> {
-        let result = self.decide_scope(admission);
+        self.observe_scope(self.decide_scope(admission))
+    }
+
+    fn observe_scope<T>(&self, result: Result<T>) -> Result<T> {
         if matches!(result, Err(e) if e == Errno::ESTALE || e == Errno::EACCES) {
             // A guarded mount's page sweep fails closed on a missed deadline from now on.
             self.cache.observe_grant_change();
@@ -441,14 +445,20 @@ impl MountFs {
         } else {
             self.backend.info()?
         };
+        self.check_binding(&current)?;
+        if admission == Admission::Write && !(bound.writable && current.writable) {
+            return Err(Errno::EROFS);
+        }
+        Ok(())
+    }
+
+    fn check_binding(&self, current: &Info) -> Result<()> {
+        let bound = self.binding.ok_or(Errno::ESTALE)?;
         if current.workspace_id != bound.workspace_id
             || current.origin != bound.origin
             || current.profile != bound.profile
         {
             return Err(Errno::ESTALE);
-        }
-        if admission == Admission::Write && !(bound.writable && current.writable) {
-            return Err(Errno::EROFS);
         }
         Ok(())
     }
@@ -740,7 +750,11 @@ impl Filesystem for MountFs {
         let bound = self.backend.info()?;
         if !matches!(
             bound.profile,
-            SOURCE_PROFILE | TIMESTAMP_PROFILE | MEMORY_PROFILE | crate::backend::WORKER_PROFILE
+            SOURCE_PROFILE
+                | TIMESTAMP_PROFILE
+                | TIMESTAMP_32K_PROFILE
+                | MEMORY_PROFILE
+                | crate::backend::WORKER_PROFILE
         ) {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
@@ -869,7 +883,7 @@ impl Filesystem for MountFs {
                 && self.binding.is_none_or(|info| {
                     !matches!(
                         info.profile,
-                        TIMESTAMP_PROFILE | crate::backend::WORKER_PROFILE
+                        TIMESTAMP_PROFILE | TIMESTAMP_32K_PROFILE | crate::backend::WORKER_PROFILE
                     )
                 }))
                 || crtime.is_some()
@@ -1164,14 +1178,40 @@ impl Filesystem for MountFs {
         let _op = self.hot.as_ref().map(|hot| hot.time(Op::Read));
         let fill = fill!(self, reply);
         self.cache.reading();
-        let admitted = (|| {
-            if !self.kernel_mode_readers || req.uid().is_none() {
-                authorize(req.uid(), self.owner_uid)?;
+        if (!self.kernel_mode_readers || req.uid().is_none())
+            && let Err(error) = authorize(req.uid(), self.owner_uid)
+        {
+            reply.error(error);
+            return;
+        }
+        // A native page fill still uses the sweeper's existing publication path.
+        if self.cache.is_off()
+            && (!self.guard_page_fills || lock_owner.is_some())
+            && self.backend.releases_direct_reads()
+        {
+            let released = (|| {
+                self.cache.check_live()?;
+                if self.binding.is_none() {
+                    return Err(Errno::ESTALE);
+                }
+                let _pin = self.file(ino.0, fh, true, false)?;
+                let (bytes, info) = self.backend.read_direct(ino.0, offset, size)?;
+                self.cache.check_live()?;
+                self.check_binding(&info)?;
+                if bytes.len() > size as usize {
+                    return Err(Errno::EIO);
+                }
+                Ok(bytes)
+            })();
+            match self.observe_scope(released) {
+                Ok(bytes) => reply.data(&bytes),
+                Err(error) => reply.error(error),
             }
-            admit_data_read(self.guard_page_fills, lock_owner, || {
-                self.check_scope(Admission::OrdinaryRead)
-            })
-        })();
+            return;
+        }
+        let admitted = admit_data_read(self.guard_page_fills, lock_owner, || {
+            self.check_scope(Admission::OrdinaryRead)
+        });
         let read = || {
             let _pin = self.file(ino.0, fh, true, false)?;
             let data = self.backend.read(ino.0, offset, size)?;

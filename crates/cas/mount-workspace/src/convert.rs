@@ -49,6 +49,7 @@ fn profile(profile: Profile) -> io::Result<&'static str> {
     match profile {
         Profile::CANDIDATE => Ok(mount::SOURCE_PROFILE),
         Profile::TIMESTAMPS => Ok(mount::TIMESTAMP_PROFILE),
+        Profile::TIMESTAMPS_32K => Ok(mount::TIMESTAMP_32K_PROFILE),
         Profile::WORKER => Ok(mount::WORKER_PROFILE),
         _ => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
     }

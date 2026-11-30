@@ -364,9 +364,10 @@ impl Tree {
     pub fn with_directory_metadata(&self, metadata: InodeMetadata) -> Result<Self, Error> {
         let value = Stored::DirectoryTimes(metadata);
         value.check(self.profile, true)?;
-        let map = self
-            .map
-            .apply([prolly::Edit::Insert(Bytes::new(), value.to_value())])?;
+        let map = self.map.apply([prolly::Edit::Insert(
+            Bytes::new(),
+            value.to_value(self.profile),
+        )])?;
         Ok(self.at(map.root()))
     }
 

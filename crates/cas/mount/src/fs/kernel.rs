@@ -147,6 +147,10 @@ impl Cache {
         self.policy == KernelCache::Off && revocable && native
     }
 
+    pub(super) fn is_off(&self) -> bool {
+        self.policy == KernelCache::Off
+    }
+
     pub(super) fn fill(&self) -> Result<Fill<'_>, Errno> {
         self.check_live()?;
         // Only a workspace TTL publication drains this gate. Page fills use

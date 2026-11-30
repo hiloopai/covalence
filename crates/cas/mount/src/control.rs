@@ -160,6 +160,7 @@ fn put_profile(frame: &mut Frame, code: usize, text: usize, profile: &str) -> Re
         SOURCE_PROFILE => 1,
         MEMORY_PROFILE => 2,
         TIMESTAMP_PROFILE => 3,
+        crate::backend::TIMESTAMP_32K_PROFILE => 5,
         crate::backend::WORKER_PROFILE => 4,
         _ => 0,
     };

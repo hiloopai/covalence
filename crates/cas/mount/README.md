@@ -7,8 +7,9 @@ The backend owns byte verification, stable identities, writer fencing and
 snapshot durability; a transport cannot promote a local acknowledgement into
 a hosted receipt. The source-tree profile does not encode hardlink groups.
 
-Timestamp workspaces opt in via `vc.cov.fs.x2.times.c20.f10` (control profile
-code 3). On native Linux, `utimensat` and `futimens` can set access and modification time
+Timestamp workspaces use `vc.cov.fs.x2.times.c20.f10` (control profile code 3)
+or the 32 KiB leaf profile `vc.cov.fs.x2.times.c15.f10` (code 5). On native
+Linux, `utimensat` and `futimens` can set access and modification time
 independently; change time uses the operation's wall clock, and reads do not
 advance access time. Linux clears the fraction at exactly `i64::MIN` or
 `i64::MAX` seconds before forwarding explicit times to FUSE. The timestamp

@@ -137,7 +137,7 @@ pub(crate) fn rewrite(
         if !unchanged {
             let name = Bytes::copy_from_slice(leaf);
             top.edits.push(match entry {
-                Some(new) => prolly::Edit::Insert(name, new.to_value()),
+                Some(new) => prolly::Edit::Insert(name, new.to_value(tree.profile())),
                 None => prolly::Edit::Remove(name),
             });
         }
@@ -172,7 +172,7 @@ fn close(tree: &Tree, stack: &mut Vec<Frame>) -> Result<(), Error> {
                         tree.profile(),
                         InodeTimes::default(),
                     ))
-                    .to_value(),
+                    .to_value(tree.profile()),
                 )
             });
             Map::build(tree.cas().clone(), times.into_iter().chain(entries))?.root()

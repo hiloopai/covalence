@@ -30,6 +30,8 @@ pub type WorkspaceId = u128;
 pub const SOURCE_PROFILE: &str = "vc.cov.fs.x1.source.c20.f10";
 /// Identifier of the opt-in timestamp tree encoding.
 pub const TIMESTAMP_PROFILE: &str = "vc.cov.fs.x2.times.c20.f10";
+/// The timestamp profile with 32 KiB file leaves.
+pub const TIMESTAMP_32K_PROFILE: &str = "vc.cov.fs.x2.times.c15.f10";
 /// Identifier of the single-owner worker profile with exact permission bits.
 pub const WORKER_PROFILE: &str = "vc.cov.fs.x3.worker.c20.f10";
 /// Identifier reserved for volatile test fixtures, not a source-tree encoding.
@@ -474,6 +476,20 @@ pub trait Backend: Send + Sync + 'static {
     /// provider's assurance without verified bytes or a verified range proof
     /// does not satisfy this contract.
     fn read(&self, ino: Inode, offset: u64, size: u32) -> io::Result<Vec<u8>>;
+    /// Optionally prepare and release a direct read as one authority operation.
+    ///
+    /// Used with kernel caching off. The backend must authorize upstream access before
+    /// fetching protected bytes and take a fresh release decision after preparation.
+    /// The returned information must carry the mount identity checked by that decision.
+    fn read_direct(&self, _ino: Inode, _offset: u64, _size: u32) -> io::Result<(Vec<u8>, Info)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Whether the mount may delegate direct reads to [`Self::read_direct`].
+    fn releases_direct_reads(&self) -> bool {
+        false
+    }
+
     /// Return the uninterpreted link target.
     fn readlink(&self, ino: Inode) -> io::Result<Vec<u8>>;
     /// Exclusively create an entry with one lookup reference and optionally one open reference.

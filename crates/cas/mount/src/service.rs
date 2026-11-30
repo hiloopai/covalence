@@ -266,7 +266,12 @@ fn serve_inner(
         MountOption::NoSuid,
         MountOption::DefaultPermissions,
     ];
-    if worker || info.profile == crate::backend::TIMESTAMP_PROFILE {
+    if worker
+        || matches!(
+            info.profile,
+            crate::backend::TIMESTAMP_PROFILE | crate::backend::TIMESTAMP_32K_PROFILE
+        )
+    {
         if !native_kernel_release()? {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

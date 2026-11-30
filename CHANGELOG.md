@@ -31,6 +31,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   specific revision with a full root and optional origin or previous deltas.
   A retry with the same request ID returns the original receipt. Optional
   profiles preserve permissions and nanosecond timestamps.
+- The `vc.cov.fs.x2.times.c15.f10` filesystem profile preserves nanosecond
+  timestamps with 32 KiB file leaves and a fan-out of 1,024. It has its own
+  directory marker, workspace receipt type and Linux mount control code.
 - Linux FUSE mounts serve immutable trees or writable workspaces. The versioned
   ioctl and Unix socket interfaces support snapshots and fork handoffs with
   live authorization. Revocable native mounts guard data replies and

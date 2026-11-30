@@ -53,6 +53,34 @@ def strictGuard (native cacheOff revocable _writable _fork : Bool) : Bool :=
 
 theorem writable_nonforking_guarded : strictGuard true true true true false = true := rfl
 
+/-- Only uncached direct reads can delegate reply authority to the backend. -/
+def delegatedDirect (off guarded lockOwner supported : Bool) : Bool :=
+  off && (!guarded || lockOwner) && supported
+
+theorem guarded_fills_use_existing_publication (off supported : Bool) :
+    delegatedDirect off true false supported = false := by
+  cases off <;> rfl
+
+/-- Delegation still needs a live decision and the same mounted identity.
+The denial is observed by the same page sweep as an ordinary authority denial. -/
+def delegatedReply (live sameMount withinLength : Bool) (bytes : List UInt8) :
+    Except Nat (List UInt8) × Bool :=
+  if !live then (.error 13, true)
+  else if !sameMount then (.error 116, true)
+  else if !withinLength then (.error 5, false)
+  else (.ok bytes, false)
+
+theorem delegated_denial_notifies_sweeper (sameMount withinLength : Bool) (bytes : List UInt8) :
+    delegatedReply false sameMount withinLength bytes = (.error 13, true) := rfl
+
+theorem delegated_stale_identity_notifies_sweeper (withinLength : Bool) (bytes : List UInt8) :
+    delegatedReply true false withinLength bytes = (.error 116, true) := rfl
+
+theorem delegated_reply_is_bound (live sameMount withinLength : Bool) (bytes reply : List UInt8)
+    (h : (delegatedReply live sameMount withinLength bytes).1 = .ok reply) :
+    live = true ∧ sameMount = true ∧ withinLength = true ∧ reply = bytes := by
+  cases live <;> cases sameMount <;> cases withinLength <;> simp_all [delegatedReply]
+
 /-- A file read is released only while live, with or without the direct request
 marker. Linux maps private file pages through page-cache fills, which carry none. -/
 def nativeRead (_strict _lockOwner live : Bool) (prepared : List UInt8) :

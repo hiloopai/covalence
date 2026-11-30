@@ -10,12 +10,11 @@ const PREFIX: &str = "vc.cov.fs.x1.source.";
 const TIMES_PREFIX: &str = "vc.cov.fs.x2.times.";
 const WORKER_PREFIX: &str = "vc.cov.fs.x3.worker.";
 
-/// A profile of the experimental `x1` source-tree family: a chunk size and
-/// an index fan-out for files, with everything else the same.
+/// A filesystem tree profile fixing the file geometry and inode metadata encoding.
 ///
-/// The ID is `vc.cov.fs.x1.source.c<chunk bits>.f<fan-out bits>`, the two
-/// numbers being base-2 logarithms. Trees of different profiles are
-/// unrelated: the same files generally have different roots.
+/// A source profile ID is `vc.cov.fs.x1.source.c<chunk bits>.f<fan-out bits>`.
+/// The two numbers are base-2 logarithms. The same files can produce different
+/// roots under different profiles.
 ///
 /// ```
 /// use covalence_cas_vfs::Profile;
@@ -44,10 +43,16 @@ impl Profile {
         modes: false,
     };
 
-    /// The opt-in worker profile that includes inode timestamps in tree identity.
+    /// The timestamp profile with 1 MiB chunks and a fan-out of 1024.
     pub const TIMESTAMPS: Profile = Profile {
         times: true,
         ..Self::CANDIDATE
+    };
+
+    /// The timestamp profile with 32 KiB chunks and a fan-out of 1024.
+    pub const TIMESTAMPS_32K: Profile = Profile {
+        chunk_bits: 15,
+        ..Self::TIMESTAMPS
     };
 
     /// The single-owner worker profile with portable times and nine permission bits.
@@ -160,6 +165,9 @@ impl FromStr for Profile {
         }
         if id == "vc.cov.fs.x2.times.c20.f10" {
             return Ok(Self::TIMESTAMPS);
+        }
+        if id == "vc.cov.fs.x2.times.c15.f10" {
+            return Ok(Self::TIMESTAMPS_32K);
         }
         let parsed = (|| {
             let (chunk, fanout) = id.strip_prefix(PREFIX)?.split_once('.')?;

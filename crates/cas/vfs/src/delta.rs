@@ -43,12 +43,21 @@ pub enum Edit {
 }
 
 impl Edit {
-    /// The DRISL value of the edit.
+    /// The DRISL value of the edit using the original directory timestamp encoding.
     pub fn to_value(&self) -> Value {
+        self.to_value_in(Profile::TIMESTAMPS)
+    }
+
+    /// Encode the edit under the specified filesystem profile.
+    pub fn to_value_in(&self, profile: Profile) -> Value {
         match self {
             Edit::Remove => Value::Null,
             Edit::Set(entry) => entry.to_value(),
-            other => other.clone().stored().expect("a set edit").to_value(),
+            other => other
+                .clone()
+                .stored()
+                .expect("a set edit")
+                .to_value(profile),
         }
     }
 
@@ -577,7 +586,10 @@ fn diff_within(
                 failure = Some(TooManyEditsSnafu { limit }.build());
                 None
             }
-            (Ok((path, edit)), _) => Some((edit.key(path).key().clone(), edit.to_value())),
+            (Ok((path, edit)), _) => Some((
+                edit.key(path).key().clone(),
+                edit.to_value_in(basis.profile()),
+            )),
             (Err(error), _) => {
                 failure = Some(error);
                 None
