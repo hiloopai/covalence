@@ -9,7 +9,7 @@ use std::{
 
 use covalence_cas_sqlite::SqliteCas;
 use covalence_lib_dasl::DecodeProfile;
-use covalence_lib_sqlite::{Connection, rusqlite::params};
+use covalence_lib_sqlite::Connection;
 use tempfile::tempdir;
 
 use super::*;
@@ -171,10 +171,10 @@ impl PromotionTarget for TestRemote {
 
     fn persist(&self) -> Result<(), covalence_cas_trait::Error> {
         let db = Connection::open(&self.file).map_err(|e| cas_error(e.into()))?;
-        db.pragma_update(None, "synchronous", "FULL")
+        db.execute_batch("PRAGMA synchronous = FULL")
             .map_err(|e| cas_error(e.into()))?;
         let busy: i64 = db
-            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+            .query_one_with("PRAGMA wal_checkpoint(FULL)", (), |row| row.column(0))
             .map_err(|e| cas_error(e.into()))?;
         if busy != 0 {
             return Err(covalence_cas_trait::Error::Io {
@@ -328,12 +328,11 @@ fn sqlite_commit_failure_does_not_publish_blocks_or_head_and_success_reopens() {
                          BEGIN SELECT RAISE(ABORT, 'injected head write failure'); END;",
         )
         .unwrap();
-    assert!(
-        kv.put(key(84), value(700))
-            .unwrap_err()
-            .to_string()
-            .contains("injected head write failure")
-    );
+    assert!(matches!(
+        kv.put(key(84), value(700)),
+        Err(super::Error::Sqlite { source })
+            if source.code().primary() == covalence_lib_sqlite::ResultCode::CONSTRAINT
+    ));
     assert_eq!(kv.snapshot().root(), old.root());
     assert_eq!(kv.pack_stats().unwrap().unwrap().blocks, before.blocks);
     assert_eq!(kv.get(&key(84)).unwrap(), Some(value(84)));
@@ -355,12 +354,13 @@ fn sqlite_commit_failure_does_not_publish_blocks_or_head_and_success_reopens() {
 fn slots(db: &Connection) -> BTreeMap<Blake3, (i64, Vec<u8>)> {
     db.prepare("SELECT cid, slot, record FROM blocks")
         .unwrap()
-        .query_map([], |row| {
-            let digest: Vec<u8> = row.get(0)?;
-            let cid = Blake3::new(covalence_lib_cid::Format::BLAKE3, &digest).unwrap();
-            Ok((cid, (row.get(1)?, row.get(2)?)))
-        })
+        .rows(())
         .unwrap()
+        .map(|row| {
+            let digest: Vec<u8> = row.column(0)?;
+            let cid = Blake3::new(covalence_lib_cid::Format::BLAKE3, &digest).unwrap();
+            Ok((cid, (row.column(1)?, row.column(2)?)))
+        })
         .collect::<Result<_, _>>()
         .unwrap()
 }
@@ -469,7 +469,7 @@ fn delta_base_corruption_and_disappearance_fail_checked_lookup() {
     assert_eq!(record[0], 1);
     let base = &record[1..33];
     external
-        .execute("UPDATE blocks SET record = x'00ff' WHERE cid = ?1", [base])
+        .execute("UPDATE blocks SET record = x'00ff' WHERE cid = ?1", (base,))
         .unwrap();
     assert!(
         latest
@@ -479,7 +479,7 @@ fn delta_base_corruption_and_disappearance_fail_checked_lookup() {
             .contains("BLAKE3 check")
     );
     external
-        .execute("DELETE FROM blocks WHERE cid = ?1", [base])
+        .execute("DELETE FROM blocks WHERE cid = ?1", (base,))
         .unwrap();
     assert!(
         latest
@@ -491,7 +491,7 @@ fn delta_base_corruption_and_disappearance_fail_checked_lookup() {
     external
         .execute(
             "UPDATE blocks SET record = ?1 WHERE cid = ?2",
-            params![[&[5], &record[1..]].concat(), latest.root().digest()],
+            ([&[5], &record[1..]].concat(), latest.root().digest()),
         )
         .unwrap();
     assert!(

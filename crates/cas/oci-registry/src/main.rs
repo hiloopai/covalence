@@ -11,10 +11,7 @@ use covalence_cas_oci_registry::{
 use covalence_cas_sqlite::{Sha256Policy, SqliteCas};
 use covalence_lib_cli::clap::{self, Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use covalence_lib_error::BoxError;
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{Transaction, TransactionBehavior, params},
-};
+use covalence_lib_sqlite::{Connection, Transaction};
 use covalence_oci_spec::{Digest, Manifest, PlatformSelector, Reference};
 use serde_json::json;
 
@@ -171,7 +168,7 @@ fn remember(
             update_catalog(tx, cas, |map| Ok(map.record_import(image, &pinned)?))?;
         }
         tx.execute("INSERT INTO images VALUES (?1, ?2) ON CONFLICT(manifest) DO UPDATE SET record=excluded.record",
-            params![image.manifest().digest.as_str(), image.record().to_string()])?;
+            (&(image.manifest().digest.as_str()), &(image.record().to_string())))?;
         Ok(())
     })
 }
@@ -184,13 +181,13 @@ fn catalog_transaction(
     dir: &Path,
     run: impl FnOnce(&Transaction<'_>) -> Result<(), BoxError>,
 ) -> Result<(), BoxError> {
-    let mut db = Connection::open(dir.join("images.db"))?;
+    let db = Connection::open(dir.join("images.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS images (manifest TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS rosetta (id INTEGER PRIMARY KEY CHECK(id = 0), root TEXT NOT NULL);
     ")?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = Transaction::immediate(&db)?;
     run(&tx)?;
     tx.commit()?;
     Ok(())
@@ -201,9 +198,10 @@ fn update_catalog(
     cas: Arc<SqliteCas>,
     update: impl FnOnce(&mut Rosetta) -> Result<(), BoxError>,
 ) -> Result<(), BoxError> {
-    let previous: Option<String> = tx
-        .query_row("SELECT root FROM rosetta WHERE id=0", [], |row| row.get(0))
-        .optional()?;
+    let previous: Option<String> =
+        tx.query_row_with("SELECT root FROM rosetta WHERE id=0", (), |row| {
+            row.column(0)
+        })?;
     let mut map = match previous {
         Some(root) => Rosetta::open(cas, root.parse()?),
         None => Rosetta::empty(cas)?,
@@ -211,7 +209,7 @@ fn update_catalog(
     update(&mut map)?;
     tx.execute(
         "INSERT INTO rosetta VALUES (0, ?1) ON CONFLICT(id) DO UPDATE SET root=excluded.root",
-        [map.root().to_string()],
+        (map.root().to_string(),),
     )?;
     Ok(())
 }
@@ -219,17 +217,13 @@ fn update_catalog(
 #[cfg(unix)]
 fn reopen(path: &Path, manifest: &Digest) -> Result<(Arc<SqliteCas>, Image), BoxError> {
     let cas = Arc::new(SqliteCas::open(path.join("cas.db"))?);
-    let db = Connection::open_with_flags(
-        path.join("images.db"),
-        covalence_lib_sqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db = Connection::open_read_only(path.join("images.db"))?;
     let record: String = db
-        .query_row(
+        .query_row_with(
             "SELECT record FROM images WHERE manifest=?1",
-            [manifest.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?
+            (manifest.as_str(),),
+            |row| row.column(0),
+        )?
         .ok_or("manifest has no retained image record")?;
     let image = Image::open(cas.clone(), record.parse()?, Limits::default())?;
     if image.manifest().digest != *manifest {

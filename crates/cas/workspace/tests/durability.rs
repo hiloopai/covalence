@@ -73,7 +73,7 @@ fn restore(store: &Store, receipt: &Receipt) -> Result<(), covalence_cas_vfs::Er
 fn advance_fence(workspace: &Workspace) {
     let db = Connection::open(workspace.dir().join("journal.sqlite")).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
-    db.execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", [])
+    db.execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", ())
         .unwrap();
 }
 
@@ -120,8 +120,8 @@ fn a_newer_fence_stops_edits_and_replays_without_changing_the_revision() {
     // Nothing moved: the revision, the content and the receipt.
     let db = Connection::open(workspace.dir().join("journal.sqlite")).unwrap();
     let persisted: i64 = db
-        .query_row("SELECT revision FROM ws_state WHERE id = 1", [], |row| {
-            row.get(0)
+        .query_one_with("SELECT revision FROM ws_state WHERE id = 1", (), |row| {
+            row.column(0)
         })
         .unwrap();
     assert_eq!(persisted as u64, revision);

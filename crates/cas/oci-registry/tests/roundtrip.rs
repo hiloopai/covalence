@@ -351,7 +351,9 @@ fn push_pull_layout_referrers_and_project_with_bearer_exchange() -> Result<(), B
         assert_eq!(summary["rootfs_cid"], pulled.rootfs().root().to_string());
         let db = covalence_lib_sqlite::Connection::open(cas.join("images.db"))?;
         let catalog_root: String =
-            db.query_row("SELECT root FROM rosetta WHERE id=0", [], |row| row.get(0))?;
+            db.query_one_with("SELECT root FROM rosetta WHERE id=0", (), |row| {
+                row.column(0)
+            })?;
         let catalog = covalence_cas_oci::Rosetta::open(
             Arc::new(SqliteCas::open(cas.join("cas.db"))?),
             catalog_root.parse()?,
@@ -378,7 +380,9 @@ fn push_pull_layout_referrers_and_project_with_bearer_exchange() -> Result<(), B
         served.admit_imported(&isolated, &attest.digest, catalog_root)?;
         let serving_db = covalence_lib_sqlite::Connection::open(cas.join("refs.db"))?;
         let serving_root: String =
-            serving_db.query_row("SELECT root FROM rosetta WHERE id=0", [], |row| row.get(0))?;
+            serving_db.query_one_with("SELECT root FROM rosetta WHERE id=0", (), |row| {
+                row.column(0)
+            })?;
         let serving_map = covalence_cas_oci::Rosetta::open(
             Arc::new(SqliteCas::open(cas.join("cas.db"))?),
             serving_root.parse()?,

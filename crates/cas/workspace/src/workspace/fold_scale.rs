@@ -1,10 +1,7 @@
 //! The fold must not reread the shared ancestors of every inode in a detached tree.
 //! Before #114 those lookups made the work quadratic in the depth of a chain.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::{num::NonZeroU32, sync::atomic::Ordering};
 
 use covalence_cas_vfs::{Path, Profile, Tree};
 
@@ -16,7 +13,7 @@ use crate::{
 /// Directories in each removed tree.
 const SIZE: usize = 128;
 /// SQLite VM instructions per progress callback.
-const STEP_INTERVAL: i32 = 100;
+const STEP_INTERVAL: NonZeroU32 = NonZeroU32::MIN;
 
 /// How the removed directories are nested.
 #[derive(Clone, Copy, Debug)]
@@ -75,26 +72,10 @@ fn commit_work(shape: Shape, held: bool) -> usize {
         })
         .unwrap();
     workspace.build(&request_id).unwrap();
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let progress = Arc::clone(&ticks);
-    workspace
-        .live()
-        .db
-        .progress_handler(
-            STEP_INTERVAL,
-            Some(move || {
-                progress.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
+    let ticks = workspace.live().db.count_progress(STEP_INTERVAL).unwrap();
     workspace.commit(&request_id, Commit::Local).unwrap();
-    let instructions = ticks.load(Ordering::Relaxed) * STEP_INTERVAL as usize;
-    workspace
-        .live()
-        .db
-        .progress_handler(0, None::<fn() -> bool>)
-        .unwrap();
+    let instructions = ticks.load(Ordering::Relaxed) * STEP_INTERVAL.get() as usize;
+    workspace.live().db.stop_counting_progress();
 
     for ino in made {
         let attr = workspace.getattr(ino);

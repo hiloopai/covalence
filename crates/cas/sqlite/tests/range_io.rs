@@ -22,7 +22,8 @@ fn read_bytes() -> u64 {
 fn auto_vacuum(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
-        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .query_row_with("PRAGMA auto_vacuum", (), |row| row.column(0))
+        .unwrap()
         .unwrap()
 }
 

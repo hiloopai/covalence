@@ -4,10 +4,7 @@ use std::{
 };
 
 use covalence_cas_oci::{Evidence, ImageError};
-use covalence_lib_sqlite::{
-    OptionalExtension,
-    rusqlite::{Transaction, params},
-};
+use covalence_lib_sqlite::Transaction;
 use covalence_oci_spec::{Descriptor, Digest, Index, Manifest, Name, Reference, media_type};
 use hyper::{HeaderMap, Method, StatusCode};
 use serde_json::json;
@@ -169,9 +166,9 @@ impl Route {
             .transaction(writes, |tx| match (self.kind, &self.method) {
                 (Kind::Blob, &Method::DELETE) => {
                     let digest = parse_digest(target)?;
-                    let changed = tx.execute(
+                    let changed = tx.execute_changed(
                         "DELETE FROM blobs WHERE repo=?1 AND digest=?2",
-                        params![repo, digest.as_str()],
+                        (&(repo), &(digest.as_str())),
                     )?;
                     removed(changed, "BLOB_UNKNOWN")
                 }
@@ -186,7 +183,7 @@ impl Route {
                         }
                     };
                     removed(
-                        tx.execute(statement, params![repo, key])?,
+                        tx.execute_changed(statement, (&(repo), &(key)))?,
                         "MANIFEST_UNKNOWN",
                     )
                 }
@@ -231,8 +228,7 @@ impl Route {
                 }
             };
             let descriptor: String = tx
-                .query_row(statement, params![repo, reference.as_str()], |r| r.get(0))
-                .optional()?
+                .query_row_with(statement, (&(repo), &(reference.as_str())), |r| r.column(0))?
                 .ok_or_else(|| unknown("MANIFEST_UNKNOWN"))?;
             let descriptor: Descriptor =
                 serde_json::from_str(&descriptor).map_err(|_| Error::State)?;
@@ -280,7 +276,7 @@ impl Route {
             );
         }
         let id = Uuid::new_v4().to_string();
-        tx.execute("INSERT INTO uploads VALUES (?1, ?2, 0)", params![repo, id])?;
+        tx.execute("INSERT INTO uploads VALUES (?1, ?2, 0)", (&(repo), &(id)))?;
         let size = payload.size;
         refs::append(tx, repo, &id, 0, payload.reader())?;
         Ok(upload_reply(repo, &id, size, StatusCode::ACCEPTED))
@@ -303,7 +299,7 @@ impl Route {
         if self.method == Method::DELETE {
             tx.execute(
                 "DELETE FROM uploads WHERE repo=?1 AND id=?2",
-                params![repo, id],
+                (&(repo), &(id)),
             )?;
             return Ok(empty(StatusCode::NO_CONTENT));
         }
@@ -330,7 +326,7 @@ impl Route {
         let reply = self.publish_blob(server, tx, digest, end, previous.chain(payload.reader()))?;
         tx.execute(
             "DELETE FROM uploads WHERE repo=?1 AND id=?2",
-            params![repo, id],
+            (&(repo), &(id)),
         )?;
         Ok(reply)
     }
@@ -377,10 +373,10 @@ impl Route {
         let details = ManifestDetails::parse(media, &bytes)?;
         for child in &details.children {
             let present = if details.index {
-                tx.query_row(
+                tx.query_one_with(
                     "SELECT EXISTS(SELECT 1 FROM manifests WHERE repo=?1 AND digest=?2)",
-                    params![repo, child.digest.as_str()],
-                    |row| row.get(0),
+                    (&(repo), &(child.digest.as_str())),
+                    |row| row.column(0),
                 )?
             } else {
                 refs::has_blob(tx, repo, child.digest.as_str())?
@@ -404,7 +400,7 @@ impl Route {
             tx.execute(
                 "INSERT INTO tags VALUES (?1, ?2, ?3)
                 ON CONFLICT(repo,tag) DO UPDATE SET digest=excluded.digest",
-                params![repo, tag.as_str(), digest.as_str()],
+                (&(repo), &(tag.as_str()), &(digest.as_str())),
             )?;
         }
         let mut reply = created(repo, "manifests", &digest);
@@ -416,11 +412,11 @@ impl Route {
 
     fn tags(&self, tx: &Transaction<'_>, query: &Query<'_>) -> Result<Reply, Failure> {
         let repo = self.repo.as_str();
-        let exists = tx.query_row(
+        let exists = tx.query_one_with(
             "SELECT EXISTS(SELECT 1 FROM blobs WHERE repo=?1)
             OR EXISTS(SELECT 1 FROM manifests WHERE repo=?1)",
-            [repo],
-            |r| r.get::<_, bool>(0),
+            (repo,),
+            |r| r.column::<bool>(0),
         )?;
         if !exists {
             return Err(unknown("NAME_UNKNOWN"));
@@ -431,10 +427,12 @@ impl Route {
                 ORDER BY tag COLLATE NOCASE, tag LIMIT ?3",
         )?;
         let mut tags = stmt
-            .query_map(
-                params![repo, query.get("last").unwrap_or_default(), n as i64 + 1],
-                |r| r.get::<_, String>(0),
-            )?
+            .rows((
+                &(repo),
+                &(query.get("last").unwrap_or_default()),
+                &(n as i64 + 1),
+            ))?
+            .map(|r| r.column::<String>(0))
             .collect::<Result<Vec<_>, _>>()?;
         let more = tags.len() > n;
         tags.truncate(n);
@@ -464,16 +462,14 @@ impl Route {
             ORDER BY digest LIMIT ?5",
         )?;
         let mut rows = stmt
-            .query_map(
-                params![
-                    repo,
-                    digest.as_str(),
-                    query.get("last").unwrap_or_default(),
-                    filter,
-                    n as i64 + 1
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?
+            .rows(&[
+                covalence_lib_sqlite::ToSql::to_sql(&(repo)),
+                covalence_lib_sqlite::ToSql::to_sql(&(digest.as_str())),
+                covalence_lib_sqlite::ToSql::to_sql(&(query.get("last").unwrap_or_default())),
+                covalence_lib_sqlite::ToSql::to_sql(&(filter)),
+                covalence_lib_sqlite::ToSql::to_sql(&(n as i64 + 1)),
+            ])?
+            .map(|row| Ok((row.column::<String>(0)?, row.column::<String>(1)?)))
             .collect::<Result<Vec<_>, _>>()?;
         let more = rows.len() > n;
         rows.truncate(n);
@@ -560,12 +556,12 @@ impl ManifestDetails {
         tx.execute(
             "INSERT INTO manifests VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(repo,digest) DO UPDATE SET descriptor=excluded.descriptor",
-            params![
-                repo,
-                digest.as_str(),
-                descriptor.to_string(),
-                self.subject.as_ref().map(Digest::as_str),
-                self.artifact
+            &[
+                covalence_lib_sqlite::ToSql::to_sql(&(repo)),
+                covalence_lib_sqlite::ToSql::to_sql(&(digest.as_str())),
+                covalence_lib_sqlite::ToSql::to_sql(&(descriptor.to_string())),
+                covalence_lib_sqlite::ToSql::to_sql(&(self.subject.as_ref().map(Digest::as_str))),
+                covalence_lib_sqlite::ToSql::to_sql(&(self.artifact)),
             ],
         )?;
         Ok(())

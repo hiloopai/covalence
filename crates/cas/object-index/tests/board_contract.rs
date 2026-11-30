@@ -1066,19 +1066,18 @@ fn replays_every_board_contract_vector() {
 #[test]
 fn caller_owned_sqlite_transaction_installs_or_rolls_back_the_whole_plan()
 -> Result<(), Box<dyn std::error::Error>> {
-    use covalence_lib_sqlite::{Connection, OptionalExtension, rusqlite::params};
+    use covalence_lib_sqlite::{Connection, Transaction};
 
     struct TransactionReader<'a>(&'a Connection);
 
     impl Get for TransactionReader<'_> {
         fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, StoreError> {
             self.0
-                .query_row(
+                .query_row_with(
                     "SELECT bytes FROM blocks WHERE cid = ?1",
-                    [key.to_bytes()],
-                    |row| row.get::<_, Vec<u8>>(0).map(Bytes::from),
+                    (key.to_bytes(),),
+                    |row| row.column::<Vec<u8>>(0).map(Bytes::from),
                 )
-                .optional()
                 .map_err(|source| StoreError::Backend {
                     source: Box::new(source),
                 })
@@ -1088,12 +1087,11 @@ fn caller_owned_sqlite_transaction_installs_or_rolls_back_the_whole_plan()
     impl PlanSource for TransactionReader<'_> {
         fn block_size(&self, key: &Cid) -> Result<Option<u64>, StoreError> {
             self.0
-                .query_row(
+                .query_row_with(
                     "SELECT length(bytes) FROM blocks WHERE cid = ?1",
-                    [key.to_bytes()],
-                    |row| row.get::<_, i64>(0),
+                    (key.to_bytes(),),
+                    |row| row.column::<i64>(0),
                 )
-                .optional()
                 .map(|size| size.map(|size| size as u64))
                 .map_err(|source| StoreError::Backend {
                     source: Box::new(source),
@@ -1101,7 +1099,7 @@ fn caller_owned_sqlite_transaction_installs_or_rolls_back_the_whole_plan()
         }
     }
 
-    let mut db = Connection::open_in_memory()?;
+    let db = Connection::open_in_memory()?;
     db.execute_batch(
         "CREATE TABLE blocks (cid BLOB PRIMARY KEY, bytes BLOB NOT NULL);
          CREATE TABLE head (generation INTEGER PRIMARY KEY, cid BLOB);
@@ -1113,10 +1111,11 @@ fn caller_owned_sqlite_transaction_installs_or_rolls_back_the_whole_plan()
     builder.put(object(1), &Value::Null)?;
     let plan = builder.finish(vec![], Value::Null)?;
     for commit in [false, true] {
-        let tx = db.transaction()?;
-        let (generation, head) = tx.query_row("SELECT generation, cid FROM head", [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
-        })?;
+        let tx = Transaction::deferred(&db)?;
+        let (generation, head) =
+            tx.query_one_with("SELECT generation, cid FROM head", (), |row| {
+                Ok((row.column::<i64>(0)?, row.column::<Option<Vec<u8>>>(1)?))
+            })?;
         let head = head.as_deref().map(BlockId::from_bytes).transpose()?;
         plan.validate(
             &TransactionReader(&tx),
@@ -1127,26 +1126,26 @@ fn caller_owned_sqlite_transaction_installs_or_rolls_back_the_whole_plan()
         for block in &plan.writes {
             tx.execute(
                 "INSERT INTO blocks VALUES (?1, ?2)",
-                params![block.cid().to_bytes(), block.bytes().as_ref()],
+                (&(block.cid().to_bytes()), &(block.bytes().as_ref())),
             )?;
         }
         tx.execute(
             "UPDATE head SET generation = ?1, cid = ?2",
-            params![generation + 1, plan.new_commit.to_bytes()],
+            (&(generation + 1), &(plan.new_commit.to_bytes())),
         )?;
         tx.execute(
             "INSERT INTO outbox VALUES (?1)",
-            [plan.new_commit.to_bytes()],
+            (plan.new_commit.to_bytes(),),
         )?;
         if commit {
             tx.commit()?;
         } else {
             tx.rollback()?;
         }
-        let counts = db.query_row(
+        let counts = db.query_one_with(
             "SELECT (SELECT count(*) FROM blocks), (SELECT generation FROM head), (SELECT count(*) FROM outbox)",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            (),
+            |row| Ok((row.column::<i64>(0)?, row.column::<i64>(1)?, row.column::<i64>(2)?)),
         )?;
         assert_eq!(
             counts,

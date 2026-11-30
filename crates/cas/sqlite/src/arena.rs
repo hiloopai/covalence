@@ -5,17 +5,19 @@ use covalence_cas_trait::{
 use covalence_lib_cid::{Cid, Fact, Hashed, storage};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::{Connection, OptionalExtension, rusqlite::params};
+use covalence_lib_sqlite::Connection;
 
-use super::{BlockWrite, Sha256Policy, SqliteCas, UnknownStorage, backend};
+use super::{
+    BlockWrite, Sha256Policy, SqliteCas, Transaction, UnknownStorage, backend, require_row,
+};
 
-pub(super) fn initialize(db: &mut Connection) -> Result<(), Error> {
-    db.pragma_update(None, "foreign_keys", true)
+pub(super) fn initialize(db: &Connection) -> Result<(), Error> {
+    db.execute_batch("PRAGMA foreign_keys = ON")
         .map_err(backend)?;
     if initialized(db)? {
         return Ok(());
     }
-    let tx = db.transaction().map_err(backend)?;
+    let tx = Transaction::immediate(db).map_err(backend)?;
     // Another opener may have finished the migration while we waited.
     if initialized(&tx)? {
         return Ok(());
@@ -62,24 +64,25 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), Error> {
     let meta = encode_meta(&Value::Null)?;
     tx.execute(
         "INSERT OR IGNORE INTO arena_scopes (id, policy, argument, metadata) VALUES (0, 0, ?1, ?2)",
-        params![0_u64.to_be_bytes(), meta],
+        (0_u64.to_be_bytes(), meta),
     )
     .map_err(backend)?;
     tx.commit().map_err(backend)
 }
 
 fn has_arena_root(db: &Connection) -> Result<bool, Error> {
-    db.query_row(
+    db.query_row_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('blobs') WHERE name = 'arena_root')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )
+    .and_then(require_row)
     .map_err(backend)
 }
 
 fn initialized(db: &Connection) -> Result<bool, Error> {
     let complete: bool = db
-        .query_row(
+        .query_row_with(
             "SELECT COUNT(*) = 9 FROM main.sqlite_schema WHERE (type, name) IN (
             ('table', 'arena_scopes'), ('table', 'arena_claims'),
             ('table', 'arena_guards'), ('table', 'arena_guard_blocks'),
@@ -87,18 +90,20 @@ fn initialized(db: &Connection) -> Result<bool, Error> {
             ('index', 'arena_open_children'), ('index', 'arena_claims_by_blob'),
             ('index', 'arena_guard_blocks_by_blob')
         )",
-            [],
-            |row| row.get(0),
+            (),
+            |row| row.column(0),
         )
+        .and_then(require_row)
         .map_err(backend)?;
     if !complete || !has_arena_root(db)? {
         return Ok(false);
     }
-    db.query_row(
+    db.query_row_with(
         "SELECT EXISTS (SELECT 1 FROM arena_scopes WHERE id = 0)",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )
+    .and_then(require_row)
     .map_err(backend)
 }
 
@@ -142,21 +147,19 @@ fn decode_id(value: i64) -> Result<ArenaId, Error> {
 
 fn describe(db: &Connection, id: ArenaId) -> Result<ArenaInfo, Error> {
     let row = db
-        .prepare_cached(
+        .prepare(
             "SELECT parent, policy, argument, metadata, closed FROM arena_scopes WHERE id = ?1",
         )
         .and_then(|mut query| {
-            query
-                .query_row([id.number()], |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get(4)?,
-                    ))
-                })
-                .optional()
+            query.query_row_with((id.number(),), |row| {
+                Ok((
+                    row.column::<Option<i64>>(0)?,
+                    row.column(1)?,
+                    row.column(2)?,
+                    row.column::<Vec<u8>>(3)?,
+                    row.column(4)?,
+                ))
+            })
         })
         .map_err(backend)?;
     let (parent, kind, argument, meta, closed) = row.ok_or(ArenaError::Unknown { id })?;
@@ -173,18 +176,16 @@ fn describe(db: &Connection, id: ArenaId) -> Result<ArenaInfo, Error> {
 
 fn require_open(db: &Connection, id: ArenaId) -> Result<(RetentionPolicy, Option<ArenaId>), Error> {
     let row = db
-        .prepare_cached("SELECT parent, policy, argument, closed FROM arena_scopes WHERE id = ?1")
+        .prepare("SELECT parent, policy, argument, closed FROM arena_scopes WHERE id = ?1")
         .and_then(|mut query| {
-            query
-                .query_row([id.number()], |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                })
-                .optional()
+            query.query_row_with((id.number(),), |row| {
+                Ok((
+                    row.column::<Option<i64>>(0)?,
+                    row.column(1)?,
+                    row.column(2)?,
+                    row.column::<bool>(3)?,
+                ))
+            })
         })
         .map_err(backend)?;
     let (parent, kind, argument, closed) = row.ok_or(ArenaError::Unknown { id })?;
@@ -202,8 +203,8 @@ impl SqliteCas {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut db = self.db();
-        let tx = db.transaction().map_err(backend)?;
+        let db = self.db();
+        let tx = Transaction::immediate(&db).map_err(backend)?;
         let result = f(&tx)?;
         tx.commit().map_err(backend)?;
         Ok(result)
@@ -221,17 +222,18 @@ fn collect(tx: &Connection) -> Result<Reclaimed, Error> {
             AND NOT EXISTS (SELECT 1 FROM arena_guard_blocks WHERE arena_guard_blocks.blobid = blobs.blobid);",
     ).map_err(backend)?;
     let reclaimed = tx
-        .query_row(
+        .query_row_with(
             "SELECT COUNT(*), COALESCE(SUM(octet_length(data)), 0)
          FROM arena_garbage CROSS JOIN blobs USING (blobid)",
-            [],
+            (),
             |row| {
                 Ok(Reclaimed {
-                    blocks: row.get::<_, i64>(0)? as u64,
-                    bytes: row.get::<_, i64>(1)? as u64,
+                    blocks: row.column::<i64>(0)? as u64,
+                    bytes: row.column::<i64>(1)? as u64,
                 })
             },
         )
+        .and_then(require_row)
         .map_err(backend)?;
     tx.execute_batch(
         "DELETE FROM hashes WHERE blobid IN (SELECT blobid FROM arena_garbage);
@@ -244,12 +246,13 @@ fn collect(tx: &Connection) -> Result<Reclaimed, Error> {
 
 fn trim(tx: &Connection, id: i64, budget: u64) -> Result<(), Error> {
     let total = tx
-        .query_row(
+        .query_row_with(
             "SELECT COALESCE(SUM(octet_length(data)), 0)
          FROM arena_claims JOIN blobs USING (blobid) WHERE arena = ?1",
-            [id],
-            |row| row.get::<_, i64>(0),
+            (id,),
+            |row| row.column::<i64>(0),
         )
+        .and_then(require_row)
         .map_err(backend)?;
     let total = total as u64;
     if total <= budget {
@@ -257,20 +260,21 @@ fn trim(tx: &Connection, id: i64, budget: u64) -> Result<(), Error> {
     }
     let mut remaining = total - budget;
     let mut query = tx
-        .prepare_cached(
+        .prepare(
             "SELECT sequence, octet_length(data) FROM arena_claims JOIN blobs USING (blobid)
          WHERE arena = ?1 ORDER BY sequence",
         )
         .map_err(backend)?;
-    let mut rows = query.query([id]).map_err(backend)?;
-    while let Some(row) = rows.next().map_err(backend)? {
-        let seq = row.get::<_, i64>(0).map_err(backend)?;
-        let size = u64::from(row.get::<_, u32>(1).map_err(backend)?);
+    let mut rows = query.rows((id,)).map_err(backend)?;
+    while let Some(mut row) = rows.next().map_err(backend)? {
+        let seq = row.column::<i64>(0).map_err(backend)?;
+        let size =
+            u64::from(u32::try_from(row.column::<i64>(1).map_err(backend)?).map_err(backend)?);
         if size >= remaining {
             drop(rows);
             tx.execute(
                 "DELETE FROM arena_claims WHERE arena = ?1 AND sequence <= ?2",
-                params![id, seq],
+                (id, seq),
             )
             .map_err(backend)?;
             break;
@@ -287,7 +291,7 @@ fn move_claims(tx: &Connection, id: ArenaId, parent: ArenaId) -> Result<(), Erro
         tx.execute(
             "UPDATE blobs SET arena_root = 1 WHERE blobid IN
              (SELECT blobid FROM arena_claims WHERE arena = ?1)",
-            [id],
+            (id,),
         )
         .map_err(backend)?;
         return Ok(());
@@ -297,18 +301,18 @@ fn move_claims(tx: &Connection, id: ArenaId, parent: ArenaId) -> Result<(), Erro
     tx.execute(
         "UPDATE arena_claims SET expires = ?3 WHERE arena = ?2 AND blobid IN
          (SELECT blobid FROM arena_claims WHERE arena = ?1)",
-        params![id, parent, expires],
+        (id, parent, expires),
     )
     .map_err(backend)?;
     tx.execute(
         "DELETE FROM arena_claims WHERE arena = ?1 AND blobid IN
          (SELECT blobid FROM arena_claims WHERE arena = ?2)",
-        params![id, parent],
+        (id, parent),
     )
     .map_err(backend)?;
     tx.execute(
         "UPDATE arena_claims SET arena = ?2, expires = ?3 WHERE arena = ?1",
-        params![id, parent, expires],
+        (id, parent, expires),
     )
     .map_err(backend)?;
     Ok(())
@@ -319,18 +323,14 @@ fn guard(tx: &Connection, arena: Option<ArenaId>, root: &Cid) -> Result<i64, Err
     let arena = arena.map(ArenaId::number);
     if let Some(arena) = arena
         && let Some(existing) = tx
-            .prepare_cached("SELECT id FROM arena_guards WHERE arena = ?1 AND root = ?2")
-            .and_then(|mut query| {
-                query
-                    .query_row(params![arena, &encoded], |row| row.get(0))
-                    .optional()
-            })
+            .prepare("SELECT id FROM arena_guards WHERE arena = ?1 AND root = ?2")
+            .and_then(|mut query| query.query_row_with((arena, &encoded), |row| row.column(0)))
             .map_err(backend)?
     {
         return Ok(existing);
     }
     let mut query = tx
-        .prepare_cached(
+        .prepare(
             "SELECT blobid, storage, data FROM hashes JOIN blobs USING (blobid)
          WHERE digest = ?1 AND hashfn = ?2",
         )
@@ -340,28 +340,27 @@ fn guard(tx: &Connection, arena: Option<ArenaId>, root: &Cid) -> Result<i64, Err
             return Ok(None);
         }
         query
-            .query_row(params![key.digest(), key.hash().0 as i64], |row| {
-                let id = row.get::<_, i64>(0)?;
-                let storage: String = row.get(1)?;
+            .query_row_with((key.digest(), key.hash().0 as i64), |row| {
+                let id = row.column::<i64>(0)?;
+                let storage: String = row.column(1)?;
                 Ok(if storage.is_empty() {
-                    Ok((id, Bytes::from(row.get::<_, Vec<u8>>(2)?)))
+                    Ok((id, Bytes::from(row.column::<Vec<u8>>(2)?)))
                 } else {
                     Err(backend(UnknownStorage { storage }))
                 })
             })
-            .optional()
             .map_err(backend)?
             .transpose()
     })?;
-    tx.prepare_cached("INSERT INTO arena_guards (arena, root) VALUES (?1, ?2)")
-        .and_then(|mut statement| statement.execute(params![arena, encoded]))
+    tx.prepare("INSERT INTO arena_guards (arena, root) VALUES (?1, ?2)")
+        .and_then(|mut statement| statement.execute((arena, encoded)))
         .map_err(backend)?;
     let id = tx.last_insert_rowid();
     let mut insert = tx
-        .prepare_cached("INSERT INTO arena_guard_blocks (guard, blobid) VALUES (?1, ?2)")
+        .prepare("INSERT INTO arena_guard_blocks (guard, blobid) VALUES (?1, ?2)")
         .map_err(backend)?;
     for block in blocks {
-        insert.execute(params![id, block]).map_err(backend)?;
+        insert.execute((id, block)).map_err(backend)?;
     }
     Ok(id)
 }
@@ -372,9 +371,9 @@ impl ArenaStorage for SqliteCas {
         let meta = encode_meta(&options.meta)?;
         self.arena_transaction(|tx| {
             require_open(tx, parent)?;
-            tx.prepare_cached(
+            tx.prepare(
                 "INSERT INTO arena_scopes (parent, policy, argument, metadata) VALUES (?1, ?2, ?3, ?4)",
-            ).and_then(|mut stmt| stmt.execute(params![parent.number(), kind, argument, meta]))
+            ).and_then(|mut stmt| stmt.execute((parent.number(), kind, argument, meta)))
                 .map_err(backend)?;
             decode_id(tx.last_insert_rowid())
         })
@@ -402,12 +401,12 @@ impl ArenaStorage for SqliteCas {
                 .map_err(backend)?;
             if id != ArenaId::ROOT {
                 let expires = deadline(policy);
-                tx.prepare_cached(
+                tx.prepare(
                     "INSERT INTO arena_claims (arena, blobid, expires) VALUES (?1, ?2, ?3)
                      ON CONFLICT (arena, blobid) DO UPDATE SET expires = excluded.expires
                      WHERE expires IS NOT excluded.expires",
                 )
-                .and_then(|mut query| query.execute(params![id.number(), block, expires]))
+                .and_then(|mut query| query.execute((id.number(), block, expires)))
                 .map_err(backend)?;
             }
             Ok(write.blake3.into())
@@ -422,11 +421,12 @@ impl ArenaStorage for SqliteCas {
             let Some(block) = Self::find_blob(tx, key.hash(), key.digest())? else {
                 return Ok(false);
             };
-            let count = tx
-                .prepare_cached("DELETE FROM arena_claims WHERE arena = ?1 AND blobid = ?2")
-                .and_then(|mut query| query.execute(params![id.number(), block]))
-                .map_err(backend)?;
-            Ok(count != 0)
+            tx.execute(
+                "DELETE FROM arena_claims WHERE arena = ?1 AND blobid = ?2",
+                (id.number(), block),
+            )
+            .map_err(backend)?;
+            Ok(tx.changes() != 0)
         })
     }
 
@@ -440,11 +440,12 @@ impl ArenaStorage for SqliteCas {
                 return Ok(Reclaimed::default());
             }
             let children = tx
-                .query_row(
+                .query_row_with(
                     "SELECT EXISTS (SELECT 1 FROM arena_scopes WHERE parent = ?1 AND closed = 0)",
-                    [id.number()],
-                    |row| row.get::<_, bool>(0),
+                    (id.number(),),
+                    |row| row.column::<bool>(0),
                 )
+                .and_then(require_row)
                 .map_err(backend)?;
             if children {
                 return Err(ArenaError::OpenChildren { id }.into());
@@ -456,11 +457,11 @@ impl ArenaStorage for SqliteCas {
                     info.parent.ok_or_else(|| backend(InvalidArenaMetadata))?,
                 )?;
             }
-            tx.execute("DELETE FROM arena_claims WHERE arena = ?1", [id.number()])
+            tx.execute("DELETE FROM arena_claims WHERE arena = ?1", (id.number(),))
                 .map_err(backend)?;
             tx.execute(
                 "UPDATE arena_scopes SET closed = 1 WHERE id = ?1",
-                [id.number()],
+                (id.number(),),
             )
             .map_err(backend)?;
             if info.options.policy == RetentionPolicy::ExplicitSweep {
@@ -475,13 +476,13 @@ impl ArenaStorage for SqliteCas {
             let id_number = id.number();
             match describe(tx, id)?.options.policy {
                 RetentionPolicy::PinOnly => {
-                    tx.execute("DELETE FROM arena_claims WHERE arena = ?1", [id_number])
+                    tx.execute("DELETE FROM arena_claims WHERE arena = ?1", (id_number,))
                         .map_err(backend)?;
                 }
                 RetentionPolicy::Ttl { .. } => {
                     tx.execute(
                         "DELETE FROM arena_claims WHERE arena = ?1 AND expires <= ?2",
-                        params![id_number, now()],
+                        (id_number, now()),
                     )
                     .map_err(backend)?;
                 }
@@ -507,11 +508,12 @@ impl ArenaStorage for SqliteCas {
 
     fn unpin_root(&self, id: ArenaId, root: &Cid) -> Result<bool, Error> {
         self.arena_transaction(|tx| {
-            let count = tx
-                .prepare_cached("DELETE FROM arena_guards WHERE arena = ?1 AND root = ?2")
-                .and_then(|mut query| query.execute(params![id.number(), root.to_bytes()]))
-                .map_err(backend)?;
-            Ok(count != 0)
+            tx.execute(
+                "DELETE FROM arena_guards WHERE arena = ?1 AND root = ?2",
+                (id.number(), root.to_bytes()),
+            )
+            .map_err(backend)?;
+            Ok(tx.changes() != 0)
         })
     }
 
@@ -524,8 +526,8 @@ impl ArenaStorage for SqliteCas {
 
     fn release(&self, reader: i64) -> Result<(), Error> {
         self.arena_transaction(|tx| {
-            tx.prepare_cached("DELETE FROM arena_guards WHERE id = ?1 AND arena IS NULL")
-                .and_then(|mut query| query.execute([reader]))
+            tx.prepare("DELETE FROM arena_guards WHERE id = ?1 AND arena IS NULL")
+                .and_then(|mut query| query.execute((reader,)))
                 .map_err(backend)?;
             Ok(())
         })
@@ -557,15 +559,21 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD_DB) {
             let marker = PathBuf::from(&path).with_extension("db.committing");
             let store = SqliteCas::open(path).unwrap();
-            store
-                .db()
-                .commit_hook(Some(move || {
+            {
+                let db = store.db();
+                db.register_deterministic_function("pause_after_delete", 0, move |_| {
                     fs::write(&marker, []).unwrap();
                     loop {
                         thread::park();
                     }
-                }))
+                })
                 .unwrap();
+                db.execute_batch(
+                    "CREATE TEMP TRIGGER pause_before_commit AFTER DELETE ON blobs
+                     BEGIN SELECT pause_after_delete(); END",
+                )
+                .unwrap();
+            }
             let id = std::env::var(CHILD_ID).unwrap().parse().unwrap();
             store
                 .into_dyn()
@@ -601,7 +609,10 @@ mod tests {
         let reached_commit = marker.exists();
         let _ = child.kill();
         assert!(!child.wait().unwrap().success());
-        assert!(reached_commit, "writer failed to reach commit hook");
+        assert!(
+            reached_commit,
+            "writer failed to delete a blob before commit"
+        );
 
         let root = SqliteCas::open(&db).unwrap().into_dyn();
         let arena = root.open_arena(id).unwrap();

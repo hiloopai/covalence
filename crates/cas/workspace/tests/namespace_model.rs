@@ -365,7 +365,7 @@ fn check_journal(ws: &Workspace) {
             "SELECT COUNT(*) FROM ws_node WHERE ino NOT IN (SELECT ino FROM ws_inode)",
         ),
     ] {
-        let count: i64 = db.query_row(query, [], |row| row.get(0)).unwrap();
+        let count: i64 = db.query_one_with(query, (), |row| row.column(0)).unwrap();
         assert_eq!(count, 0, "the journal has {what}");
     }
 }
@@ -706,7 +706,7 @@ fn run(seed: u64, steps: usize, profile: Profile) -> Stats {
                 if rng.below(2) == 0 {
                     Connection::open(&journal)
                         .unwrap()
-                        .execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", [])
+                        .execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", ())
                         .unwrap();
                 }
                 let (reopened, recovery) = store.open_workspace_reporting(ID).unwrap();

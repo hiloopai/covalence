@@ -21,7 +21,7 @@ use covalence_lib_cli::clap::{self, Parser, Subcommand};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::BoxError;
 use covalence_lib_serde::Deserialize;
-use covalence_lib_sqlite::rusqlite::{Connection, OpenFlags};
+use covalence_lib_sqlite::{Blob, Connection, Transaction};
 use covalence_oci_spec::{Descriptor, Digest, Index, Platform, PlatformSelector, media_type};
 use serde_json::{Value, json};
 use sha2::Digest as _;
@@ -348,21 +348,53 @@ fn compare(cas: Arc<dyn Cas>, a: Cid<Bdasl>, b: Cid<Bdasl>) -> Result<Value, Box
     Ok(output)
 }
 
+struct BlobReader<'a> {
+    blob: Blob<'a>,
+    offset: u64,
+}
+
+impl std::io::Read for BlobReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = (self.blob.len() as u64).saturating_sub(self.offset);
+        let amount = buf.len().min(remaining as usize);
+        if amount != 0 {
+            self.blob
+                .read_at_exact(&mut buf[..amount], self.offset as usize)
+                .map_err(std::io::Error::other)?;
+            self.offset += amount as u64;
+        }
+        Ok(amount)
+    }
+}
+
+impl std::io::Seek for BlobReader<'_> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom;
+        self.offset = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(delta) => (self.blob.len() as u64).checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.offset.checked_add_signed(delta),
+        }
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        Ok(self.offset)
+    }
+}
+
 fn scan_sqlite(path: &Path, scanner: &CanaryScanner) -> Result<bool, BoxError> {
     // CAS has no enumeration method. Scan inline SQLite payloads in one
     // read snapshot, including unreferenced objects and WAL-visible data.
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let snapshot = db.transaction()?;
+    let db = Connection::open_read_only(path)?;
+    let snapshot = Transaction::deferred(&db)?;
     let mut select = snapshot.prepare("SELECT blobid, storage FROM blobs ORDER BY blobid")?;
-    let mut rows = select.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let storage: String = row.get(1)?;
+    let mut rows = select.rows(())?;
+    while let Some(mut row) = rows.next()? {
+        let id: i64 = row.column(0)?;
+        let storage: String = row.column(1)?;
         if !storage.is_empty() {
             return Err(invalid("cannot scan non-inline SQLite CAS objects").into());
         }
-        let blob = snapshot.blob_open("main", "blobs", "data", id, true)?;
-        if scanner.scan_blob(blob)? {
+        let blob = snapshot.blob_open("blobs", "data", id)?;
+        if scanner.scan_blob(BlobReader { blob, offset: 0 })? {
             return Ok(true);
         }
     }

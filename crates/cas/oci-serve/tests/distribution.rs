@@ -536,7 +536,8 @@ fn authorization_is_first_and_mounts_do_not_leak_source_membership() -> Result<(
         403,
         "DENIED",
     );
-    let opened: i64 = refs.query_row("SELECT COUNT(*) FROM uploads", [], |row| row.get(0))?;
+    let opened: i64 =
+        refs.query_one_with("SELECT COUNT(*) FROM uploads", (), |row| row.column(0))?;
     assert_eq!(opened, 0);
     for source in [Some("src"), Some("missing"), None] {
         let from = source
@@ -588,9 +589,9 @@ fn corrupt_cas_bytes_never_leave_on_full_head_or_range_reads() -> Result<(), Box
     let digest = registry.upload("repo", b"correct content", &[]);
     let db = Connection::open(dir.path().join("cas.db"))?;
     assert_eq!(
-        db.execute(
+        db.execute_changed(
             "UPDATE blobs SET data=?1 WHERE data=?2",
-            [&b"corrupt content"[..], &b"correct content"[..]]
+            (b"corrupt content", b"correct content")
         )?,
         1
     );
@@ -685,8 +686,8 @@ fn stale_tag_writer_cannot_publish_membership_or_replace_the_winner() -> Result<
     assert_eq!(winner.status(), 201);
     let db = Connection::open(dir.path().join("refs.db"))?;
     let authority = || {
-        db.query_row("SELECT root FROM rosetta WHERE id=0", [], |row| {
-            row.get::<_, String>(0)
+        db.query_one_with("SELECT root FROM rosetta WHERE id=0", (), |row| {
+            row.column::<String>(0)
         })
     };
     let root = authority()?;

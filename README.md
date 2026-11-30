@@ -138,6 +138,8 @@ Configuration:
 
 - [`crates/lib/config`](crates/lib/config/README.md): application directories and typed TOML configuration.
 
+- [`crates/lib/sqlite`](crates/lib/sqlite/README.md): owned SQLite statements and bundled SQLite.
+
 Internal facades, which re-export other crates for the workspace's own use:
 
 - `crates/lib/error`: SNAFU and miette facade and `BoxError`; terminal rendering is opt-in.
@@ -146,7 +148,6 @@ Internal facades, which re-export other crates for the workspace's own use:
 - `crates/lib/python`: PyO3 facade.
 - `crates/lib/rand`: rand facade.
 - `crates/lib/serde`: serialization traits and derives.
-- `crates/lib/sqlite`: rusqlite facade, with SQLite bundled.
 
 Tools:
 

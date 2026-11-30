@@ -9,12 +9,10 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use covalence_lib_cid::Blake3;
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::rusqlite::{
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params,
-};
+use covalence_lib_sqlite::{Connection, Statement};
 
 use crate::bench::Timing;
 
@@ -23,17 +21,32 @@ thread_local! { static READER: usize = NEXT_READER.fetch_add(1, Ordering::Relaxe
 
 /// A WAL-backed control with configurable sync and checkpoint settings.
 pub(super) struct Sqlite {
-    writer: Mutex<Connection>,
-    readers: Vec<Mutex<Connection>>,
+    writer: Mutex<Writer>,
+    readers: Vec<Mutex<Reader>>,
+}
+
+struct Writer {
+    db: Connection,
+    insert: Statement,
+}
+
+struct Reader {
+    db: Connection,
+    select_data: Statement,
+    select_present: Statement,
 }
 
 impl Sqlite {
     pub(super) fn open(path: &Path, full: bool, retain_wal: bool) -> Result<Self> {
         let writer = Connection::open(path)?;
         writer.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")?;
-        writer.pragma_update(None, "synchronous", if full { "FULL" } else { "NORMAL" })?;
+        writer.execute_batch(if full {
+            "PRAGMA synchronous = FULL"
+        } else {
+            "PRAGMA synchronous = NORMAL"
+        })?;
         if retain_wal {
-            writer.pragma_update(None, "wal_autocheckpoint", 0)?;
+            writer.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
         }
         writer.execute_batch(
             "CREATE TABLE IF NOT EXISTS blocks (
@@ -44,15 +57,19 @@ impl Sqlite {
         let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
         let mut readers = Vec::with_capacity(count);
         for _ in 0..count {
-            let reader = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            reader.pragma_update(None, "cache_size", -512)?;
-            readers.push(Mutex::new(reader));
+            let reader = Connection::open_read_only(path)?;
+            reader.execute_batch("PRAGMA cache_size = -512")?;
+            readers.push(Mutex::new(Reader {
+                select_data: reader.prepare("SELECT data FROM blocks WHERE digest = ?1")?,
+                select_present: reader.prepare("SELECT 1 FROM blocks WHERE digest = ?1")?,
+                db: reader,
+            }));
         }
         Ok(Self {
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Writer {
+                insert: writer.prepare("INSERT OR IGNORE INTO blocks VALUES (?1, ?2)")?,
+                db: writer,
+            }),
             readers,
         })
     }
@@ -63,18 +80,16 @@ impl Sqlite {
         let queued = Instant::now();
         let mut writer = self.writer.lock().unwrap();
         let writer_wait_ns = queued.elapsed().as_nanos();
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO blocks VALUES (?1, ?2)")?;
+        let Writer { db, insert } = &mut *writer;
+        let commit_ns = transaction(db, "BEGIN IMMEDIATE", || {
             for (key, body) in proposed.iter().zip(bodies) {
-                insert.execute(params![key.digest(), body.as_ref()])?;
+                insert.execute((key.digest(), body.as_ref()))?;
             }
-        }
-        let start = Instant::now();
-        tx.commit()?;
+            Ok(())
+        })?;
         Ok(Timing {
             writer_wait_ns,
-            commit_ns: Some(start.elapsed().as_nanos()),
+            commit_ns: Some(commit_ns),
             ..Timing::default()
         })
     }
@@ -87,28 +102,32 @@ impl Sqlite {
         payload: bool,
     ) -> Result<Timing> {
         let start = Instant::now();
-        let mut db = READER.with(|i| self.readers[i % self.readers.len()].lock().unwrap());
+        let mut reader = READER.with(|i| self.readers[i % self.readers.len()].lock().unwrap());
         let reader_wait_ns = start.elapsed().as_nanos();
-        let tx = db.transaction()?;
-        if payload {
-            let mut select = tx.prepare_cached("SELECT data FROM blocks WHERE digest = ?1")?;
-            for (key, expected) in keys.iter().zip(bodies) {
-                let data: Vec<u8> = select.query_row([key.digest().as_slice()], |r| r.get(0))?;
-                ensure!(
-                    Blake3::of(&data) == *key && &data[..] == expected.as_ref(),
-                    "SQLite returned different bytes"
-                );
+        let Reader {
+            db,
+            select_data,
+            select_present,
+        } = &mut *reader;
+        transaction(db, "BEGIN", || {
+            if payload {
+                for (key, expected) in keys.iter().zip(bodies) {
+                    let data: Vec<u8> = select_data
+                        .query_row_with((key.digest(),), |row| row.column(0))?
+                        .context("SQLite block is missing")?;
+                    ensure!(
+                        Blake3::of(&data) == *key && &data[..] == expected.as_ref(),
+                        "SQLite returned different bytes"
+                    );
+                }
+            } else {
+                for (i, key) in keys.iter().enumerate() {
+                    let found = select_present.query_row_with((key.digest(),), |_| Ok(()))?;
+                    ensure!(found.is_some() == (i < present), "SQLite presence mismatch");
+                }
             }
-        } else {
-            let mut select = tx.prepare_cached("SELECT 1 FROM blocks WHERE digest = ?1")?;
-            for (i, key) in keys.iter().enumerate() {
-                let found = select
-                    .query_row([key.digest().as_slice()], |_| Ok(()))
-                    .optional()?;
-                ensure!(found.is_some() == (i < present), "SQLite presence mismatch");
-            }
-        }
-        tx.commit()?;
+            Ok(())
+        })?;
         Ok(Timing {
             reader_wait_ns,
             ..Timing::default()
@@ -116,14 +135,29 @@ impl Sqlite {
     }
 
     pub(super) fn checkpoint(&self) -> Result<()> {
-        let busy: i64 = self.writer.lock().unwrap().query_row(
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-            [],
-            |row| row.get(0),
-        )?;
+        let busy: i64 = self
+            .writer
+            .lock()
+            .unwrap()
+            .db
+            .query_row_with("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| row.column(0))?
+            .context("SQLite checkpoint returned no result")?;
         ensure!(busy == 0, "SQLite checkpoint is busy");
         Ok(())
     }
+}
+
+fn transaction(db: &Connection, begin: &str, work: impl FnOnce() -> Result<()>) -> Result<u128> {
+    db.execute_batch(begin)?;
+    let result = work().and_then(|()| {
+        let start = Instant::now();
+        db.execute_batch("COMMIT")?;
+        Ok(start.elapsed().as_nanos())
+    });
+    if result.is_err() {
+        let _ = db.execute_batch("ROLLBACK");
+    }
+    result
 }
 
 #[cfg(test)]
@@ -136,10 +170,14 @@ mod tests {
         let store = Sqlite::open(&dir.path().join("blocks.sqlite"), true, true)?;
         {
             let writer = store.writer.lock().unwrap();
-            let sync: i64 = writer.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-            let auto: i64 =
-                writer.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))?;
-            assert_eq!((sync, auto), (2, 0));
+            let sync: Option<i64> = writer
+                .db
+                .query_row_with("PRAGMA synchronous", (), |row| row.column(0))?;
+            let auto: Option<i64> =
+                writer
+                    .db
+                    .query_row_with("PRAGMA wal_autocheckpoint", (), |row| row.column(0))?;
+            assert_eq!((sync, auto), (Some(2), Some(0)));
         }
 
         let first = Bytes::from_static(b"first");

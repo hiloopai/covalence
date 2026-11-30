@@ -304,17 +304,15 @@ fn reopen_migrated_database_while_another_connection_writes() {
     let key = arena.put("scope payload".into()).unwrap();
     let id = arena.arena_id().unwrap();
 
-    let mut writer = Connection::open(&path).unwrap();
-    let tx = writer
-        .transaction_with_behavior(covalence_lib_sqlite::rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    tx.execute("INSERT INTO meta VALUES ('test-writer', X'01')", [])
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO meta VALUES ('test-writer', X'01')")
         .unwrap();
 
     let reopened = SqliteCas::open(&path).unwrap().into_dyn();
     let reopened_arena = reopened.open_arena(id).unwrap();
     check(&reopened_arena, &[key]);
-    tx.rollback().unwrap();
+    writer.execute_batch("ROLLBACK").unwrap();
     assert_eq!(reopened_arena.close().unwrap(), counted(1, 13));
 }
 
@@ -329,11 +327,8 @@ fn sqlite_legacy_data_and_hash_aliases() {
          CREATE TABLE hashes (digest BLOB, hashfn INTEGER, blobid INTEGER, PRIMARY KEY (digest, hashfn));
          INSERT INTO blobs (blobid, data) VALUES (1, X'6f6c64');",
     ).unwrap();
-    db.execute(
-        "INSERT INTO hashes VALUES (?1, 30, 1)",
-        [old.digest().as_slice()],
-    )
-    .unwrap();
+    db.execute("INSERT INTO hashes VALUES (?1, 30, 1)", (old.digest(),))
+        .unwrap();
     drop(db);
     let root = SqliteCas::open_with(&path, Sha256Policy::Always)
         .unwrap()
@@ -476,9 +471,10 @@ fn aborted_sqlite_close_and_gc_roll_back_every_change() {
     assert_eq!(arena.close().unwrap(), counted(1, 5));
     check(&root, &[kept]);
     assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
-            row.get::<_, i64>(0)
+        db.query_row_with("SELECT COUNT(*) FROM pragma_foreign_key_check", (), |row| {
+            row.column::<i64>(0)
         })
+        .unwrap()
         .unwrap(),
         0
     );

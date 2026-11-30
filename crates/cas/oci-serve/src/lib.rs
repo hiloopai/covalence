@@ -22,7 +22,7 @@ use covalence_cas_oci::ImageError;
 use covalence_cas_sqlite::{Sha256Policy, SqliteCas};
 use covalence_cas_trait::Cas;
 use covalence_lib_error::snafu::Snafu;
-use covalence_lib_sqlite::{Connection, rusqlite};
+use covalence_lib_sqlite::Connection;
 use http_body_util::BodyExt;
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
@@ -118,7 +118,7 @@ pub enum Error {
     #[snafu(context(false), display("registry refs: {source}"))]
     Database {
         /// The SQLite error.
-        source: rusqlite::Error,
+        source: covalence_lib_sqlite::Error,
     },
 }
 

@@ -5,8 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use covalence_lib_cid::{Cid, Fact};
-use covalence_lib_sqlite::rusqlite::{ErrorCode, OpenFlags, params};
-use covalence_lib_sqlite::{Connection, OptionalExtension};
+use covalence_lib_sqlite::{Connection, Transaction};
 
 use crate::{Error, Evidence, IrohProof, Operation, Provider, Query, Scope, View};
 
@@ -14,7 +13,7 @@ const PAGE: u64 = 4096;
 const MIN_PAGES: u64 = 8;
 const APPLICATION_ID: i32 = 0x43564331; // "CVC1"
 
-pub(crate) fn sqlite(error: covalence_lib_sqlite::rusqlite::Error) -> Error {
+pub(crate) fn sqlite(error: covalence_lib_sqlite::Error) -> Error {
     io::Error::other(error).into()
 }
 
@@ -116,29 +115,28 @@ impl DiskCache {
                 return Err(Error::Corrupt);
             }
         }
-        let mut db =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sqlite)?;
+        let db = Connection::open_existing(path).map_err(sqlite)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA page_size=4096; PRAGMA temp_store=MEMORY;
              PRAGMA foreign_keys=ON;",
         )
         .map_err(sqlite)?;
         let page_size: i64 = db
-            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .query_one_with("PRAGMA page_size", (), |r| r.column(0))
             .map_err(sqlite)?;
         // Do not convert other stores or recover a disk journal in this cache path.
         if len != 0 {
-            let id: i32 = db
-                .query_row("PRAGMA application_id", [], |r| r.get(0))
+            let id: i64 = db
+                .query_one_with("PRAGMA application_id", (), |r| r.column(0))
                 .map_err(sqlite)?;
-            if id != APPLICATION_ID {
+            if id != i64::from(APPLICATION_ID) {
                 return Err(Error::Corrupt);
             }
             let partition: (String, String, String, String) = db
-                .query_row(
+                .query_one_with(
                     "SELECT principal, namespace, snapshot, policy FROM partition WHERE id=1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    (),
+                    |r| Ok((r.column(0)?, r.column(1)?, r.column(2)?, r.column(3)?)),
                 )
                 .map_err(sqlite)?;
             if partition.0 != scope.principal()
@@ -153,21 +151,23 @@ impl DiskCache {
             return Err(Error::Corrupt);
         }
         let mode: String = db
-            .query_row("PRAGMA journal_mode=MEMORY", [], |r| r.get(0))
+            .query_one_with("PRAGMA journal_mode=MEMORY", (), |r| r.column(0))
             .map_err(sqlite)?;
         let applied: i64 = db
-            .query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))
+            .query_one_with(&format!("PRAGMA max_page_count={pages}"), (), |r| {
+                r.column(0)
+            })
             .map_err(sqlite)?;
         if mode != "memory" || applied != pages as i64 {
             return Err(Error::Budget);
         }
         // Recency and fills are disposable. Never spend a durable-store sync on
         // a cache transaction; reopened payloads are still checked by CID.
-        db.pragma_update(None, "synchronous", "OFF")
+        db.execute_batch("PRAGMA synchronous = OFF")
             .map_err(sqlite)?;
         if len == 0 {
-            let tx = db.transaction().map_err(sqlite)?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)
+            let tx = Transaction::deferred(&db).map_err(sqlite)?;
+            tx.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}"))
                 .map_err(sqlite)?;
             tx.execute_batch(
                 "CREATE TABLE partition(id INTEGER PRIMARY KEY, principal TEXT NOT NULL,
@@ -180,19 +180,19 @@ impl DiskCache {
             .map_err(sqlite)?;
             tx.execute(
                 "INSERT INTO partition VALUES (1, ?, ?, ?, ?)",
-                params![
+                (
                     scope.principal(),
                     scope.namespace(),
                     scope.snapshot(),
-                    scope.policy_version().to_string()
-                ],
+                    scope.policy_version().to_string(),
+                ),
             )
             .map_err(sqlite)?;
             tx.commit().map_err(sqlite)?;
         }
         let age = db
-            .query_row("SELECT COALESCE(MAX(age), 0) FROM recency", [], |r| {
-                r.get(0)
+            .query_one_with("SELECT COALESCE(MAX(age), 0) FROM recency", (), |r| {
+                r.column(0)
             })
             .map_err(sqlite)?;
         Ok(Self {
@@ -210,12 +210,11 @@ impl Index {
         let cid = key.to_string();
         let payload = self
             .db
-            .query_row(
+            .query_row_with(
                 "SELECT CASE WHEN length(payload) <= ? THEN payload END FROM entries WHERE cid=?",
-                params![i64::try_from(limit).unwrap_or(i64::MAX), cid],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
+                (i64::try_from(limit).unwrap_or(i64::MAX), &cid),
+                |r| r.column::<Option<Vec<u8>>>(0),
             )
-            .optional()
             .map_err(sqlite)?;
         let Some(payload) = payload else {
             return Ok(None);
@@ -225,7 +224,7 @@ impl Index {
         };
         let Ok(fact) = Fact::new(key, payload.into()) else {
             self.db
-                .execute("DELETE FROM entries WHERE cid=?", [&cid])
+                .execute("DELETE FROM entries WHERE cid=?", (&cid,))
                 .map_err(sqlite)?;
             return Ok(None);
         };
@@ -234,7 +233,7 @@ impl Index {
             // The already verified hit is useful even if touching metadata fails.
             let _ = self
                 .db
-                .execute("UPDATE recency SET age=? WHERE cid=?", params![age, cid]);
+                .execute("UPDATE recency SET age=? WHERE cid=?", (age, cid));
         }
         Ok(Some(fact))
     }
@@ -249,10 +248,11 @@ impl Index {
         loop {
             match self.try_insert(&id, age, fact.bytes()) {
                 Ok(()) => return Ok(()),
-                Err(err) if err.sqlite_error_code() == Some(ErrorCode::DiskFull) => (),
+                Err(err) if err.code().primary() == covalence_lib_sqlite::ResultCode::FULL => (),
                 Err(err) => return Err(sqlite(err)),
             }
-            if self.db.execute("DELETE FROM entries WHERE cid=(SELECT cid FROM recency ORDER BY age, cid LIMIT 1)", []).map_err(sqlite)? == 0 {
+            self.db.execute("DELETE FROM entries WHERE cid=(SELECT cid FROM recency ORDER BY age, cid LIMIT 1)", ()).map_err(sqlite)?;
+            if self.db.changes() == 0 {
                 return Ok(());
             }
         }
@@ -263,15 +263,15 @@ impl Index {
         cid: &str,
         age: i64,
         bytes: &[u8],
-    ) -> covalence_lib_sqlite::rusqlite::Result<()> {
-        let tx = self.db.transaction()?;
+    ) -> covalence_lib_sqlite::Result<()> {
+        let tx = Transaction::deferred(&self.db)?;
         tx.execute(
             "INSERT INTO entries VALUES (?, ?) ON CONFLICT(cid) DO NOTHING",
-            params![cid, bytes],
+            (cid, bytes),
         )?;
         tx.execute(
             "INSERT INTO recency VALUES (?, ?) ON CONFLICT(cid) DO UPDATE SET age=excluded.age",
-            params![cid, age],
+            (cid, age),
         )?;
         tx.commit()
     }

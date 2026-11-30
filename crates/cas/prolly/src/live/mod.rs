@@ -74,7 +74,7 @@ pub enum Error {
     #[snafu(context(false), display("SQLite pack: {source}"))]
     Sqlite {
         /// The SQLite error.
-        source: covalence_lib_sqlite::rusqlite::Error,
+        source: covalence_lib_sqlite::Error,
     },
     /// The pack file or its writer lock could not be opened.
     #[snafu(context(false), display("open or lock SQLite pack: {source}"))]

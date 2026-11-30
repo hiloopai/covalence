@@ -5,9 +5,7 @@ use std::sync::Mutex;
 
 use covalence_lib_cid::{Bdasl, Cid, Fact};
 use covalence_lib_dasl::Value;
-use covalence_lib_sqlite::rusqlite::Transaction;
-use covalence_lib_sqlite::rusqlite::{OpenFlags, params};
-use covalence_lib_sqlite::{Connection, OptionalExtension};
+use covalence_lib_sqlite::{Connection, Transaction};
 
 use crate::disk::sqlite;
 use crate::{Error, Evidence, ExportReceipt, Operation, Provider, Query, View, WalkLimits};
@@ -68,14 +66,13 @@ pub struct Archive(Mutex<Connection>);
 impl Archive {
     /// Open an immutable, private copy produced by [`copy`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let db =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sqlite)?;
+        let db = Connection::open_read_only(path).map_err(sqlite)?;
         db.execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(sqlite)?;
-        let id: i32 = db
-            .query_row("PRAGMA application_id", [], |r| r.get(0))
+        let id: i64 = db
+            .query_one_with("PRAGMA application_id", (), |r| r.column(0))
             .map_err(sqlite)?;
-        if id != APPLICATION_ID {
+        if id != i64::from(APPLICATION_ID) {
             return Err(Error::Corrupt);
         }
         Ok(Self(Mutex::new(db)))
@@ -96,9 +93,9 @@ impl Archive {
 
     fn export_metadata(&self, column: &str) -> Result<Vec<u8>, Error> {
         let db = self.0.lock().map_err(|_| Error::Overloaded)?;
-        let has_export: bool = db.query_row(
+        let has_export: bool = db.query_one_with(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checked_export')",
-            [], |row| row.get(0),
+            (), |row| row.column(0),
         ).map_err(sqlite)?;
         if !has_export {
             return Err(Error::Incomplete);
@@ -107,8 +104,7 @@ impl Archive {
             "receipt" => "SELECT receipt FROM checked_export WHERE id=1",
             _ => "SELECT report FROM checked_export WHERE id=1",
         };
-        db.query_row(sql, [], |row| row.get(0))
-            .optional()
+        db.query_row_with(sql, (), |row| row.column(0))
             .map_err(sqlite)?
             .ok_or(Error::Incomplete)
     }
@@ -124,12 +120,12 @@ impl Provider for Archive {
 }
 
 fn read(db: &Connection, key: Cid, limit: usize) -> Result<Option<Fact>, Error> {
-    let row = db.query_row(
+    let row = db.query_row_with(
         "SELECT raw_len, codec, length(payload), CASE WHEN raw_len <= ?1 AND length(payload) <= raw_len
          THEN payload END FROM blocks WHERE cid=?2",
-        params![i64::try_from(limit).unwrap_or(i64::MAX), key.to_string()],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<Vec<u8>>>(3)?)),
-    ).optional().map_err(sqlite)?;
+        (i64::try_from(limit).unwrap_or(i64::MAX), key.to_string()),
+        |r| Ok((r.column::<i64>(0)?, r.column::<i64>(1)?, r.column::<i64>(2)?, r.column::<Option<Vec<u8>>>(3)?)),
+    ).map_err(sqlite)?;
     let Some((raw_len, codec, stored_len, payload)) = row else {
         return Ok(None);
     };
@@ -209,18 +205,18 @@ where
     let working = tempfile::Builder::new()
         .prefix(".covalence-copy-")
         .tempfile_in(parent)?;
-    let mut db = Connection::open(working.path()).map_err(sqlite)?;
+    let db = Connection::open(working.path()).map_err(sqlite)?;
     // The scratch file has no concurrent readers; only the checked commit is published.
     db.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA temp_store=MEMORY;")
         .map_err(sqlite)?;
-    db.pragma_update(None, "application_id", APPLICATION_ID)
+    db.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}"))
         .map_err(sqlite)?;
     db.execute_batch(
         "CREATE TABLE blocks(cid TEXT PRIMARY KEY, raw_len INTEGER NOT NULL,
         codec INTEGER NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID;",
     )
     .map_err(sqlite)?;
-    let tx = db.transaction().map_err(sqlite)?;
+    let tx = Transaction::deferred(&db).map_err(sqlite)?;
     let mut report = CopyReport::default();
     let mut covered = BTreeSet::new();
     let mut compressor = zstd::bulk::Compressor::new(3)?;
@@ -242,18 +238,18 @@ where
         }
         let (codec, payload) = if !packed.is_empty() && packed.len() < raw.len() {
             report.compressed_blocks += 1;
-            (1, packed.as_slice())
+            (1_i64, packed.as_slice())
         } else {
             (0, raw)
         };
         tx.execute(
             "INSERT INTO blocks VALUES (?, ?, ?, ?)",
-            params![
+            (
                 key.to_string(),
                 i64::try_from(raw.len()).map_err(|_| Error::Budget)?,
                 codec,
-                payload
-            ],
+                payload,
+            ),
         )
         .map_err(sqlite)?;
         // The physical reader is also the verifier used before publication.
@@ -280,7 +276,7 @@ where
     }
     let metadata = finish(facts, &tx)?;
     tx.commit().map_err(sqlite)?;
-    db.close().map_err(|(_, err)| sqlite(err))?;
+    drop(db);
     working.as_file().sync_all()?;
     report.file_bytes = working.as_file().metadata()?.len();
     fs::hard_link(working.path(), destination)?;

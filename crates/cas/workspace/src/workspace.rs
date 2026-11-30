@@ -18,7 +18,7 @@ use covalence_cas_vfs::{
 };
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::{Connection, OptionalExtension, rusqlite::params};
+use covalence_lib_sqlite::{Connection, Transaction};
 
 use crate::{
     ApplyEdit, ApplyRequest, Attr, Closure, Commit, Cut, CutState, Durability, DurabilityClass,
@@ -332,17 +332,17 @@ impl Ctx<'_> {
             },
         )?;
         self.db
-            .prepare_cached("INSERT INTO ws_bind (dir, name, ino) VALUES (?1, ?2, ?3)")?
-            .execute(params![dir as i64, name, ino as i64])?;
+            .prepare("INSERT INTO ws_bind (dir, name, ino) VALUES (?1, ?2, ?3)")?
+            .execute((&(dir as i64), &(name), &(ino as i64)))?;
         Ok(ino)
     }
 
     /// The next inode number. Run in a write transaction.
     fn allocate(&self) -> Result<Ino, Error> {
-        let ino: i64 = self.db.query_row(
+        let ino: i64 = self.db.query_one_with(
             "UPDATE ws_state SET next_ino = next_ino + 1 WHERE id = 1 RETURNING next_ino - 1",
-            [],
-            |row| row.get(0),
+            (),
+            |row| row.column(0),
         )?;
         Ok(ino as u64)
     }
@@ -781,10 +781,10 @@ impl Workspace {
         let faults = &self.inner.faults;
         let (seq, value) = journal::transact(&mut live.db, |tx| {
             let seq: Option<i64> = tx
-                .query_row(
+                .query_one_with(
                     "UPDATE ws_state SET revision = revision + 1 WHERE id = 1 AND fence = ?1 RETURNING revision",
-                    [fence as i64],
-                    |row| row.get(0),
+                    (fence as i64,),
+                    |row| row.column(0),
                 )
                 .ok();
             let seq = seq.ok_or(Error::Fenced { fence })? as u64;
@@ -930,19 +930,18 @@ impl Workspace {
         }
         let cached = live
             .db
-            .prepare_cached("SELECT subdirectories FROM ws_listing WHERE dir = ?1")?
-            .query_row([ino as i64], |row| row.get::<_, Option<i64>>(0))
-            .optional()?
+            .prepare("SELECT subdirectories FROM ws_listing WHERE dir = ?1")?
+            .query_row_with((ino as i64,), |row| row.column::<Option<i64>>(0))?
             .flatten();
         let count = if let Some(count) = cached {
             count
         } else {
             let count = ctx.count_subdirectories(ino)?;
-            let mut cache = live.db.prepare_cached(
+            let mut cache = live.db.prepare(
                 "INSERT INTO ws_listing (dir, revision, subdirectories) VALUES (?1, 0, ?2)
                  ON CONFLICT (dir) DO UPDATE SET subdirectories = excluded.subdirectories",
             )?;
-            cache.execute(params![ino as i64, count])?;
+            cache.execute((&(ino as i64), &(count)))?;
             count
         };
         u32::try_from(count + 2).map_err(|_| Error::Unsupported {
@@ -1056,11 +1055,12 @@ impl Workspace {
                 layer,
                 now: Timestamp::EPOCH,
             };
-            tx.prepare_cached("INSERT OR IGNORE INTO ws_listing (dir, revision) VALUES (?1, 0)")?
-                .execute([dir as i64])?;
-            let version =
-                tx.prepare_cached("SELECT revision FROM ws_listing WHERE dir = ?1")?
-                    .query_row([dir as i64], |row| row.get::<_, i64>(0))? as u64;
+            tx.prepare("INSERT OR IGNORE INTO ws_listing (dir, revision) VALUES (?1, 0)")?
+                .execute((dir as i64,))?;
+            let version = tx
+                .prepare("SELECT revision FROM ws_listing WHERE dir = ?1")?
+                .query_one_with((dir as i64,), |row| row.column::<i64>(0))?
+                as u64;
             if let Some(expected) = expected
                 && expected != version
             {
@@ -1752,7 +1752,7 @@ impl Workspace {
             self.inner.faults.check("spool.dir")?;
         }
         journal::durably(&mut live.db, |tx| {
-            tx.execute("UPDATE ws_state SET synced = revision WHERE id = 1", [])?;
+            tx.execute("UPDATE ws_state SET synced = revision WHERE id = 1", ())?;
             self.clear_time_undo(tx)?;
             Ok(())
         })?;
@@ -2065,7 +2065,9 @@ impl Workspace {
         let mut statement = live.db.prepare(
             "SELECT receipt FROM ws_cut WHERE state = 2 AND previous_version >= ?1 ORDER BY previous_version",
         )?;
-        let rows = statement.query_map([version as i64], |row| row.get::<_, Vec<u8>>(0))?;
+        let rows = statement
+            .rows((version as i64,))?
+            .map(|row| row.column::<Vec<u8>>(0));
         let mut receipts = Vec::new();
         for row in rows {
             receipts.push(crate::receipt::decode(&row?)?);
@@ -2207,9 +2209,9 @@ impl Workspace {
         };
         let fence = state.fence;
         journal::durably(&mut live.db, |tx| {
-            let updated = tx.execute(
+            let updated = tx.execute_changed(
                 "UPDATE ws_state SET active = ?1, synced = revision WHERE id = 1 AND fence = ?2 AND active = ?3",
-                params![(frozen + 1) as i64, fence as i64, frozen as i64],
+                (&((frozen + 1) as i64), &(fence as i64), &(frozen as i64)),
             )?;
             if updated != 1 {
                 return Err(Error::Fenced { fence });
@@ -2253,8 +2255,8 @@ impl Workspace {
         let cas = self.inner.store.cas.clone();
         let profile = self.inner.meta.profile;
         let path = self.inner.dir.join("journal.sqlite");
-        let mut db = journal::open_read(&path)?;
-        let tx = db.transaction()?;
+        let db = journal::open_read(&path)?;
+        let tx = Transaction::deferred(&db)?;
         let mut spool = SpoolReader::new(&self.inner.dir.join("spool"));
         let built = Builder {
             db: &tx,
@@ -2326,7 +2328,10 @@ impl Workspace {
             // A symlink keeps no link: mark it with the empty file, and
             // let the fold skip it.
             for ino in &symlinks {
-                tx.execute("UPDATE ws_fold SET size = -1 WHERE ino = ?1", [*ino as i64])?;
+                tx.execute(
+                    "UPDATE ws_fold SET size = -1 WHERE ino = ?1",
+                    (*ino as i64,),
+                )?;
             }
             Ok(())
         })?;
@@ -2444,10 +2449,7 @@ impl Workspace {
     /// The probe does not wait for the workspace mutex or retry a busy database.
     pub fn fence_probe(&self) -> Result<impl FnMut() -> Result<(), Error> + Send + 'static, Error> {
         let fence = self.check_fence()?;
-        let db = Connection::open_with_flags(
-            self.inner.dir.join("journal.sqlite"),
-            covalence_lib_sqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let db = Connection::open_read_only(self.inner.dir.join("journal.sqlite"))?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         Ok(move || journal::check_fence(&db, fence))
     }
@@ -2590,7 +2592,7 @@ impl Workspace {
         journal::durably(&mut live.db, |tx| {
             tx.execute(
                 "UPDATE ws_state SET clean = 1, synced = revision WHERE id = 1",
-                [],
+                (),
             )?;
             self.clear_time_undo(tx)?;
             Ok(())
@@ -2600,7 +2602,7 @@ impl Workspace {
 
     fn clear_time_undo(&self, tx: &Connection) -> Result<(), Error> {
         if self.profile().has_timestamps() {
-            tx.execute("DELETE FROM ws_time_undo", [])?;
+            tx.execute("DELETE FROM ws_time_undo", ())?;
         }
         Ok(())
     }
@@ -2675,7 +2677,8 @@ impl Workspace {
         let used: HashSet<u64> = {
             let mut statement = db.prepare("SELECT DISTINCT layer FROM ws_extent")?;
             statement
-                .query_map([], |row| row.get::<_, i64>(0))?
+                .rows(())?
+                .map(|row| row.column::<i64>(0))
                 .map(|layer| layer.map(|layer| layer as u64))
                 .collect::<Result<_, _>>()?
         };
@@ -2723,13 +2726,13 @@ pub struct Recovery {
 fn fold(tx: &Connection, layer: u64, held: &HashSet<Ino>) -> Result<bool, Error> {
     let folds: HashMap<Ino, (Cid<Bdasl>, i64)> = {
         let mut statement = tx.prepare("SELECT ino, link, size FROM ws_fold")?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.rows(())?.map(|row| {
             Ok((
-                row.get::<_, i64>(0)? as u64,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, i64>(2)?,
+                row.column::<i64>(0)? as u64,
+                row.column::<Vec<u8>>(1)?,
+                row.column::<i64>(2)?,
             ))
-        })?;
+        });
         let mut folds = HashMap::new();
         for row in rows {
             let (ino, link, size) = row?;
@@ -2741,21 +2744,20 @@ fn fold(tx: &Connection, layer: u64, held: &HashSet<Ino>) -> Result<bool, Error>
         if size >= 0 {
             tx.execute(
                 "UPDATE ws_inode SET link = ?2, base_size = ?3 WHERE ino = ?1 AND kind != 2",
-                params![ino as i64, link.to_bytes(), size],
+                (&(ino as i64), &(link.to_bytes()), &(size)),
             )?;
         }
     }
     // Bindings first, so dropping an inode below also drops bindings to it.
     // Statements run once per entry or directory are prepared once.
     {
-        let mut bind = tx.prepare_cached(
-            "INSERT OR REPLACE INTO ws_bind (dir, name, ino) VALUES (?1, ?2, ?3)",
-        )?;
-        let mut unbind = tx.prepare_cached("DELETE FROM ws_bind WHERE dir = ?1 AND name = ?2")?;
+        let mut bind =
+            tx.prepare("INSERT OR REPLACE INTO ws_bind (dir, name, ino) VALUES (?1, ?2, ?3)")?;
+        let mut unbind = tx.prepare("DELETE FROM ws_bind WHERE dir = ?1 AND name = ?2")?;
         for (dir, name, ino) in journal::dirents_in(tx, layer)? {
             match ino {
-                Some(ino) => bind.execute(params![dir as i64, name.as_ref(), ino as i64])?,
-                None => unbind.execute(params![dir as i64, name.as_ref()])?,
+                Some(ino) => bind.execute((&(dir as i64), &(name.as_ref()), &(ino as i64)))?,
+                None => unbind.execute((&(dir as i64), &(name.as_ref())))?,
             };
         }
     }
@@ -2776,11 +2778,11 @@ fn fold(tx: &Connection, layer: u64, held: &HashSet<Ino>) -> Result<bool, Error>
             )?;
             tx.execute(
                 "DELETE FROM ws_node WHERE ino = ?1 AND layer = ?2",
-                params![node.ino as i64, layer as i64],
+                (&(node.ino as i64), &(layer as i64)),
             )?;
             tx.execute(
                 "DELETE FROM ws_extent WHERE ino = ?1 AND layer = ?2",
-                params![node.ino as i64, layer as i64],
+                (&(node.ino as i64), &(layer as i64)),
             )?;
         } else {
             unreachable.insert(node.ino);
@@ -2803,27 +2805,28 @@ fn fold(tx: &Connection, layer: u64, held: &HashSet<Ino>) -> Result<bool, Error>
     let dirs: Vec<Ino> = {
         let mut statement = tx.prepare("SELECT DISTINCT dir FROM ws_dirent WHERE layer = ?1")?;
         statement
-            .query_map([layer as i64], |row| row.get::<_, i64>(0))?
+            .rows((layer as i64,))?
+            .map(|row| row.column::<i64>(0))
             .map(|dir| dir.map(|dir| dir as u64))
             .collect::<Result<_, _>>()?
     };
     {
-        let mut replace = tx.prepare_cached(
+        let mut replace = tx.prepare(
             "DELETE FROM ws_dirent WHERE dir = ?1 AND layer < ?2 AND EXISTS
                (SELECT 1 FROM ws_dirent AS new
                 WHERE new.dir = ?1 AND new.name = ws_dirent.name AND new.layer = ?2)",
         )?;
-        let mut clear = tx.prepare_cached("DELETE FROM ws_dirent WHERE dir = ?1 AND layer = ?2")?;
+        let mut clear = tx.prepare("DELETE FROM ws_dirent WHERE dir = ?1 AND layer = ?2")?;
         for dir in dirs {
             if unreachable.contains(&dir) {
-                replace.execute(params![dir as i64, layer as i64])?;
+                replace.execute((&(dir as i64), &(layer as i64)))?;
             } else {
-                clear.execute(params![dir as i64, layer as i64])?;
+                clear.execute((&(dir as i64), &(layer as i64)))?;
             }
         }
     }
-    tx.execute("DELETE FROM ws_op WHERE layer <= ?1", [layer as i64])?;
-    tx.execute("DELETE FROM ws_fold", [])?;
+    tx.execute("DELETE FROM ws_op WHERE layer <= ?1", (layer as i64,))?;
+    tx.execute("DELETE FROM ws_fold", ())?;
     Ok(kept)
 }
 
@@ -2938,10 +2941,10 @@ fn dead_tree(
             "SELECT ino FROM ws_dirent WHERE dir = ?1 AND ino IS NOT NULL",
             "SELECT ino FROM ws_bind WHERE dir = ?1",
         ] {
-            let mut statement = tx.prepare_cached(query)?;
-            let mut rows = statement.query([dir as i64])?;
-            while let Some(row) = rows.next()? {
-                let child = row.get::<_, i64>(0)? as u64;
+            let mut statement = tx.prepare(query)?;
+            let mut rows = statement.rows((dir as i64,))?;
+            while let Some(mut row) = rows.next()? {
+                let child = row.column::<i64>(0)? as u64;
                 if seen.contains(&child)
                     || !journal::node_at(tx, child, NEWEST)?
                         .is_some_and(|node| node.parent == Some(dir))
@@ -2979,14 +2982,16 @@ fn resize_after_drop(db: &Connection, ino: Ino, layer: u64, portable: bool) -> R
     let mut statement = db.prepare(
         "SELECT seq, op, offset, len FROM ws_op WHERE ino = ?1 AND layer = ?2 ORDER BY id",
     )?;
-    let ops = statement.query_map(params![ino as i64, layer as i64], |row| {
-        Ok((
-            row.get::<_, i64>(0)? as u64,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<i64>>(2)?.map(|value| value as u64),
-            row.get::<_, Option<i64>>(3)?.map(|value| value as u64),
-        ))
-    })?;
+    let ops = statement
+        .rows((&(ino as i64), &(layer as i64)))?
+        .map(|row| {
+            Ok((
+                row.column::<i64>(0)? as u64,
+                row.column::<String>(1)?,
+                row.column::<Option<i64>>(2)?.map(|value| value as u64),
+                row.column::<Option<i64>>(3)?.map(|value| value as u64),
+            ))
+        });
     for op in ops {
         match op? {
             (seq, op, Some(offset), Some(len)) if op == "write" && alive.contains(&seq) => {
@@ -3011,10 +3016,10 @@ fn resize_after_drop(db: &Connection, ino: Ino, layer: u64, portable: bool) -> R
 
 /// Whether `ino` has a row above `layer`.
 fn has_newer(tx: &Connection, ino: Ino, layer: u64) -> Result<bool, Error> {
-    Ok(tx.query_row(
+    Ok(tx.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM ws_node WHERE ino = ?1 AND layer > ?2)",
-        params![ino as i64, layer as i64],
-        |row| row.get::<_, bool>(0),
+        (&(ino as i64), &(layer as i64)),
+        |row| row.column::<bool>(0),
     )?)
 }
 
@@ -3023,13 +3028,16 @@ fn has_newer(tx: &Connection, ino: Ino, layer: u64) -> Result<bool, Error> {
 /// numbered base entries. A later build reads a layer's entries as edits of
 /// their directory, so none may outlive it.
 fn drop_inode(tx: &Connection, ino: Ino) -> Result<(), Error> {
-    tx.execute("DELETE FROM ws_listing WHERE dir = ?1", [ino as i64])?;
+    tx.execute("DELETE FROM ws_listing WHERE dir = ?1", (ino as i64,))?;
     for table in ["ws_node", "ws_extent", "ws_time_undo", "ws_inode"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE ino = ?1"), [ino as i64])?;
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE ino = ?1"),
+            (ino as i64,),
+        )?;
     }
-    tx.execute("DELETE FROM ws_bind WHERE ino = ?1", [ino as i64])?;
-    tx.execute("DELETE FROM ws_dirent WHERE dir = ?1", [ino as i64])?;
-    tx.execute("DELETE FROM ws_bind WHERE dir = ?1", [ino as i64])?;
+    tx.execute("DELETE FROM ws_bind WHERE ino = ?1", (ino as i64,))?;
+    tx.execute("DELETE FROM ws_dirent WHERE dir = ?1", (ino as i64,))?;
+    tx.execute("DELETE FROM ws_bind WHERE dir = ?1", (ino as i64,))?;
     Ok(())
 }
 
@@ -3038,11 +3046,12 @@ fn drop_inode(tx: &Connection, ino: Ino) -> Result<(), Error> {
 /// Returns how many were dropped. An inode whose chain meets an inode with
 /// no row is unreachable.
 fn sweep(db: &mut Connection, layer: u64) -> Result<u64, Error> {
-    let tx = db.transaction()?;
+    let tx = Transaction::deferred(db)?;
     let inos: Vec<Ino> = {
         let mut statement = tx.prepare("SELECT ino FROM ws_inode ORDER BY ino")?;
         statement
-            .query_map([], |row| row.get::<_, i64>(0))?
+            .rows(())?
+            .map(|row| row.column::<i64>(0))
             .map(|ino| ino.map(|ino| ino as u64))
             .collect::<Result<_, _>>()?
     };
@@ -3091,9 +3100,9 @@ fn repair(db: &mut Connection) -> Result<u64, Error> {
     journal::transact(db, |tx| {
         let mut repaired = 0;
         for table in ["ws_dirent", "ws_bind"] {
-            repaired += tx.execute(
+            repaired += tx.execute_changed(
                 &format!("DELETE FROM {table} WHERE dir NOT IN (SELECT ino FROM ws_inode)"),
-                [],
+                (),
             )? as u64;
         }
         let frozen = match journal::unfinished(tx)? {
@@ -3106,9 +3115,8 @@ fn repair(db: &mut Connection) -> Result<u64, Error> {
                  WHERE parent IS NOT NULL AND parent NOT IN (SELECT ino FROM ws_inode)",
             )?;
             statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
-                })?
+                .rows(())?
+                .map(|row| Ok((row.column::<i64>(0)? as u64, row.column::<i64>(1)? as u64)))
                 .collect::<Result<_, _>>()?
         };
         for (ino, layer) in rows {
@@ -3118,7 +3126,7 @@ fn repair(db: &mut Connection) -> Result<u64, Error> {
             if seen(NEWEST)? || frozen.map_or(Ok(false), seen)? {
                 tx.execute(
                     "UPDATE ws_node SET parent = NULL, name = NULL WHERE ino = ?1 AND layer = ?2",
-                    params![ino as i64, layer as i64],
+                    (&(ino as i64), &(layer as i64)),
                 )?;
                 repaired += 1;
             }

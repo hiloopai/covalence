@@ -61,7 +61,7 @@ pub enum Error {
     #[snafu(context(false), display("{source}"))]
     Sqlite {
         /// The SQLite failure.
-        source: covalence_lib_sqlite::rusqlite::Error,
+        source: covalence_lib_sqlite::Error,
     },
     /// A file operation on the authority's directory failed.
     #[snafu(context(false), display("{source}"))]

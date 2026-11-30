@@ -12,7 +12,7 @@ use covalence_cas_workspace::{
     Basis, Commit, CutState, Durability, Error, Ino, Kind, Outcome, ROOT, Receipt, SnapshotRequest,
     Store, Workspace, WorkspaceId,
 };
-use covalence_lib_sqlite::{Connection, rusqlite::OpenFlags};
+use covalence_lib_sqlite::Connection;
 
 const ID: WorkspaceId = WorkspaceId([1; 16]);
 const PROFILE: Profile = Profile::CANDIDATE;
@@ -184,17 +184,13 @@ fn hosted_finalize_cannot_replace_existing_local_pin() {
     let dir = tempfile::tempdir().unwrap();
     let (_store, workspace) = workspace(dir.path());
     let local = committed(&workspace, request(2, Durability::Local));
-    let journal = Connection::open_with_flags(
-        workspace.dir().join("journal.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let journal = Connection::open_read_only(workspace.dir().join("journal.sqlite")).unwrap();
     let pinned = || {
         journal
-            .query_row(
+            .query_one_with(
                 "SELECT tree, version FROM ws_pin WHERE name = ?1",
-                [&local.pin],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                (&local.pin,),
+                |row| Ok((row.column::<Vec<u8>>(0)?, row.column::<i64>(1)?)),
             )
             .unwrap()
     };

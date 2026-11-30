@@ -128,18 +128,18 @@ fn only_checked_local_data_enters_the_range_cache() {
     let db = covalence_lib_sqlite::Connection::open(temp.path().join("blocks.sqlite")).unwrap();
     let expect_cold = || {
         assert_eq!(
-            db.execute(
+            db.execute_changed(
                 "UPDATE blobs SET data=x'ff' WHERE data=cast('basis-payload' as blob)",
-                []
+                ()
             )
             .unwrap(),
             1
         );
         assert!(ws.read(ino, 0, 5).is_err());
         assert_eq!(
-            db.execute(
+            db.execute_changed(
                 "UPDATE blobs SET data=cast('basis-payload' as blob) WHERE data=x'ff'",
-                []
+                ()
             )
             .unwrap(),
             1
@@ -154,9 +154,9 @@ fn only_checked_local_data_enters_the_range_cache() {
     };
     expect_cold();
     assert_eq!(
-        db.execute(
+        db.execute_changed(
             "UPDATE blobs SET data=x'ff' WHERE data=cast('basis-payload' as blob)",
-            [],
+            (),
         )
         .unwrap(),
         1
@@ -166,9 +166,9 @@ fn only_checked_local_data_enters_the_range_cache() {
     assert_eq!(ws.read(ino, 0, 5).unwrap().as_ref(), b"basis");
     assert!(ws.read(ino, 1, 5).is_err());
     assert_eq!(
-        db.execute(
+        db.execute_changed(
             "UPDATE blobs SET data=cast('basis-payload' as blob) WHERE data=x'ff'",
-            [],
+            (),
         )
         .unwrap(),
         1

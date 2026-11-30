@@ -7,7 +7,7 @@ use std::{
 
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Format};
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::{Connection, OptionalExtension, rusqlite::params};
+use covalence_lib_sqlite::{Connection, ResultCode, Transaction};
 
 use crate::node::Node;
 
@@ -95,11 +95,11 @@ impl Pack {
             .open(lock_path)?;
         lock.try_lock().map_err(std::io::Error::from)?;
 
-        let mut db = Connection::open(&path)?;
-        let app: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let db = Connection::open(&path)?;
+        let app: i64 = db.query_one_with("PRAGMA application_id", (), |row| row.column(0))?;
         if app != APP_ID {
             let tables: i64 =
-                db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+                db.query_one_with("SELECT count(*) FROM sqlite_schema", (), |r| r.column(0))?;
             if app != 0 || tables != 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -108,24 +108,30 @@ impl Pack {
                 .into());
             }
         }
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL")?;
         if app == 0 {
-            let tx = db.transaction()?;
-            tx.pragma_update(None, "application_id", APP_ID)?;
+            let tx = Transaction::deferred(&db)?;
+            tx.execute_batch(&format!("PRAGMA application_id = {APP_ID}"))?;
             tx.execute_batch(&format!(
                 "CREATE TABLE blocks {ROW_SCHEMA};
                  CREATE INDEX by_anchor ON blocks(anchor, slot);
                  CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id = 1),
                                         max_depth INTEGER NOT NULL, head BLOB);"
             ))?;
-            tx.execute("INSERT INTO settings VALUES (1, ?1, NULL)", [max_depth])?;
+            tx.execute(
+                "INSERT INTO settings VALUES (1, ?1, NULL)",
+                (i64::from(max_depth),),
+            )?;
             tx.commit()?;
         }
-        let (stored, root): (u8, Option<Vec<u8>>) = db.query_row(
+        let (stored, root): (u8, Option<Vec<u8>>) = db.query_one_with(
             "SELECT max_depth, head FROM settings WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            (),
+            |r| {
+                let depth = u8::try_from(r.column::<i64>(0)?)
+                    .map_err(|_| covalence_lib_sqlite::Error::new(ResultCode::MISMATCH))?;
+                Ok((depth, r.column(1)?))
+            },
         )?;
         if stored != max_depth {
             return Err(Error::DeltaDepth {
@@ -137,10 +143,7 @@ impl Pack {
             .map(|bytes| Cid::<Bdasl>::new(Format::DRISL_BLAKE3, &bytes))
             .transpose()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let reader = Connection::open_with_flags(
-            path,
-            covalence_lib_sqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let reader = Connection::open_read_only(path)?;
         Ok((
             Self {
                 reader: Mutex::new(Reader {
@@ -166,7 +169,7 @@ impl Pack {
         let mut reader = self.reader.lock().unwrap();
         // Every base comes from the same view, even if GC or a repack commits
         // between reading the target row and reading its base.
-        let tx = reader.db.transaction()?;
+        let tx = Transaction::deferred(&reader.db)?;
         let block = resolve(&tx, cid, self.max_depth, None)?;
         tx.commit()?;
         Ok(block.map(|(bytes, depth)| {
@@ -183,16 +186,15 @@ impl Pack {
         head: Option<Cid<Bdasl>>,
     ) -> Result<(), Error> {
         let mut writer = self.writer.lock().unwrap();
-        let tx = writer.db.transaction()?;
+        let tx = Transaction::deferred(&writer.db)?;
         let mut inserted_bytes = 0;
         for PendingBlock { cid, bytes, node } in blocks {
             if tx
-                .query_row(
+                .query_row_with(
                     "SELECT 1 FROM blocks WHERE cid = ?1",
-                    [cid.digest()],
+                    (cid.digest(),),
                     |_| Ok(()),
-                )
-                .optional()?
+                )?
                 .is_some()
             {
                 continue;
@@ -207,7 +209,7 @@ impl Pack {
             let record = delta.unwrap_or_else(|| full(&bytes));
             tx.execute(
                 "INSERT INTO blocks(cid, anchor, record) VALUES (?1, ?2, ?3)",
-                params![cid.digest(), anchor.as_ref().map(Blake3::digest), record],
+                (cid.digest(), anchor.as_ref().map(Blake3::digest), &record),
             )?;
             inserted_bytes +=
                 (cid.digest().len() + anchor.map_or(0, |a| a.digest().len()) + record.len()) as u64;
@@ -215,7 +217,7 @@ impl Pack {
         if let Some(head) = head {
             tx.execute(
                 "UPDATE settings SET head = ?1 WHERE id = 1",
-                [head.digest()],
+                (head.digest(),),
             )?;
         }
         tx.commit()?;
@@ -224,23 +226,23 @@ impl Pack {
     }
 
     pub(super) fn retain(&self, keep: &HashSet<Blake3>) -> Result<usize, Error> {
-        let mut writer = self.writer.lock().unwrap();
-        let tx = writer.db.transaction()?;
+        let writer = self.writer.lock().unwrap();
+        let tx = Transaction::deferred(&writer.db)?;
         let mut bases = HashMap::new();
         tx.execute(
             "CREATE TEMP TABLE retained (cid BLOB PRIMARY KEY) WITHOUT ROWID",
-            [],
+            (),
         )?;
         {
             let mut get = tx.prepare("SELECT substr(record, 1, ?2) FROM blocks WHERE cid = ?1")?;
             let mut mark = tx.prepare("INSERT INTO retained VALUES (?1)")?;
             for &cid in keep {
                 let record: Vec<u8> =
-                    get.query_row(params![cid.digest(), HEADER as i64], |row| row.get(0))?;
+                    get.query_one_with((cid.digest(), HEADER as i64), |row| row.column(0))?;
                 if let Record::Delta { base, .. } = parse(cid, &record, self.max_depth)? {
                     bases.insert(cid, base);
                 }
-                mark.execute([cid.digest()])?;
+                mark.execute((cid.digest(),))?;
             }
         }
         // Materialize every surviving descendant of a dead base. This also
@@ -264,25 +266,26 @@ impl Pack {
         for (cid, record) in materialized {
             tx.execute(
                 "UPDATE blocks SET record = ?1 WHERE cid = ?2",
-                params![record, cid.digest()],
+                (record, cid.digest()),
             )?;
         }
-        let removed = tx.execute(
+        tx.execute(
             "DELETE FROM blocks WHERE cid NOT IN (SELECT cid FROM retained)",
-            [],
+            (),
         )?;
-        tx.execute("DROP TABLE retained", [])?;
+        let removed = tx.changes() as usize;
+        tx.execute("DROP TABLE retained", ())?;
         tx.commit()?;
         Ok(removed)
     }
 
     pub(super) fn stats(&self) -> Result<PackStats, Error> {
         let writer = self.writer.lock().unwrap();
-        let (blocks, record_bytes): (i64, i64) = writer.db.query_row(
+        let (blocks, record_bytes): (i64, i64) = writer.db.query_one_with(
             "SELECT count(*), coalesce(sum(length(cid) + coalesce(length(anchor),0)
                                      + length(record)), 0) FROM blocks",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            (),
+            |row| Ok((row.column(0)?, row.column(1)?)),
         )?;
         Ok(PackStats {
             blocks: blocks as u64,
@@ -293,23 +296,24 @@ impl Pack {
     }
 
     pub(super) fn compact(&self) -> Result<Compaction, Error> {
-        let mut writer = self.writer.lock().unwrap();
-        let tx = writer.db.transaction()?;
+        let writer = self.writer.lock().unwrap();
+        let tx = Transaction::deferred(&writer.db)?;
         let old_root_page = table_page(&tx, "blocks")?;
-        let moved_bases: i64 = tx.query_row(
+        let moved_bases: i64 = tx.query_one_with(
             "SELECT count(DISTINCT substr(record, 2, 32)) FROM blocks
              WHERE substr(record, 1, 1) != x'00'",
-            [],
-            |row| row.get(0),
+            (),
+            |row| row.column(0),
         )?;
-        tx.execute(&format!("CREATE TABLE repacked {ROW_SCHEMA}"), [])?;
+        tx.execute(&format!("CREATE TABLE repacked {ROW_SCHEMA}"), ())?;
         let new_root_page = table_page(&tx, "repacked")?;
-        let moved_blocks = tx.execute(
+        tx.execute(
             "INSERT INTO repacked
              SELECT row_number() OVER (ORDER BY slot) + (SELECT max(slot) FROM blocks),
                     cid, anchor, record FROM blocks",
-            [],
-        )? as u64;
+            (),
+        )?;
+        let moved_blocks = tx.changes();
         tx.execute_batch(
             "DROP TABLE blocks;
              ALTER TABLE repacked RENAME TO blocks;
@@ -329,10 +333,10 @@ impl Pack {
 }
 
 fn table_page(db: &Connection, table: &str) -> Result<u64, Error> {
-    Ok(db.query_row(
+    Ok(db.query_one_with(
         "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
-        [table],
-        |row| row.get::<_, i64>(0),
+        (table,),
+        |row| row.column::<i64>(0),
     )? as u64)
 }
 
@@ -382,9 +386,8 @@ fn resolve(
     expected_depth: Option<u8>,
 ) -> Result<Option<(Bytes, u8)>, Error> {
     let record: Option<Vec<u8>> = db
-        .prepare_cached("SELECT record FROM blocks WHERE cid = ?1")?
-        .query_row([cid.digest()], |row| row.get(0))
-        .optional()?;
+        .prepare("SELECT record FROM blocks WHERE cid = ?1")?
+        .query_row_with((cid.digest(),), |row| row.column(0))?;
     let Some(record) = record else {
         return Ok(None);
     };
@@ -451,9 +454,8 @@ fn choose_delta(
         return Ok(None);
     }
     let candidate: Option<Vec<u8>> = db
-        .prepare_cached("SELECT cid FROM blocks WHERE anchor = ?1 ORDER BY slot DESC LIMIT 1")?
-        .query_row([anchor.digest()], |row| row.get(0))
-        .optional()?;
+        .prepare("SELECT cid FROM blocks WHERE anchor = ?1 ORDER BY slot DESC LIMIT 1")?
+        .query_row_with((anchor.digest(),), |row| row.column(0))?;
     let Some(candidate) = candidate else {
         return Ok(None);
     };

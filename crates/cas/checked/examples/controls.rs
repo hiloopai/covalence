@@ -14,7 +14,7 @@ use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_vfs::closure;
 use covalence_lib_cid::{Blake3, Cid, Fact, Format, Multicodec};
 use covalence_lib_error::BoxError;
-use covalence_lib_sqlite::{Connection, rusqlite::OpenFlags};
+use covalence_lib_sqlite::Connection;
 use serde_json::{Value, json};
 
 const MAX_BLOCK: usize = 64 * 1024 * 1024;
@@ -104,20 +104,20 @@ fn blob_identity(key: Cid) -> Option<Cid> {
 }
 
 fn blob_inventory(path: &str) -> Result<BTreeMap<Cid, usize>, BoxError> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = Connection::open_read_only(path)?;
     let mut statement = db.prepare(
         "SELECT b.blobid, h.digest, CASE WHEN b.storage = '' AND typeof(b.data) = 'blob'
              THEN octet_length(b.data) END
          FROM blobs b LEFT JOIN hashes h ON h.blobid = b.blobid AND h.hashfn = ?1
          ORDER BY b.blobid",
     )?;
-    let mut rows = statement.query([Multicodec::BLAKE3.0 as i64])?;
+    let mut rows = statement.rows((Multicodec::BLAKE3.0 as i64,))?;
     let mut previous = None;
     let mut inventory = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        let blobid: i64 = row.get(0)?;
-        let digest: Vec<u8> = row.get(1)?;
-        let len = usize::try_from(row.get::<_, i64>(2)?)?;
+    while let Some(mut row) = rows.next()? {
+        let blobid: i64 = row.column(0)?;
+        let digest: Vec<u8> = row.column(1)?;
+        let len = usize::try_from(row.column::<i64>(2)?)?;
         let key = Blake3::new(Format::BLAKE3, &digest)?.into();
         if previous == Some(blobid) || inventory.insert(key, len).is_some() {
             return Err("duplicate physical identity in origin inventory".into());
@@ -314,9 +314,9 @@ fn main() -> Result<(), BoxError> {
             }
             // The walk checked distinct archive keys. Reject any extra row,
             // including misplaced source orphans, outside that exact key set.
-            let archive_db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let archive_db = Connection::open_read_only(path)?;
             let archive_blocks: i64 =
-                archive_db.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))?;
+                archive_db.query_one_with("SELECT count(*) FROM blocks", (), |r| r.column(0))?;
             if usize::try_from(archive_blocks)? != blocks {
                 return Err(Error::Corrupt.into());
             }

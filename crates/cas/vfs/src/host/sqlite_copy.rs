@@ -8,10 +8,7 @@ use std::{
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{OpenFlags, params},
-};
+use covalence_lib_sqlite::{Connection, Error as SqlError, ResultCode, ToSql};
 
 use crate::{Profile, Tree, closure};
 
@@ -165,34 +162,30 @@ fn saved_receipt(
     key: &[u8],
 ) -> Result<Option<Receipt>, Error> {
     // Lookup must not create the destination or initialize a receipt table.
-    let db = Connection::open_with_flags(
-        destination,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let db = Connection::open_read_only(destination)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let journal_exists: bool = db.query_row(
+    let journal_exists: bool = db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tree_copy_v1')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     if !journal_exists {
         return Ok(None);
     }
-    let prior = db
-        .query_row(
-            "SELECT source, root, consistency, blocks, bytes FROM tree_copy_v1 WHERE request_id=?1",
-            [request_id],
-            |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u8>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            },
-        )
-        .optional()?;
+    let prior = db.query_row_with(
+        "SELECT source, root, consistency, blocks, bytes FROM tree_copy_v1 WHERE request_id=?1",
+        (request_id,),
+        |r| {
+            Ok((
+                r.column::<Vec<u8>>(0)?,
+                r.column::<String>(1)?,
+                u8::try_from(r.column::<i64>(2)?)
+                    .map_err(|_| SqlError::new(ResultCode::MISMATCH))?,
+                r.column::<i64>(3)?,
+                r.column::<i64>(4)?,
+            ))
+        },
+    )?;
     let Some((source, root, code, blocks, bytes)) = prior else {
         return Ok(None);
     };
@@ -258,7 +251,7 @@ pub fn copy_to(
     let store = SqliteCas::open(&destination)?.into_dyn();
     let db = Connection::open(&destination)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    let journal: String = db.query_one_with("PRAGMA journal_mode", (), |row| row.column(0))?;
     if journal != "wal" {
         return Err(Error::Unsupported {
             reason: "the destination does not support SQLite WAL",
@@ -278,13 +271,17 @@ pub fn copy_to(
     // If those frames were checkpointed, SQLite syncs before recycling them.
     db.execute(
         "INSERT INTO tree_copy_v1 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            request_id,
-            key,
-            root.to_string(),
-            consistency.code(),
-            i64::try_from(copied.blocks).map_err(|_| Error::Receipt)?,
-            i64::try_from(copied.bytes).map_err(|_| Error::Receipt)?
+        &[
+            request_id.to_sql(),
+            key.to_sql(),
+            root.to_string().to_sql(),
+            i64::from(consistency.code()).to_sql(),
+            i64::try_from(copied.blocks)
+                .map_err(|_| Error::Receipt)?
+                .to_sql(),
+            i64::try_from(copied.bytes)
+                .map_err(|_| Error::Receipt)?
+                .to_sql(),
         ],
     )?;
     Ok(Receipt {

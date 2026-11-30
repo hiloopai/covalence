@@ -119,8 +119,8 @@ fn recovery_child() {
                 workspace.fsync(file.ino).unwrap();
             }
             let busy = db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                    row.get::<_, i64>(0)
+                .query_one_with("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| {
+                    row.column::<i64>(0)
                 })
                 .unwrap();
             assert_eq!(busy, 0);
@@ -409,10 +409,10 @@ fn kill_after_block_sync_before_build_record_preserves_both_layers() {
     let db = Connection::open(workspace.dir().join("journal.sqlite")).unwrap();
     for receipt in [first, &second, &third] {
         let roots = db
-            .query_row(
+            .query_one_with(
                 "SELECT tree, origin_delta, previous_delta FROM ws_pin WHERE name = ?1",
-                [&receipt.pin],
-                |row| Ok([row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?]),
+                (&receipt.pin,),
+                |row| Ok([row.column::<Vec<u8>>(0)?, row.column(1)?, row.column(2)?]),
             )
             .unwrap();
         assert_eq!(
@@ -525,7 +525,8 @@ fn interrupted_eof_repair_retries_the_torn_write() {
         .err()
         .expect("EOF repair must fail");
     assert!(
-        matches!(&error, Error::Journal { source } if source.to_string() == "interrupted EOF repair"),
+        matches!(&error, Error::Journal { source }
+            if source.code().primary() == covalence_lib_sqlite::ResultCode::CONSTRAINT),
         "{error}"
     );
 

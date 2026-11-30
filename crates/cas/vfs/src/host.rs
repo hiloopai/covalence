@@ -51,7 +51,7 @@ pub enum Error {
     #[snafu(context(false), display("{source}"))]
     Journal {
         /// The original error.
-        source: covalence_lib_sqlite::rusqlite::Error,
+        source: covalence_lib_sqlite::Error,
     },
     /// The requested source, profile or capture guarantee is unavailable.
     #[snafu(display("unsupported: {reason}"))]

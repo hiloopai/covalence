@@ -1,10 +1,7 @@
 use std::collections::HashSet;
 
 use covalence_lib_cid::Fact;
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{self, Transaction, params},
-};
+use covalence_lib_sqlite::{Connection, Transaction};
 
 use super::*;
 
@@ -17,7 +14,7 @@ pub enum RetainError {
     #[snafu(context(false), display("{source}"))]
     Sqlite {
         /// The database error.
-        source: rusqlite::Error,
+        source: covalence_lib_sqlite::Error,
     },
     /// The closure has an invalid record, missing block, or exceeded budget.
     #[snafu(context(false), display("{source}"))]
@@ -97,11 +94,11 @@ pub(super) fn copy(
     let mut seen = HashSet::from([root]);
     let mut pending = vec![root];
     let mut remaining = limits.bytes;
-    let mut store = tx.prepare_cached(
+    let mut store = tx.prepare(
         "INSERT INTO arena_copy (block, location, data) VALUES (?1, ?2, ?3)
          ON CONFLICT (block, location) DO UPDATE SET data = excluded.data",
     )?;
-    let mut record = tx.prepare_cached("INSERT OR IGNORE INTO arena_closure VALUES (?1, ?2)")?;
+    let mut record = tx.prepare("INSERT OR IGNORE INTO arena_closure VALUES (?1, ?2)")?;
 
     while let Some(cid) = pending.pop() {
         if seen.len() as u64 > limits.blocks {
@@ -135,9 +132,9 @@ pub(super) fn copy(
         }
         let block = cid.to_bytes();
         checkpoint();
-        store.execute(params![block, location, fact.bytes().as_ref()])?;
+        store.execute((&(block), &(location), &(fact.bytes().as_ref())))?;
         checkpoint();
-        record.execute(params![root_key, block])?;
+        record.execute((&(root_key), &(block)))?;
         checkpoint();
     }
     Ok(())
@@ -149,9 +146,8 @@ pub(super) fn claim_root(
     name: &str,
 ) -> Result<Option<Cid<Bdasl>>, RetainError> {
     let root = db
-        .prepare_cached("SELECT root FROM arena_claim WHERE kind = ?1 AND name = ?2")?
-        .query_row(params![kind, name], |row| row.get::<_, Vec<u8>>(0))
-        .optional()?;
+        .prepare("SELECT root FROM arena_claim WHERE kind = ?1 AND name = ?2")?
+        .query_row_with((&(kind), &(name)), |row| row.column::<Vec<u8>>(0))?;
     root.map(|bytes| Cid::from_bytes(&bytes).map_err(|_| Error::InvalidRecord.into()))
         .transpose()
 }
@@ -166,11 +162,11 @@ pub(super) fn add_claim(
         return Err(RetainError::ClaimConflict);
     }
     let root_key = root.to_bytes();
-    let mut blocks = tx.prepare_cached("SELECT block FROM arena_closure WHERE root = ?1")?;
-    let mut blocks = blocks.query([&root_key])?;
+    let mut blocks = tx.prepare("SELECT block FROM arena_closure WHERE root = ?1")?;
+    let mut blocks = blocks.rows((&root_key,))?;
     let mut has_root = false;
-    while let Some(row) = blocks.next()? {
-        let key = row.get::<_, Vec<u8>>(0)?;
+    while let Some(mut row) = blocks.next()? {
+        let key = row.column::<Vec<u8>>(0)?;
         let cid = Cid::from_bytes(&key).map_err(|_| Error::InvalidRecord)?;
         if read(tx, &cid)?.is_none() {
             return Err(RetainError::Incomplete { root });
@@ -180,16 +176,16 @@ pub(super) fn add_claim(
     if !has_root {
         return Err(RetainError::Incomplete { root });
     }
-    tx.prepare_cached("INSERT OR IGNORE INTO arena_claim VALUES (?1, ?2, ?3)")?
-        .execute(params![kind, name, root_key])?;
+    tx.prepare("INSERT OR IGNORE INTO arena_claim VALUES (?1, ?2, ?3)")?
+        .execute((&(kind), &(name), &(root_key)))?;
     Ok(())
 }
 
 pub(super) fn release(tx: &Transaction<'_>, kind: &str, name: &str) -> Result<bool, RetainError> {
-    Ok(tx
-        .prepare_cached("DELETE FROM arena_claim WHERE kind = ?1 AND name = ?2")?
-        .execute(params![kind, name])?
-        != 0)
+    Ok(tx.execute_changed(
+        "DELETE FROM arena_claim WHERE kind = ?1 AND name = ?2",
+        (kind, name),
+    )? != 0)
 }
 
 pub(super) fn collect(
@@ -199,20 +195,20 @@ pub(super) fn collect(
     mut checkpoint: impl FnMut(),
 ) -> Result<bool, RetainError> {
     let block = cid.to_bytes();
-    let present: bool = tx.query_row(
+    let present: bool = tx.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM arena_copy WHERE block = ?1 AND location = ?2)",
-        params![block, location],
-        |row| row.get(0),
+        (&(block), &(location)),
+        |row| row.column(0),
     )?;
     if !present {
         return Ok(false);
     }
-    let guarded: bool = tx.query_row(
+    let guarded: bool = tx.query_one_with(
         "SELECT EXISTS (
             SELECT 1 FROM arena_closure JOIN arena_claim USING (root) WHERE block = ?1
          )",
-        [&block],
-        |row| row.get(0),
+        (&block,),
+        |row| row.column(0),
     )?;
     let has_verified_alternative = match verified_copy(tx, &cid.into(), Some(location)) {
         Ok(copy) => copy.is_some(),
@@ -230,13 +226,13 @@ pub(super) fn collect(
             "DELETE FROM arena_closure WHERE root IN (
                 SELECT root FROM arena_closure WHERE block = ?1
              )",
-            [&block],
+            (&block,),
         )?;
         checkpoint();
     }
     tx.execute(
         "DELETE FROM arena_copy WHERE block = ?1 AND location = ?2",
-        params![block, location],
+        (&(block), &(location)),
     )?;
     checkpoint();
     Ok(true)
@@ -249,9 +245,8 @@ pub(super) fn has_copy(
 ) -> Result<bool, RetainError> {
     let block = cid.to_bytes();
     let data = db
-        .prepare_cached("SELECT data FROM arena_copy WHERE block = ?1 AND location = ?2")?
-        .query_row(params![block, location], |row| row.get::<_, Vec<u8>>(0))
-        .optional()?;
+        .prepare("SELECT data FROM arena_copy WHERE block = ?1 AND location = ?2")?
+        .query_row_with((&(block), &(location)), |row| row.column::<Vec<u8>>(0))?;
     let cid = cid.into();
     data.map(|data| {
         Fact::new(cid, data.into())
@@ -272,10 +267,8 @@ pub(super) fn read_retained(
     cid: &Cid,
 ) -> Result<Option<Bytes>, RetainError> {
     let member: bool = db
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM arena_closure WHERE root = ?1 AND block = ?2)",
-        )?
-        .query_row(params![root.to_bytes(), cid.to_bytes()], |row| row.get(0))?;
+        .prepare("SELECT EXISTS (SELECT 1 FROM arena_closure WHERE root = ?1 AND block = ?2)")?
+        .query_one_with((&(root.to_bytes()), &(cid.to_bytes())), |row| row.column(0))?;
     if member {
         return read(db, cid);
     }
@@ -287,13 +280,13 @@ fn verified_copy(
     cid: &Cid,
     exclude: Option<&str>,
 ) -> Result<Option<Bytes>, RetainError> {
-    let mut select = db.prepare_cached(
+    let mut select = db.prepare(
         "SELECT data FROM arena_copy WHERE block = ?1 AND (?2 IS NULL OR location <> ?2)",
     )?;
-    let mut copies = select.query(params![cid.to_bytes(), exclude])?;
+    let mut copies = select.rows((&(cid.to_bytes()), &(exclude)))?;
     let mut corrupt = false;
-    while let Some(row) = copies.next()? {
-        let data: Vec<u8> = row.get(0)?;
+    while let Some(mut row) = copies.next()? {
+        let data: Vec<u8> = row.column(0)?;
         if let Ok(fact) = Fact::new(*cid, data.into()) {
             return Ok(Some(fact.bytes().clone()));
         }
@@ -320,17 +313,17 @@ mod tests {
     #[test]
     fn corrupt_alternative_does_not_authorize_deletion() -> Result<(), covalence_lib_error::BoxError>
     {
-        let mut db = Connection::open_in_memory()?;
+        let db = Connection::open_in_memory()?;
         init(&db)?;
         let source = MemoryCas::default();
         let root = store(&source, &Value::Null)?;
-        let tx = db.transaction()?;
+        let tx = Transaction::deferred(&db)?;
         copy(&tx, &source, root, LIMITS, "primary", || {})?;
         copy(&tx, &source, root, LIMITS, "alternate", || {})?;
         add_claim(&tx, "backup", "root", root)?;
         tx.execute(
             "UPDATE arena_copy SET data = x'00' WHERE block = ?1 AND location = 'alternate'",
-            [root.to_bytes()],
+            (root.to_bytes(),),
         )?;
         assert!(!collect(&tx, root, "primary", || {})?);
         assert!(has_copy(&tx, root, "primary")?);
@@ -346,13 +339,13 @@ mod tests {
     #[test]
     fn reclaiming_a_child_invalidates_every_unclaimed_manifest()
     -> Result<(), covalence_lib_error::BoxError> {
-        let mut db = Connection::open_in_memory()?;
+        let db = Connection::open_in_memory()?;
         init(&db)?;
         let source = MemoryCas::default();
         let child = store(&source, &Value::Null)?;
         let left = store(&source, &Value::Link(child))?;
         let right = store(&source, &Value::List(vec![Value::Link(child)]))?;
-        let tx = db.transaction()?;
+        let tx = Transaction::deferred(&db)?;
         for root in [left, right] {
             copy(&tx, &source, root, LIMITS, "primary", || {})?;
         }

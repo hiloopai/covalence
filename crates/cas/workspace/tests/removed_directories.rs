@@ -239,13 +239,13 @@ fn journal(workspace_dir: &std::path::Path) -> Connection {
 /// entries recorded in them. The earlier version's open advanced the writer
 /// fence, as every open does.
 fn drop_rows_only(db: &Connection, inos: &[Ino]) {
-    db.execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", [])
+    db.execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", ())
         .unwrap();
     for ino in inos {
         for table in ["ws_node", "ws_extent", "ws_inode", "ws_bind"] {
             db.execute(
                 &format!("DELETE FROM {table} WHERE ino = ?1"),
-                [*ino as i64],
+                (*ino as i64,),
             )
             .unwrap();
         }
@@ -291,10 +291,10 @@ fn a_journal_left_with_entries_of_a_dropped_directory_reopens() {
         let db = journal(&workspace_dir);
         drop_rows_only(&db, &[d, x]);
         let orphans: i64 = db
-            .query_row(
+            .query_one_with(
                 "SELECT COUNT(*) FROM ws_dirent WHERE dir NOT IN (SELECT ino FROM ws_inode)",
-                [],
-                |row| row.get(0),
+                (),
+                |row| row.column(0),
             )
             .unwrap();
         assert_eq!(orphans, 1, "the entry (d, x) of the dropped d");
@@ -386,11 +386,11 @@ fn a_journal_left_with_numbered_entries_of_a_dropped_directory_reopens() {
     let db = journal(&workspace_dir);
     drop_rows_only(&db, &[a]);
     let orphans = |db: &Connection| -> i64 {
-        db.query_row(
+        db.query_one_with(
             "SELECT (SELECT COUNT(*) FROM ws_bind WHERE dir NOT IN (SELECT ino FROM ws_inode))
                   + (SELECT COUNT(*) FROM ws_dirent WHERE dir NOT IN (SELECT ino FROM ws_inode))",
-            [],
-            |row| row.get(0),
+            (),
+            |row| row.column(0),
         )
         .unwrap()
     };
@@ -500,10 +500,9 @@ fn a_journal_left_with_a_base_row_under_a_dropped_parent_reopens() {
     let rows: Vec<(i64, i64, Option<i64>)> = db
         .prepare("SELECT ino, layer, parent FROM ws_node WHERE ino IN (?1, ?2) ORDER BY ino, layer")
         .unwrap()
-        .query_map([b as i64, c as i64], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+        .rows((b as i64, c as i64))
         .unwrap()
+        .map(|row| Ok((row.column(0)?, row.column(1)?, row.column(2)?)))
         .map(Result::unwrap)
         .collect();
     let (a, b, c) = (a as i64, b as i64, c as i64);
@@ -552,11 +551,11 @@ fn opening_checks_links_only_after_another_writer() {
     assert_eq!(reopen(), 0);
     // An orphan entry, planted without an open: a clean reopen skips it.
     let plant = "INSERT INTO ws_bind (dir, name, ino) VALUES (999, x'78', 1)";
-    journal(&workspace_dir).execute(plant, []).unwrap();
+    journal(&workspace_dir).execute(plant, ()).unwrap();
     assert_eq!(reopen(), 0);
     // Another writer's open advances the fence: the next open checks.
     journal(&workspace_dir)
-        .execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", [])
+        .execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", ())
         .unwrap();
     assert_eq!(reopen(), 1);
     assert_eq!(reopen(), 0);

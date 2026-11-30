@@ -136,7 +136,7 @@ fn missing_and_corrupt_declared_inputs_fail_before_the_check() {
         } else {
             "UPDATE blocks SET payload=zeroblob(raw_len) WHERE cid=?"
         };
-        assert_eq!(db.execute(sql, [key.to_string()]).unwrap(), 1);
+        assert_eq!(db.execute_changed(sql, (key.to_string(),)).unwrap(), 1);
         drop(db);
         let result = ArchiveProver::open(path, receipt.cid().unwrap(), scope(), allow(), MAX_BYTES);
         if mode == "missing" {
@@ -164,17 +164,17 @@ fn an_extra_physical_row_is_invisible_to_pin_and_check() {
     let db = Connection::open(&path).unwrap();
     let key: Cid = f.lemmas.into();
     assert_eq!(
-        db.query_row(
+        db.query_one_with(
             "SELECT count(*) FROM blocks WHERE cid=?",
-            [key.to_string()],
-            |row| row.get::<_, i64>(0)
+            (key.to_string(),),
+            |row| row.column::<i64>(0)
         )
         .unwrap(),
         1
     );
     db.execute(
         "UPDATE checked_export SET receipt=? WHERE id=1",
-        [receipt.encode().unwrap()],
+        (receipt.encode().unwrap(),),
     )
     .unwrap();
     drop(db);

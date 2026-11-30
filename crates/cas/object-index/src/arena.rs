@@ -9,10 +9,7 @@ use covalence_lib_cid::{Bdasl, Cid, O256};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 use covalence_lib_rand::{TryRngCore, rngs::OsRng};
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{OpenFlags, Transaction, TransactionBehavior, params},
-};
+use covalence_lib_sqlite::{Connection, Transaction};
 
 use crate::{ArenaId, Limits, ObjectId, ObjectIndex, RetainError, retention};
 
@@ -65,13 +62,14 @@ impl ArenaServer {
     /// Open an authority, creating its identity on first use.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RetainError> {
         let path = path.as_ref();
-        let mut writer = Connection::open(path)?;
-        let mode: String = writer.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        let writer = Connection::open(path)?;
+        let mode: String =
+            writer.query_one_with("PRAGMA journal_mode = WAL", (), |row| row.column(0))?;
         if mode != "wal" {
             return Err(RetainError::WalUnavailable);
         }
         writer.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = Transaction::immediate(&writer)?;
         retention::init(&tx)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS arena_identity (
@@ -96,11 +94,9 @@ impl ArenaServer {
                  generation INTEGER NOT NULL
              );",
         )?;
-        let id = tx
-            .query_row("SELECT id FROM arena_identity", [], |row| {
-                row.get::<_, [u8; 32]>(0)
-            })
-            .optional()?;
+        let id = tx.query_row_with("SELECT id FROM arena_identity", (), |row| {
+            row.column::<[u8; 32]>(0)
+        })?;
         let id = match id {
             Some(id) => id,
             None => {
@@ -108,12 +104,12 @@ impl ArenaServer {
                 OsRng
                     .try_fill_bytes(&mut id)
                     .map_err(|_| RetainError::Entropy)?;
-                tx.execute("INSERT INTO arena_identity VALUES (1, ?1)", [id])?;
+                tx.execute("INSERT INTO arena_identity VALUES (1, ?1)", (id,))?;
                 id
             }
         };
         tx.commit()?;
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = Connection::open_read_only(path)?;
         Ok(Self {
             writer,
             reader: Arc::new(Mutex::new(db)),
@@ -182,10 +178,10 @@ impl ArenaServer {
         root: Cid<Bdasl>,
     ) -> Result<(), RetainError> {
         let tx = self.write()?;
-        let released: bool = tx.query_row(
+        let released: bool = tx.query_one_with(
             "SELECT EXISTS (SELECT 1 FROM arena_released WHERE kind = ?1 AND name = ?2)",
-            params![kind.key(), name],
-            |row| row.get(0),
+            (&(kind.key()), &(name)),
+            |row| row.column(0),
         )?;
         if released {
             return Err(RetainError::ClaimConflict);
@@ -202,7 +198,7 @@ impl ArenaServer {
         if released {
             tx.execute(
                 "INSERT INTO arena_released VALUES (?1, ?2)",
-                params![kind.key(), name],
+                (&(kind.key()), &(name)),
             )?;
         }
         tx.commit()?;
@@ -264,12 +260,12 @@ impl ArenaServer {
         tx.execute(
             "INSERT INTO arena_heads VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET root = excluded.root, generation = excluded.generation",
-            params![name, bytes, generation],
+            (&(name), &(bytes), &(generation)),
         )?;
         checkpoint();
         tx.execute(
             "INSERT INTO arena_publications VALUES (?1, ?2, ?3, ?4)",
-            params![request, name, bytes, generation],
+            (&(request), &(name), &(bytes), &(generation)),
         )?;
         checkpoint();
         tx.commit()?;
@@ -290,25 +286,23 @@ impl ArenaServer {
             return Err(crate::Error::UnknownObject { id: object }.into());
         }
         let object = object.0.as_bytes();
-        let existing = tx
-            .query_row(
-                "SELECT number FROM arena_numbers WHERE object = ?1 AND retired = 0",
-                [object],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+        let existing = tx.query_row_with(
+            "SELECT number FROM arena_numbers WHERE object = ?1 AND retired = 0",
+            (object,),
+            |row| row.column::<i64>(0),
+        )?;
         let assigned = match existing {
             Some(number) => number,
             None => {
-                let high: i64 = tx.query_row(
+                let high: i64 = tx.query_one_with(
                     "SELECT coalesce(max(number), 0) FROM arena_numbers",
-                    [],
-                    |row| row.get(0),
+                    (),
+                    |row| row.column(0),
                 )?;
                 let number = high.checked_add(1).ok_or(RetainError::Exhausted)?;
                 tx.execute(
                     "INSERT INTO arena_numbers(number, object) VALUES (?1, ?2)",
-                    params![number, object],
+                    (&(number), &(object)),
                 )?;
                 number
             }
@@ -322,9 +316,9 @@ impl ArenaServer {
         let Ok(number) = i64::try_from(number.get()) else {
             return Ok(false);
         };
-        Ok(self.writer.execute(
+        Ok(self.writer.execute_changed(
             "UPDATE arena_numbers SET retired = 1 WHERE number = ?1 AND retired = 0",
-            [number],
+            (number,),
         )? == 1)
     }
 
@@ -344,13 +338,11 @@ impl ArenaServer {
         let Ok(number) = i64::try_from(number.get()) else {
             return Ok(None);
         };
-        let object = tx
-            .query_row(
-                "SELECT object FROM arena_numbers WHERE number = ?1 AND retired = 0",
-                [number],
-                |row| row.get::<_, [u8; 32]>(0),
-            )
-            .optional()?;
+        let object = tx.query_row_with(
+            "SELECT object FROM arena_numbers WHERE number = ?1 AND retired = 0",
+            (number,),
+            |row| row.column::<[u8; 32]>(0),
+        )?;
         let Some(object) = object else {
             return Ok(None);
         };
@@ -403,9 +395,7 @@ impl ArenaServer {
     }
 
     fn write(&mut self) -> Result<Transaction<'_>, RetainError> {
-        Ok(self
-            .writer
-            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+        Ok(Transaction::immediate(&self.writer)?)
     }
 }
 
@@ -415,13 +405,11 @@ fn publication(
     key: &str,
     value: &str,
 ) -> Result<Option<(String, Published)>, RetainError> {
-    let row = db
-        .query_row(
-            &format!("SELECT name, root, generation FROM {table} WHERE {key} = ?1"),
-            [value],
-            |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?, row.get(2)?)),
-        )
-        .optional()?;
+    let row = db.query_row_with(
+        &format!("SELECT name, root, generation FROM {table} WHERE {key} = ?1"),
+        (value,),
+        |row| Ok((row.column(0)?, row.column::<Vec<u8>>(1)?, row.column(2)?)),
+    )?;
     row.map(|(name, bytes, generation)| {
         let root = Cid::from_bytes(&bytes).map_err(|_| crate::Error::InvalidRecord)?;
         Ok((name, Published { root, generation }))

@@ -143,7 +143,7 @@ fn rotating_only_the_persisted_fence_invalidates_a_cached_journal_receipt() -> R
             .join("journal.sqlite"),
     )?;
     assert_eq!(
-        db.execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", [])?,
+        db.execute_changed("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", ())?,
         1
     );
     assert_eq!(

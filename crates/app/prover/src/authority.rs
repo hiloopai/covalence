@@ -14,8 +14,8 @@ use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Get, GetExt, Put};
 use covalence_lib_cid::{Bdasl, Cid, Fact, Format, O256};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
-use covalence_lib_sqlite::{Connection, rusqlite};
+use covalence_lib_sqlite::Connection;
+use covalence_lib_sqlite::Transaction;
 
 use crate::Error;
 use crate::records::{Checker, Fields, get_value, put_value};
@@ -624,6 +624,8 @@ pub struct Authority {
     root: Root,
     blocks: Arc<Blocks>,
     meta: Connection,
+    // A caller coordinates transaction scopes by owning the authority.
+    _single_caller: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
 fn text(cid: Cid<Bdasl>) -> String {
@@ -637,27 +639,22 @@ fn parse(text: &str) -> Result<Cid<Bdasl>, Error> {
 }
 
 fn begin(meta: &Connection) -> Result<Transaction<'_>, Error> {
-    Ok(Transaction::new_unchecked(
-        meta,
-        TransactionBehavior::Immediate,
-    )?)
+    Ok(Transaction::immediate(meta)?)
 }
 
 /// A ref's kind, target and generation, read in `tx`.
 fn row(tx: &Transaction<'_>, name: &str) -> Result<Option<(String, String, u64)>, Error> {
-    Ok(tx
-        .query_row(
-            "SELECT kind, target, generation FROM refs WHERE name = ?1",
-            [name],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? as u64,
-                ))
-            },
-        )
-        .optional()?)
+    Ok(tx.query_row_with(
+        "SELECT kind, target, generation FROM refs WHERE name = ?1",
+        (name,),
+        |r| {
+            Ok((
+                r.column::<String>(0)?,
+                r.column::<String>(1)?,
+                r.column::<i64>(2)? as u64,
+            ))
+        },
+    )?)
 }
 
 /// The blocks and bytes in the closure of `root`, every block read and checked.
@@ -718,12 +715,12 @@ fn stats(cas: &SqliteCas) -> Result<(u64, u64), Error> {
 /// every frame found was copied.
 fn checkpoint(path: &Path) -> Result<Durability, Error> {
     let db = Connection::open(path)?;
-    db.pragma_update(None, "synchronous", "FULL")?;
-    let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    let synchronous: i64 = db.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    db.execute_batch("PRAGMA synchronous = FULL")?;
+    let journal_mode: String = db.query_one_with("PRAGMA journal_mode", (), |r| r.column(0))?;
+    let synchronous: i64 = db.query_one_with("PRAGMA synchronous", (), |r| r.column(0))?;
     let (busy, log, done): (i64, i64, i64) =
-        db.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        db.query_one_with("PRAGMA wal_checkpoint(FULL)", (), |r| {
+            Ok((r.column(0)?, r.column(1)?, r.column(2)?))
         })?;
     if busy != 0 || log != done {
         return Err(Error::Busy);
@@ -766,7 +763,12 @@ impl Authority {
             )?;
             Ok(meta)
         })?;
-        let authority = Self { root, blocks, meta };
+        let authority = Self {
+            root,
+            blocks,
+            meta,
+            _single_caller: std::marker::PhantomData,
+        };
         // Openers take the table file's write lock in turn, so only the first
         // names a new store.
         let tx = begin(&authority.meta)?;
@@ -829,12 +831,11 @@ impl Authority {
     /// The current head of a ref, data or checker.
     pub fn head(&self, name: &str) -> Result<Option<Head>, Error> {
         self.meta
-            .query_row(
+            .query_row_with(
                 "SELECT target, generation FROM refs WHERE name = ?1",
-                [name],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()?
+                (name,),
+                |r| Ok((r.column::<String>(0)?, r.column::<i64>(1)?)),
+            )?
             .map(|(target, generation)| {
                 Ok(Head {
                     target: parse(&target)?,
@@ -846,12 +847,11 @@ impl Authority {
 
     /// The head of a checker ref; `None` if `name` is absent or a data ref.
     pub(crate) fn checker(&self, name: &str) -> Result<Option<Head>, Error> {
-        let kind: Option<String> = self
-            .meta
-            .query_row("SELECT kind FROM refs WHERE name = ?1", [name], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let kind: Option<String> =
+            self.meta
+                .query_row_with("SELECT kind FROM refs WHERE name = ?1", (name,), |r| {
+                    r.column(0)
+                })?;
         if kind.as_deref() != Some(CHECKER) {
             return Ok(None);
         }
@@ -892,7 +892,7 @@ impl Authority {
         tx.execute(
             "INSERT INTO refs (name, kind, target, generation) VALUES (?1, 'data', ?2, ?3)
              ON CONFLICT (name) DO UPDATE SET target = ?2, generation = ?3",
-            rusqlite::params![name, text(target), (expected + 1) as i64],
+            (&(name), &(text(target)), &((expected + 1) as i64)),
         )?;
         tx.commit()?;
         Ok(expected + 1)
@@ -926,7 +926,7 @@ impl Authority {
         }
         tx.execute(
             "INSERT INTO refs (name, kind, target, generation) VALUES (?1, 'checker', ?2, 1)",
-            rusqlite::params![name, text(checker)],
+            (&(name), &(text(checker))),
         )?;
         tx.commit()?;
         Ok(Head {
@@ -962,18 +962,16 @@ impl Authority {
             Some((kind, _, generation)) if kind == CHECKER => return Ok(Err(generation)),
             _ => return Ok(Err(0)),
         }
-        let earlier = tx
-            .query_row(
-                "SELECT root, receipt FROM claims WHERE name = ?1",
-                [claim],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
+        let earlier = tx.query_row_with(
+            "SELECT root, receipt FROM claims WHERE name = ?1",
+            (claim,),
+            |r| Ok((r.column::<String>(0)?, r.column::<String>(1)?)),
+        )?;
         let receipt = match earlier {
             None => {
                 tx.execute(
                     "INSERT INTO claims (name, root, receipt) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![claim, text(record), text(receipt)],
+                    (&(claim), &(text(record)), &(text(receipt))),
                 )?;
                 receipt
             }
@@ -982,7 +980,11 @@ impl Authority {
         };
         tx.execute(
             "UPDATE refs SET target = ?2, generation = ?3 WHERE name = ?1",
-            rusqlite::params![name, text(target), (expected.generation + 1) as i64],
+            (
+                &(name),
+                &(text(target)),
+                &((expected.generation + 1) as i64),
+            ),
         )?;
         tx.commit()?;
         Ok(Ok((expected.generation + 1, receipt)))
@@ -992,7 +994,7 @@ impl Authority {
     pub fn arena(&self, meta: &str) -> Result<u64, Error> {
         self.store()?;
         self.meta
-            .execute("INSERT INTO arenas (meta, open) VALUES (?1, 1)", [meta])?;
+            .execute("INSERT INTO arenas (meta, open) VALUES (?1, 1)", (meta,))?;
         Ok(self.meta.last_insert_rowid() as u64)
     }
 
@@ -1005,19 +1007,17 @@ impl Authority {
         self.store()?;
         closure(&*self.blocks, root)?;
         let tx = begin(&self.meta)?;
-        let open: Option<i64> = tx
-            .query_row(
-                "SELECT open FROM arenas WHERE id = ?1",
-                [arena as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let open: Option<i64> = tx.query_row_with(
+            "SELECT open FROM arenas WHERE id = ?1",
+            (arena as i64,),
+            |r| r.column(0),
+        )?;
         if open != Some(1) {
             return Err(Error::Closed { arena });
         }
         tx.execute(
             "INSERT OR IGNORE INTO holds (arena, root) VALUES (?1, ?2)",
-            rusqlite::params![arena as i64, text(root)],
+            (&(arena as i64), &(text(root))),
         )?;
         tx.commit()?;
         Ok(())
@@ -1030,14 +1030,14 @@ impl Authority {
     pub fn close(&self, arena: u64) -> Result<u64, Error> {
         self.store()?;
         let tx = begin(&self.meta)?;
-        if tx.execute(
+        if tx.execute_changed(
             "UPDATE arenas SET open = 0 WHERE id = ?1 AND open = 1",
-            [arena as i64],
+            (arena as i64,),
         )? != 1
         {
             return Err(Error::Closed { arena });
         }
-        let released = tx.execute("DELETE FROM holds WHERE arena = ?1", [arena as i64])?;
+        let released = tx.execute_changed("DELETE FROM holds WHERE arena = ?1", (arena as i64,))?;
         tx.commit()?;
         Ok(released as u64)
     }
@@ -1102,10 +1102,10 @@ impl Authority {
             return self.first(name, claim, root);
         }
         let (cid, receipt) = self.receipt(name, root)?;
-        let inserted = self.meta.execute(
+        let inserted = self.meta.execute_changed(
             "INSERT INTO claims (name, root, receipt) VALUES (?1, ?2, ?3)
              ON CONFLICT (name) DO NOTHING",
-            rusqlite::params![name, text(root), text(cid)],
+            (&(name), &(text(root)), &(text(cid))),
         )?;
         if inserted == 1 {
             return Ok((cid, receipt));
@@ -1119,12 +1119,11 @@ impl Authority {
     /// The root and receipt of a claim.
     pub fn claim(&self, name: &str) -> Result<Option<Claim>, Error> {
         self.meta
-            .query_row(
+            .query_row_with(
                 "SELECT root, receipt FROM claims WHERE name = ?1",
-                [name],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
+                (name,),
+                |r| Ok((r.column::<String>(0)?, r.column::<String>(1)?)),
+            )?
             .map(|(root, receipt)| {
                 Ok(Claim {
                     root: parse(&root)?,
@@ -1139,7 +1138,7 @@ impl Authority {
             "SELECT target FROM refs UNION SELECT root FROM holds
              UNION SELECT root FROM claims UNION SELECT receipt FROM claims",
         )?;
-        let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = statement.rows(())?.map(|r| r.column::<String>(0));
         let mut roots = Vec::new();
         for row in rows {
             roots.push(parse(&row?)?);
@@ -1481,7 +1480,7 @@ mod tests {
             })
         };
         let count = |db: &Connection| -> i64 {
-            db.query_row("SELECT count(*) FROM blobs", [], |r| r.get(0))
+            db.query_one_with("SELECT count(*) FROM blobs", (), |r| r.column(0))
                 .unwrap()
         };
         for empty in [true, false] {
@@ -1490,7 +1489,7 @@ mod tests {
             let stray = Connection::open(dir.path().join(BLOCKS)).unwrap();
             if empty {
                 let busy: i64 = stray
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                    .query_one_with("PRAGMA wal_checkpoint(TRUNCATE)", (), |r| r.column(0))
                     .unwrap();
                 assert_eq!(busy, 0);
             }

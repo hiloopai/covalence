@@ -3,7 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use covalence_cas_oci_serve::{Auth, Basic, RegistryServer, TokenIssuer};
 use covalence_lib_cli::clap::{self, Parser};
 use covalence_lib_error::BoxError;
-use covalence_lib_sqlite::{Connection, rusqlite::OpenFlags};
+use covalence_lib_sqlite::Connection;
 
 #[derive(Parser)]
 #[command(about = "Serve a private CAS-backed OCI registry")]
@@ -56,10 +56,11 @@ async fn main() -> Result<(), BoxError> {
         RegistryServer::open(&dir, auth)?
     };
     if !args.admit.is_empty() {
-        let catalog =
-            Connection::open_with_flags(dir.join("images.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let catalog = Connection::open_read_only(dir.join("images.db"))?;
         let root: String =
-            catalog.query_row("SELECT root FROM rosetta WHERE id=0", [], |row| row.get(0))?;
+            catalog.query_one_with("SELECT root FROM rosetta WHERE id=0", (), |row| {
+                row.column(0)
+            })?;
         let root = root.parse()?;
         for import in &args.admit {
             let (repo, digest) = import.split_once('@').ok_or("expected REPOSITORY@DIGEST")?;

@@ -38,9 +38,7 @@ use covalence_lib_cid::{Blake3, Cid, Fact, Hashed, Multicodec, O256, Sha256, sto
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
-use covalence_lib_sqlite::rusqlite::functions::{Context, FunctionFlags};
-use covalence_lib_sqlite::rusqlite::{self, TransactionBehavior, blob::Blob, params};
-use covalence_lib_sqlite::{Connection, OptionalExtension};
+use covalence_lib_sqlite::{self as sqlite, Blob, Connection, ResultCode, Statement, Transaction};
 
 mod arena;
 
@@ -103,7 +101,7 @@ pub struct SqliteCas {
     policy: Sha256Policy,
 }
 
-// Stable affinity keeps prepared statements and SQLite page caches useful.
+// Stable affinity keeps SQLite page caches useful.
 // The TLS holds no connections, so dropping the store releases every handle.
 static NEXT_READER: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static READER: usize = NEXT_READER.fetch_add(1, Ordering::Relaxed); }
@@ -119,7 +117,7 @@ struct BlockWrite {
     data: Bytes,
 }
 
-type CommitResult = Result<(), Arc<rusqlite::Error>>;
+type CommitResult = Result<(), Arc<sqlite::Error>>;
 type Waiter = (BlockWrite, mpsc::Sender<Turn>);
 enum Turn {
     Commit(BlockWrite),
@@ -233,8 +231,7 @@ impl SqliteCas {
         Self::new(open_file(path.as_ref())?, Some(policy))
     }
 
-    fn new(mut db: Connection, policy: Option<Sha256Policy>) -> Result<Self, Error> {
-        db.set_transaction_behavior(TransactionBehavior::Immediate);
+    fn new(db: Connection, policy: Option<Sha256Policy>) -> Result<Self, Error> {
         add_hash_function(&db).map_err(backend)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS blobs (
@@ -255,7 +252,7 @@ impl SqliteCas {
             );",
         )
         .map_err(backend)?;
-        arena::initialize(&mut db)?;
+        arena::initialize(&db)?;
         let policy = match policy {
             Some(policy) => {
                 let [hashes, on_demand] = policy.codes();
@@ -263,7 +260,7 @@ impl SqliteCas {
                     "INSERT INTO meta (key, value) VALUES ('hashes', ?1), ('on-demand', ?2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value
                      WHERE meta.value IS NOT excluded.value",
-                    [hashes.as_bytes(), on_demand.as_bytes()],
+                    (hashes.as_bytes(), on_demand.as_bytes()),
                 )
                 .map_err(backend)?;
                 policy
@@ -271,17 +268,15 @@ impl SqliteCas {
             None => recorded_policy(&db)?.unwrap_or_default(),
         };
         let mut readers = Vec::new();
-        if let Some(path) = db.path().filter(|p| !p.is_empty()) {
+        if let Some(path) = db.path() {
             let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
             for _ in 0..count {
-                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                let reader = Connection::open_with_flags(path, flags).map_err(backend)?;
+                let reader = Connection::open_read_only(&path).map_err(backend)?;
                 reader
                     .execute_batch("PRAGMA cache_size = -512;")
                     .map_err(backend)?;
                 // Load the schema once rather than on a burst of first reads.
-                drop(reader.prepare_cached(SELECT_DATA).map_err(backend)?);
+                drop(reader.prepare(SELECT_DATA).map_err(backend)?);
                 readers.push(Mutex::new(reader));
             }
         }
@@ -340,9 +335,8 @@ impl SqliteCas {
         let mut remaining = BATCH_BYTES;
         let bytes = {
             let db = self.reader();
-            let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
-                .map_err(backend)?;
-            let mut q = tx.prepare_cached("SELECT storage, CASE WHEN octet_length(data) <= ?3 THEN data END,
+            let tx = Transaction::deferred(&db).map_err(backend)?;
+            let mut q = tx.prepare("SELECT storage, CASE WHEN octet_length(data) <= ?3 THEN data END,
                 octet_length(data) FROM hashes JOIN blobs USING (blobid) WHERE digest = ?1 AND hashfn = ?2").map_err(backend)?;
             let rows = keys
                 .iter()
@@ -351,20 +345,19 @@ impl SqliteCas {
                         return Ok(None);
                     }
                     let row = q
-                        .query_row(
-                            params![key.digest(), key.hash().0 as i64, remaining as i64],
+                        .query_row_with(
+                            (key.digest(), key.hash().0 as i64, remaining as i64),
                             |r| {
-                                let storage: String = r.get(0)?;
+                                let storage: String = r.column(0)?;
                                 Ok(if !storage.is_empty() {
                                     Err(backend(UnknownStorage { storage }))
-                                } else if r.get::<_, u32>(2)? as usize > remaining {
+                                } else if column_size(r, 2)? as usize > remaining {
                                     Err(backend(BatchLimit))
                                 } else {
-                                    Ok(Bytes::from(r.get::<_, Vec<u8>>(1)?))
+                                    Ok(r.column::<Bytes>(1)?)
                                 })
                             },
                         )
-                        .optional()
                         .map_err(backend)?
                         .transpose()?;
                     remaining -= row.as_ref().map_or(0, Bytes::len);
@@ -414,7 +407,7 @@ impl SqliteCas {
             })
             .collect();
         let db = self.db();
-        let tx = db.unchecked_transaction().map_err(backend)?;
+        let tx = Transaction::immediate(&db).map_err(backend)?;
         for write in &writes {
             write.store(&tx).map_err(backend)?;
         }
@@ -425,15 +418,16 @@ impl SqliteCas {
     /// Adds a SHA-256 row for every inline block that lacks one, whatever the
     /// policy; returns how many it added.
     pub fn index_sha256(&self) -> Result<usize, Error> {
-        self.db()
-            .execute(
-                "INSERT OR IGNORE INTO hashes (digest, hashfn, blobid)
+        let db = self.db();
+        db.execute(
+            "INSERT OR IGNORE INTO hashes (digest, hashfn, blobid)
                 SELECT hash(?1, data), ?1, blobid FROM blobs
                 WHERE storage = '' AND data IS NOT NULL AND blobid NOT IN
                     (SELECT blobid FROM hashes WHERE hashfn = ?1)",
-                [Multicodec::SHA2_256.0 as i64],
-            )
-            .map_err(backend)
+            (Multicodec::SHA2_256.0 as i64,),
+        )
+        .map_err(backend)?;
+        usize::try_from(db.changes()).map_err(backend)
     }
 
     /// The `blobid`s of inline blocks with a digest that does not match their
@@ -447,7 +441,7 @@ impl SqliteCas {
                 WHERE storage = '' AND digest IS NOT hash(hashfn, data)
                 ORDER BY blobid",
             )
-            .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
+            .and_then(|mut query| query.rows(())?.map(|row| row.column(0)).collect())
             .map_err(backend)
     }
 
@@ -455,8 +449,8 @@ impl SqliteCas {
     pub fn id(&self) -> Result<Option<O256>, Error> {
         let id = self
             .db()
-            .prepare_cached("SELECT value FROM meta WHERE key = 'id'")
-            .and_then(|mut query| query.query_row([], |row| row.get(0)).optional())
+            .prepare("SELECT value FROM meta WHERE key = 'id'")
+            .and_then(|mut query| query.query_row_with((), |row| row.column(0)))
             .map_err(backend)?;
         Ok(id.map(O256::from_array))
     }
@@ -466,7 +460,7 @@ impl SqliteCas {
         self.db()
             .execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('id', ?1)",
-                [id.as_bytes()],
+                (id.as_bytes(),),
             )
             .map_err(backend)?;
         Ok(())
@@ -476,41 +470,37 @@ impl SqliteCas {
     fn select(&self, hash: Multicodec, digest: &[u8]) -> Result<Option<Bytes>, Error> {
         let blob = self
             .reader()
-            .prepare_cached(SELECT_DATA)
+            .prepare(SELECT_DATA)
             .and_then(|mut query| {
-                query
-                    .query_row(params![digest, hash.0 as i64], |row| {
-                        let storage: String = row.get(0)?;
-                        Ok(if storage.is_empty() {
-                            Ok(row.get::<_, Vec<u8>>(1)?)
-                        } else {
-                            Err(UnknownStorage { storage })
-                        })
+                query.query_row_with((digest, hash.0 as i64), |row| {
+                    let storage: String = row.column(0)?;
+                    Ok(if storage.is_empty() {
+                        Ok(row.column::<Bytes>(1)?)
+                    } else {
+                        Err(UnknownStorage { storage })
                     })
-                    .optional()
+                })
             })
             .map_err(backend)?;
-        blob.map(|blob| blob.map(Bytes::from).map_err(backend))
-            .transpose()
+        blob.map(|blob| blob.map_err(backend)).transpose()
     }
 
     /// The id of the inline blob under `digest`, or `None` if missing,
     /// without reading its payload.
     fn find_blob(db: &Connection, hash: Multicodec, digest: &[u8]) -> Result<Option<i64>, Error> {
-        let mut query = db.prepare_cached(SELECT_BLOB).map_err(backend)?;
+        let mut query = db.prepare(SELECT_BLOB).map_err(backend)?;
         Self::lookup_blob(&mut query, hash, digest)
     }
 
     fn lookup_blob(
-        query: &mut rusqlite::Statement<'_>,
+        query: &mut Statement,
         hash: Multicodec,
         digest: &[u8],
     ) -> Result<Option<i64>, Error> {
         let found = query
-            .query_row(params![digest, hash.0 as i64], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            .query_row_with((digest, hash.0 as i64), |row| {
+                Ok((row.column::<i64>(0)?, row.column::<String>(1)?))
             })
-            .optional()
             .map_err(backend)?;
         let Some((blobid, storage)) = found else {
             return Ok(None);
@@ -531,7 +521,7 @@ impl SqliteCas {
         let Some(blobid) = Self::find_blob(db, hash, digest)? else {
             return Ok(None);
         };
-        db.blob_open("main", "blobs", "data", blobid, true)
+        db.blob_open("blobs", "data", blobid)
             .map(Some)
             .map_err(backend)
     }
@@ -545,21 +535,20 @@ impl SqliteCas {
     fn select_size(&self, hash: Multicodec, digest: &[u8]) -> Result<Option<u64>, Error> {
         let found = self
             .reader()
-            .prepare_cached(
+            .prepare(
                 "SELECT storage, CASE typeof(data) WHEN 'blob' THEN length(data)
                  WHEN 'text' THEN octet_length(data) END FROM hashes JOIN blobs USING (blobid)
              WHERE digest = ?1 AND hashfn = ?2",
             )
             .and_then(|mut q| {
-                q.query_row(params![digest, hash.0 as i64], |row| {
-                    let storage: String = row.get(0)?;
+                q.query_row_with((digest, hash.0 as i64), |row| {
+                    let storage: String = row.column(0)?;
                     Ok(if storage.is_empty() {
-                        Ok(u64::from(row.get::<_, u32>(1)?))
+                        Ok(u64::from(column_size(row, 1)?))
                     } else {
                         Err(UnknownStorage { storage })
                     })
                 })
-                .optional()
             })
             .map_err(backend)?;
         found.transpose().map_err(backend)
@@ -577,9 +566,8 @@ impl SqliteCas {
         let db = self.reader();
         // Keep the hash lookup and rowid open on the same snapshot.
         // Collection can delete a rowid and a concurrent writer can reuse it.
-        let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
-            .map_err(backend)?;
-        let Some(blob) = Self::open_blob(&tx, hash, digest)? else {
+        let tx = Transaction::deferred(&db).map_err(backend)?;
+        let Some(mut blob) = Self::open_blob(&tx, hash, digest)? else {
             return Ok(None);
         };
         let size = blob.len() as u64;
@@ -624,7 +612,7 @@ impl SqliteCas {
         }
         let result = (|| {
             let db = self.db();
-            let tx = db.unchecked_transaction()?;
+            let tx = Transaction::immediate(&db)?;
             first.store(&tx)?;
             for (write, _) in &group {
                 write.store(&tx)?;
@@ -649,31 +637,28 @@ impl SqliteCas {
 }
 
 impl BlockWrite {
-    fn store(&self, tx: &Connection) -> rusqlite::Result<()> {
+    fn store(&self, tx: &Connection) -> sqlite::Result<()> {
         self.store_block(tx, true).map(|_| ())
     }
 
-    fn store_block(&self, tx: &Connection, durable: bool) -> rusqlite::Result<i64> {
+    fn store_block(&self, tx: &Connection, durable: bool) -> sqlite::Result<i64> {
         let blake3 = self.blake3.digest();
         let found = tx
-            .prepare_cached("SELECT blobid FROM hashes WHERE digest = ?1 AND hashfn = ?2")?
-            .query_row(params![blake3, Multicodec::BLAKE3.0 as i64], |row| {
-                row.get(0)
-            })
-            .optional()?;
+            .prepare("SELECT blobid FROM hashes WHERE digest = ?1 AND hashfn = ?2")?
+            .query_row_with((blake3, Multicodec::BLAKE3.0 as i64), |row| row.column(0))?;
         let blobid: i64 = match found {
             Some(blobid) => {
                 if durable {
-                    tx.prepare_cached(
+                    tx.prepare(
                         "UPDATE blobs SET arena_root = 1 WHERE blobid = ?1 AND arena_root = 0",
                     )?
-                    .execute([blobid])?;
+                    .execute((blobid,))?;
                 }
                 blobid
             }
             None => {
-                tx.prepare_cached("INSERT INTO blobs (data, arena_root) VALUES (?1, ?2)")?
-                    .execute(params![self.data.as_ref(), durable])?;
+                tx.prepare("INSERT INTO blobs (data, arena_root) VALUES (?1, ?2)")?
+                    .execute((self.data.as_ref(), durable))?;
                 let blobid = tx.last_insert_rowid();
                 add_row(tx, blake3, Multicodec::BLAKE3, blobid)?;
                 blobid
@@ -687,9 +672,9 @@ impl BlockWrite {
 }
 
 /// Maps `digest` under `hash` to `blobid`, unless it maps somewhere already.
-fn add_row(db: &Connection, digest: &[u8], hash: Multicodec, blobid: i64) -> rusqlite::Result<()> {
-    db.prepare_cached("INSERT OR IGNORE INTO hashes (digest, hashfn, blobid) VALUES (?1, ?2, ?3)")?
-        .execute(params![digest, hash.0 as i64, blobid])?;
+fn add_row(db: &Connection, digest: &[u8], hash: Multicodec, blobid: i64) -> sqlite::Result<()> {
+    db.prepare("INSERT OR IGNORE INTO hashes (digest, hashfn, blobid) VALUES (?1, ?2, ?3)")?
+        .execute((digest, hash.0 as i64, blobid))?;
     Ok(())
 }
 
@@ -710,8 +695,7 @@ fn open_file(path: &Path) -> Result<Connection, Error> {
     Ok(db)
 }
 
-/// How long [`retry_busy`] keeps trying: SQLite's busy timeout as rusqlite
-/// sets it.
+/// How long [`retry_busy`] keeps trying, matching the connection busy timeout.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `step`, tried again while it fails with `SQLITE_BUSY`, for up to
@@ -721,13 +705,13 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// asking for a write lock. SQLite then fails one with `SQLITE_BUSY` at once
 /// rather than wait for a lock it could never get. That one has released its
 /// locks, so trying again after the other finishes succeeds.
-fn retry_busy<T>(mut step: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+fn retry_busy<T>(mut step: impl FnMut() -> sqlite::Result<T>) -> sqlite::Result<T> {
     let deadline = Instant::now() + BUSY_TIMEOUT;
     let mut pause = Duration::from_millis(1);
     loop {
         match step() {
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if error.code == rusqlite::ErrorCode::DatabaseBusy
+            Err(error)
+                if error.code().primary() == ResultCode::BUSY
                     && Instant::now() + pause < deadline =>
             {
                 std::thread::sleep(pause);
@@ -747,33 +731,28 @@ fn retry_busy<T>(mut step: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Res
 ///   lock keeps any other connection from creating the database before the
 ///   pragma runs. A write transaction would not do: starting one creates the
 ///   database at once, with no map.
-fn init_pointer_map(db: &Connection) -> rusqlite::Result<()> {
-    let pages = || db.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0));
+fn init_pointer_map(db: &Connection) -> sqlite::Result<()> {
+    let pages = || {
+        db.query_row_with("PRAGMA page_count", (), |row| row.column::<i64>(0))
+            .and_then(require_row)
+    };
     if pages()? > 0 {
         return Ok(());
     }
-    db.execute_batch("BEGIN DEFERRED")?;
-    let result = pages()
-        .and_then(|pages| match pages {
-            0 => db.execute_batch(POINTER_MAP),
-            _ => Ok(()),
-        })
-        .and_then(|()| db.execute_batch("COMMIT"));
-    if result.is_err() && !db.is_autocommit() {
-        // The error to report is the step's, not the rollback's.
-        let _ = db.execute_batch("ROLLBACK");
+    let tx = Transaction::deferred(db)?;
+    if pages()? == 0 {
+        db.execute_batch(POINTER_MAP)?;
     }
-    result
+    tx.commit()
 }
 
 /// The policy recorded in `meta`, if any.
 fn recorded_policy(db: &Connection) -> Result<Option<Sha256Policy>, Error> {
     let codes = |key: &str| -> Result<Option<String>, Error> {
         let codes: Option<Vec<u8>> = db
-            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
-                row.get(0)
+            .query_row_with("SELECT value FROM meta WHERE key = ?1", (key,), |row| {
+                row.column(0)
             })
-            .optional()
             .map_err(backend)?;
         Ok(codes.map(|codes| String::from_utf8_lossy(&codes).into_owned()))
     };
@@ -789,26 +768,31 @@ fn recorded_policy(db: &Connection) -> Result<Option<Sha256Policy>, Error> {
 /// Registers `hash(code, data)`: the digest of `data` under the hash function
 /// with multicodec `code`, or null for null data. An error for a code
 /// [`Multicodec::digest`] does not compute.
-fn add_hash_function(db: &Connection) -> rusqlite::Result<()> {
-    db.create_scalar_function(
-        "hash",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |context: &Context<'_>| {
-            let code: i64 = context.get(0)?;
-            let Some(data) = context.get_raw(1).as_bytes_or_null()? else {
-                return Ok(None);
-            };
-            Multicodec(code as u64)
-                .digest(data)
-                .map(Some)
-                .ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError(
-                        format!("unknown hash function {code:#x}").into(),
-                    )
-                })
-        },
-    )
+fn add_hash_function(db: &Connection) -> sqlite::Result<()> {
+    db.register_deterministic_function("hash", 2, |args| {
+        let code = args.integer(0)?;
+        let Some(data) = args.bytes(1)? else {
+            return Ok(sqlite::Value::Null);
+        };
+        Multicodec(code as u64)
+            .digest(data)
+            .map(sqlite::Value::Blob)
+            .ok_or_else(|| {
+                sqlite::Error::with_message(
+                    ResultCode::MISMATCH,
+                    format!("unknown hash function {code:#x}"),
+                )
+            })
+    })
+}
+
+fn require_row<T>(row: Option<T>) -> sqlite::Result<T> {
+    row.ok_or_else(|| sqlite::Error::with_message(ResultCode::DONE, "query returned no rows"))
+}
+
+fn column_size(row: &mut sqlite::StepResult<'_>, index: usize) -> sqlite::Result<u32> {
+    u32::try_from(row.column::<i64>(index)?)
+        .map_err(|_| sqlite::Error::with_message(ResultCode::MISMATCH, "invalid blob length"))
 }
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -1012,7 +996,7 @@ impl Put for SqliteCas {
             })
             .collect();
         let db = self.db();
-        let tx = db.unchecked_transaction().map_err(backend)?;
+        let tx = Transaction::immediate(&db).map_err(backend)?;
         for write in &writes {
             write.store(&tx).map_err(backend)?;
         }
@@ -1059,9 +1043,8 @@ impl Cas for SqliteCas {
         let mut missing = Vec::new();
         for chunk in keys.chunks(1024) {
             let db = self.reader();
-            let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
-                .map_err(backend)?;
-            let mut query = tx.prepare_cached(SELECT_BLOB).map_err(backend)?;
+            let tx = Transaction::deferred(&db).map_err(backend)?;
+            let mut query = tx.prepare(SELECT_BLOB).map_err(backend)?;
             for key in chunk {
                 if (key.raw_blake3().is_none() && key.raw_sha256().is_none())
                     || Self::lookup_blob(&mut query, key.hash(), key.digest())?.is_none()
@@ -1087,11 +1070,12 @@ impl Cas for SqliteCas {
     fn stats(&self) -> Result<Value, Error> {
         let (blocks, bytes) = self
             .db()
-            .query_row(
+            .query_row_with(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM blobs",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                (),
+                |row| Ok((row.column(0)?, row.column(1)?)),
             )
+            .and_then(require_row)
             .map_err(backend)?;
         Ok(map([
             ("blocks", Value::Integer(blocks)),
@@ -1102,8 +1086,6 @@ impl Cas for SqliteCas {
 
 #[cfg(test)]
 mod tests {
-    use covalence_lib_sqlite::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
     use super::*;
 
     #[test]
@@ -1122,13 +1104,7 @@ mod tests {
         let missing: Cid = Blake3::of(b"missing").into();
         store
             .db()
-            .authorizer(Some(|context: AuthContext<'_>| match context.action {
-                AuthAction::Read {
-                    table_name: "blobs",
-                    column_name: "data",
-                } => Authorization::Deny,
-                _ => Authorization::Allow,
-            }))
+            .execute_batch("ALTER TABLE blobs RENAME COLUMN data TO hidden_data")
             .map_err(backend)?;
         // Exercise the public API through the shared-store forwarding boundary.
         let store = store.into_dyn();
@@ -1144,7 +1120,7 @@ mod tests {
             store.missing(&[cid, missing, empty, missing, sha256])?,
             vec![missing, missing]
         );
-        // Verify that the guard really rejects a payload read.
+        // Verify that a query which needs the payload does fail.
         assert!(matches!(
             store.get_unchecked(&cid),
             Err(Error::Backend { .. })
@@ -1157,7 +1133,8 @@ mod tests {
         let store = SqliteCas::open_in_memory()?;
         let mode: i64 = store
             .db()
-            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .query_row_with("PRAGMA auto_vacuum", (), |row| row.column(0))
+            .and_then(require_row)
             .map_err(backend)?;
         assert_eq!(mode, 2, "incremental");
         Ok(())
@@ -1169,7 +1146,7 @@ mod tests {
         let cid: Cid = store.put("gone".into())?;
         store
             .db()
-            .execute("DELETE FROM blobs", [])
+            .execute("DELETE FROM blobs", ())
             .map_err(backend)?;
         assert!(!store.has(&cid)?);
         assert_eq!(store.missing(&[cid])?, vec![cid]);

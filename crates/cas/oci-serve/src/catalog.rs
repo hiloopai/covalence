@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use covalence_cas_oci::{Evidence, Rosetta};
 use covalence_lib_cid::{Bdasl, Cid};
-use covalence_lib_sqlite::rusqlite::Transaction;
+use covalence_lib_sqlite::Transaction;
 use covalence_oci_spec::{Descriptor, Digest, Name};
 
 use crate::{

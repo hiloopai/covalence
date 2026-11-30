@@ -3,10 +3,7 @@
 
 use covalence_cas_mount::backend::{ControlError, RequestId};
 use covalence_cas_workspace::WorkspaceId;
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{self, TransactionBehavior, params},
-};
+use covalence_lib_sqlite::{Connection, Transaction};
 use std::{
     fs::File,
     io,
@@ -20,10 +17,10 @@ pub(crate) const JOURNAL_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const FORK: i64 = 1;
 pub(crate) const SNAP: i64 = 2;
 
-fn sql(e: rusqlite::Error) -> io::Error {
-    match e.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DiskFull) => io::Error::from_raw_os_error(libc::ENOSPC),
-        Some(rusqlite::ErrorCode::DatabaseBusy) => io::Error::from_raw_os_error(libc::EBUSY),
+fn sql(e: covalence_lib_sqlite::Error) -> io::Error {
+    match e.code().primary() {
+        covalence_lib_sqlite::ResultCode::FULL => io::Error::from_raw_os_error(libc::ENOSPC),
+        covalence_lib_sqlite::ResultCode::BUSY => io::Error::from_raw_os_error(libc::EBUSY),
         _ => io::Error::other(e),
     }
 }
@@ -44,7 +41,7 @@ impl Authority {
         };
         let db = this.db()?;
         let mode: String = db
-            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .query_one_with("PRAGMA journal_mode=WAL", (), |r| r.column(0))
             .map_err(sql)?;
         if mode != "wal" {
             return Err(io::Error::other("broker journal requires WAL"));
@@ -79,7 +76,7 @@ impl Authority {
         self.db()?
             .execute(
                 "INSERT INTO grant_v2 VALUES(?1,?2,?3,1) ON CONFLICT(tenant,root) DO NOTHING",
-                params![self.tenant.0, self.root.0, uid],
+                (&(self.tenant.0), &(self.root.0), &(uid)),
             )
             .map_err(sql)?;
         Ok(())
@@ -89,8 +86,8 @@ impl Authority {
         if epoch <= 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let n = self.db()?.execute("INSERT INTO grant_v2 VALUES(?1,?2,?3,?4) ON CONFLICT(tenant,root) DO UPDATE SET uid=excluded.uid, epoch=excluded.epoch WHERE excluded.epoch > epoch",
-            params![self.tenant.0, self.root.0, uid, epoch]).map_err(sql)?;
+        let n = self.db()?.execute_changed("INSERT INTO grant_v2 VALUES(?1,?2,?3,?4) ON CONFLICT(tenant,root) DO UPDATE SET uid=excluded.uid, epoch=excluded.epoch WHERE excluded.epoch > epoch",
+            (&(self.tenant.0), &(self.root.0), &(uid), &(epoch))).map_err(sql)?;
         if n == 0 {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
@@ -98,12 +95,11 @@ impl Authority {
     }
 
     fn epoch(&self, db: &Connection, uid: u32) -> io::Result<i64> {
-        db.query_row(
+        db.query_row_with(
             "SELECT epoch FROM grant_v2 WHERE tenant=?1 AND root=?2 AND uid=?3",
-            params![self.tenant.0, self.root.0, uid],
-            |r| r.get(0),
+            (&(self.tenant.0), &(self.root.0), &(uid)),
+            |r| r.column(0),
         )
-        .optional()
         .map_err(sql)?
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EACCES))
     }
@@ -123,10 +119,10 @@ impl Authority {
             return Ok(());
         }
         // Do not wait on another SQLite writer while holding the placement lock.
-        let n = self.connect(Duration::ZERO)?.execute(
+        let n = self.connect(Duration::ZERO)?.execute_changed(
             "INSERT OR REPLACE INTO busy_release SELECT tenant,root,?4,?5,?6,epoch FROM grant_v2
              WHERE tenant=?1 AND root=?2 AND uid=?3",
-            params![self.tenant.0,self.root.0,uid,slot,parent.0,child.0],
+            &[covalence_lib_sqlite::ToSql::to_sql(&(self.tenant.0)), covalence_lib_sqlite::ToSql::to_sql(&(self.root.0)), covalence_lib_sqlite::ToSql::to_sql(&(uid)), covalence_lib_sqlite::ToSql::to_sql(&(slot)), covalence_lib_sqlite::ToSql::to_sql(&(parent.0)), covalence_lib_sqlite::ToSql::to_sql(&(child.0))],
         ).map_err(sql)?;
         if n == 1 {
             Ok(())
@@ -142,13 +138,18 @@ impl Authority {
         child: WorkspaceId,
     ) -> io::Result<Option<Vec<u8>>> {
         self.db()?
-            .query_row(
+            .query_row_with(
                 "SELECT slot FROM busy_release JOIN grant_v2 USING(tenant,root,epoch)
              WHERE tenant=?1 AND root=?2 AND uid=?3 AND parent=?4 AND child=?5",
-                params![self.tenant.0, self.root.0, uid, parent.0, child.0],
-                |row| row.get(0),
+                &[
+                    covalence_lib_sqlite::ToSql::to_sql(&(self.tenant.0)),
+                    covalence_lib_sqlite::ToSql::to_sql(&(self.root.0)),
+                    covalence_lib_sqlite::ToSql::to_sql(&(uid)),
+                    covalence_lib_sqlite::ToSql::to_sql(&(parent.0)),
+                    covalence_lib_sqlite::ToSql::to_sql(&(child.0)),
+                ],
+                |row| row.column(0),
             )
-            .optional()
             .map_err(sql)
     }
 
@@ -156,7 +157,7 @@ impl Authority {
         self.connect(wait)?
             .execute(
                 "DELETE FROM busy_release WHERE tenant=?1 AND root=?2 AND slot=?3",
-                params![self.tenant.0, self.root.0, slot],
+                (&(self.tenant.0), &(self.root.0), &(slot)),
             )
             .map_err(sql)?;
         Ok(())
@@ -174,17 +175,15 @@ impl Authority {
 
     // Commit collection and the anti-rollback watermark *before* rejecting an expired ID.
     fn collect_at(&self, db: &mut Connection, wall: i64) -> io::Result<i64> {
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = Transaction::immediate(db).map_err(sql)?;
         let now: i64 = tx
-            .query_row(
+            .query_one_with(
                 "UPDATE clock_v2 SET floor=max(floor,?1) WHERE id=1 RETURNING floor",
-                [wall],
-                |r| r.get(0),
+                (wall,),
+                |r| r.column(0),
             )
             .map_err(sql)?;
-        tx.execute("DELETE FROM replay_v2 WHERE expires <= ?1", [now])
+        tx.execute("DELETE FROM replay_v2 WHERE expires <= ?1", (now,))
             .map_err(sql)?;
         tx.commit().map_err(sql)?;
         Ok(now)
@@ -195,10 +194,10 @@ impl Authority {
         let mut db = self.connect(Duration::ZERO)?;
         let now = Self::clock()?;
         let due = db
-            .query_row(
+            .query_one_with(
                 "SELECT EXISTS(SELECT 1 FROM replay_v2 WHERE expires<=?1)",
-                [now],
-                |r| r.get::<_, bool>(0),
+                (now,),
+                |r| r.column::<bool>(0),
             )
             .map_err(sql)?;
         if due {
@@ -210,7 +209,7 @@ impl Authority {
     pub fn receipt(&self, parent: WorkspaceId, id: RequestId, uid: u32) -> io::Result<RequestId> {
         let db = self.db()?;
         self.epoch(&db, uid)?;
-        db.query_row("SELECT outcome FROM replay_v2 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4 AND outcome IS NOT NULL AND expires > max(?5,(SELECT floor FROM clock_v2))",params![self.tenant.0,parent.0,SNAP,id,Self::clock()?],|r|r.get(0)).optional().map_err(sql)?.ok_or_else(||io::Error::from_raw_os_error(libc::ETIMEDOUT))
+        db.query_row_with("SELECT outcome FROM replay_v2 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4 AND outcome IS NOT NULL AND expires > max(?5,(SELECT floor FROM clock_v2))",&[covalence_lib_sqlite::ToSql::to_sql(&(self.tenant.0)), covalence_lib_sqlite::ToSql::to_sql(&(parent.0)), covalence_lib_sqlite::ToSql::to_sql(&(SNAP)), covalence_lib_sqlite::ToSql::to_sql(&(id)), covalence_lib_sqlite::ToSql::to_sql(&(Self::clock()?))],|r|r.column(0)).map_err(sql)?.ok_or_else(||io::Error::from_raw_os_error(libc::ETIMEDOUT))
     }
 
     /// First commit a random effect token. A crash during the action resumes that same token.
@@ -241,19 +240,17 @@ impl Authority {
         if issue < 0 || issue > now || expires <= now {
             return Err(ControlError::Expired);
         }
-        let lookup = params![self.tenant.0, key.parent.0, key.op, key.id];
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let lookup = (&(self.tenant.0), &(key.parent.0), &(key.op), &(key.id));
+        let tx = Transaction::immediate(&db).map_err(sql)?;
         let epoch = self.epoch(&tx, key.uid)?;
         // Another connection may have collected records after our clock transaction.
         let floor: i64 = tx
-            .query_row("SELECT floor FROM clock_v2", [], |r| r.get(0))
+            .query_one_with("SELECT floor FROM clock_v2", (), |r| r.column(0))
             .map_err(sql)?;
         if expires <= floor {
             return Err(ControlError::Expired);
         }
-        let prior = tx.query_row("SELECT fingerprint, outcome, seed FROM replay_v2 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4",lookup,|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,Option<[u8;16]>>(1)?,r.get::<_,[u8;32]>(2)?))).optional().map_err(sql)?;
+        let prior = tx.query_row_with("SELECT fingerprint, outcome, seed FROM replay_v2 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4",lookup,|r|Ok((r.column::<[u8;32]>(0)?,r.column::<Option<[u8;16]>>(1)?,r.column::<[u8;32]>(2)?))).map_err(sql)?;
         let local = if let Some((fp, outcome, seed)) = prior {
             if fp != fingerprint {
                 return Err(ControlError::RequestMismatch);
@@ -264,28 +261,18 @@ impl Authority {
             seed
         } else {
             let n: i64 = tx
-                .query_row(
+                .query_one_with(
                     "SELECT count(*) FROM replay_v2 WHERE tenant=?1",
-                    [self.tenant.0],
-                    |r| r.get(0),
+                    (self.tenant.0,),
+                    |r| r.column(0),
                 )
                 .map_err(sql)?;
             if n >= LIMIT {
                 return Err(ControlError::Budget);
             }
-            tx.query_row(
+            tx.query_one_with(
                 "INSERT INTO replay_v2 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,randomblob(32),?9,NULL) RETURNING seed",
-                params![
-                    self.tenant.0,
-                    key.parent.0,
-                    key.op,
-                    key.id,
-                    fingerprint,
-                    key.uid,
-                    i64::try_from(key.fence).map_err(|_| ControlError::Fenced)?,
-                    epoch,
-                    expires
-                ], |r| r.get(0),
+                &[covalence_lib_sqlite::ToSql::to_sql(&(self.tenant.0)), covalence_lib_sqlite::ToSql::to_sql(&(key.parent.0)), covalence_lib_sqlite::ToSql::to_sql(&(key.op)), covalence_lib_sqlite::ToSql::to_sql(&(key.id)), covalence_lib_sqlite::ToSql::to_sql(&(fingerprint)), covalence_lib_sqlite::ToSql::to_sql(&(key.uid)), covalence_lib_sqlite::ToSql::to_sql(&(i64::try_from(key.fence).map_err(|_| ControlError::Fenced)?)), covalence_lib_sqlite::ToSql::to_sql(&(epoch)), covalence_lib_sqlite::ToSql::to_sql(&(expires))], |r| r.column(0),
             )
             .map_err(sql)?
         };
@@ -293,18 +280,22 @@ impl Authority {
         // The shared reservation itself is idempotent even if this transaction rolls back.
         let shared = reserve(local)?;
         tx.commit().map_err(sql)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = Transaction::immediate(&db).map_err(sql)?;
         self.epoch(&tx, key.uid)?;
-        let (seed, prior) = tx.query_row("SELECT seed,outcome FROM replay_v2 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4 AND expires>max(?5,(SELECT floor FROM clock_v2))",params![self.tenant.0,key.parent.0,key.op,key.id,Self::clock()?],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,Option<[u8;16]>>(1)?))).optional().map_err(sql)?.ok_or(ControlError::Expired)?;
+        let (seed, prior) = tx.query_row_with("SELECT seed,outcome FROM replay_v2 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4 AND expires>max(?5,(SELECT floor FROM clock_v2))",&[covalence_lib_sqlite::ToSql::to_sql(&(self.tenant.0)), covalence_lib_sqlite::ToSql::to_sql(&(key.parent.0)), covalence_lib_sqlite::ToSql::to_sql(&(key.op)), covalence_lib_sqlite::ToSql::to_sql(&(key.id)), covalence_lib_sqlite::ToSql::to_sql(&(Self::clock()?))],|r|Ok((r.column::<[u8;32]>(0)?,r.column::<Option<[u8;16]>>(1)?))).map_err(sql)?.ok_or(ControlError::Expired)?;
         if let Some(out) = prior {
             return Ok((out, seed));
         }
         let outcome = effect(shared)?;
         tx.execute(
             "UPDATE replay_v2 SET outcome=?5 WHERE tenant=?1 AND parent=?2 AND op=?3 AND id=?4",
-            params![self.tenant.0, key.parent.0, key.op, key.id, outcome],
+            &[
+                covalence_lib_sqlite::ToSql::to_sql(&(self.tenant.0)),
+                covalence_lib_sqlite::ToSql::to_sql(&(key.parent.0)),
+                covalence_lib_sqlite::ToSql::to_sql(&(key.op)),
+                covalence_lib_sqlite::ToSql::to_sql(&(key.id)),
+                covalence_lib_sqlite::ToSql::to_sql(&(outcome)),
+            ],
         )
         .map_err(sql)?;
         tx.commit().map_err(sql)?;
@@ -328,10 +319,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = WorkspaceId([2; 16]);
         let authority = Authority::open(temp.path(), WorkspaceId([1; 16]), root).unwrap();
-        let mut writer = authority.db().unwrap();
-        let tx = writer
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
+        let writer = authority.db().unwrap();
+        let tx = Transaction::immediate(&writer).unwrap();
 
         let ready = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -400,12 +389,12 @@ mod tests {
         let a = Authority::open(temp.path(), WorkspaceId([1; 16]), WorkspaceId([2; 16])).unwrap();
         let db = a.db().unwrap();
         assert_eq!(
-            db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            db.query_one_with("PRAGMA journal_mode", (), |r| r.column::<String>(0))
                 .unwrap(),
             "wal"
         );
         assert_eq!(
-            db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+            db.query_one_with("PRAGMA synchronous", (), |r| r.column::<i64>(0))
                 .unwrap(),
             2
         );
@@ -460,17 +449,17 @@ mod tests {
         );
         let mut db = a.db().unwrap();
         assert_eq!(
-            db.query_row("SELECT principal,epoch,fence FROM replay_v2", [], |r| Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?
+            db.query_one_with("SELECT principal,epoch,fence FROM replay_v2", (), |r| Ok((
+                r.column::<i64>(0)?,
+                r.column::<i64>(1)?,
+                r.column::<i64>(2)?
             )))
             .unwrap(),
             (4, 1, 11)
         );
         a.collect_at(&mut db, now + HORIZON as i64).unwrap();
         assert_eq!(
-            db.query_row("SELECT count(*) FROM replay_v2", [], |r| r.get::<_, i64>(0))
+            db.query_one_with("SELECT count(*) FROM replay_v2", (), |r| r.column::<i64>(0))
                 .unwrap(),
             0
         );

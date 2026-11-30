@@ -113,7 +113,7 @@ impl StoreInner {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         journal::durably(&mut db, |tx| {
-            tx.execute("UPDATE ws_sync SET n = n + 1 WHERE id = 1", [])?;
+            tx.execute("UPDATE ws_sync SET n = n + 1 WHERE id = 1", ())?;
             Ok(())
         })
     }
@@ -349,7 +349,7 @@ impl Store {
             if let Some(key) = creation {
                 tx.execute(
                     "INSERT INTO ws_meta(key,value) VALUES ('fork_creation',?1)",
-                    [key.as_slice()],
+                    (key.as_slice(),),
                 )?;
             }
             journal::insert_state(
@@ -483,7 +483,7 @@ impl Store {
             let check_links = !journal::links_checked(tx, state.fence)?;
             tx.execute(
                 "UPDATE ws_state SET fence = fence + 1, clean = 0 WHERE id = 1",
-                [],
+                (),
             )?;
             Ok((state.clean, check_links))
         })?;
@@ -563,17 +563,17 @@ impl Store {
         let path = self.workspace_dir(id).join("journal.sqlite");
         if path.exists() {
             let db = journal::open_read(&path)?;
-            let has_meta = db.query_row(
+            let has_meta = db.query_one_with(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_meta')",
-                [],
-                |r| r.get::<_, bool>(0),
+                (),
+                |r| r.column::<bool>(0),
             )?;
             if has_meta && journal::initialized(&db)? {
                 let meta = journal::read_meta(&db)?;
-                let matches = db.query_row(
+                let matches = db.query_one_with(
                     "SELECT EXISTS(SELECT 1 FROM ws_meta WHERE key='fork_creation' AND value=?1)",
-                    [creation.as_slice()],
-                    |r| r.get::<_, bool>(0),
+                    (creation.as_slice(),),
+                    |r| r.column::<bool>(0),
                 )?;
                 if meta.id == id
                     && meta.origin == origin

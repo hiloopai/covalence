@@ -3,10 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use covalence_cas_oci::Rosetta;
 use covalence_cas_trait::Cas;
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{self, Transaction, TransactionBehavior, params},
-};
+use covalence_lib_sqlite::{Connection, Transaction};
 
 use crate::{Error, Failure};
 
@@ -64,12 +61,11 @@ impl Refs {
     pub(crate) fn new(db: Connection, cas: Arc<dyn Cas>) -> Result<Self, Error> {
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(SCHEMA)?;
-        let root: Option<String> = db
-            .query_row("SELECT root FROM rosetta WHERE id=0", [], |r| r.get(0))
-            .optional()?;
+        let root: Option<String> =
+            db.query_row_with("SELECT root FROM rosetta WHERE id=0", (), |r| r.column(0))?;
         if root.is_none() {
             let root = Rosetta::empty(cas.clone())?.root().to_string();
-            db.execute("INSERT OR IGNORE INTO rosetta VALUES (0, ?1)", [root])?;
+            db.execute("INSERT OR IGNORE INTO rosetta VALUES (0, ?1)", (root,))?;
         }
         Ok(Self {
             db: Mutex::new(db),
@@ -82,20 +78,20 @@ impl Refs {
         write: bool,
         apply: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let mut db = self.db.lock().map_err(|_| Error::State)?;
-        let mode = if write {
-            TransactionBehavior::Immediate
+        let db = self.db.lock().map_err(|_| Error::State)?;
+        let tx = if write {
+            Transaction::immediate(&db)?
         } else {
-            TransactionBehavior::Deferred
+            Transaction::deferred(&db)?
         };
-        let tx = db.transaction_with_behavior(mode)?;
         let result = apply(&tx)?;
         tx.commit()?;
         Ok(result)
     }
 
     pub(crate) fn rosetta(&self, tx: &Transaction<'_>) -> Result<(String, Rosetta), Failure> {
-        let root: String = tx.query_row("SELECT root FROM rosetta WHERE id=0", [], |r| r.get(0))?;
+        let root: String =
+            tx.query_one_with("SELECT root FROM rosetta WHERE id=0", (), |r| r.column(0))?;
         let cid = root.parse().map_err(|_| Error::State)?;
         Ok((root, self.open_catalog(cid)))
     }
@@ -108,9 +104,9 @@ impl Refs {
 }
 
 pub(crate) fn advance(tx: &Transaction<'_>, old: String, map: &Rosetta) -> Result<(), Failure> {
-    if tx.execute(
+    if tx.execute_changed(
         "UPDATE rosetta SET root=?1 WHERE root=?2",
-        params![map.root().to_string(), old],
+        (&(map.root().to_string()), &(old)),
     )? != 1
     {
         return Err(Error::State.into());
@@ -122,39 +118,45 @@ pub(crate) fn tag_version(
     tx: &Transaction<'_>,
     repo: &str,
     tag: &str,
-) -> rusqlite::Result<Option<i64>> {
-    tx.query_row(
+) -> covalence_lib_sqlite::Result<Option<i64>> {
+    tx.query_row_with(
         "SELECT version FROM tag_versions WHERE repo=?1 AND tag=?2",
-        params![repo, tag],
-        |row| row.get(0),
+        (&(repo), &(tag)),
+        |row| row.column(0),
     )
-    .optional()
 }
 
-pub(crate) fn has_blob(tx: &Transaction<'_>, repo: &str, digest: &str) -> rusqlite::Result<bool> {
-    tx.query_row(
+pub(crate) fn has_blob(
+    tx: &Transaction<'_>,
+    repo: &str,
+    digest: &str,
+) -> covalence_lib_sqlite::Result<bool> {
+    tx.query_one_with(
         "SELECT EXISTS(SELECT 1 FROM blobs WHERE repo=?1 AND digest=?2)",
-        params![repo, digest],
-        |row| row.get(0),
+        (&(repo), &(digest)),
+        |row| row.column(0),
     )
 }
 
-pub(crate) fn add_blob(tx: &Transaction<'_>, repo: &str, digest: &str) -> rusqlite::Result<()> {
+pub(crate) fn add_blob(
+    tx: &Transaction<'_>,
+    repo: &str,
+    digest: &str,
+) -> covalence_lib_sqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO blobs VALUES (?1, ?2)",
-        params![repo, digest],
+        (&(repo), &(digest)),
     )?;
     Ok(())
 }
 
 pub(crate) fn upload_size(tx: &Transaction<'_>, repo: &str, id: &str) -> Result<u64, Failure> {
     let size: i64 = tx
-        .query_row(
+        .query_row_with(
             "SELECT size FROM uploads WHERE repo=?1 AND id=?2",
-            params![repo, id],
-            |row| row.get(0),
-        )
-        .optional()?
+            (&(repo), &(id)),
+            |row| row.column(0),
+        )?
         .ok_or_else(Failure::upload_unknown)?;
     u64::try_from(size).map_err(|_| Error::State.into())
 }
@@ -176,13 +178,13 @@ pub(crate) fn append(
         }
         tx.execute(
             "INSERT INTO chunks VALUES (?1, ?2, ?3, ?4)",
-            params![repo, id, offset as i64, &chunk[..len]],
+            (&(repo), &(id), &(offset as i64), &(&chunk[..len])),
         )?;
         offset += len as u64;
     }
     tx.execute(
         "UPDATE uploads SET size=?3 WHERE repo=?1 AND id=?2",
-        params![repo, id, offset as i64],
+        (&(repo), &(id), &(offset as i64)),
     )?;
     Ok(())
 }
@@ -214,10 +216,10 @@ impl Read for UploadReader<'_> {
         if self.chunk.position() == self.chunk.get_ref().len() as u64 && self.next < self.size {
             let data: Vec<u8> = self
                 .tx
-                .query_row(
+                .query_one_with(
                     "SELECT data FROM chunks WHERE repo=?1 AND id=?2 AND start=?3",
-                    params![self.repo, self.id, self.next as i64],
-                    |row| row.get(0),
+                    (&(self.repo), &(self.id), &(self.next as i64)),
+                    |row| row.column(0),
                 )
                 .map_err(io::Error::other)?;
             self.next += data.len() as u64;

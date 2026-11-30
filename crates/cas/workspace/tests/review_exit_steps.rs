@@ -292,15 +292,15 @@ fn check(dir: &Path, step: &str, acks: &Acks) {
     let journal = journal(&store_dir);
     let raw = if journal.exists() {
         let db = Connection::open(&journal).unwrap();
-        db.query_row(
+        db.query_one_with(
             "SELECT fence, clean, synced, revision FROM ws_state WHERE id = 1",
-            [],
+            (),
             |row| {
                 Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, i64>(2)? as u64,
-                    row.get::<_, i64>(3)? as u64,
+                    row.column::<i64>(0)? as u64,
+                    row.column::<i64>(1)? != 0,
+                    row.column::<i64>(2)? as u64,
+                    row.column::<i64>(3)? as u64,
                 ))
             },
         )

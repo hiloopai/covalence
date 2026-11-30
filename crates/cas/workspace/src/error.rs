@@ -134,8 +134,8 @@ pub enum Error {
     #[snafu(context(false), display("journal: {source}"))]
     Journal {
         /// The error.
-        #[snafu(source(from(covalence_lib_sqlite::rusqlite::Error, Box::new)))]
-        source: Box<covalence_lib_sqlite::rusqlite::Error>,
+        #[snafu(source(from(covalence_lib_sqlite::Error, Box::new)))]
+        source: Box<covalence_lib_sqlite::Error>,
     },
     /// A spool or lock file failed (`EIO`, or the I/O error's own errno).
     #[snafu(context(false), display("{source}"))]
@@ -227,7 +227,7 @@ impl From<Error> for io::Error {
 fn full_below(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut next = Some(error);
     while let Some(error) = next {
-        if let Some(sql) = error.downcast_ref::<covalence_lib_sqlite::rusqlite::Error>()
+        if let Some(sql) = error.downcast_ref::<covalence_lib_sqlite::Error>()
             && is_full(sql)
         {
             return true;
@@ -243,9 +243,9 @@ fn full_below(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// Whether a SQLite error reports a full disk or database.
-fn is_full(error: &covalence_lib_sqlite::rusqlite::Error) -> bool {
+fn is_full(error: &covalence_lib_sqlite::Error) -> bool {
     matches!(
-        error.sqlite_error_code(),
-        Some(covalence_lib_sqlite::rusqlite::ErrorCode::DiskFull)
+        error.code().primary(),
+        covalence_lib_sqlite::ResultCode::FULL
     )
 }

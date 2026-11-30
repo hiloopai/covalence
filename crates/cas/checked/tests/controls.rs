@@ -79,7 +79,7 @@ fn replace_payload(path: &Path, cid: Cid, table: &str, payload: &[u8]) {
         .unwrap()
         .execute(
             &format!("UPDATE {table} SET payload=?1 WHERE cid=?2"),
-            covalence_lib_sqlite::rusqlite::params![payload, cid.to_string()],
+            (payload, cid.to_string()),
         )
         .unwrap();
 }

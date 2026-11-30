@@ -82,7 +82,8 @@ fn repeated_policy_opens_leave_other_readers_at_the_same_version() -> Result<(),
     let observer = Connection::open(&path).unwrap();
     let version = || {
         observer
-            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .query_row_with("PRAGMA data_version", (), |r| r.column::<i64>(0))
+            .unwrap()
             .unwrap()
     };
     let before = version();
@@ -128,7 +129,7 @@ fn batches_check_exact_keys_and_bound_repeated_bytes() -> Result<(), Error> {
     assert!(db.get_many(&[a, a]).is_err());
     Connection::open(&path)
         .unwrap()
-        .execute("UPDATE blobs SET data = x'00' WHERE length(data) = 5", [])
+        .execute("UPDATE blobs SET data = x'00' WHERE length(data) = 5", ())
         .unwrap();
     assert!(matches!(db.get_many(&[a, b]), Err(Error::Check { .. })));
     Ok(())
@@ -165,7 +166,8 @@ fn concurrent_puts_ack_only_reopenable_blocks() -> Result<(), Error> {
     assert!(run().iter().all(Result::is_err));
     assert_eq!(
         external
-            .query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+            .query_row_with("SELECT count(*) FROM blobs", (), |r| r.column::<i64>(0))
+            .unwrap()
             .unwrap(),
         0
     );
@@ -190,7 +192,7 @@ fn checks_corrupt_rows() -> Result<(), Error> {
     let cid: Cid = store.put("hello".into())?;
     Connection::open(&path)
         .unwrap()
-        .execute("UPDATE blobs SET data = CAST('corrupt' AS BLOB)", [])
+        .execute("UPDATE blobs SET data = CAST('corrupt' AS BLOB)", ())
         .unwrap();
     assert_eq!(store.get_unchecked(&cid)?.unwrap(), "corrupt");
     assert_eq!(store.size(&cid)?, Some(7));
@@ -218,7 +220,7 @@ fn unknown_storage_is_an_error() -> Result<(), Error> {
         .unwrap()
         .execute(
             "UPDATE blobs SET storage = 's3://bucket/key', data = NULL",
-            [],
+            (),
         )
         .unwrap();
     assert!(matches!(
@@ -504,7 +506,7 @@ fn checks_corrupt_rows_under_both_hashes() -> Result<(), Error> {
         assert_eq!(store.verify()?, Vec::<i64>::new());
         Connection::open(&path)
             .unwrap()
-            .execute("UPDATE blobs SET data = CAST('corrupt' AS BLOB)", [])
+            .execute("UPDATE blobs SET data = CAST('corrupt' AS BLOB)", ())
             .unwrap();
         assert_eq!(store.get_unchecked(&sha256)?.unwrap(), "corrupt");
         assert!(matches!(store.get(&sha256), Err(Error::Check { .. })));
@@ -533,7 +535,7 @@ fn checks_wrong_sha256_index_rows() -> Result<(), Error> {
         .unwrap()
         .execute(
             "UPDATE hashes SET digest = ?1 WHERE hashfn = 18",
-            [other.digest()],
+            (other.digest(),),
         )
         .unwrap();
     assert_eq!(store.get_unchecked(&other)?.unwrap(), "hello");

@@ -211,10 +211,9 @@ fn independent_processes_reopen_after_moving_retained_versions() {
                 .prepare("SELECT DISTINCT block FROM arena_closure WHERE root = ?1 OR root = ?2")
                 .unwrap();
             select
-                .query_map(params![old.to_bytes(), new.to_bytes()], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })
+                .rows((old.to_bytes(), new.to_bytes()))
                 .unwrap()
+                .map(|row| row.column::<Vec<u8>>(0))
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };

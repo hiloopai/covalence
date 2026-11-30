@@ -22,7 +22,6 @@ covalence-lib-sqlite.workspace = true
 [dev-dependencies]
 covalence-cas-memory.workspace = true
 covalence-lib-rand.workspace = true
-covalence-lib-sqlite = { workspace = true, features = ["hooks"] }
 anyhow = "1"
 pollster = "1.0.1"
 serde_json = "1"

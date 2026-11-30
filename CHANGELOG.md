@@ -108,6 +108,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- The bundled SQLite Rust wrapper provides owned prepared statements and typed
+  results. **Breaking:** Replace direct `rusqlite` calls through the old facade
+  with the wrapper’s `Connection`, `Statement`, and `query_row_with` APIs.
+
 - The DASL documentation now specifies the DRISL nesting limit of 126 levels
   and the `TooDeep` error at 127.
 - **Breaking:** Checked staging and Python

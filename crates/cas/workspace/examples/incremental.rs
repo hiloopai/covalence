@@ -601,8 +601,8 @@ impl Session {
     fn mark(&self) -> Result<i64> {
         Ok(self
             .blocks
-            .query_row("SELECT COALESCE(MAX(blobid), 0) FROM blobs", [], |row| {
-                row.get(0)
+            .query_one_with("SELECT COALESCE(MAX(blobid), 0) FROM blobs", (), |row| {
+                row.column(0)
             })?)
     }
 
@@ -611,7 +611,7 @@ impl Session {
         let mut statement = self
             .blocks
             .prepare("SELECT data FROM blobs WHERE blobid > ?1 ORDER BY blobid")?;
-        let rows = statement.query_map([mark], |row| row.get::<_, Vec<u8>>(0))?;
+        let rows = statement.rows((mark,))?.map(|row| row.column::<Vec<u8>>(0));
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -631,9 +631,9 @@ impl Session {
         drop(store);
         {
             let mut statement = blocks.prepare("SELECT data FROM blobs")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                sealed.put(Bytes::from(row.get::<_, Vec<u8>>(0)?))?;
+            let mut rows = statement.rows(())?;
+            while let Some(mut row) = rows.next()? {
+                sealed.put(Bytes::from(row.column::<Vec<u8>>(0)?))?;
             }
         }
         drop(blocks);

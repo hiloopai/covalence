@@ -34,7 +34,7 @@ fn a_fenced_adapter_does_not_invoke_the_hosted_handler() -> Result {
             .join("journal.sqlite"),
     )?;
     assert_eq!(
-        db.execute("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", [])?,
+        db.execute_changed("UPDATE ws_state SET fence = fence + 1 WHERE id = 1", ())?,
         1
     );
     let request = Snapshot {

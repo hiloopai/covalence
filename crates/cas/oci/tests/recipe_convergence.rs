@@ -334,9 +334,9 @@ fn empty_file_counts_only_and_missing_payload_is_an_error() {
     let root = image.rootfs().root();
     let conn = covalence_lib_sqlite::Connection::open(db).unwrap();
     let count = conn
-        .execute(
+        .execute_changed(
             "UPDATE blobs SET data=x'00' WHERE data=?1",
-            [&b"payload to corrupt"[..]],
+            (b"payload to corrupt",),
         )
         .unwrap();
     assert_eq!(count, 1);

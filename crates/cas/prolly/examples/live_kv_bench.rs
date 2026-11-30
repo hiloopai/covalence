@@ -370,7 +370,7 @@ impl Target {
     fn open(path: &Path) -> Result<Self, BoxError> {
         let cas = SqliteCas::open(path)?;
         let db = Connection::open(path)?;
-        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch("PRAGMA synchronous = FULL")?;
         Ok(Self { cas, db })
     }
 }
@@ -387,7 +387,7 @@ impl PromotionTarget for Target {
 }
 
 fn checkpoint(db: &Connection, query: &str) -> Result<(), BoxError> {
-    let busy: i64 = db.query_row(query, [], |row| row.get(0))?;
+    let busy: i64 = db.query_one_with(query, (), |row| row.column(0))?;
     if busy != 0 {
         return Err("checkpoint stayed busy".into());
     }

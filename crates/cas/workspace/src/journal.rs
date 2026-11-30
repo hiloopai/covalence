@@ -8,10 +8,7 @@ use std::path::Path;
 use covalence_cas_vfs::{InodeTimes, Profile};
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::{
-    Connection, OptionalExtension,
-    rusqlite::{self, OpenFlags, Row, params},
-};
+use covalence_lib_sqlite::{Connection, StepResult, Transaction};
 
 use crate::{
     Basis, Cut, CutState, Durability, Error, Ino, Overlay, Receipt, RequestId, SnapshotRequest,
@@ -163,26 +160,26 @@ CREATE TABLE IF NOT EXISTS ws_pin (
 pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
-    let pages: u32 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let pages: u32 = db.query_one_with("PRAGMA page_count", (), |row| row.column(0))?;
     if pages == 0 {
-        db.pragma_update(None, "page_size", 1024)?;
+        db.execute_batch("PRAGMA page_size = 1024")?;
     }
     db.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;",
     )?;
     db.execute_batch(SCHEMA)?;
-    let has_closure: bool = db.query_row(
+    let has_closure: bool = db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ws_cut') WHERE name = 'closure')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     if !has_closure {
         db.execute_batch("ALTER TABLE ws_cut ADD COLUMN closure BLOB")?;
     }
-    let has_timestamps: bool = db.query_row(
+    let has_timestamps: bool = db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ws_node') WHERE name = 'mtime_ns')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     if !has_timestamps {
         db.execute_batch(
@@ -192,28 +189,28 @@ pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
              COMMIT;",
         )?;
     }
-    let has_v2: bool = db.query_row(
+    let has_v2: bool = db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ws_node') WHERE name = 'times_v2')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     if !has_v2 {
         db.execute_batch("ALTER TABLE ws_node ADD COLUMN times_v2 BLOB CHECK (times_v2 IS NULL OR length(times_v2) = 36)")?;
     }
-    let has_mode: bool = db.query_row(
+    let has_mode: bool = db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ws_node') WHERE name = 'mode_v3')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     if !has_mode {
         db.execute_batch(
             "ALTER TABLE ws_node ADD COLUMN mode_v3 INTEGER CHECK (mode_v3 BETWEEN 0 AND 511)",
         )?;
     }
-    let has_provenance: bool = db.query_row(
+    let has_provenance: bool = db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ws_node') WHERE name = 'mtime_write')",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     if !has_provenance {
         db.execute_batch(
@@ -228,10 +225,7 @@ pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
 
 /// Open the journal at `path` read-only, for a snapshot build.
 pub(crate) fn open_read(path: &Path) -> Result<Connection, Error> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let db = Connection::open_read_only(path)?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
     Ok(db)
 }
@@ -240,11 +234,11 @@ pub(crate) fn open_read(path: &Path) -> Result<Connection, Error> {
 /// commit syncs the write-ahead log, and every earlier commit with it.
 pub(crate) fn durably<T>(
     db: &mut Connection,
-    body: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, Error>,
+    body: impl FnOnce(&Transaction<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     db.execute_batch("PRAGMA synchronous = FULL")?;
     let result = (|| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = Transaction::immediate(db)?;
         let value = body(&tx)?;
         tx.commit()?;
         Ok(value)
@@ -257,9 +251,9 @@ pub(crate) fn durably<T>(
 /// `synchronous = NORMAL`.
 pub(crate) fn transact<T>(
     db: &mut Connection,
-    body: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, Error>,
+    body: impl FnOnce(&Transaction<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tx = Transaction::immediate(db)?;
     let value = body(&tx)?;
     tx.commit()?;
     Ok(value)
@@ -288,25 +282,25 @@ pub(crate) struct Meta {
     pub origin_retention: Option<String>,
 }
 
-pub(crate) fn write_meta(tx: &rusqlite::Transaction<'_>, meta: &Meta) -> Result<(), Error> {
+pub(crate) fn write_meta(tx: &Transaction<'_>, meta: &Meta) -> Result<(), Error> {
     let mut insert = tx.prepare("INSERT INTO ws_meta (key, value) VALUES (?1, ?2)")?;
-    insert.execute(params!["format", FORMAT.as_bytes()])?;
-    insert.execute(params!["id", meta.id.0.as_slice()])?;
-    insert.execute(params!["profile", meta.profile.to_string().as_bytes()])?;
-    insert.execute(params!["origin", meta.origin.to_bytes()])?;
-    insert.execute(params!["writable", [u8::from(meta.writable)].as_slice()])?;
+    insert.execute((&("format"), &(FORMAT.as_bytes())))?;
+    insert.execute((&("id"), &(meta.id.0.as_slice())))?;
+    insert.execute((&("profile"), &(meta.profile.to_string().as_bytes())))?;
+    insert.execute((&("origin"), &(meta.origin.to_bytes())))?;
+    insert.execute((&("writable"), &([u8::from(meta.writable)].as_slice())))?;
     if let Some(claim) = &meta.origin_retention {
-        insert.execute(params!["origin_retention", claim.as_bytes()])?;
+        insert.execute((&("origin_retention"), &(claim.as_bytes())))?;
     }
     Ok(())
 }
 
 /// Whether the origin's closure was checked into the local block store.
 pub(crate) fn closure_verified(db: &Connection) -> Result<bool, Error> {
-    Ok(db.query_row(
+    Ok(db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM ws_meta WHERE key = 'closure_verified')",
-        [],
-        |row| row.get::<_, bool>(0),
+        (),
+        |row| row.column::<bool>(0),
     )?)
 }
 
@@ -314,7 +308,7 @@ pub(crate) fn closure_verified(db: &Connection) -> Result<bool, Error> {
 pub(crate) fn set_closure_verified(tx: &Connection) -> Result<(), Error> {
     tx.execute(
         "INSERT OR IGNORE INTO ws_meta (key, value) VALUES ('closure_verified', x'01')",
-        [],
+        (),
     )?;
     Ok(())
 }
@@ -323,8 +317,8 @@ pub(crate) fn set_closure_verified(tx: &Connection) -> Result<(), Error> {
 /// `fence`.
 pub(crate) fn check_fence(db: &Connection, fence: u64) -> Result<(), Error> {
     let persisted: i64 = db
-        .prepare_cached("SELECT fence FROM ws_state WHERE id = 1")?
-        .query_row([], |row| row.get(0))?;
+        .prepare("SELECT fence FROM ws_state WHERE id = 1")?
+        .query_one_with((), |row| row.column(0))?;
     if persisted as u64 == fence {
         Ok(())
     } else {
@@ -336,22 +330,20 @@ pub(crate) fn writer_cutoff(
     db: &Connection,
     workspace: WorkspaceId,
 ) -> Result<Option<WriterCutoff>, Error> {
-    let row = db
-        .query_row(
-            "SELECT c.request, c.fence, c.revision,
+    let row = db.query_row_with(
+        "SELECT c.request, c.fence, c.revision,
                     s.fence = c.fence + 1 AND s.revision = c.revision AND s.synced = c.revision
              FROM ws_writer_cutoff c JOIN ws_state s USING (id)",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get(3)?,
-                ))
-            },
-        )
-        .optional()?;
+        (),
+        |row| {
+            Ok((
+                row.column(0)?,
+                row.column::<i64>(1)?,
+                row.column::<i64>(2)?,
+                row.column(3)?,
+            ))
+        },
+    )?;
     match row {
         None => Ok(None),
         Some((request, fence, revision, true)) => Ok(Some(WriterCutoff {
@@ -367,10 +359,10 @@ pub(crate) fn writer_cutoff(
 }
 
 pub(crate) fn record_writer_cutoff(tx: &Connection, cutoff: WriterCutoff) -> Result<(), Error> {
-    let updated = tx.execute(
+    let updated = tx.execute_changed(
         "UPDATE ws_state SET fence = fence + 1, synced = revision
          WHERE id = 1 AND fence = ?1 AND revision = ?2 AND fence < 9223372036854775807",
-        params![cutoff.fence as i64, cutoff.revision as i64],
+        (&(cutoff.fence as i64), &(cutoff.revision as i64)),
     )?;
     if updated != 1 {
         return Err(Error::Fenced {
@@ -379,7 +371,11 @@ pub(crate) fn record_writer_cutoff(tx: &Connection, cutoff: WriterCutoff) -> Res
     }
     tx.execute(
         "INSERT INTO ws_writer_cutoff (id, request, fence, revision) VALUES (1, ?1, ?2, ?3)",
-        params![cutoff.request, cutoff.fence as i64, cutoff.revision as i64],
+        (
+            &(cutoff.request),
+            &(cutoff.fence as i64),
+            &(cutoff.revision as i64),
+        ),
     )?;
     // Even an older opener must fail when it tries to advance this fence.
     tx.execute_batch(
@@ -401,26 +397,25 @@ pub(crate) fn replay_writer_cutoff(
     // readable before its caller observed completion.
     tx.execute(
         "UPDATE ws_writer_cutoff SET replay = 1 - replay WHERE id = 1",
-        [],
+        (),
     )?;
     Ok(cutoff)
 }
 
 /// Whether the workspace's creation committed: its metadata is recorded.
 pub(crate) fn initialized(db: &Connection) -> Result<bool, Error> {
-    Ok(db.query_row(
+    Ok(db.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM ws_meta WHERE key = 'format')",
-        [],
-        |row| row.get::<_, bool>(0),
+        (),
+        |row| row.column::<bool>(0),
     )?)
 }
 
 pub(crate) fn read_meta(db: &Connection) -> Result<Meta, Error> {
     let get = |key: &str| -> Result<Vec<u8>, Error> {
-        db.query_row("SELECT value FROM ws_meta WHERE key = ?1", [key], |row| {
-            row.get(0)
-        })
-        .optional()?
+        db.query_row_with("SELECT value FROM ws_meta WHERE key = ?1", (key,), |row| {
+            row.column(0)
+        })?
         .ok_or_else(|| Error::Corrupt {
             reason: format!("ws_meta has no {key}"),
         })
@@ -443,13 +438,11 @@ pub(crate) fn read_meta(db: &Connection) -> Result<Meta, Error> {
         .ok_or_else(|| Error::Corrupt {
             reason: "unknown profile".into(),
         })?;
-    let origin_retention: Option<Vec<u8>> = db
-        .query_row(
-            "SELECT value FROM ws_meta WHERE key = 'origin_retention'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let origin_retention: Option<Vec<u8>> = db.query_row_with(
+        "SELECT value FROM ws_meta WHERE key = 'origin_retention'",
+        (),
+        |row| row.column(0),
+    )?;
     Ok(Meta {
         id: WorkspaceId(id),
         profile,
@@ -479,19 +472,19 @@ pub(crate) struct State {
 }
 
 pub(crate) fn read_state(db: &Connection) -> Result<State, Error> {
-    let row = db.query_row(
+    let row = db.query_one_with(
         "SELECT fence, revision, active, previous, version, next_ino, synced, clean FROM ws_state WHERE id = 1",
-        [],
+        (),
         |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
+                row.column::<i64>(0)?,
+                row.column::<i64>(1)?,
+                row.column::<i64>(2)?,
+                row.column::<Vec<u8>>(3)?,
+                row.column::<i64>(4)?,
+                row.column::<i64>(5)?,
+                row.column::<i64>(6)?,
+                row.column::<i64>(7)?,
             ))
         },
     )?;
@@ -507,20 +500,11 @@ pub(crate) fn read_state(db: &Connection) -> Result<State, Error> {
     })
 }
 
-pub(crate) fn insert_state(tx: &rusqlite::Transaction<'_>, state: &State) -> Result<(), Error> {
+pub(crate) fn insert_state(tx: &Transaction<'_>, state: &State) -> Result<(), Error> {
     tx.execute(
         "INSERT INTO ws_state (id, fence, revision, active, previous, version, next_ino, synced, clean)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            state.fence as i64,
-            state.revision as i64,
-            state.active as i64,
-            state.previous.to_bytes(),
-            state.version as i64,
-            state.next_ino as i64,
-            state.synced as i64,
-            state.clean
-        ],
+        &[covalence_lib_sqlite::ToSql::to_sql(&(state.fence as i64)), covalence_lib_sqlite::ToSql::to_sql(&(state.revision as i64)), covalence_lib_sqlite::ToSql::to_sql(&(state.active as i64)), covalence_lib_sqlite::ToSql::to_sql(&(state.previous.to_bytes())), covalence_lib_sqlite::ToSql::to_sql(&(state.version as i64)), covalence_lib_sqlite::ToSql::to_sql(&(state.next_ino as i64)), covalence_lib_sqlite::ToSql::to_sql(&(state.synced as i64)), covalence_lib_sqlite::ToSql::to_sql(&(state.clean))],
     )?;
     Ok(())
 }
@@ -570,16 +554,15 @@ pub(crate) struct Inode {
 
 pub(crate) fn inode(db: &Connection, ino: Ino) -> Result<Option<Inode>, Error> {
     let row = db
-        .prepare_cached("SELECT kind, link, base_size, target FROM ws_inode WHERE ino = ?1")?
-        .query_row([ino as i64], |row| {
+        .prepare("SELECT kind, link, base_size, target FROM ws_inode WHERE ino = ?1")?
+        .query_row_with((ino as i64,), |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<Vec<u8>>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.column::<i64>(0)?,
+                row.column::<Option<Vec<u8>>>(1)?,
+                row.column::<i64>(2)?,
+                row.column::<Option<Vec<u8>>>(3)?,
             ))
-        })
-        .optional()?;
+        })?;
     let Some((kind, link, base_size, target)) = row else {
         return Ok(None);
     };
@@ -593,15 +576,15 @@ pub(crate) fn inode(db: &Connection, ino: Ino) -> Result<Option<Inode>, Error> {
 }
 
 pub(crate) fn insert_inode(tx: &Connection, inode: &Inode) -> Result<(), Error> {
-    tx.prepare_cached(
+    tx.prepare(
         "INSERT INTO ws_inode (ino, kind, link, base_size, target) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
-    .execute(params![
-        inode.ino as i64,
-        inode.kind.code(),
-        inode.link.map(|link| link.to_bytes()),
-        inode.base_size as i64,
-        inode.target.as_deref()
+    .execute(&[
+        covalence_lib_sqlite::ToSql::to_sql(&(inode.ino as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(inode.kind.code())),
+        covalence_lib_sqlite::ToSql::to_sql(&(inode.link.map(|link| link.to_bytes()))),
+        covalence_lib_sqlite::ToSql::to_sql(&(inode.base_size as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(inode.target.as_deref())),
     ])?;
     Ok(())
 }
@@ -630,35 +613,33 @@ pub(crate) struct Node {
     pub time_writes: [u64; 2],
 }
 
-fn node_from(row: &Row<'_>) -> rusqlite::Result<Node> {
-    let blob: Option<Vec<u8>> = row.get(10)?;
+fn node_from(row: &mut StepResult<'_>) -> covalence_lib_sqlite::Result<Node> {
+    let blob: Option<Vec<u8>> = row.column(10)?;
     let times = match blob {
         Some(bytes) => Times::from_journal(&bytes).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                10,
-                rusqlite::types::Type::Blob,
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid inode times_v2")
-                    .into(),
+            covalence_lib_sqlite::Error::with_message(
+                covalence_lib_sqlite::ResultCode::MISMATCH,
+                "invalid inode times_v2",
             )
         })?,
         None => Times(InodeTimes {
-            mtime: from_legacy(row.get(8)?),
-            ctime: from_legacy(row.get(9)?),
+            mtime: from_legacy(row.column(8)?),
+            ctime: from_legacy(row.column(9)?),
             ..Default::default()
         }),
     };
     Ok(Node {
-        ino: row.get::<_, i64>(0)? as u64,
-        layer: row.get::<_, i64>(1)? as u64,
-        parent: row.get::<_, Option<i64>>(2)?.map(|p| p as u64),
-        name: row.get::<_, Option<Vec<u8>>>(3)?.map(Bytes::from),
-        exec: row.get(4)?,
-        mode: row.get(13)?,
-        size: row.get::<_, i64>(5)? as u64,
-        floor: row.get::<_, i64>(6)? as u64,
-        seq: row.get::<_, i64>(7)? as u64,
+        ino: row.column::<i64>(0)? as u64,
+        layer: row.column::<i64>(1)? as u64,
+        parent: row.column::<Option<i64>>(2)?.map(|p| p as u64),
+        name: row.column::<Option<Vec<u8>>>(3)?.map(Bytes::from),
+        exec: row.column(4)?,
+        mode: row.column(13)?,
+        size: row.column::<i64>(5)? as u64,
+        floor: row.column::<i64>(6)? as u64,
+        seq: row.column::<i64>(7)? as u64,
         times,
-        time_writes: [row.get::<_, i64>(11)? as u64, row.get::<_, i64>(12)? as u64],
+        time_writes: [row.column::<i64>(11)? as u64, row.column::<i64>(12)? as u64],
     })
 }
 
@@ -668,77 +649,62 @@ const NODE_COLUMNS: &str = "ino, layer, parent, name, exec, size, floor, seq, mt
 /// The newest row of `ino` at or below `layer`.
 pub(crate) fn node_at(db: &Connection, ino: Ino, layer: u64) -> Result<Option<Node>, Error> {
     Ok(db
-        .prepare_cached(&format!(
+        .prepare(&format!(
             "SELECT {NODE_COLUMNS} FROM ws_node WHERE ino = ?1 AND layer <= ?2 ORDER BY layer DESC LIMIT 1"
         ))?
-        .query_row(params![ino as i64, layer as i64], node_from)
-        .optional()?)
+        .query_row_with((&(ino as i64), &(layer as i64)), node_from)?)
 }
 
 /// Every row of `ino` at or below `layer`, oldest layer first.
 pub(crate) fn nodes_upto(db: &Connection, ino: Ino, layer: u64) -> Result<Vec<Node>, Error> {
-    let mut statement = db.prepare_cached(&format!(
+    let mut statement = db.prepare(&format!(
         "SELECT {NODE_COLUMNS} FROM ws_node WHERE ino = ?1 AND layer <= ?2 ORDER BY layer"
     ))?;
-    let rows = statement.query_map(params![ino as i64, layer as i64], node_from)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rows = statement
+        .rows((&(ino as i64), &(layer as i64)))?
+        .map(node_from);
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 /// Every row of `layer`.
 pub(crate) fn nodes_in(db: &Connection, layer: u64) -> Result<Vec<Node>, Error> {
-    let mut statement = db.prepare_cached(&format!(
+    let mut statement = db.prepare(&format!(
         "SELECT {NODE_COLUMNS} FROM ws_node WHERE layer = ?1 ORDER BY ino"
     ))?;
-    let rows = statement.query_map([layer as i64], node_from)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rows = statement.rows((layer as i64,))?.map(node_from);
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 /// Insert or replace a row.
 pub(crate) fn put_node(tx: &Connection, node: &Node) -> Result<(), Error> {
-    tx.prepare_cached(&format!(
+    tx.prepare(&format!(
         "INSERT OR REPLACE INTO ws_node ({NODE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
     ))?
-    .execute(params![
-        node.ino as i64,
-        node.layer as i64,
-        node.parent.map(|p| p as i64),
-        node.name.as_deref(),
-        node.exec,
-        node.size as i64,
-        node.floor as i64,
-        node.seq as i64,
-        legacy_ns(node.times.0.mtime).unwrap_or_default(),
-        legacy_ns(node.times.0.ctime).unwrap_or_default(),
-        node.times.journal_bytes().as_ref().map(|b| b.as_slice()),
-        node.time_writes[0] as i64,
-        node.time_writes[1] as i64,
-        node.mode,
-    ])?;
+    .execute(&[covalence_lib_sqlite::ToSql::to_sql(&(node.ino as i64)), covalence_lib_sqlite::ToSql::to_sql(&(node.layer as i64)), covalence_lib_sqlite::ToSql::to_sql(&(node.parent.map(|p| p as i64))), covalence_lib_sqlite::ToSql::to_sql(&(node.name.as_deref())), covalence_lib_sqlite::ToSql::to_sql(&(node.exec)), covalence_lib_sqlite::ToSql::to_sql(&(node.size as i64)), covalence_lib_sqlite::ToSql::to_sql(&(node.floor as i64)), covalence_lib_sqlite::ToSql::to_sql(&(node.seq as i64)), covalence_lib_sqlite::ToSql::to_sql(&(legacy_ns(node.times.0.mtime).unwrap_or_default())), covalence_lib_sqlite::ToSql::to_sql(&(legacy_ns(node.times.0.ctime).unwrap_or_default())), covalence_lib_sqlite::ToSql::to_sql(&(node.times.journal_bytes().as_ref().map(|b| b.as_slice()))), covalence_lib_sqlite::ToSql::to_sql(&(node.time_writes[0] as i64)), covalence_lib_sqlite::ToSql::to_sql(&(node.time_writes[1] as i64)), covalence_lib_sqlite::ToSql::to_sql(&(node.mode))])?;
     Ok(())
 }
 
 /// Record the prior times and their authors in the write's own transaction.
 pub(crate) fn put_time_undo(tx: &Connection, seq: u64, node: &Node) -> Result<(), Error> {
-    tx.prepare_cached(
+    tx.prepare(
         "INSERT INTO ws_time_undo (seq, ino, prior_times, prior_mtime_write, prior_ctime_write)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
-    .execute(params![
-        seq as i64,
-        node.ino as i64,
-        node.times.exact_bytes().as_slice(),
-        node.time_writes[0] as i64,
-        node.time_writes[1] as i64
+    .execute(&[
+        covalence_lib_sqlite::ToSql::to_sql(&(seq as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(node.ino as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(node.times.exact_bytes().as_slice())),
+        covalence_lib_sqlite::ToSql::to_sql(&(node.time_writes[0] as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(node.time_writes[1] as i64)),
     ])?;
     Ok(())
 }
 
 /// Remember a lost write until the next sync, in case recovery itself is interrupted.
 pub(crate) fn mark_lost_times(tx: &Connection, extent: &Extent) -> Result<(), Error> {
-    let updated = tx
-        .prepare_cached("UPDATE ws_time_undo SET lost = 1 WHERE seq = ?1 AND ino = ?2")?
-        .execute(params![extent.seq as i64, extent.ino as i64])?;
-    if updated != 1 {
+    tx.prepare("UPDATE ws_time_undo SET lost = 1 WHERE seq = ?1 AND ino = ?2")?
+        .execute((&(extent.seq as i64), &(extent.ino as i64)))?;
+    if tx.changes() != 1 {
         return Err(Error::Corrupt {
             reason: "missing timestamp undo for a lost write".into(),
         });
@@ -748,7 +714,7 @@ pub(crate) fn mark_lost_times(tx: &Connection, extent: &Extent) -> Result<(), Er
 
 /// For each field, undo only lost writes, preserving assignments by other edits.
 pub(crate) fn undo_lost_times(db: &Connection, node: &mut Node) -> Result<(), Error> {
-    let mut stmt = db.prepare_cached(
+    let mut stmt = db.prepare(
         "SELECT prior_times, prior_mtime_write, prior_ctime_write FROM ws_time_undo
          WHERE seq = ?1 AND ino = ?2 AND lost = 1",
     )?;
@@ -758,14 +724,13 @@ pub(crate) fn undo_lost_times(db: &Connection, node: &mut Node) -> Result<(), Er
     {
         let seq = &mut node.time_writes[index];
         while *seq != 0 {
-            let Some((blob, prev)) = stmt
-                .query_row(params![*seq as i64, node.ino as i64], |row| {
+            let Some((blob, prev)) =
+                stmt.query_row_with((&(*seq as i64), &(node.ino as i64)), |row| {
                     Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, i64>(index + 1)? as u64,
+                        row.column::<Vec<u8>>(0)?,
+                        row.column::<i64>(index + 1)? as u64,
                     ))
-                })
-                .optional()?
+                })?
             else {
                 break;
             };
@@ -797,13 +762,12 @@ pub(crate) fn dirent_at(
     layer: u64,
 ) -> Result<Option<Option<Ino>>, Error> {
     Ok(db
-        .prepare_cached(
+        .prepare(
             "SELECT ino FROM ws_dirent WHERE dir = ?1 AND name = ?2 AND layer <= ?3 ORDER BY layer DESC LIMIT 1",
         )?
-        .query_row(params![dir as i64, name, layer as i64], |row| {
-            Ok(row.get::<_, Option<i64>>(0)?.map(|ino| ino as u64))
-        })
-        .optional()?)
+        .query_row_with((&(dir as i64), &(name), &(layer as i64)), |row| {
+            Ok(row.column::<Option<i64>>(0)?.map(|ino| ino as u64))
+        })?)
 }
 
 /// The newest binding at or below `layer` of each name in `dir` after
@@ -815,22 +779,21 @@ pub(crate) fn dirents_after(
     layer: u64,
     limit: usize,
 ) -> Result<Vec<(Bytes, Option<Ino>)>, Error> {
-    let mut statement = db.prepare_cached(
+    let mut statement = db.prepare(
         // SQLite takes bare `ino` from the row with the single MAX. The
         // primary key rules out ties; its name order also serves GROUP BY.
         "SELECT name, ino, MAX(layer) FROM ws_dirent WHERE dir = ?1 AND layer <= ?2 AND name > ?3 GROUP BY name ORDER BY name LIMIT ?4",
     )?;
     let after: &[u8] = after.unwrap_or(b"");
-    let rows = statement.query_map(
-        params![dir as i64, layer as i64, after, limit as i64],
-        |row| {
+    let rows = statement
+        .rows((&(dir as i64), &(layer as i64), &(after), &(limit as i64)))?
+        .map(|row| {
             Ok((
-                Bytes::from(row.get::<_, Vec<u8>>(0)?),
-                row.get::<_, Option<i64>>(1)?.map(|ino| ino as u64),
+                Bytes::from(row.column::<Vec<u8>>(0)?),
+                row.column::<Option<i64>>(1)?.map(|ino| ino as u64),
             ))
-        },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        });
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 /// Every binding recorded in `layer`.
@@ -838,17 +801,16 @@ pub(crate) fn dirents_in(
     db: &Connection,
     layer: u64,
 ) -> Result<Vec<(Ino, Bytes, Option<Ino>)>, Error> {
-    let mut statement = db.prepare_cached(
-        "SELECT dir, name, ino FROM ws_dirent WHERE layer = ?1 ORDER BY dir, name",
-    )?;
-    let rows = statement.query_map([layer as i64], |row| {
+    let mut statement =
+        db.prepare("SELECT dir, name, ino FROM ws_dirent WHERE layer = ?1 ORDER BY dir, name")?;
+    let rows = statement.rows((layer as i64,))?.map(|row| {
         Ok((
-            row.get::<_, i64>(0)? as u64,
-            Bytes::from(row.get::<_, Vec<u8>>(1)?),
-            row.get::<_, Option<i64>>(2)?.map(|ino| ino as u64),
+            row.column::<i64>(0)? as u64,
+            Bytes::from(row.column::<Vec<u8>>(1)?),
+            row.column::<Option<i64>>(2)?.map(|ino| ino as u64),
         ))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    });
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 /// The `ws_meta` key recording the writer fence of the last open whose
@@ -860,13 +822,11 @@ const LINKS_CHECKED: &str = "links_checked_fence";
 /// before it writes, so a match means no other writer opened the journal
 /// since; a version that does not record the check never matches.
 pub(crate) fn links_checked(db: &Connection, fence: u64) -> Result<bool, Error> {
-    let value: Option<Vec<u8>> = db
-        .query_row(
-            "SELECT value FROM ws_meta WHERE key = ?1",
-            [LINKS_CHECKED],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let value: Option<Vec<u8>> = db.query_row_with(
+        "SELECT value FROM ws_meta WHERE key = ?1",
+        (LINKS_CHECKED,),
+        |row| row.column(0),
+    )?;
     Ok(value.as_deref() == Some(&fence.to_be_bytes()[..]))
 }
 
@@ -875,7 +835,7 @@ pub(crate) fn links_checked(db: &Connection, fence: u64) -> Result<bool, Error> 
 pub(crate) fn set_links_checked(db: &Connection, fence: u64) -> Result<(), Error> {
     db.execute(
         "INSERT OR REPLACE INTO ws_meta (key, value) VALUES (?1, ?2)",
-        params![LINKS_CHECKED, &fence.to_be_bytes()[..]],
+        (&(LINKS_CHECKED), &(&fence.to_be_bytes()[..])),
     )?;
     Ok(())
 }
@@ -894,30 +854,29 @@ pub(crate) fn put_dirent(
     // including a removed directory's it cannot fold, so it bumps none.
     // Adjust the cached subdirectory count in the binding transaction. An
     // uncached count stays NULL.
-    tx.prepare_cached(
+    tx.prepare(
         "UPDATE ws_listing SET revision = revision + 1, subdirectories = subdirectories + ?2 WHERE dir = ?1",
     )?
-    .execute(params![dir as i64, directory_delta])?;
-    tx.prepare_cached(
+    .execute((&(dir as i64), &(directory_delta)))?;
+    tx.prepare(
         "INSERT OR REPLACE INTO ws_dirent (dir, name, layer, ino, seq) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
-    .execute(params![
-        dir as i64,
-        name,
-        layer as i64,
-        ino.map(|ino| ino as i64),
-        seq as i64
+    .execute(&[
+        covalence_lib_sqlite::ToSql::to_sql(&(dir as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(name)),
+        covalence_lib_sqlite::ToSql::to_sql(&(layer as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(ino.map(|ino| ino as i64))),
+        covalence_lib_sqlite::ToSql::to_sql(&(seq as i64)),
     ])?;
     Ok(())
 }
 
 pub(crate) fn bound(db: &Connection, dir: Ino, name: &[u8]) -> Result<Option<Ino>, Error> {
     Ok(db
-        .prepare_cached("SELECT ino FROM ws_bind WHERE dir = ?1 AND name = ?2")?
-        .query_row(params![dir as i64, name], |row| {
-            Ok(row.get::<_, i64>(0)? as u64)
-        })
-        .optional()?)
+        .prepare("SELECT ino FROM ws_bind WHERE dir = ?1 AND name = ?2")?
+        .query_row_with((&(dir as i64), &(name)), |row| {
+            Ok(row.column::<i64>(0)? as u64)
+        })?)
 }
 
 /// One write: `len` bytes at file offset `offset`, stored in the layer's
@@ -933,15 +892,15 @@ pub(crate) struct Extent {
     pub hash: [u8; 32],
 }
 
-fn extent_from(row: &Row<'_>) -> rusqlite::Result<Extent> {
-    let hash: Vec<u8> = row.get(6)?;
+fn extent_from(row: &mut StepResult<'_>) -> covalence_lib_sqlite::Result<Extent> {
+    let hash: Vec<u8> = row.column(6)?;
     Ok(Extent {
-        ino: row.get::<_, i64>(0)? as u64,
-        layer: row.get::<_, i64>(1)? as u64,
-        seq: row.get::<_, i64>(2)? as u64,
-        offset: row.get::<_, i64>(3)? as u64,
-        len: row.get::<_, i64>(4)? as u64,
-        spool: row.get::<_, i64>(5)? as u64,
+        ino: row.column::<i64>(0)? as u64,
+        layer: row.column::<i64>(1)? as u64,
+        seq: row.column::<i64>(2)? as u64,
+        offset: row.column::<i64>(3)? as u64,
+        len: row.column::<i64>(4)? as u64,
+        spool: row.column::<i64>(5)? as u64,
         hash: hash.try_into().unwrap_or([0; 32]),
     })
 }
@@ -950,11 +909,13 @@ const EXTENT_COLUMNS: &str = "ino, layer, seq, offset, len, spool, hash";
 
 /// The writes of `ino` in `layer`, in revision order.
 pub(crate) fn extents(db: &Connection, ino: Ino, layer: u64) -> Result<Vec<Extent>, Error> {
-    let mut statement = db.prepare_cached(&format!(
+    let mut statement = db.prepare(&format!(
         "SELECT {EXTENT_COLUMNS} FROM ws_extent WHERE ino = ?1 AND layer = ?2 ORDER BY seq"
     ))?;
-    let rows = statement.query_map(params![ino as i64, layer as i64], extent_from)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rows = statement
+        .rows((&(ino as i64), &(layer as i64)))?
+        .map(extent_from);
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 /// Every write newer than revision `seq`, for checking after a crash.
@@ -962,33 +923,33 @@ pub(crate) fn extents_after(db: &Connection, seq: u64) -> Result<Vec<Extent>, Er
     let mut statement = db.prepare(&format!(
         "SELECT {EXTENT_COLUMNS} FROM ws_extent WHERE seq > ?1 ORDER BY seq"
     ))?;
-    let rows = statement.query_map([seq as i64], extent_from)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rows = statement.rows((seq as i64,))?.map(extent_from);
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 pub(crate) fn put_extent(tx: &Connection, extent: &Extent) -> Result<(), Error> {
-    tx.prepare_cached(&format!(
+    tx.prepare(&format!(
         "INSERT OR REPLACE INTO ws_extent ({EXTENT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
     ))?
-    .execute(params![
-        extent.ino as i64,
-        extent.layer as i64,
-        extent.seq as i64,
-        extent.offset as i64,
-        extent.len as i64,
-        extent.spool as i64,
-        extent.hash.as_slice()
+    .execute(&[
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.ino as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.layer as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.seq as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.offset as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.len as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.spool as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(extent.hash.as_slice())),
     ])?;
     Ok(())
 }
 
 pub(crate) fn delete_extent(tx: &Connection, extent: &Extent) -> Result<(), Error> {
-    tx.prepare_cached("DELETE FROM ws_extent WHERE ino = ?1 AND layer = ?2 AND seq = ?3")?
-        .execute(params![
-            extent.ino as i64,
-            extent.layer as i64,
-            extent.seq as i64
-        ])?;
+    tx.prepare("DELETE FROM ws_extent WHERE ino = ?1 AND layer = ?2 AND seq = ?3")?
+        .execute((
+            &(extent.ino as i64),
+            &(extent.layer as i64),
+            &(extent.seq as i64),
+        ))?;
     Ok(())
 }
 
@@ -1005,21 +966,21 @@ pub(crate) fn log(
     names: [Option<(Ino, &[u8])>; 2],
 ) -> Result<(), Error> {
     let [first, second] = names;
-    tx.prepare_cached(
+    tx.prepare(
         "INSERT INTO ws_op (seq, layer, op, ino, offset, len, dir, name, dir2, name2)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?
-    .execute(params![
-        seq as i64,
-        layer as i64,
-        op,
-        ino.map(|ino| ino as i64),
-        offset.map(|offset| offset as i64),
-        len.map(|len| len as i64),
-        first.map(|(dir, _)| dir as i64),
-        first.map(|(_, name)| name),
-        second.map(|(dir, _)| dir as i64),
-        second.map(|(_, name)| name),
+    .execute(&[
+        covalence_lib_sqlite::ToSql::to_sql(&(seq as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(layer as i64)),
+        covalence_lib_sqlite::ToSql::to_sql(&(op)),
+        covalence_lib_sqlite::ToSql::to_sql(&(ino.map(|ino| ino as i64))),
+        covalence_lib_sqlite::ToSql::to_sql(&(offset.map(|offset| offset as i64))),
+        covalence_lib_sqlite::ToSql::to_sql(&(len.map(|len| len as i64))),
+        covalence_lib_sqlite::ToSql::to_sql(&(first.map(|(dir, _)| dir as i64))),
+        covalence_lib_sqlite::ToSql::to_sql(&(first.map(|(_, name)| name))),
+        covalence_lib_sqlite::ToSql::to_sql(&(second.map(|(dir, _)| dir as i64))),
+        covalence_lib_sqlite::ToSql::to_sql(&(second.map(|(_, name)| name))),
     ])?;
     Ok(())
 }
@@ -1028,46 +989,45 @@ pub(crate) fn log(
 pub(crate) fn ops_after(db: &Connection, after: u64) -> Result<Vec<crate::Op>, Error> {
     let mut statement = db
         .prepare("SELECT seq, layer, op, ino, offset, len FROM ws_op WHERE seq > ?1 ORDER BY id")?;
-    let rows = statement.query_map([after as i64], |row| {
+    let rows = statement.rows((after as i64,))?.map(|row| {
         Ok(crate::Op {
-            revision: row.get::<_, i64>(0)? as u64,
-            layer: row.get::<_, i64>(1)? as u64,
-            op: row.get(2)?,
-            ino: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-            offset: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-            len: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+            revision: row.column::<i64>(0)? as u64,
+            layer: row.column::<i64>(1)? as u64,
+            op: row.column(2)?,
+            ino: row.column::<Option<i64>>(3)?.map(|v| v as u64),
+            offset: row.column::<Option<i64>>(4)?.map(|v| v as u64),
+            len: row.column::<Option<i64>>(5)?.map(|v| v as u64),
         })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    });
+    Ok(rows.collect::<covalence_lib_sqlite::Result<_>>()?)
 }
 
 /// The snapshot request recorded under `request`, if any.
 pub(crate) fn cut(db: &Connection, request: &[u8; 16]) -> Result<Option<Cut>, Error> {
     let row = db
-        .prepare_cached(
+        .prepare(
             "SELECT basis, durability, revision, frozen, next, origin, previous, previous_version,
                     state, tree, origin_delta, previous_delta, receipt, closure
              FROM ws_cut WHERE request = ?1",
         )?
-        .query_row([request.as_slice()], |row| {
+        .query_row_with((request.as_slice(),), |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Vec<u8>>(5)?,
-                row.get::<_, Vec<u8>>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<Vec<u8>>>(9)?,
-                row.get::<_, Option<Vec<u8>>>(10)?,
-                row.get::<_, Option<Vec<u8>>>(11)?,
-                row.get::<_, Option<Vec<u8>>>(12)?,
-                row.get::<_, Option<Vec<u8>>>(13)?,
+                row.column::<i64>(0)?,
+                row.column::<i64>(1)?,
+                row.column::<i64>(2)?,
+                row.column::<i64>(3)?,
+                row.column::<i64>(4)?,
+                row.column::<Vec<u8>>(5)?,
+                row.column::<Vec<u8>>(6)?,
+                row.column::<i64>(7)?,
+                row.column::<i64>(8)?,
+                row.column::<Option<Vec<u8>>>(9)?,
+                row.column::<Option<Vec<u8>>>(10)?,
+                row.column::<Option<Vec<u8>>>(11)?,
+                row.column::<Option<Vec<u8>>>(12)?,
+                row.column::<Option<Vec<u8>>>(13)?,
             ))
-        })
-        .optional()?;
+        })?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -1118,13 +1078,11 @@ pub(crate) fn cut(db: &Connection, request: &[u8; 16]) -> Result<Option<Cut>, Er
 
 /// The snapshot request that is not committed, if any.
 pub(crate) fn unfinished(db: &Connection) -> Result<Option<[u8; 16]>, Error> {
-    let request: Option<Vec<u8>> = db
-        .query_row(
-            "SELECT request FROM ws_cut WHERE state < 2 ORDER BY frozen LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let request: Option<Vec<u8>> = db.query_row_with(
+        "SELECT request FROM ws_cut WHERE state < 2 ORDER BY frozen LIMIT 1",
+        (),
+        |row| row.column(0),
+    )?;
     request
         .map(|request| {
             request.try_into().map_err(|_| Error::Corrupt {
@@ -1139,17 +1097,17 @@ pub(crate) fn insert_cut(tx: &Connection, cut: &Cut) -> Result<(), Error> {
         "INSERT INTO ws_cut (request, basis, durability, revision, frozen, next, origin, previous,
                              previous_version, state)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            cut.request.request_id.as_slice(),
-            cut.request.basis.code(),
-            cut.request.durability.code(),
-            cut.revision as i64,
-            cut.frozen_layer as i64,
-            cut.next_layer as i64,
-            cut.origin.to_bytes(),
-            cut.previous.to_bytes(),
-            cut.previous_version as i64,
-            cut.state.code()
+        &[
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.request.request_id.as_slice())),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.request.basis.code())),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.request.durability.code())),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.revision as i64)),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.frozen_layer as i64)),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.next_layer as i64)),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.origin.to_bytes())),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.previous.to_bytes())),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.previous_version as i64)),
+            covalence_lib_sqlite::ToSql::to_sql(&(cut.state.code())),
         ],
     )?;
     Ok(())
@@ -1179,19 +1137,12 @@ pub(crate) fn record_build(
     tx.execute(
         "UPDATE ws_cut SET state = 1, tree = ?2, origin_delta = ?3, previous_delta = ?4, closure = ?5
          WHERE request = ?1",
-        params![
-            request.as_slice(),
-            tree.to_bytes(),
-            origin.map(|overlay| overlay.delta.to_bytes()),
-            previous.map(|overlay| overlay.delta.to_bytes()),
-            closure
-        ],
+        &[covalence_lib_sqlite::ToSql::to_sql(&(request.as_slice())), covalence_lib_sqlite::ToSql::to_sql(&(tree.to_bytes())), covalence_lib_sqlite::ToSql::to_sql(&(origin.map(|overlay| overlay.delta.to_bytes()))), covalence_lib_sqlite::ToSql::to_sql(&(previous.map(|overlay| overlay.delta.to_bytes()))), covalence_lib_sqlite::ToSql::to_sql(&(closure))],
     )?;
-    tx.execute("DELETE FROM ws_fold", [])?;
-    let mut insert =
-        tx.prepare_cached("INSERT INTO ws_fold (ino, link, size) VALUES (?1, ?2, ?3)")?;
+    tx.execute("DELETE FROM ws_fold", ())?;
+    let mut insert = tx.prepare("INSERT INTO ws_fold (ino, link, size) VALUES (?1, ?2, ?3)")?;
     for (ino, link, size) in folds {
-        insert.execute(params![*ino as i64, link.to_bytes(), *size as i64])?;
+        insert.execute((&(*ino as i64), &(link.to_bytes()), &(*size as i64)))?;
     }
     Ok(())
 }
@@ -1201,7 +1152,7 @@ pub(crate) fn record_commit(tx: &Connection, receipt: &Receipt) -> Result<(), Er
     let bytes = receipt::encode(receipt)?;
     tx.execute(
         "UPDATE ws_cut SET state = 2, receipt = ?2 WHERE request = ?1",
-        params![receipt.request_id.as_slice(), bytes],
+        (&(receipt.request_id.as_slice()), &(bytes)),
     )?;
     // Local and hosted pins live under their own prefixes, and a pin is
     // never replaced: a name already in use fails the commit.
@@ -1209,10 +1160,10 @@ pub(crate) fn record_commit(tx: &Connection, receipt: &Receipt) -> Result<(), Er
         crate::DurabilityClass::Hosted => format!("hosted/{}", receipt.pin),
         _ => receipt.pin.clone(),
     };
-    let taken: bool = tx.query_row(
+    let taken: bool = tx.query_one_with(
         "SELECT EXISTS (SELECT 1 FROM ws_pin WHERE name = ?1)",
-        [&key],
-        |row| row.get(0),
+        (&key,),
+        |row| row.column(0),
     )?;
     if taken {
         return Err(Error::Invalid {
@@ -1222,21 +1173,25 @@ pub(crate) fn record_commit(tx: &Connection, receipt: &Receipt) -> Result<(), Er
     tx.execute(
         "INSERT INTO ws_pin (name, tree, origin_delta, previous_delta, version)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            key,
-            receipt.tree.to_bytes(),
-            receipt.origin.map(|overlay| overlay.delta.to_bytes()),
-            receipt.previous.map(|overlay| overlay.delta.to_bytes()),
-            receipt.version as i64
+        &[
+            covalence_lib_sqlite::ToSql::to_sql(&(key)),
+            covalence_lib_sqlite::ToSql::to_sql(&(receipt.tree.to_bytes())),
+            covalence_lib_sqlite::ToSql::to_sql(
+                &(receipt.origin.map(|overlay| overlay.delta.to_bytes())),
+            ),
+            covalence_lib_sqlite::ToSql::to_sql(
+                &(receipt.previous.map(|overlay| overlay.delta.to_bytes())),
+            ),
+            covalence_lib_sqlite::ToSql::to_sql(&(receipt.version as i64)),
         ],
     )?;
-    let updated = tx.execute(
+    let updated = tx.execute_changed(
         "UPDATE ws_state SET previous = ?1, version = ?2 WHERE id = 1 AND version = ?3",
-        params![
-            receipt.tree.to_bytes(),
-            receipt.version as i64,
-            receipt.previous_version as i64
-        ],
+        (
+            &(receipt.tree.to_bytes()),
+            &(receipt.version as i64),
+            &(receipt.previous_version as i64),
+        ),
     )?;
     if updated != 1 {
         return Err(Error::Corrupt {
@@ -1253,15 +1208,14 @@ pub(crate) fn request(
     request: &[u8; 16],
 ) -> Result<Option<(String, Vec<u8>, u64)>, Error> {
     Ok(db
-        .prepare_cached("SELECT kind, body, result FROM ws_request WHERE request = ?1")?
-        .query_row([request.as_slice()], |row| {
+        .prepare("SELECT kind, body, result FROM ws_request WHERE request = ?1")?
+        .query_row_with((request.as_slice(),), |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, i64>(2)? as u64,
+                row.column::<String>(0)?,
+                row.column::<Vec<u8>>(1)?,
+                row.column::<i64>(2)? as u64,
             ))
-        })
-        .optional()?)
+        })?)
 }
 
 pub(crate) fn insert_request(
@@ -1273,7 +1227,7 @@ pub(crate) fn insert_request(
 ) -> Result<(), Error> {
     tx.execute(
         "INSERT INTO ws_request (request, kind, body, result) VALUES (?1, ?2, ?3, ?4)",
-        params![request.as_slice(), kind, body, result as i64],
+        (&(request.as_slice()), &(kind), &(body), &(result as i64)),
     )?;
     Ok(())
 }
@@ -1292,7 +1246,7 @@ mod tests {
             db.execute_batch("PRAGMA page_size = 4096; CREATE TABLE marker (x INTEGER); INSERT INTO marker VALUES (7)").unwrap();
         }
         let page_size = |db: &Connection| {
-            db.pragma_query_value(None, "page_size", |row| row.get::<_, u32>(0))
+            db.query_one_with("PRAGMA page_size", (), |row| row.column::<u32>(0))
                 .unwrap()
         };
         assert_eq!(page_size(&open(&new).unwrap()), 1024);
@@ -1300,7 +1254,7 @@ mod tests {
         let old = open(&old).unwrap();
         assert_eq!(page_size(&old), 4096);
         assert_eq!(
-            old.query_row("SELECT x FROM marker", [], |row| row.get::<_, i32>(0))
+            old.query_one_with("SELECT x FROM marker", (), |row| row.column::<i32>(0))
                 .unwrap(),
             7
         );

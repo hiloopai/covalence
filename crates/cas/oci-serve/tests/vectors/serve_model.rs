@@ -107,19 +107,19 @@ impl Rig {
 
     fn authority(&self) -> Result<String, BoxError> {
         Ok(
-            Connection::open(self.dir.path().join("refs.db"))?.query_row(
+            Connection::open(self.dir.path().join("refs.db"))?.query_one_with(
                 "SELECT root FROM rosetta WHERE id=0",
-                [],
-                |row| row.get(0),
+                (),
+                |row| row.column(0),
             )?,
         )
     }
 
     fn fact_count(&self) -> Result<u64, BoxError> {
-        let count: i64 = Connection::open(self.dir.path().join("cas.db"))?.query_row(
+        let count: i64 = Connection::open(self.dir.path().join("cas.db"))?.query_one_with(
             "SELECT COUNT(*) FROM blobs",
-            [],
-            |row| row.get(0),
+            (),
+            |row| row.column(0),
         )?;
         Ok(count as u64)
     }
@@ -135,9 +135,9 @@ fn read(rig: &Rig, vector: &Value) -> Result<(), BoxError> {
     if vector["valid"] == false {
         let db = Connection::open(rig.dir.path().join("cas.db"))?;
         assert_eq!(
-            db.execute(
+            db.execute_changed(
                 "UPDATE blobs SET data=?1 WHERE data=?2",
-                [&b"yello"[..], &b"hello"[..]]
+                (b"yello", b"hello")
             )?,
             1
         );
@@ -218,10 +218,10 @@ fn mount(rig: &Rig, vector: &Value) -> Result<(), BoxError> {
     );
     let member = rig.member("destination", "blobs", digest.as_str()).status() == 200;
     assert_eq!(json!(member), vector["destMember"], "{}", vector["name"]);
-    let sessions: i64 = Connection::open(rig.dir.path().join("refs.db"))?.query_row(
+    let sessions: i64 = Connection::open(rig.dir.path().join("refs.db"))?.query_one_with(
         "SELECT COUNT(*) FROM uploads WHERE repo='destination'",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.column(0),
     )?;
     assert_eq!(json!(sessions), vector["sessions"], "{}", vector["name"]);
     assert_eq!(rig.authority()?, before);
