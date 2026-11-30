@@ -1265,6 +1265,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-cas-redb"
+version = "0.1.0-dev.12"
+dependencies = [
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "futures",
+ "redb",
+ "tempfile",
+]
+
+[[package]]
 name = "covalence-cas-rosetta"
 version = "0.1.0-dev.12"
 dependencies = [
@@ -1360,18 +1373,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
-]
-
-[[package]]
-name = "covalence-experiments-sqlite-append-log"
-version = "0.1.0-dev.12"
-dependencies = [
- "anyhow",
- "covalence-lib-cid",
- "covalence-lib-data",
- "covalence-lib-sqlite",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -2116,6 +2117,7 @@ checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
 dependencies = [
  "futures-channel",
  "futures-core",
+ "futures-executor",
  "futures-io",
  "futures-sink",
  "futures-task",
@@ -3919,6 +3921,15 @@ dependencies = [
  "inplace-vec-builder",
  "ref-cast",
  "smallvec",
+]
+
+[[package]]
+name = "redb"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

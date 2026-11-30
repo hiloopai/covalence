@@ -42,7 +42,7 @@ The guarded paths, the model paths and the exemptions are the globs in
 
 | Area | Guarded paths |
 | --- | --- |
-| storage | `crates/cas/{checked,kv,memory,sqlite,trait,set,rosetta}/src/**`, `crates/cas/sqlite/examples/**`, `crates/kv/*/src/**`, `crates/blob/*/src/**`, `crates/lib/sqlite/src/**`, `experiments/sqlite-append-log/src/**`, any `migrations/**` or `*.sql` under `crates/` |
+| storage | `crates/cas/{checked,kv,memory,redb,sqlite,trait,set,rosetta}/src/**`, `crates/cas/sqlite/examples/**`, `crates/kv/*/src/**`, `crates/blob/*/src/**`, `crates/lib/sqlite/src/**`, any `migrations/**` or `*.sql` under `crates/` |
 | format | `crates/lib/{cid,dasl,git}/src/**`, `crates/cas/{vfs,prolly,profile,oci}/src/**`, `crates/oci/spec/src/**`, `crates/git/{object,pack}/src/**`, any `SPEC.md` under `crates/` |
 | protocol | `crates/cas/{workspace,query,object-index}/src/**`, `crates/app/{wiki,prover}/src/**`, `crates/git/{import,fs,query}/src/**` |
 | vfs | `crates/cas/{mount,mount-workspace}/src/**`, the Python VFS and package modules |
@@ -54,9 +54,8 @@ and crate `formal/` directories. A spec-delta entry or a regenerated JSON file
 by itself is not a model update. Exempt: `README.md`, `CHANGELOG.md` and `benches/**`
 inside a crate.
 
-The rule also guards the workspace and modelled crate manifests, the SQLite
-append-log experiment manifest, the lockfile, Python package metadata, the
-Python binding entry point and checked stream code. For a companion, `gh api`
+The rule also guards the workspace and modelled crate manifests, the lockfile,
+Python package metadata, the Python binding entry point and checked stream code. For a companion, `gh api`
 needs pull-request read access to the allowlisted model repository. An unreadable
 or documentation-only diff fails. It cannot tell whether the model
 update matches the code change; that is the reviewer's part of the verdict.

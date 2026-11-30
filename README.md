@@ -4,8 +4,8 @@ Shared libraries for content-addressed data, in Rust with Python and
 JavaScript bindings.
 
 - Content identifiers (CIDs) and DASL values, encoded as DRISL.
-- Content-addressed stores in memory, in SQLite and over key-value stores such
-  as S3.
+- Content-addressed stores in memory, in local SQLite or redb, and over
+  key-value stores such as S3.
 - Blobs: bytes read whole or by range, measured in one pass or checked
   against a CID.
 - Prolly maps stored in a content-addressed store, strict Git object parsing,
@@ -107,6 +107,7 @@ Stores:
   checked ranges and streams.
 - `crates/cas/memory`: an in-memory store.
 - `crates/cas/sqlite`: a SQLite store.
+- [`crates/cas/redb`](crates/cas/redb/README.md): a local persistent cache.
 - `crates/cas/kv`: a content-addressed store over a key-value store.
 - `crates/cas/prolly`: Prolly maps on a CAS (not published yet). The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
 - [`crates/cas/vfs`](crates/cas/vfs/README.md): filesystem trees, chunked files

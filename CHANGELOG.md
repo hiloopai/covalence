@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The redb CAS cache stores BLAKE3 blocks locally with atomic batch writes,
+  configurable durability and explicit removal and compaction.
+
 - Rust callers can use `covalence_cas_memory::Table` directly to store and
   look up verified blocks by raw BLAKE3 CID without locking.
 

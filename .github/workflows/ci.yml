@@ -45,8 +45,6 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Check, build, and test
         run: nix develop --no-update-lock-file --command ./bin/glu ci
-      - name: Test the local storage experiment
-        run: nix develop --no-update-lock-file --command cargo test --locked -p covalence-experiments-sqlite-append-log
       - name: Replay dual-cursor workspace snapshots
         run: nix develop --no-update-lock-file --command prototypes/cas-provider-laws/replay/workspace_vectors/run.sh
   mounted-replay:

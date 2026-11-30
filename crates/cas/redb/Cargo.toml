@@ -1,0 +1,23 @@
+[package]
+name = "covalence-cas-redb"
+description = "A local persistent content-addressed cache backed by redb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+redb = "5.0.0"
+
+[dev-dependencies]
+futures = "0.3"
+tempfile = "3"
+
+[lints]
+workspace = true

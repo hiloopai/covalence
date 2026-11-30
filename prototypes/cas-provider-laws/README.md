@@ -27,7 +27,7 @@ lake exe cas-vectors dual-cursor > vectors/dual-cursor.json
 | Object index and detached publication | `ObjectIndex`, `BoardContract`, `ArenaPublication`, `ArenaGroupCommit`, `ArenaRetention` and `ArenaMerge` describe bindings, publication, group reservation, retention and merges. |
 | References, projections and proofs | `RefLaws` models atomic generation-token checks per name. `GitFileFilter`, `HistoryText`, `HistoryInput`, `HistoryParts` and `WikiCatalogue` model projection contracts. `ProverArena` models checked input and isolated proof sessions. |
 | OCI v1 | `OciPlatform` checks exact platform selection and skips attestations. `OciLayers` models whiteouts, byte-based path normalization, DiffIDs and ChainIDs. `OciRosetta` models checked blob identity, algorithm-tagged digests, first-digest reverse lookup and tags. `OciRecipe` relates direct recipe application to layer replay and requires valid names without the `.wh.` prefix. Rust replays all four generated vector suites. [Invariants and model limits](../../formal/SPEC-DELTA.md) |
-| Append-log experiment | `AppendLog` models a serial append and recovery over a committed prefix. The [recovery notes](APPEND-RECOVERY.md) describe its link to the local experiment. |
+| Append-log recovery | `AppendLog` models a serial append and recovery over a committed prefix. The [recovery notes](APPEND-RECOVERY.md) describe the retired experiment and its recovery model. |
 
 ## Checked-range vectors
 
