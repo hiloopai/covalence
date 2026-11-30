@@ -122,7 +122,7 @@ impl Cid<Dasl> {
 
 impl Cid<Bdasl> {
     /// The CID with this codec, hash function and digest.
-    pub fn from_digest(codec: Codec, hash: HashFn, digest: [u8; 32]) -> Self {
+    pub const fn from_digest(codec: Codec, hash: HashFn, digest: [u8; 32]) -> Self {
         let header = short_header(
             Format {
                 codec: codec.code(),
@@ -130,7 +130,11 @@ impl Cid<Bdasl> {
             },
             32,
         );
-        Cid::stored(pad(&[&header, &digest]))
+        let mut bytes = [0; 36];
+        let (stored_header, stored_digest) = bytes.split_at_mut(header.len());
+        stored_header.copy_from_slice(&header);
+        stored_digest.copy_from_slice(&digest);
+        Cid::stored(bytes)
     }
 
     /// The CID of `bytes`.
@@ -165,5 +169,32 @@ impl Hashed for crate::storage::Sha256 {
 
     fn digest_of(content: &[u8]) -> [u8; 32] {
         HashFn::Sha256.digest(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_digest_in_a_constant() {
+        const DIGEST: [u8; 32] = [
+            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+            0xe4, 0x1f, 0x32, 0x62,
+        ];
+        const TEST_CID: Cid<Bdasl> = Cid::from_digest(Codec::Drisl, HashFn::Blake3, DIGEST);
+
+        assert_eq!(
+            TEST_CID,
+            Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, b"")
+        );
+        assert_eq!(TEST_CID.digest(), &DIGEST);
+        assert_eq!(TEST_CID.codec(), Multicodec::DAG_CBOR);
+        assert_eq!(TEST_CID.hash(), Multicodec::BLAKE3);
+        assert_eq!(
+            TEST_CID.to_string(),
+            "bafyr4ifpcne3t5pzugtkaqcn5i3nzskjtpfslsnnyejlpte2spfoihzsmi"
+        );
     }
 }

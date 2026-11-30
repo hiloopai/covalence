@@ -58,7 +58,7 @@ pub type Sha256 = Cid<storage::Sha256>;
 
 impl<S: Storage> Cid<S> {
     /// Stored bytes that are valid for `S`.
-    fn stored(bytes: S::Bytes) -> Self {
+    const fn stored(bytes: S::Bytes) -> Self {
         Cid {
             bytes,
             storage: PhantomData,
