@@ -63,8 +63,36 @@ mod arena;
 #[derive(Default)]
 pub struct MemoryCas(RwLock<Table>);
 
+/// An in-memory table of verified blocks keyed by raw BLAKE3 CIDs.
+///
+/// Use [`Default`] to create an empty table. Inserts require exclusive access.
+/// For shared access through the store traits, use [`MemoryCas`].
+///
+/// Keys are raw [`Blake3`] CIDs. Internal positions are private. For other
+/// codecs, [`Cid::raw_blake3`] gives a key only for a 32-byte BLAKE3 digest.
+/// Lookups return facts with their raw CIDs.
+///
+/// ```
+/// use covalence_cas_memory::Table;
+/// use covalence_lib_cid::{Blake3, Cid, Fact, Format};
+///
+/// let mut table = Table::default();
+/// assert!(table.is_empty());
+/// let fact = Fact::<Blake3>::of("hello".into());
+/// let key = *fact.claim();
+/// assert!(table.find(&key).is_none());
+/// table.insert(fact.clone());
+/// table.insert(fact.clone());
+/// assert_eq!(table.len(), 1);
+///
+/// let cid: Cid = Cid::new(Format::DRISL_BLAKE3, key.digest())?;
+/// assert_eq!(table.find(&cid.raw_blake3().unwrap()), Some(&fact));
+/// let sha256: Cid = Cid::new(Format::SHA2_256, key.digest())?;
+/// assert!(sha256.raw_blake3().is_none());
+/// # Ok::<(), covalence_lib_cid::Error>(())
+/// ```
 #[derive(Default)]
-struct Table {
+pub struct Table {
     blocks: HashTable<Block>,
     arenas: arena::Arenas,
 }
@@ -84,7 +112,27 @@ fn find<'a>(blocks: &'a HashTable<Block>, key: &Blake3) -> Option<&'a Block> {
 }
 
 impl Table {
-    fn insert(&mut self, fact: Fact<Blake3>, durable: bool) {
+    /// Returns the stored fact for `key` if present.
+    pub fn find(&self, key: &Blake3) -> Option<&Fact<Blake3>> {
+        find(&self.blocks, key).map(|block| &block.fact)
+    }
+
+    /// Stores `fact` without rehashing its bytes, keeping the first fact for its CID.
+    pub fn insert(&mut self, fact: Fact<Blake3>) {
+        self.insert_block(fact, true);
+    }
+
+    /// Returns the number of stored blocks.
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Returns whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn insert_block(&mut self, fact: Fact<Blake3>, durable: bool) {
         let key = fact.claim();
         if let Some(block) = self
             .blocks
@@ -103,7 +151,7 @@ impl Table {
 impl MemoryCas {
     /// The number of stored blocks.
     pub fn len(&self) -> usize {
-        self.0.read().unwrap().blocks.len()
+        self.0.read().unwrap().len()
     }
 
     /// Whether the store is empty.
@@ -114,11 +162,16 @@ impl MemoryCas {
 
 impl Get<Blake3> for MemoryCas {
     fn get_unchecked(&self, key: &Blake3) -> Result<Option<Bytes>, Error> {
-        Ok(find(&self.0.read().unwrap().blocks, key).map(|block| block.fact.bytes().clone()))
+        Ok(self
+            .0
+            .read()
+            .unwrap()
+            .find(key)
+            .map(|fact| fact.bytes().clone()))
     }
 
     fn get_fact_unchecked(&self, key: &Blake3) -> Result<Option<Fact<Blake3>>, Error> {
-        Ok(find(&self.0.read().unwrap().blocks, key).map(|block| block.fact.clone()))
+        Ok(self.0.read().unwrap().find(key).cloned())
     }
 
     fn get_retained_fact(
@@ -172,7 +225,7 @@ impl Put<Blake3> for MemoryCas {
     /// Stores `fact` without hashing.
     fn put_fact(&self, fact: Fact<Blake3>) -> Result<Blake3, Error> {
         let key = *fact.claim();
-        self.0.write().unwrap().insert(fact, true);
+        self.0.write().unwrap().insert(fact);
         Ok(key)
     }
 }

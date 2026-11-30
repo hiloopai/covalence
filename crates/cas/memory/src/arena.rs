@@ -168,7 +168,7 @@ impl ArenaStorage for MemoryCas {
         if id != ArenaId::ROOT {
             table.arenas.claim(id, key)?;
         }
-        table.insert(fact, id == ArenaId::ROOT);
+        table.insert_block(fact, id == ArenaId::ROOT);
         Ok(key.into())
     }
 

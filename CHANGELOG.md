@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust callers can use `covalence_cas_memory::Table` directly to store and
+  look up verified blocks by raw BLAKE3 CID without locking.
+
 - Rust and Python expose strict, BDASL and lenient DRISL decoding. Lenient is
   the compatibility default for this release. Its deprecation is planned for
   the next minor version, when default decoding will tighten. Select `bdasl`
