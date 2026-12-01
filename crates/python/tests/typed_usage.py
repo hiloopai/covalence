@@ -9,6 +9,7 @@ from covalence import (
     Fact, Hash, IntegrityError, Kv, Value, digest_fileobj,
 )
 from covalence import config
+from covalence import ChunkManifest, SqliteConnection, SqliteCursor, SqliteDatabase, SqliteError
 
 
 def use_config(path: Path) -> None:
@@ -104,3 +105,40 @@ def handle_errors(cas: Cas, cid: Cid) -> bytes | None:
         raise ValueError("corrupt") from error
     except Error:
         return None
+
+
+def use_sqlite(cas: Cas, cid: Cid, path: Path, ids: list[int], names: dict[str, str]) -> None:
+    manifest = ChunkManifest.of(b"data", chunk_size=4096, hash="sha2-256")
+    assert_type(ChunkManifest.of_file(path, hash=Hash("blake3")), ChunkManifest)
+    assert_type(ChunkManifest.load(cas, manifest.put(cas)), ChunkManifest | None)
+    assert_type((manifest.size, manifest.chunk_size, manifest.chunks), tuple[int, int, int])
+    assert_type(manifest.hash, Hash)
+    assert_type(SqliteDatabase.open(cas, cid, verify=manifest, cache="file", cache_bytes=1 << 20, dir=path), SqliteDatabase | None)
+    database = SqliteDatabase.open(cas, cid, verify="trusted-ranges", block_size=8192, fetch="aligned", fetch_bytes=1 << 20)
+    if database is None:
+        return
+    assert_type(database.cid, Cid)
+    assert_type(database.size, int)
+    assert_type(database.stats()["fetches"], int)
+    database.set_fetch("read-ahead")
+    with database.connect() as connection:
+        assert_type(connection, SqliteConnection)
+        # Variables of narrower types are parameters too: sequences and mappings.
+        cursor = connection.execute("SELECT ?, ?", ids)
+        assert_type(cursor, SqliteCursor)
+        assert_type(connection.execute("SELECT :a", names).fetchone(), tuple[None | int | float | str | bytes, ...] | None)
+        assert_type(cursor.execute("SELECT ?", (b"x",)), SqliteCursor)
+        assert_type(cursor.fetchmany(2), list[tuple[None | int | float | str | bytes, ...]])
+        assert_type(cursor.fetchall(), list[tuple[None | int | float | str | bytes, ...]])
+        if cursor.description is not None:
+            assert_type(cursor.description[0][0], str)
+        for row in connection.cursor().execute("SELECT 1"):
+            if isinstance(row[0], int):
+                assert_type(row[0], int)
+        try:
+            connection.execute("DELETE FROM t")
+        except SqliteError as error:
+            assert_type(error, SqliteError)
+            checked: Error = error
+            assert_type(checked, Error)
+        cursor.close()

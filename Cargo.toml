@@ -11,6 +11,7 @@ members = [
     "crates/python",
     "crates/lib/cid",
     "crates/lib/sqlite",
+    "crates/sqlite/cas",
     "crates/lib/dasl",
     "crates/cas/trait",
     "crates/cas/car",
@@ -138,6 +139,7 @@ covalence-lib-error = { path = "crates/lib/error", version = "=0.1.0-dev.12" }
 covalence-lib-rand = { path = "crates/lib/rand", version = "=0.1.0-dev.12" }
 covalence-lib-serde = { path = "crates/lib/serde", version = "=0.1.0-dev.12" }
 covalence-lib-sqlite = { path = "crates/lib/sqlite", version = "=0.1.0-dev.12" }
+covalence-sqlite-cas = { path = "crates/sqlite/cas", version = "=0.1.0-dev.12" }
 
 # Unpublished crates.
 covalence-cas-car = { path = "crates/cas/car" }

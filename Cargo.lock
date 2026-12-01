@@ -2179,6 +2179,7 @@ dependencies = [
  "covalence-lib-data",
  "covalence-lib-error",
  "libsqlite3-sys",
+ "tempfile",
 ]
 
 [[package]]
@@ -2231,10 +2232,30 @@ dependencies = [
  "covalence-lib-dasl",
  "covalence-lib-data",
  "covalence-lib-python",
+ "covalence-lib-sqlite",
+ "covalence-sqlite-cas",
  "pep440_rs",
  "serde_json",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "covalence-sqlite-cas"
+version = "0.1.0-dev.12"
+dependencies = [
+ "blake3",
+ "covalence-cas-memory",
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-sqlite",
+ "sha1 0.11.0",
+ "sha2",
+ "sha3",
+ "tempfile",
 ]
 
 [[package]]

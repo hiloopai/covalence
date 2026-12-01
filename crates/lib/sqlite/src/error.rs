@@ -23,12 +23,24 @@ impl ResultCode {
     pub const ROW: Self = Self(ffi::SQLITE_ROW);
     /// Execution finished.
     pub const DONE: Self = Self(ffi::SQLITE_DONE);
+    /// SQLite could not run the statement.
+    pub const ERROR: Self = Self(ffi::SQLITE_ERROR);
+    /// The database is read-only.
+    pub const READONLY: Self = Self(ffi::SQLITE_READONLY);
+    /// The bytes are not a SQLite database.
+    pub const NOTADB: Self = Self(ffi::SQLITE_NOTADB);
+    /// The database contains corrupted pages or metadata.
+    pub const CORRUPT: Self = Self(ffi::SQLITE_CORRUPT);
+    /// SQLite could not open a database file.
+    pub const CANTOPEN: Self = Self(ffi::SQLITE_CANTOPEN);
     /// The library was used incorrectly.
     pub const MISUSE: Self = Self(ffi::SQLITE_MISUSE);
     /// The database file is locked.
     pub const BUSY: Self = Self(ffi::SQLITE_BUSY);
     /// A database constraint was violated.
     pub const CONSTRAINT: Self = Self(ffi::SQLITE_CONSTRAINT);
+    /// The operating system could not complete database I/O.
+    pub const IOERR: Self = Self(ffi::SQLITE_IOERR);
     /// No more space is available to write the database.
     pub const FULL: Self = Self(ffi::SQLITE_FULL);
     /// Out of memory.

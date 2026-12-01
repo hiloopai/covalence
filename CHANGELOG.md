@@ -20,6 +20,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - The Rust workspace provides an object-file tooling facade with ELF inspection
   conventions for Rust and Python.
 
+- Rust and Python can query read-only SQLite databases stored as CAS blobs.
+  Clients can fetch whole databases or verify and cache byte ranges.
+
 - The experimental Rust Xorb crate packs large blobs with FastCDC and supports
   verified streaming and indexed range reads from a content-addressed store.
 

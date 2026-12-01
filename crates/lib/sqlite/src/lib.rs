@@ -22,8 +22,9 @@ mod query;
 mod rows;
 mod step;
 mod transaction;
+pub mod vfs;
 pub use error::{Error, ResultCode};
-pub use function::FunctionArgs;
+pub use function::{FunctionArgs, FunctionSafety};
 pub use params::{Params, ToSql};
 pub use query::{FromColumn, Value, ValueRef};
 pub use rows::{MappedRows, Rows};
@@ -92,6 +93,7 @@ fn is_empty_sql(sql: &str) -> bool {
 /// mutex around queries.
 /// Transactions belong to the whole connection, so callers coordinate related
 /// calls when sharing it or its statements between threads.
+#[derive(Debug)]
 pub struct Connection(NonNull<ffi::sqlite3>, OnceLock<Arc<AtomicUsize>>);
 
 // SAFETY: opening requires FULLMUTEX and a non-null native mutex. SQLite
@@ -179,6 +181,31 @@ impl Connection {
         )
     }
 
+    /// Sets the maximum number of databases SQL may attach to this connection.
+    ///
+    /// Zero refuses both `ATTACH` and `VACUUM INTO`.
+    pub fn set_attached_limit(&self, limit: u32) -> Result<()> {
+        let limit =
+            c_int::try_from(limit).map_err(|_| misuse("attachment limit exceeds c_int::MAX"))?;
+        // SAFETY: the handle is live and SQLite serializes this call.
+        unsafe { ffi::sqlite3_limit(self.0.as_ptr(), ffi::SQLITE_LIMIT_ATTACHED, limit) };
+        Ok(())
+    }
+
+    /// Disallows use of untrusted application functions from a database schema.
+    pub fn disable_trusted_schema(&self) -> Result<()> {
+        // SAFETY: SQLITE_DBCONFIG_TRUSTED_SCHEMA takes an int and an optional
+        // int output pointer. SQLite serializes the call.
+        check(unsafe {
+            ffi::sqlite3_db_config(
+                self.0.as_ptr(),
+                ffi::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+                0_i32,
+                ptr::null_mut::<c_int>(),
+            )
+        })
+    }
+
     /// Returns the filename of the main database, if it has one.
     ///
     /// In-memory and temporary databases have no filename.
@@ -213,10 +240,22 @@ impl Connection {
         if unsafe { ffi::sqlite3_threadsafe() } == 0 {
             return Err(misuse("SQLite must be compiled with thread safety enabled"));
         }
+        Self::open_inner(path, flags, None)
+    }
+
+    fn open_vfs(path: &CStr, name: &CStr) -> Result<Self> {
+        // Keep an initialized, serialized connection alive while xOpen can
+        // call back into Rust. That callback may itself open SQLite.
+        let _runtime = Self::open_in_memory()?;
+        Self::open_inner(path, ffi::SQLITE_OPEN_READONLY, Some(name))
+    }
+
+    fn open_inner(path: &CStr, flags: c_int, vfs: Option<&CStr>) -> Result<Self> {
         let mut raw = ptr::null_mut();
         let flags = ffi::SQLITE_OPEN_FULLMUTEX | ffi::SQLITE_OPEN_URI | flags;
-        // SAFETY: path is terminated, raw is a writable output, default VFS.
-        let code = unsafe { ffi::sqlite3_open_v2(path.as_ptr(), &mut raw, flags, ptr::null()) };
+        // SAFETY: path and any explicit VFS name are terminated and the output is writable.
+        let vfs = vfs.map_or(ptr::null(), CStr::as_ptr);
+        let code = unsafe { ffi::sqlite3_open_v2(path.as_ptr(), &mut raw, flags, vfs) };
         let raw = NonNull::new(raw).ok_or_else(|| Error::new(ResultCode::NOMEM))?;
         let connection = Self(raw, OnceLock::new());
         check(code)?;
@@ -352,10 +391,45 @@ unsafe impl Sync for Statement {}
 
 impl Statement {
     /// Returns the number of parameters, including gaps in numbered parameters.
-    fn parameter_count(&self) -> usize {
+    pub fn parameter_count(&self) -> usize {
         // SAFETY: this live statement's parameter layout cannot change while
         // it is shared; preparing and execution both require exclusive access.
         unsafe { ffi::sqlite3_bind_parameter_count(self.raw.as_ptr()) as usize }
+    }
+
+    /// Returns the name of a one-based parameter index when it has one.
+    pub fn parameter_name(&self, index: usize) -> Option<&str> {
+        let index = c_int::try_from(index).ok()?;
+        // SAFETY: the parameter name belongs to this live statement.
+        // Any operation that could recompile it requires mutable access.
+        let raw = unsafe { ffi::sqlite3_bind_parameter_name(self.raw.as_ptr(), index) };
+        (!raw.is_null())
+            .then(|| unsafe { CStr::from_ptr(raw) }.to_str().ok())
+            .flatten()
+    }
+
+    /// Returns the number of columns this statement can return.
+    pub fn column_count(&self) -> usize {
+        // SAFETY: the count belongs to this live statement.
+        unsafe { ffi::sqlite3_column_count(self.raw.as_ptr()) as usize }
+    }
+
+    /// Copies the result column name at a zero-based index, if it exists.
+    pub fn column_name(&mut self, index: usize) -> Result<Option<String>> {
+        if index >= self.column_count() {
+            return Ok(None);
+        }
+        // SAFETY: the result column exists, and the name belongs to the live
+        // statement until it is recompiled or this accessor is called again.
+        let raw = unsafe { ffi::sqlite3_column_name(self.raw.as_ptr(), index as c_int) };
+        if raw.is_null() {
+            return Err(Error::new(ResultCode::NOMEM));
+        }
+        Ok(Some(
+            unsafe { CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned(),
+        ))
     }
 
     /// Resets execution and clears bindings, ignoring the previous execution error.

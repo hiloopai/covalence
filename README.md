@@ -136,6 +136,8 @@ Formats:
 - [`crates/cas/oci`](crates/cas/oci/README.md): exact OCI image storage and
   layered filesystem projections.
 
+- [`crates/sqlite/cas`](crates/sqlite/cas/README.md): read-only SQLite queries over CAS blobs.
+
 Bindings:
 
 - [`crates/python`](crates/python/README.md): the `covalence` Python package.

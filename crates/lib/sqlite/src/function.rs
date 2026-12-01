@@ -62,6 +62,20 @@ impl FunctionArgs<'_> {
     }
 }
 
+/// Where SQLite may call an application-defined SQL function.
+#[derive(Clone, Copy, Debug)]
+pub enum FunctionSafety {
+    /// Uses SQLite's default rules for application functions.
+    Default,
+    /// Permits the function only in top-level SQL.
+    DirectOnly,
+    /// Permits the function in schemas from untrusted sources.
+    ///
+    /// Select this only for functions without side effects that expose no
+    /// information beyond their arguments.
+    Innocuous,
+}
+
 impl Connection {
     /// Registers a deterministic scalar SQL function with a fixed arity.
     ///
@@ -77,6 +91,25 @@ impl Connection {
     where
         F: Fn(&mut FunctionArgs<'_>) -> Result<Value> + Send + Sync + 'static,
     {
+        self.register_function(name, arity, FunctionSafety::Default, function)
+    }
+
+    /// Registers a deterministic function with an explicit schema-use policy.
+    pub fn register_function<F>(
+        &self,
+        name: &str,
+        arity: u8,
+        safety: FunctionSafety,
+        function: F,
+    ) -> Result<()>
+    where
+        F: Fn(&mut FunctionArgs<'_>) -> Result<Value> + Send + Sync + 'static,
+    {
+        let policy = match safety {
+            FunctionSafety::Default => 0,
+            FunctionSafety::DirectOnly => ffi::SQLITE_DIRECTONLY,
+            FunctionSafety::Innocuous => ffi::SQLITE_INNOCUOUS,
+        };
         let name = cstring(name)?;
         let data = Box::into_raw(Box::new(function)).cast();
         // SAFETY: the connection and name live through registration and SQLite
@@ -87,7 +120,7 @@ impl Connection {
                 self.0.as_ptr(),
                 name.as_ptr(),
                 c_int::from(arity),
-                ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC,
+                ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC | policy,
                 data,
                 Some(call::<F>),
                 None,

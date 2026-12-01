@@ -5,6 +5,7 @@ mod history;
 mod lean;
 mod lean_graph;
 mod maps;
+mod sqlite;
 mod streams;
 #[cfg(unix)]
 mod tree;
@@ -1715,6 +1716,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tree::register(m)?;
     m.add_class::<PyBlob>()?;
     m.add_class::<PyBlobFact>()?;
+    sqlite::add(m)?;
     config::add(m)?;
     digest::add(m)?;
     history::add(m)?;
