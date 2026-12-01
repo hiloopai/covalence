@@ -190,3 +190,11 @@ actual typed-Ail `C1.callFn`, actual LIR store/return, and full64 source readbac
 Concrete precondition witnesses cover every old/input uint64 pair and every
 neighboring frame byte, so the fixture proof does not rely on a false precondition.
 The annotation parser and the independently authored function body remain separate.
+
+## Library boundary
+
+`covalence_lean_translate_refinedc::translate` exposes the existing compatibility
+translation without CLI file or stdin handling. Its shared pure assertions now
+come from the assertion library and lower through the structured term emitter.
+Its owned-memory contracts and whole-file templates are still Lean-specific;
+those need a separate domain IR before another prover can implement them.

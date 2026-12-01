@@ -13,6 +13,7 @@ name = "clif-lean"
 path = "src/main.rs"
 
 [dependencies]
+covalence-lean-emit = { path = "../../emit" }
 covalence-lib-error.workspace = true
 covalence-lib-cli = { path = "../../../lib/cli" }
 covalence-lib-cid.workspace = true

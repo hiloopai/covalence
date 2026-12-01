@@ -29,6 +29,11 @@ pub struct Ctx<'a, 'g> {
     pub top: usize,
     /// The trusted base and libraries (`--trust`, `--trust-profile`).
     pub trust: &'a Profile,
+    /// Caller-owned random stream for sampled analyses.
+    ///
+    /// Callers choose the generator and seed. Replay requires the same graph,
+    /// view ordering, parameters, generator implementation and initial RNG state.
+    pub rng: &'a mut dyn covalence_lib_rand::RngCore,
 }
 
 impl Ctx<'_, '_> {
@@ -85,7 +90,7 @@ pub trait Analysis {
         false
     }
     #[doc = "Run this analysis on the supplied graph context."]
-    fn run(&self, ctx: &Ctx) -> Output;
+    fn run(&self, ctx: &mut Ctx) -> Output;
 }
 
 pub use analyses::registry;

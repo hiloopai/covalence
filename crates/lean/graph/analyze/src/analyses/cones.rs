@@ -13,7 +13,7 @@ impl Analysis for Cones {
     fn needs_roots(&self) -> bool {
         true
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let mut o = Output::default();
         let a = self.name();

@@ -10,7 +10,7 @@ impl Analysis for Size {
     fn describe(&self) -> &'static str {
         "node and edge counts by kind, folded auxiliaries, source lines, expression sizes"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let mut o = Output::default();
         let a = self.name();

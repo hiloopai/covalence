@@ -40,7 +40,7 @@ impl Analysis for Blowup {
     fn describe(&self) -> &'static str {
         "elaborated vs source size per declaration (helpers folded in): tree and DAG nodes per source byte, sharing, depth; the top offenders; param min_bytes"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let g = ctx.graph;
         let n = v.len();

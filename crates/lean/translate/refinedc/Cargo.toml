@@ -13,6 +13,8 @@ name = "refinedc-lean"
 path = "src/main.rs"
 
 [dependencies]
+covalence-lean-translate-assertion = { path = "../assertion" }
+covalence-lean-emit = { path = "../../emit" }
 covalence-lib-error.workspace = true
 covalence-lib-cli = { path = "../../../lib/cli" }
 

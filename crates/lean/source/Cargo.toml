@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+covalence-lib-error.workspace = true
+covalence-proof-inspect = { path = "../../proof/inspect" }
 regex = "1"
 
 [lints]

@@ -41,7 +41,7 @@ impl Analysis for Trust {
     fn needs_roots(&self) -> bool {
         true
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let g = ctx.graph;
         let a = self.name();
         let mut o = Output::default();

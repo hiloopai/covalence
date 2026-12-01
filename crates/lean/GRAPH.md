@@ -705,3 +705,22 @@ The second is the better fit: the facts cache is already keyed this way, and
 loading a commit stays one pass. Diffs would then be an analysis over two
 graphs (added, removed and changed declarations; reading-surface deltas per
 root).
+
+### Randomness in sampled analyses
+
+Analysis contexts borrow a caller-owned `RngCore` through Covalence's randomness
+facade. Analyses consume this stream; they do not choose a generator or seed.
+Betweenness samples sources uniformly with replacement using bounded sampling.
+
+The session API used by the CLI and Python creates an independent `StdRng` for
+each analysis from its unsigned 64-bit `seed` parameter (default 1). Zero is a
+valid seed. This keeps a sampled analysis independent of other selected analyses.
+These samples differ from the imported xorshift implementation. Reproduction
+requires the same graph/view ordering, parameters and generator implementation;
+`StdRng` does not promise identical output across dependency versions.
+
+Rust callers can instead use `Session::analyze_view_with_rng`, or construct a
+`Ctx` directly, to select another generator or replay saved RNG state. An injected
+session stream is shared in analysis order and overrides per-analysis seed
+parameters. Choose and version a stable generator explicitly when cache replay
+must survive dependency upgrades; a seed alone is not a sufficient cache key.

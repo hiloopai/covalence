@@ -19,7 +19,7 @@ impl Analysis for Communities {
     fn describe(&self) -> &'static str {
         "Louvain (or label propagation) communities vs modules, folders and namespaces: modularity, NMI, split modules"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let g = ctx.graph;
         let n = v.len();

@@ -10,7 +10,7 @@ impl Analysis for Meta {
     fn describe(&self) -> &'static str {
         "meta-graph: how many edges of each kind join each pair of declaration kinds"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let mut o = Output::default();
         let label = |x: u32| {

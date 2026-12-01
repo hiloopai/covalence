@@ -10,6 +10,7 @@
 //! trust profiles are parsed here so that every front end reads them the
 //! same way.
 
+use covalence_lib_rand::{RngCore, SeedableRng, rngs::StdRng};
 use lean_graph_analyze::Ctx;
 use lean_graph_model::{
     DeclId, Graph,
@@ -221,7 +222,12 @@ impl Session {
         self.analyze_view(&v, names, roots, params, trust, top, verbose)
     }
 
-    /// [`Session::analyze`] on a view already built.
+    /// Run analyses on an existing view with an independently seeded RNG per analysis.
+    ///
+    /// Each analysis uses `StdRng` and its unsigned 64-bit `seed` parameter
+    /// (default 1). Results are reproducible for a fixed generator version, graph,
+    /// view ordering and parameters; `StdRng` does not promise version-stable output.
+    /// Use [`Self::analyze_view_with_rng`] to choose the generator and state.
     #[allow(clippy::too_many_arguments)]
     pub fn analyze_view(
         &self,
@@ -232,6 +238,40 @@ impl Session {
         trust: &Profile,
         top: usize,
         verbose: bool,
+    ) -> Res<Results> {
+        self.analyze_view_impl(v, names, roots, params, trust, top, verbose, None)
+    }
+
+    /// Run analyses with a caller-owned random stream instead of session seeding.
+    ///
+    /// The stream is consumed in analysis order; per-analysis `seed` parameters
+    /// are ignored. Replay requires the same selection/order and initial state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_view_with_rng(
+        &self,
+        v: &View,
+        names: &[String],
+        roots: &[String],
+        params: &serde_json::Map<String, Value>,
+        trust: &Profile,
+        top: usize,
+        verbose: bool,
+        rng: &mut dyn RngCore,
+    ) -> Res<Results> {
+        self.analyze_view_impl(v, names, roots, params, trust, top, verbose, Some(rng))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_view_impl(
+        &self,
+        v: &View,
+        names: &[String],
+        roots: &[String],
+        params: &serde_json::Map<String, Value>,
+        trust: &Profile,
+        top: usize,
+        verbose: bool,
+        mut rng: Option<&mut dyn RngCore>,
     ) -> Res<Results> {
         let root_ids = roots
             .iter()
@@ -251,15 +291,26 @@ impl Session {
                 continue;
             }
             let t = Instant::now();
-            let ctx = Ctx {
+            let analysis_params = params.get(a.name()).cloned().unwrap_or_else(|| json!({}));
+            let seed = analysis_params
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let mut seeded = StdRng::seed_from_u64(seed);
+            let analysis_rng: &mut dyn RngCore = match rng.as_mut() {
+                Some(rng) => &mut **rng,
+                None => &mut seeded,
+            };
+            let mut ctx = Ctx {
                 graph: &self.graph,
                 view: v,
                 roots: root_ids.clone(),
-                params: params.get(a.name()).cloned().unwrap_or_else(|| json!({})),
+                params: analysis_params,
                 top,
                 trust,
+                rng: analysis_rng,
             };
-            let out = a.run(&ctx);
+            let out = a.run(&mut ctx);
             let secs = t.elapsed().as_secs_f64();
             if verbose {
                 eprintln!("{}: {secs:.2}s", a.name());

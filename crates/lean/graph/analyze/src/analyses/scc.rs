@@ -10,7 +10,7 @@ impl Analysis for Scc {
     fn describe(&self) -> &'static str {
         "strongly connected components: declarations (mutual blocks), modules (by imports and by uses)"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let g = ctx.graph;
         let mut o = Output::default();

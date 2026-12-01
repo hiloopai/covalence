@@ -10,7 +10,7 @@ impl Analysis for Degree {
     fn describe(&self) -> &'static str {
         "in/out degree; the most used declarations"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let n = v.len();
         let mut o = Output::default();

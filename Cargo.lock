@@ -1759,6 +1759,7 @@ name = "covalence-lean"
 version = "0.1.0-dev.12"
 dependencies = [
  "covalence-lean-check",
+ "covalence-lean-emit",
  "covalence-lean-export",
  "covalence-lean-olean",
  "covalence-lean-source",
@@ -1811,6 +1812,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-lean-emit"
+version = "0.1.0-dev.12"
+dependencies = [
+ "covalence-lib-error",
+ "covalence-proof-ir",
+ "tempfile",
+]
+
+[[package]]
 name = "covalence-lean-export"
 version = "0.1.0-dev.12"
 dependencies = [
@@ -1827,6 +1837,7 @@ version = "0.1.0-dev.12"
 dependencies = [
  "covalence-lean-graph-model",
  "covalence-lib-error",
+ "covalence-lib-rand",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -1868,6 +1879,7 @@ dependencies = [
  "covalence-lean-graph-model",
  "covalence-lean-graph-store",
  "covalence-lib-error",
+ "covalence-lib-rand",
  "serde_json",
  "toml",
 ]
@@ -1975,6 +1987,8 @@ dependencies = [
 name = "covalence-lean-source"
 version = "0.1.0-dev.12"
 dependencies = [
+ "covalence-lib-error",
+ "covalence-proof-inspect",
  "regex",
 ]
 
@@ -1982,8 +1996,10 @@ dependencies = [
 name = "covalence-lean-translate-assertion"
 version = "0.1.0-dev.12"
 dependencies = [
+ "covalence-lean-emit",
  "covalence-lib-cli",
  "covalence-lib-error",
+ "covalence-proof-ir",
 ]
 
 [[package]]
@@ -2002,6 +2018,7 @@ dependencies = [
 name = "covalence-lean-translate-clif"
 version = "0.1.0-dev.12"
 dependencies = [
+ "covalence-lean-emit",
  "covalence-lib-cid",
  "covalence-lib-cli",
  "covalence-lib-dasl",
@@ -2026,6 +2043,8 @@ dependencies = [
 name = "covalence-lean-translate-refinedc"
 version = "0.1.0-dev.12"
 dependencies = [
+ "covalence-lean-emit",
+ "covalence-lean-translate-assertion",
  "covalence-lib-cli",
  "covalence-lib-error",
 ]
@@ -2034,8 +2053,10 @@ dependencies = [
 name = "covalence-lean-translate-wasm"
 version = "0.1.0-dev.12"
 dependencies = [
+ "covalence-lean-emit",
  "covalence-lib-cli",
  "covalence-lib-error",
+ "covalence-proof-ir",
  "wasmparser 0.261.0",
  "wat",
 ]
@@ -2169,6 +2190,17 @@ dependencies = [
  "covalence-lib-serde",
  "data-encoding",
  "serde_json",
+]
+
+[[package]]
+name = "covalence-proof-inspect"
+version = "0.1.0-dev.12"
+
+[[package]]
+name = "covalence-proof-ir"
+version = "0.1.0-dev.12"
+dependencies = [
+ "covalence-lib-error",
 ]
 
 [[package]]

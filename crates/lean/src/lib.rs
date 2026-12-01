@@ -10,3 +10,6 @@ pub use covalence_lean_check as check;
 pub use covalence_lean_export as export;
 /// Read approximate Lean source headers and declaration outlines.
 pub use covalence_lean_source as source;
+
+/// Render structured prover modules as Lean source.
+pub use covalence_lean_emit as emit;

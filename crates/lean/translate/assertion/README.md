@@ -1,6 +1,6 @@
 # assertion-lean
 
-A dependency-free, fail-closed translator for a small **mathematical integer**
+A fail-closed translator for a small **mathematical integer**
 fragment shared by ACSL/Frama-C and CN pure assertions. It emits the common
 `Silmaril.Cerberus.Assertion.Pure` AST, Lean proof obligations, and proved
 `Goal_correct` equivalences between those obligations and the AST's declarative
@@ -9,12 +9,10 @@ proofs certify the generated AST, not that Rust faithfully parsed an arbitrary
 Frama-C or CN source file. This tool neither invokes nor replaces either checker.
 
 ```sh
-cargo run --manifest-path tools/assertion-lean/Cargo.toml -- \
-  acsl contract tools/assertion-lean/fixtures/acsl.contract > /tmp/Contract.lean
+cargo run -p covalence-lean-translate-assertion -- \
+  acsl contract crates/lean/translate/assertion/fixtures/acsl.contract > /tmp/Contract.lean
+# From a project providing the Silmaril formal library:
 lake env lean /tmp/Contract.lean
-tools/assertion-lean/check.sh
-# Rust-only CI (tests, lint, fixture regeneration/diff):
-tools/assertion-lean/check.sh --rust-only
 ```
 
 The CLI is `assertion-lean <acsl|cn> <assertion|contract> <FILE|->`. `-` reads
@@ -124,3 +122,27 @@ each consumed byte has backing evidence. The returned observation is read from
 actual machine `a0`. For every old memory and input word, the proof retains the
 actual C1 call and fetched machine reachability/stopped witness, and equates the
 generated physical postgoal with source assertion truth on actual source loads.
+
+## Library and backend boundaries
+
+`parse(source, Syntax, Mode)` produces a mathematical assertion AST with typed
+operators. `lower` selects the Silmaril pure-assertion library profile and builds
+a `covalence-proof-ir::Module`, including explicit correctness proof terms.
+A caller chooses a `Backend` to render it. The CLI selects `covalence-lean-emit`;
+the parser and lowering do not print source or access files. RefinedC imports
+this library normally instead of including the CLI source.
+
+The assertion AST is the target-independent semantic layer. The lowered module
+still refers to the selected library; retargeting to another prover requires
+corresponding library bindings and correctness proofs. It is not automatic proof
+translation.
+
+```rust
+use covalence_lean_translate_assertion::{parse, lower, Syntax, Mode};
+use covalence_proof_ir::Backend;
+let contract = parse("x > 0", Syntax::Acsl, Mode::Assertion)?;
+let module = lower(&contract, Mode::Assertion)?;
+let source = covalence_lean_emit::Lean::default().emit(&module)?;
+assert!(source.contains("translatedAssertionGoal_correct"));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```

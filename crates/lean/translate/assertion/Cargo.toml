@@ -13,6 +13,8 @@ name = "assertion-lean"
 path = "src/main.rs"
 
 [dependencies]
+covalence-proof-ir = { path = "../../../proof/ir" }
+covalence-lean-emit = { path = "../../emit" }
 covalence-lib-error.workspace = true
 covalence-lib-cli = { path = "../../../lib/cli" }
 

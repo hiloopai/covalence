@@ -10,7 +10,7 @@ impl Analysis for KCore {
     fn describe(&self) -> &'static str {
         "k-core decomposition (dense tangles); degeneracy and the innermost core"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let mut o = Output::default();
         let a = self.name();

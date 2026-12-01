@@ -32,22 +32,7 @@ fn list<I: IntoIterator<Item = String>>(items: I) -> String {
 }
 
 fn lean_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    covalence_lean_emit::string_literal(s)
 }
 
 /// Resolves a type index to the module's type index space. `rec_start` is the
@@ -1413,6 +1398,16 @@ fn decode(bytes: &[u8]) -> Result<Out> {
 /// produced instead (helpers in `namespace N`, the module as `N.testModule`),
 /// for concatenation into a multi-module file (`testsuite.mjs`).
 pub fn module_to_lean(bytes: &[u8], with_main: bool, ns: Option<&str>) -> Result<String> {
+    let rendered_ns = ns
+        .map(|n| {
+            let name = covalence_proof_ir::Name::new(n.split('.'))
+                .map_err(|e| Error::Unsupported(format!("namespace: {e}")))?;
+            covalence_lean_emit::Lean::default()
+                .name(&name)
+                .map_err(|e| Error::Unsupported(format!("namespace: {e}")))
+        })
+        .transpose()?;
+    let ns = rendered_ns.as_deref();
     let o = decode(bytes)?;
     let mut s = String::new();
     let gns = ns.unwrap_or("WasmLeanGen");
@@ -1589,5 +1584,14 @@ mod tests {
             module_to_lean(&bytes, false, None),
             Err(Error::Unsupported(_))
         ));
+    }
+    #[test]
+    fn namespace_is_a_name_not_executable_source() {
+        let bytes = wat::parse_str("(module)").unwrap();
+        assert!(module_to_lean(&bytes, false, Some("x\nend\naxiom bad : False")).is_err());
+        assert!(module_to_lean(&bytes, false, Some("A..B")).is_err());
+        let output = module_to_lean(&bytes, false, Some("end")).unwrap();
+        assert!(output.contains("namespace «end»"));
+        assert!(output.contains("def «end».testModule"));
     }
 }

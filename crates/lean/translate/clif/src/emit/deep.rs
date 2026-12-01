@@ -42,20 +42,7 @@ pub struct Import {
 
 /// A Lean string literal.
 pub fn lean_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    covalence_lean_emit::string_literal(s)
 }
 
 /// A one-line CLIF rendering of a sentence, for docstrings (not the canonical printer).

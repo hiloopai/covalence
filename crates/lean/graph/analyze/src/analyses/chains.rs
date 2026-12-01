@@ -10,7 +10,7 @@ impl Analysis for Chains {
     fn describe(&self) -> &'static str {
         "longest dependency chains (heights in the SCC condensation)"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let n = v.len();
         let mut o = Output::default();

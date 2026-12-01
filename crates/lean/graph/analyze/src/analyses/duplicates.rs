@@ -10,7 +10,7 @@ impl Analysis for Duplicates {
     fn describe(&self) -> &'static str {
         "declarations with identical statements (type hash) or definitions (type and value hash); param min_size"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let v = ctx.view;
         let mut o = Output::default();
         let a = self.name();

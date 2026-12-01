@@ -18,6 +18,7 @@ mod emit;
 
 use std::process::ExitCode;
 
+#[derive(Debug)]
 pub enum Error {
     Unsupported(String),
     Malformed(String),

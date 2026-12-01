@@ -7,3 +7,9 @@
 pub mod header;
 pub mod lexer;
 pub mod outline;
+
+/// Extensible parser-output trees retaining source and unknown syntax kinds.
+pub mod syntax;
+
+/// Storage-independent source catalogs implementing approximate project discovery.
+pub mod discover;

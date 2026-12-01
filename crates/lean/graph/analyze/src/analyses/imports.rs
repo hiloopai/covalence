@@ -31,7 +31,7 @@ impl Analysis for Imports {
     fn describe(&self) -> &'static str {
         "module imports vs declaration uses: unused imports (no use of anything in their closure, counting extraModUses) and imports implied by others"
     }
-    fn run(&self, ctx: &Ctx) -> Output {
+    fn run(&self, ctx: &mut Ctx) -> Output {
         let g = ctx.graph;
         let v = ctx.view;
         let mut o = Output::default();
