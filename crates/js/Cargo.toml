@@ -17,9 +17,12 @@ crate-type = ["cdylib"]
 blake3.workspace = true
 covalence-blob-verify.workspace = true
 covalence-cas-kv = { path = "../cas/kv", default-features = false }
+covalence-cas-object-index = { path = "../cas/object-index" }
+covalence-cas-prolly = { path = "../cas/prolly", default-features = false }
 covalence-cas-trait.workspace = true
 covalence-kv-trait.workspace = true
 covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 futures-util = { version = "0.3.34", default-features = false }
 js-sys = "0.3.107"

@@ -51,6 +51,12 @@ export interface HostStorage {
   getStream(key: string): Promise<SizedStream | null>;
 }
 
+/** A host that supports verified block reads and size lookups. */
+export interface ReadOnlyHostStorage {
+  get(key: string): Uint8Array | null | Promise<Uint8Array | null>;
+  size(key: string): number | null | Promise<number | null>;
+}
+
 /** A stream of bytes with its size. */
 export interface SizedStream {
   /** The number of bytes `body` holds: a whole number from 0 to 2^53 - 1. */

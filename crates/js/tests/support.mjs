@@ -154,3 +154,28 @@ export const coded = (code, cause) => (error) =>
   error instanceof Error &&
   error.code === code &&
   (cause === undefined || error.cause === cause);
+
+/** A read-only view of a storage fixture, recording each host read. */
+export function readOnly(host) {
+  const reads = [];
+  return {
+    reads,
+    async get(key) {
+      reads.push(key);
+      return host.get(key);
+    },
+    size: (key) => host.size(key),
+    putNew() {
+      throw new Error("read-only host");
+    },
+    putNewFrom() {
+      throw new Error("read-only host");
+    },
+  };
+}
+
+/** Store DRISL bytes and return the CID with its DRISL codec. */
+export async function putRecord(cas, value) {
+  const raw = await cas.put(js.encodeDrisl(value));
+  return cidOf(DRISL, BLAKE3, digestOf(raw));
+}

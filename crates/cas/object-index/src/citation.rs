@@ -285,6 +285,8 @@ pub fn verify_binding(
     cas: Arc<dyn Cas>,
     citation: &AtCutCitation,
 ) -> Result<BindingOutcome, Error> {
+    // The CAS trait uses Arc on all targets and permits local stores on WASM.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     let traced = Arc::new(Traced {
         backing: cas,
         last: Mutex::new(citation.commit),

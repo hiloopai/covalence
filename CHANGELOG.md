@@ -33,6 +33,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   the next minor version, when default decoding will tighten. Select `bdasl`
   for BLAKE3-linked data and `strict` for SHA-256 DASL data. Rust CAS clients
   can admit validated blocks with `PutDrisl` and `AsyncPutDrisl`.
+- JavaScript can encode DRISL, browse and compare Prolly maps, and inspect
+  object indexes, assembly claims, Git projections, and SQLite graphs using
+  verified CAS reads. Public main builds can publish a commit-pinned
+  JavaScript prerelease with package checksums.
 - Immutable filesystem trees on a CAS store byte names, file content and
   executable bits, symlinks, and empty directories. Checked deltas identify
   their basis and result. Python exposes immutable trees as `covalence.Vfs`.

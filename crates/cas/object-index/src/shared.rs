@@ -279,6 +279,8 @@ impl SharedHead {
         let base = self.read().index;
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
             let generation = generation.checked_add(1).ok_or(Error::Exhausted)?;
+            // The CAS trait uses Arc on all targets and permits local stores on WASM.
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             let staging = Arc::new(Staging::new(base.cas.clone()));
             let rows: Vec<_> = group.iter().map(|t| (t.arena, t.id, t.number)).collect();
             let next = base.bind_all(staging.clone(), &rows)?;

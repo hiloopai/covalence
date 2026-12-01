@@ -2,10 +2,17 @@
 #![deny(missing_docs)]
 #![cfg(target_arch = "wasm32")]
 
+mod bridge;
+mod dasl;
 mod digest;
 mod errors;
 mod host;
+mod object_index;
+mod prolly;
+mod records;
 mod stream;
+
+use std::rc::Rc;
 
 use covalence_blob_verify::{Expected, HashFn, Verifier as Check};
 use covalence_cas_kv::KvCas;
@@ -17,8 +24,12 @@ use js_sys::{Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use web_sys::ReadableStream;
 
+pub use dasl::{decode_drisl, encode_drisl};
 pub use digest::DigestAccumulator;
 pub use host::HostStorage;
+pub use object_index::ObjectIndex;
+pub use prolly::ProllyMap;
+pub use records::{inspect_cas_record, read_git_repo_projection, read_sqlite_graph};
 
 /// The largest whole number JavaScript numbers hold exactly: 2^53 - 1.
 const MAX_LEN: u64 = (1 << 53) - 1;
@@ -65,7 +76,7 @@ fn number(count: u64) -> JsValue {
 ///   other CIDs find nothing.
 /// - Reads are checked against the CID, except `size`.
 #[wasm_bindgen]
-pub struct Cas(KvCas);
+pub struct Cas(Rc<KvCas>);
 
 #[wasm_bindgen]
 impl Cas {
@@ -74,13 +85,17 @@ impl Cas {
     /// Throws an `"invalid"` error unless `prefix` is `/`-separated, non-empty
     /// segments other than `.` and `..`, optionally ending in `/`.
     #[wasm_bindgen(constructor)]
-    pub fn new(host: HostStorage, prefix: Option<String>) -> Result<Cas, JsValue> {
+    pub fn new(
+        #[wasm_bindgen(unchecked_param_type = "HostStorage | ReadOnlyHostStorage")]
+        host: HostStorage,
+        prefix: Option<String>,
+    ) -> Result<Cas, JsValue> {
         let kv = host::JsKv::new(host).into_dyn();
-        Ok(Cas(match prefix {
+        Ok(Cas(Rc::new(match prefix {
             None => KvCas::new(kv),
             Some(prefix) => KvCas::with_prefix(kv, &prefix)
                 .map_err(|error| errors::invalid(&error.to_string()))?,
-        }))
+        })))
     }
 
     /// Store `bytes` through the host's `putNew` and return their raw BLAKE3

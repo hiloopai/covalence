@@ -7,6 +7,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Attach the tested package to a commit-pinned GitHub prerelease
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +52,41 @@ jobs:
           name: js-package
           path: dist/*.tgz
           if-no-files-found: error
+
+  prerelease:
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && github.repository == 'hiloopai/covalence'
+      && github.ref == 'refs/heads/main'
+      && inputs.prerelease == true
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: js-package
+          path: dist
+      - name: Checksum and publish the tested package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- *.tgz > SHA256SUMS)
+          tag="js-$GITHUB_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber dist/*.tgz dist/SHA256SUMS
+          elif ! gh release create "$tag" --target "$GITHUB_SHA" \
+            --title "JavaScript package $GITHUB_SHA" --prerelease \
+            --notes "JavaScript package built and tested from $GITHUB_SHA." \
+            dist/*.tgz dist/SHA256SUMS; then
+            # Another dispatch may have created the release after the lookup.
+            gh release upload "$tag" --clobber dist/*.tgz dist/SHA256SUMS
+          fi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

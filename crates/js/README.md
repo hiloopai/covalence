@@ -15,6 +15,11 @@ empty.
   raw [BLAKE3](https://github.com/BLAKE3-team/BLAKE3-specs) CIDs, such as
   `bafkr4ihkr4ld3m4gqkjf4reryxsy2s5tkbxprqkow6fin2iiyvreuzzab4` for `hello`.
 
+- [DASL](https://dasl.ing/) defines data values and links between blocks.
+  [DRISL](https://dasl.ing/drisl.html) is the canonical binary encoding.
+  BDASL extends the strict DASL link rules to accept BLAKE3 links alongside
+  SHA-256 links.
+
 ## Pieces
 
 - `Cas`: the Rust `KvCas` over storage the host provides as a `HostStorage`
@@ -41,8 +46,52 @@ empty.
 - `parseCid`, `formatCid` and `blake3Cid`: CIDs between text and bytes, and
   the CID of some bytes.
 
-Objects of the `Cas`, `Hasher`, `Verifier` and `DigestAccumulator` classes
-hold WebAssembly memory; call `free()` when done with one.
+Objects of the `Cas`, `Hasher`, `Verifier`, `DigestAccumulator`,
+`ProllyMap` and `ObjectIndex` classes hold WebAssembly memory. Call
+`free()` when done with one.
+
+## Browsing stored records
+
+A `Cas` can use read-only storage that provides `get` and `size`. All
+map and index reads, including `verify` and `diff`, check the blocks they
+fetch against their CIDs. `ProllyMap.empty` and `ProllyMap.build` use
+`putNew` to persist the resulting map.
+
+```js
+const map = await ProllyMap.open(cas, mapRoot);
+try {
+  const entries = await map.range({ prefix: new Uint8Array([0x61]), limit: 25 });
+  const verification = await map.verify();
+} finally {
+  map.free();
+}
+```
+
+- `encodeDrisl` and `decodeDrisl` convert DASL values, using `Uint8Array`
+  for bytes and `bigint` for signed 64-bit integers outside JavaScript's
+  safe integer range. A single-key object of the form `{ "/": "<cid>" }`
+  represents a link when the CID is accepted by BDASL. An object decoded
+  from a literal map of that shape re-encodes as a map. Decoding defaults to
+  `"bdasl"` and also accepts `"strict"` and `"lenient"`. Lenient currently
+  accepts the same wire values as BDASL.
+- `ProllyMap` uses bytewise key order. Range starts are inclusive, ends are
+  exclusive, and a prefix intersects any other bounds. `has` distinguishes
+  a stored null from an absent key. `diff` reports changes from the receiver
+  to the other map and skips equal subtrees.
+- `ObjectIndex` browses v1 and v2 snapshots. Object bindings carry a content
+  CID. Arena-local numbers are available via `resolveLocal` and
+  `listArenas`. Relations may carry a kind in their value's `$type` or
+  `kind` field. Assembly inspection shows link-bearing fields as roles and
+  decodes the fields of assembly claims.
+- `inspectCasRecord` identifies recognized DRISL records and reports their
+  fields, links, and decode profile. `readGitRepoProjection` reads paged refs
+  and object indexes. Use an object's `rawCid` with `Cas.get` to read its
+  stored bytes. `readSqliteGraph` reads linked Prolly entries from callgraph
+  and taskgraph records, with a default entry limit of 256.
+- A map or snapshot operation fetches at most 4,096 blocks. `verify` also
+  accepts a lower node budget. Git projection reads are capped at 4,096
+  pages per index and 32 levels below the root. Supply entry limits when
+  browsing large collections.
 
 ## Measuring a Stream
 
@@ -147,7 +196,8 @@ try {
 
 The package is not on npm yet. Each [GitHub release] attaches it as
 `hiloopai-covalence-js-<version>.tgz`, which `npm install` accepts as a
-file or URL. Build it from a checkout with `glu build`, which writes it to
+file or URL. Commit-pinned `js-<sha>` prereleases also carry the package and
+a `SHA256SUMS` file. Build it from a checkout with `glu build`, which writes it to
 `target/glu/js`, or by hand:
 
 ```sh
