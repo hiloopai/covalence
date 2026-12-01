@@ -4,6 +4,8 @@
 mod bench;
 #[path = "bin_support/directory.rs"]
 mod directory;
+#[path = "bin_support/pack.rs"]
+mod pack;
 
 use std::{error::Error, fs, path::PathBuf};
 
@@ -48,6 +50,33 @@ enum Command {
         to: u32,
         #[arg(long)]
         store: PathBuf,
+    },
+    /// Pack a Milawa source tree or exported level directories into Xorbs and CARv2.
+    Pack {
+        source: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        upstream_sha: String,
+        /// Also write a self-contained bundle.car.
+        #[arg(long)]
+        bundle: bool,
+    },
+    /// Verify the CARv2 index, Xorb blocks, and exact source bytes.
+    VerifyPack {
+        source: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        upstream_sha: String,
+        /// Verify bundle.car using its embedded packs.
+        #[arg(long)]
+        bundle: bool,
+    },
+    /// Verify the package and print a C3 R2 upload manifest as TSV.
+    PublishDryRun {
+        source: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        upstream_sha: String,
     },
     /// Benchmark the checked-in synthetic corpus.
     Bench,
@@ -107,6 +136,23 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Command::Pack {
+            source,
+            output,
+            upstream_sha,
+            bundle,
+        } => pack::pack(&source, &output, &upstream_sha, bundle)?,
+        Command::VerifyPack {
+            source,
+            output,
+            upstream_sha,
+            bundle,
+        } => pack::verify(&source, &output, &upstream_sha, bundle)?,
+        Command::PublishDryRun {
+            source,
+            output,
+            upstream_sha,
+        } => pack::publish_dry_run(&source, &output, &upstream_sha)?,
         Command::Bench => bench::run()?,
     }
     Ok(())

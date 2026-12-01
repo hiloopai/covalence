@@ -10,7 +10,7 @@ use covalence_lib_data::Bytes;
 
 pub struct DirectoryCas(pub PathBuf);
 
-fn backend(error: io::Error) -> Error {
+pub(super) fn backend(error: io::Error) -> Error {
     Error::Backend {
         source: Box::new(error),
     }

@@ -13,6 +13,9 @@ name = "milawa-corpus"
 path = "src/main.rs"
 
 [dependencies]
+covalence-cas-car = { path = "../../crates/cas/car" }
+covalence-cas-xorb = { path = "../../crates/cas/xorb" }
+data-encoding = "2.11"
 covalence-cas-prolly = { path = "../../crates/cas/prolly" }
 covalence-cas-set = { path = "../../crates/cas/set" }
 covalence-cas-trait = { path = "../../crates/cas/trait" }

@@ -45,6 +45,10 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Check, build, and test
         run: nix develop --no-update-lock-file --command ./bin/glu ci
+      - name: Test and lint the Milawa corpus prototype
+        run: |
+          nix develop --no-update-lock-file --command cargo test --locked --manifest-path prototypes/milawa-corpus/Cargo.toml
+          nix develop --no-update-lock-file --command cargo clippy --locked --manifest-path prototypes/milawa-corpus/Cargo.toml --all-targets -- -D warnings
       - name: Replay dual-cursor workspace snapshots
         run: nix develop --no-update-lock-file --command prototypes/cas-provider-laws/replay/workspace_vectors/run.sh
   mounted-replay:

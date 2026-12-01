@@ -1,6 +1,6 @@
 # Milawa Corpus
 
-Build and verify content-addressed Milawa event corpora from Lisp exports.
+Build and verify content-addressed Milawa event corpora and source archives.
 
 A content-addressed store (CAS) keeps blocks under names computed from their
 bytes. A [content identifier (CID)](https://dasl.ing/cid.html) names the hash
@@ -120,6 +120,67 @@ Verification checks the hash and schema of every reachable block, opens the
 Prolly maps and typed sets, and rebuilds canonical roots in a separate memory
 store to check cross-record consistency. It returns typed missing and
 corruption failures. The store can contain additional unreferenced blocks.
+
+## Source and proof archives
+
+Use `pack` for a byte-preserving archive of all regular files under the input
+directory, including hidden files and empty files. Paths must be UTF-8, and
+the input must have files for all eleven levels. Pass a clean ACL2 checkout
+at the pinned revision, or an export directory with `level1/` through
+`level11/` (or `level1.events` through `level11.events`). The SHA is recorded
+as supplied. `verify-pack` checks it against the expected SHA supplied
+independently by the caller.
+
+In an ACL2 tree, files under `bootstrap/levelN/` and named level books
+under `levels/` (including their `.sys` reports) go into level N. Shared
+sources and kernel files go into level 1. This grouping describes the
+source archive. The event DAG from `ingest` has its own SWITCH-based
+level boundaries and root.
+
+```sh
+manifest=prototypes/milawa-corpus/Cargo.toml
+cargo build --release --locked --manifest-path "$manifest"
+cli=prototypes/milawa-corpus/target/release/milawa-corpus
+source=/tmp/acl2-milawa/books/projects/milawa/ACL2
+sha=$(git -C /tmp/acl2-milawa rev-parse HEAD)
+output=/tmp/milawa-pack  # Must be a new path outside the source tree.
+"$cli" pack "$source" "$output" --upstream-sha "$sha" --bundle
+"$cli" verify-pack "$source" "$output" --upstream-sha "$sha"
+"$cli" verify-pack "$source" "$output" --upstream-sha "$sha" --bundle
+"$cli" publish-dry-run "$source" "$output" --upstream-sha "$sha" > r2.tsv
+```
+
+The root is the BLAKE3 CID of a DRISL list
+`["vc.cov.milawa.files.v1", upstream_sha, level_links]`. Each linked level
+is `["vc.cov.milawa.files.level.v1", number, files]`, where files are
+`[relative_path, blob_manifest_link]` pairs sorted by path. Each file uses
+the [Xorb blob manifest](../../crates/cas/xorb/README.md) and FastCDC.
+Chunk encoding selects the smallest of literal, LZ4 and BG4-LZ4, and a
+pack is at most 64 MiB. Identical pack bytes share one raw BLAKE3 CID.
+
+`manifest.car` is a fully indexed CARv2 with the root, level records and
+blob manifests. Its pack links resolve against `packs/`. With `--bundle`,
+`pack` also writes a fully indexed `bundle.car` with the same root and all
+pack blocks embedded. The verifier compares the full source inventory and
+streams every file back through Xorb's digest checks and a byte comparison.
+See [MANIFEST.md](MANIFEST.md) for measurements at the pinned ACL2 revision.
+
+The dry run verifies the split archive and emits a tab-separated list of
+the CAR manifest and linked packs with their local path, R2 key, public URL,
+size and raw CID. It uses the
+C3 production read layout, with keys
+`blake3/<lowercase-base32-digest>/bytes`, and rejects objects over the
+Worker's 32 MiB verification limit. The TSV uses paths relative to the current
+directory when the output argument is relative. An authorized publisher
+can upload the files from the same directory using its R2 endpoint and
+credentials after reviewing them for public distribution:
+
+```bash
+set -o pipefail
+tail -n +2 r2.tsv | while IFS=$'\t' read -r path key _; do
+    aws --endpoint-url "$R2_ENDPOINT" s3 cp "$path" "s3://hiloop-cas-public-v1/$key" || exit
+done
+```
 
 ## External Milawa exports
 
