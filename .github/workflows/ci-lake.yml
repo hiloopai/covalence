@@ -9,7 +9,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow time for the release build and license bundle on the packaging job.
+    timeout-minutes: ${{ matrix.lean.package && 30 || 20 }}
     strategy:
       fail-fast: false
       # Lake's download protocol changed between these supported nightlies.

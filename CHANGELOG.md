@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The experimental Rust Xorb crate packs large blobs with FastCDC and supports
+  verified streaming and indexed range reads from a content-addressed store.
+
 - Rust can read CARv1 archives and read and write indexed CARv2 archives,
   including verified import and export through a content-addressed store.
 
