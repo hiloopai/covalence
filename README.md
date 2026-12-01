@@ -143,6 +143,8 @@ Formats:
   layered filesystem projections.
 
 - [`crates/sqlite/cas`](crates/sqlite/cas/README.md): read-only SQLite queries over CAS blobs.
+- [`crates/sqlite/search`](crates/sqlite/search/README.md): full-text search
+  over allowlisted fields, with read-only snapshots on a CAS. Experimental.
 
 Bindings:
 

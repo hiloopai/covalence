@@ -2490,6 +2490,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-sqlite-search"
+version = "0.1.0-dev.12"
+dependencies = [
+ "covalence-cas-memory",
+ "covalence-cas-object-index",
+ "covalence-cas-prolly",
+ "covalence-cas-sqlite",
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-error",
+ "covalence-lib-sqlite",
+ "covalence-sqlite-cas",
+ "tempfile",
+]
+
+[[package]]
 name = "covalence-tcb-kernel"
 version = "0.1.0-dev.12"
 dependencies = [
