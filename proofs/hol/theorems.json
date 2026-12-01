@@ -1,0 +1,141 @@
+{
+  "$type": "vc.cov.proofs#index",
+  "entries": {
+    "application_congruence": {
+      "judgment": {
+        "$link": "bafyr4igg5wmau7jqwwfmczivcsdmt6dxnzf3ecwfdj7ebrouzqr6l2fssi"
+      },
+      "proof": {
+        "$link": "bafyr4idzbfbeqfnvib425hl7qyvnuk3ckm5qa7w7iiyro2vyovfk2hmadi"
+      }
+    },
+    "choice_witness": {
+      "judgment": {
+        "$link": "bafyr4ig3gbrz3rvhda4p2e5fmlsw5gcyvfa2pjyhqnnmqxroheu3ndmmia"
+      },
+      "proof": {
+        "$link": "bafyr4ierfd7lynb45zddtr6o542gtym4e7nobw56zktjh3gbib3fdo5ukm"
+      }
+    },
+    "conjunction_swap": {
+      "judgment": {
+        "$link": "bafyr4ihzhukihkdqtzvttrqzlwpbuftzykl4xwgpgamk7owgck5u5bxcoe"
+      },
+      "proof": {
+        "$link": "bafyr4iaakdtjkc7sbyjl6pntscbyaqfeaf4lwqwqw3wwrzgnqao376lwmq"
+      }
+    },
+    "de_morgan": {
+      "judgment": {
+        "$link": "bafyr4iagfznlkd4zwtdvig7n5jsimwradbbwx25ic7nez4iu3gcxf7h7t4"
+      },
+      "proof": {
+        "$link": "bafyr4ig3tvzn5riljp6bxlczdnhexhvvkexof5bly4omjgvwu4sgvf7mmy"
+      }
+    },
+    "double_negation": {
+      "judgment": {
+        "$link": "bafyr4icyvpjhfbdugynmqxx5nzruqtylkag3iadbvsvasgrx2mxihvv7la"
+      },
+      "proof": {
+        "$link": "bafyr4ic425j7vq7shnay33u5mdmly3tkgfyvacbc3kqreufoetuf4g227m"
+      }
+    },
+    "equality_symmetry": {
+      "judgment": {
+        "$link": "bafyr4ifii4xzxy2mpmgvui3nnnvrnadoyie6k6ivwvulsr57yypx5qubda"
+      },
+      "proof": {
+        "$link": "bafyr4ihsr5syzqmvulu54xnexxnslnyx5haz2ag4via7woftyysrhguapq"
+      }
+    },
+    "equality_transitivity": {
+      "judgment": {
+        "$link": "bafyr4ieg3ltk7rbmzfye4jf54gwpm2vota44vqffghl7nbvoo77aduc64a"
+      },
+      "proof": {
+        "$link": "bafyr4idwj34gs47hpb56lgn4f2ftznitjsqjivomaxjyotggqhbghwhflu"
+      }
+    },
+    "excluded_middle": {
+      "judgment": {
+        "$link": "bafyr4igv3dservlmzsybqeupkca3mqzf7gjfyy2b63ruox42mwbyr3rndq"
+      },
+      "proof": {
+        "$link": "bafyr4ibgk3tbca3khv5xuljfszv4cqjvjwo7736iu5jadqhghrbkwmo7ta"
+      }
+    },
+    "forall_generalization": {
+      "judgment": {
+        "$link": "bafyr4iczadzixj3g66gozletjwx3zv5hybsvyip7bklpm3t65rbi3aklpq"
+      },
+      "proof": {
+        "$link": "bafyr4ifl46zazrh4s6mpand2brra43jsh5mpx5elmgjydld2fvqj6o2ica"
+      }
+    },
+    "forall_specialization": {
+      "judgment": {
+        "$link": "bafyr4iensoit5l4yrp6zsovrvy5vjn4vcnc2cjcdqbwjkgzdmwpvcih7xm"
+      },
+      "proof": {
+        "$link": "bafyr4ih4pkygcm2kbbcdgdvi7h2wdyosmjbpraqvesjdw6ji5pm2yxzhva"
+      }
+    },
+    "functional_extensionality": {
+      "judgment": {
+        "$link": "bafyr4ibyqbv37723vtkhbvc3vmx6drmgkjvmhmedfsxqcmggrby4sa4txq"
+      },
+      "proof": {
+        "$link": "bafyr4ib4ggev4tkp3h22lvkeavna6gvvhrwdsj3qkg4y7on3kosqvmitv4"
+      }
+    },
+    "identity": {
+      "judgment": {
+        "$link": "bafyr4ictg2ilmw65pe4ez5kynsrjlwvpen5kz3x4pwwcoxjiqq6vpdhswm"
+      },
+      "proof": {
+        "$link": "bafyr4iec6zv36po6nd63jfv33xtvwjo3xsmmqv2txjcypd4lr6w7ydn2xi"
+      }
+    },
+    "implication_elimination": {
+      "judgment": {
+        "$link": "bafyr4ibrinr7yssq5zkp6d74ut3kl62mymf7kk2r7ibqqi43reif3b7w4m"
+      },
+      "proof": {
+        "$link": "bafyr4ifz7775w3rtkloj4ivvd233t7c54dfd7ddxpr224qrosj74biij4y"
+      }
+    },
+    "implication_introduction": {
+      "judgment": {
+        "$link": "bafyr4idq6ifif5xd6b4csxn7qlmvlyqhjxzdcg5l7culscb5koj7ilrcwi"
+      },
+      "proof": {
+        "$link": "bafyr4ibusjmvk6smd4lj7ihashpyklumf66it24qfuoilwdxugr26dc4ou"
+      }
+    },
+    "lambda_congruence": {
+      "judgment": {
+        "$link": "bafyr4ifdlqngh2bgncrkhdbb5oir5lto3rekvxzovmy7zc6gafc4bjklee"
+      },
+      "proof": {
+        "$link": "bafyr4ihgfhkqmaxgynuxo4ja2oo6bfirtmkb2avlews3wrkjswz4lgmwxm"
+      }
+    },
+    "modus_ponens": {
+      "judgment": {
+        "$link": "bafyr4ibrinr7yssq5zkp6d74ut3kl62mymf7kk2r7ibqqi43reif3b7w4m"
+      },
+      "proof": {
+        "$link": "bafyr4ifz7775w3rtkloj4ivvd233t7c54dfd7ddxpr224qrosj74biij4y"
+      }
+    },
+    "type_instantiation": {
+      "judgment": {
+        "$link": "bafyr4ifsryevb5zl7tmdfgvtmxaygh4uc6enmd55hlx3nxgwge75vr7ipi"
+      },
+      "proof": {
+        "$link": "bafyr4icp5ttvmrka76sxervjksr574vgs2yfomcehvhrakwydtpgokcwba"
+      }
+    }
+  }
+}

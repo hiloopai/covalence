@@ -1,0 +1,12 @@
+package covalence:kernel@0.1.0;
+interface host {
+  intern: func(json: string) -> result<string, string>;
+  infer: func(step: string) -> result<string, string>;
+  define: func(term: string) -> result<string, string>;
+}
+interface proof {
+  record named-proof { name: string, proof: string }
+  run: func(args: string) -> result<string, string>;
+  run-many: func(args: string) -> result<list<named-proof>, string>;
+}
+world component { import host; export proof; }

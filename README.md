@@ -21,6 +21,7 @@ Install [Nix](https://nixos.org/download/) with flakes enabled, then:
 
 ```sh
 nix develop --no-update-lock-file
+rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
 glu ci
 ```
 
@@ -34,9 +35,11 @@ a new terminal after setup to activate the development environment.
 
 `flake.lock` pins the tools used locally, in the container, and in Linux CI.
 Without Nix, install the Rust version in `rust-toolchain.toml` and a native
-linker; ordinary `cargo build` and `cargo test` work
-with `python3` on `PATH` or `PYO3_PYTHON` set. The JavaScript package also
-needs the `wasm32-unknown-unknown` Rust target and Node.js. The Nix shell checks that
+linker; ordinary `cargo build` works with `python3` on `PATH` or `PYO3_PYTHON`
+set. `glu test` prepares the proof components before running `cargo test`.
+The proof components require the `wasm32-wasip2` Rust target. The JavaScript
+package and browser proof generator require `wasm32-unknown-unknown` and
+Node.js for the JavaScript tests. The Nix shell checks that
 its Rust version matches. macOS and ARM shells are defined but not yet tested
 in CI.
 
@@ -55,7 +58,8 @@ in CI.
 
 Cargo owns Rust compilation and caching. `bin/glu` compiles only the Rust
 dispatcher and its dependencies on launch. `glu build` builds the Rust workspace,
-the Python wheel and the JavaScript package, in `target/glu/js`. It installs
+the Python wheel, the JavaScript package in `target/glu/js`, and the
+[proof components and bindings](crates/proof/wasm/README.md). It installs
 the `wasm-bindgen` command at the version `Cargo.lock` pins under
 `target/glu/tools` on first use.
 

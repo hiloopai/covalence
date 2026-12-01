@@ -1,0 +1,21 @@
+[package]
+name = "covalence-math-list"
+description = "Untrusted polymorphic list terms and checked universal list proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-math-hol = { path = "../hol" }
+covalence-math-nat = { path = "../nat" }
+serde_json = "1.0.151"
+
+[dev-dependencies]
+covalence-cas-memory = { path = "../../cas/memory" }
+covalence-kernel = { path = "../../kernel" }
+covalence-tcb-kernel = { path = "../../tcb/kernel" }
+
+[lints]
+workspace = true

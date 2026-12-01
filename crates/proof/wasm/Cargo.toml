@@ -1,0 +1,28 @@
+[package]
+name = "covalence-proof-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+covalence-ir-wasm = { path = "../../ir/wasm" }
+covalence-lib-error.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+covalence-cas-memory = { path = "../../cas/memory" }
+covalence-kernel = { path = "../../kernel" }
+covalence-wasm-runtime = { path = "../../wasm/runtime" }
+covalence-lib-dasl = { path = "../../lib/dasl", features = ["json"] }
+
+[lints]
+workspace = true

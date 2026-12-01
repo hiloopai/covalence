@@ -1,0 +1,23 @@
+[package]
+name = "covalence-proofs-methane"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "CC0-1.0 OR MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+covalence-math-nat = { path = "../../crates/math/nat" }
+wit-bindgen = "=0.57.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.151"
+
+# Small optimizations keep shared JSON proof builders inside the host fuel
+# budget while retaining debug information and development assertions.
+[profile.dev]
+opt-level = 1

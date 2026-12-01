@@ -23,7 +23,8 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Glu builds the native release, wheel, and proof artifacts before npm packs.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -36,6 +37,8 @@ jobs:
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install toolchain for proof WebAssembly artifacts
+        run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
       # glu builds the package into target/glu/js and checks that
       # crates/js/package.json gives the workspace version.
       - name: Build and test the package
