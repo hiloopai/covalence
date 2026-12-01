@@ -760,22 +760,27 @@ fn errors_and_debug_output_hold_no_secrets() {
     });
     server.join().unwrap();
     let port = shown.pop().unwrap();
+    let credentials = [
+        ("secret key", SECRET),
+        ("session token", TOKEN),
+        ("access key ID", "SYNTHETICKEY"),
+    ];
     for text in &shown {
-        for secret in [
-            SECRET,
-            TOKEN,
-            "SYNTHETICKEY",
-            version,
-            "X-Amz",
-            "Signature",
-            "http",
-        ] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+        for (label, needle) in credentials.into_iter().chain([
+            ("version ID", version),
+            ("AWS header", "X-Amz"),
+            ("signature", "Signature"),
+            ("URL scheme", "http"),
+        ]) {
+            assert!(!text.contains(needle), "error output leaked {label}");
         }
-        assert!(!text.contains(&format!(":{port}")), "{text}");
+        assert!(
+            !text.contains(&format!(":{port}")),
+            "error output leaked the port"
+        );
     }
-    for secret in [SECRET, TOKEN, "SYNTHETICKEY"] {
-        assert!(!debug.contains(secret), "{secret} in {debug}");
+    for (label, needle) in credentials {
+        assert!(!debug.contains(needle), "debug output leaked {label}");
     }
 }
 
