@@ -1,0 +1,4 @@
+[[rc::parameters("x : Z", "y : Z", "m : Z")]]
+[[rc::args("x @ int<i32>", "y @ int<i32>")]]
+[[rc::requires("{x <= m /\\ y <= m /\\ (m = x \\/ m = y)}")]]
+[[rc::returns("m @ int<i32>")]]

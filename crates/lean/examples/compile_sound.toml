@@ -1,0 +1,5 @@
+# The proof cone of the compiler's main theorem, inside Silmaril (use
+# cone = "statement" for the reading surface).
+packages = ["silmaril"]
+roots = ["Silmaril.Compile.Core.Verified.compile_sound"]
+cone = "proof"

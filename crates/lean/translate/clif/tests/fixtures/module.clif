@@ -1,0 +1,12 @@
+/* Test fixture for tools/clif-lean (not COLORE content). */
+
+(cl-text http://example.org/fixtures/module.clif
+
+(cl-module point (cl-imports http://example.org/fixtures/poset.clif))
+
+(cl:outdiscourse point)
+
+(forall ((x point) (y point))
+	(if	(leq x y)
+		(leq x x)))
+)

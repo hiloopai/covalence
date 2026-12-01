@@ -1,0 +1,26 @@
+<div class="toolbar">
+  <h1>lean-graph</h1>
+  <input id="q" type="search" placeholder="Search a declaration…" list="hits" autocomplete="off" size="40">
+  <datalist id="hits"></datalist>
+  <label><select id="mode"><option value="statement">statement cone</option><option value="proof">proof cone</option></select></label>
+  <label><input type="checkbox" id="reverse"> reverse (users)</label>
+  <label><input type="checkbox" id="fold" checked> fold helpers</label>
+  <label><input type="checkbox" id="core"> show core</label>
+  <label><input type="checkbox" id="ktype" checked> type</label>
+  <label><input type="checkbox" id="kvalue" checked> value</label>
+  <label>cut bodies of <input id="subjects" type="search" placeholder="subject decls, comma-separated" size="22"></label>
+  <label>trust <input id="trust" type="search" placeholder="Mathlib.**, Real, package:lean4" size="22"></label>
+  <label>max <input id="max" type="number" value="120" min="10" max="2000" style="width:5em"></label>
+  <span class="muted" id="summary"></span>
+  <span class="end"><button data-zoom="out">−</button><button data-zoom="fit">fit</button><button data-zoom="in">+</button></span>
+</div>
+<div class="main">
+  <aside id="side">
+    <nav><button data-tab="decl" class="on">Declaration</button><button data-tab="top">Top</button><button data-tab="modules">Modules</button><button data-tab="metrics">Metrics</button></nav>
+    <section id="tab-decl"><p class="muted">Search a declaration, or pick one under “Top”.</p></section>
+    <section id="tab-top" hidden></section>
+    <section id="tab-modules" hidden></section>
+    <section id="tab-metrics" hidden></section>
+  </aside>
+  <div id="view"><p class="muted" style="padding:16px">Nothing to draw yet.</p></div>
+</div>

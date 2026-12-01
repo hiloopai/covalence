@@ -1,0 +1,24 @@
+/* Graph elements, styled by the classes the graph model carries. */
+.graph-view { overflow: auto; }
+.graph-view .canvas { margin: 0; }
+.graph-view svg { display: block; margin: 12px; transform-origin: 0 0; }
+.graph-view g.node, .graph-view g.cluster { transform-box: view-box; }
+.graph-view svg > g > polygon { fill: transparent; }
+.graph-view text { fill: var(--fg); }
+.graph-view .node path, .graph-view .node polygon { fill: var(--node); stroke: var(--line); }
+.graph-view .node.moria path, .graph-view .node.moria polygon { fill: var(--private); }
+.graph-view .node.external path, .graph-view .node.external polygon { fill: transparent; stroke-dasharray: 4 3; }
+.graph-view .node.leaf path, .graph-view .node.leaf polygon { stroke-dasharray: 3 2; }
+.graph-view .node.selected path, .graph-view .node.selected polygon { stroke: var(--accent); stroke-width: 2.5; }
+.graph-view .cluster path, .graph-view .cluster polygon { fill: var(--open); fill-opacity: .35; stroke: var(--group); }
+.graph-view .cluster text { fill: var(--muted); }
+.graph-view .edge path { stroke: var(--line); }
+.graph-view .edge polygon { fill: var(--line); stroke: var(--line); }
+.graph-view .edge text { fill: var(--muted); }
+.graph-view .edge.declared path { stroke-dasharray: 5 4; }
+.graph-view .edge.violation path { stroke: var(--bad); }
+.graph-view .edge.violation polygon { fill: var(--bad); stroke: var(--bad); }
+.graph-view .edge.violation text { fill: var(--bad); }
+.graph-view.interactive .node, .graph-view.interactive .edge { cursor: pointer; }
+.graph-view.interactive .cluster { cursor: zoom-out; }
+.graph-view.interactive .node:hover path, .graph-view.interactive .node:hover polygon { stroke: var(--fg); stroke-width: 2; }

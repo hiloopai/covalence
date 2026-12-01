@@ -1,0 +1,16 @@
+/* Explorer layout: a control panel beside the graph. */
+#explorer { display: grid; grid-template-columns: 320px 1fr; height: 100%; }
+@media (max-width: 760px) { #explorer { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } #panel { max-height: 45vh; } }
+#panel { background: var(--panel); border-right: 1px solid var(--group); overflow: auto; padding: 12px 14px; }
+#panel h1 { font-size: 15px; margin: 0 0 2px; }
+#panel h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 6px; }
+#panel label { display: block; margin: 2px 0; }
+#panel input[type=search], #panel input[type=number] { font: inherit; color: var(--fg); background: var(--bg);
+       border: 1px solid var(--group); border-radius: 6px; padding: 3px 6px; }
+#panel input[type=search] { width: 100%; }
+#panel .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+#details ul { margin: 4px 0; padding-left: 16px; max-height: 200px; overflow: auto; }
+#details a { color: var(--accent); cursor: pointer; text-decoration: none; }
+#details code { word-break: break-all; }
+#main { display: flex; flex-direction: column; min-width: 0; }
+#main > .graph-view { flex: 1; }

@@ -1,0 +1,11 @@
+/* Test fixture for tools/clif-lean (not COLORE content). */
+
+(cl-text http://example.org/fixtures/seq.clif
+
+(forall (x y ...s)
+	(iff	(path x y ...s)
+		(and	(edge x y)
+			(path y ...s))))
+
+(forall (x) (path x))
+)

@@ -49,7 +49,7 @@ in CI.
 | `glu check` | Check the changelog format, formatting and Clippy |
 | `glu fmt` | Format Rust sources |
 | `glu doc` | Build the Rust documentation, denying rustdoc warnings |
-| `glu package` | Package and verify the crates for crates.io, without uploading |
+| `glu package` | Verify crates.io tarballs against workspace dependencies, without uploading |
 | `glu ci` | Check, document, package, build, and test |
 | `glu cargo <arguments...>` | Run Cargo from the checkout root |
 
@@ -126,6 +126,9 @@ Stores:
 Formats:
 
 - [`crates/cas/car`](crates/cas/car/README.md): CARv1 and CARv2 archive I/O.
+- [`crates/lean`](crates/lean/README.md): Lean artifact readers, export graphs, checker adapters,
+  graph analyses, Python APIs and language-to-Lean compilers.
+
 - `crates/lib/git`: strict Git object parsing.
 - `crates/git/object`: the Git object model: formats, IDs and read access by ID.
 - `crates/git/pack`: Git packfiles and pack indexes, read in place.
@@ -174,3 +177,5 @@ Code under `vendor/` and in directories with their own license or notice
 files keeps its own terms, including [fuser](vendor/fuser/LICENSE) under MIT
 and the [OCI reference fixtures](crates/cas/oci/tests/reference/LICENSE.containerd)
 under Apache-2.0.
+
+Imported Lean components are available under MIT OR Apache-2.0. See [their provenance inventory](crates/lean/PORT.md).

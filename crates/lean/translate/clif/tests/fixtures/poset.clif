@@ -1,0 +1,19 @@
+/* Test fixture for tools/clif-lean (not COLORE content). */
+
+(cl-text http://example.org/fixtures/poset.clif
+
+(cl-imports http://example.org/fixtures/preorder.clif)
+
+(cl-comment 'antisymmetry')
+(forall (x y)
+	(if	(and	(leq x y)
+			(leq y x))
+		(= x y)))
+
+(forall (x y)
+	(iff	(lt x y)
+		(and	(leq x y)
+			(not (= x y)))))
+
+(exists (x) (leq x x))
+)

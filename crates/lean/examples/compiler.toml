@@ -1,0 +1,4 @@
+# The verified C compiler subtree (modules under Silmaril.Compile).
+modules = ["Silmaril.Compile"]
+fold = "aux"
+drop_core = true

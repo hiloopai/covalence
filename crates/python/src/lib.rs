@@ -2,6 +2,8 @@ mod config;
 mod digest;
 mod errors;
 mod history;
+mod lean;
+mod lean_graph;
 mod maps;
 mod streams;
 #[cfg(unix)]
@@ -1695,6 +1697,8 @@ fn new_file_permissions(dir: &Path) -> io::Result<Permissions> {
 #[pymodule]
 #[pyo3(crate = "covalence_lib_python::pyo3", gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    lean_graph::register(m)?;
+    lean::register(m)?;
     // maturin writes the Cargo version in its PEP 440 form, parsed with
     // pep440_rs (0.1.0-dev.2 is 0.1.0.dev2), so match the installed metadata.
     let version: pep440_rs::Version = env!("CARGO_PKG_VERSION").parse().map_err(fail)?;

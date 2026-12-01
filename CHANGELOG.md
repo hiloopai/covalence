@@ -23,6 +23,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - The experimental Rust Xorb crate packs large blobs with FastCDC and supports
   verified streaming and indexed range reads from a content-addressed store.
 
+- Experimental Lean tools read `.olean` files and Lean-NDJSON exports, store
+  export graphs as DRISL blocks, and analyze declaration dependencies. The
+  Python wheel includes the Lean export and graph APIs.
+
 - Rust can read CARv1 archives and read and write indexed CARv2 archives,
   including verified import and export through a content-addressed store.
 

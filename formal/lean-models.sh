@@ -10,7 +10,8 @@
 # - Each required OCI project supplies its own audit and compares the
 #   checked-in vectors with its executable.
 # - A Lean file outside any project is checked on its own with `lean`, unless
-#   it is a byte-identical copy of a file a project builds.
+#   it is a byte-identical copy of a file a project builds or an experimental
+#   Lean fixture or driver that imports the external Silmaril library.
 #
 # Downloads nothing. CI runs exactly this.
 set -euo pipefail
@@ -63,6 +64,14 @@ for project in "${projects[@]}"; do
 done
 
 while IFS= read -r file; do
+  case "$file" in
+    crates/lean/translate/assertion/fixtures/*.lean|crates/lean/translate/refinedc/fixtures/*.lean|tools/lean/*/*.lean)
+      if grep --quiet --extended-regexp '^(public )?import Silmaril\.' "$file"; then
+        echo "== external Silmaril input $file (see crates/lean/PORT.md)"
+        continue
+      fi
+      ;;
+  esac
   inside=0
   copy=""
   for project in "${projects[@]}"; do

@@ -515,3 +515,20 @@ On macOS, tree copies to databases in the same directory run one at a time.
 from a second store once that store holds the closure. The source profile
 preserves raw names, bytes, symlink targets, empty directories and the owner
 execute bit, not arbitrary mode bits or other Unix metadata.
+
+## Experimental Lean tooling
+
+`covalence.LeanExport` reads Lean-NDJSON 3.1.0, extracts structural declaration
+dependencies and converts to linked DRISL blocks. `covalence.lean.put_export` and
+`get_export` persist those graphs through any Covalence CAS. `check_nanoda` runs
+an explicitly pinned executable with an axiom policy and deadline; its JSON
+outcome distinguishes acceptance, policy rejection, decline, failure and timeout.
+The default allowlist is empty. To approve an axiom, compute
+`trusted_export.axiom_closure_digest(name)` from a trusted reference export and
+pass `allowed_axioms=[(name, digest)]` when checking the candidate export.
+
+`from covalence import lean_graph as lg` exposes database extraction, filtered
+views, dependency cones, Rust analyses and optional NetworkX/NumPy/Arrow
+conversions. The wheel has no mandatory dependency on those optional packages.
+See [Lean tooling](../lean/README.md), [the port inventory](../lean/PORT.md) and
+[example scripts](../lean/scripts) for supported versions and limitations.

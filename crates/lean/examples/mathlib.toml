@@ -1,0 +1,4 @@
+# Mathlib's own declarations.
+packages = ["mathlib"]
+fold = "aux"
+drop_core = true

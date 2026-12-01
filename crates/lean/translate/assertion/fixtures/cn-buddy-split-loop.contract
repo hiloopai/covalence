@@ -1,0 +1,3 @@
+/*@ requires 0 <= count && count <= 10;
+    ensures parent == 0 && frame == frame_before;
+@*/

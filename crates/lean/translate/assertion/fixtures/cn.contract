@@ -1,0 +1,3 @@
+/*@ requires x >= 0;
+    ensures return == x + 1 && return > x;
+@*/

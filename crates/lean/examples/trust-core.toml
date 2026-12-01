@@ -1,0 +1,6 @@
+# A trusted base: only the Lean toolchain (Init, Std, Lean, Lake).
+name = "core"
+trust = ["package:lean4"]
+
+[libraries]
+core = ["package:lean4"]

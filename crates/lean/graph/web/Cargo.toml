@@ -1,0 +1,22 @@
+[package]
+name = "covalence-lean-graph-web"
+description = "Web viewer for lean-graph: a tiny HTTP server over the SQLite store, reusing sil graph's page assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lean-graph-model.workspace = true
+lean-graph-session.workspace = true
+lean-graph-store.workspace = true
+rusqlite.workspace = true
+rustc-hash.workspace = true
+serde_json.workspace = true
+tiny_http.workspace = true
+covalence-lib-error.workspace = true
+
+[lints]
+workspace = true

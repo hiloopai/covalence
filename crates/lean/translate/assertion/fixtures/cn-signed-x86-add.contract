@@ -1,0 +1,8 @@
+/*@ requires -2147483648 <= a;
+requires a < 2147483648;
+requires -2147483648 <= b;
+requires b < 2147483648;
+requires -2147483648 <= a + b;
+requires a + b < 2147483648;
+ensures return == a + b;
+@*/

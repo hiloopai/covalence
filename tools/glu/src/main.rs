@@ -50,6 +50,10 @@ enum Error {
     Spawn { source: io::Error },
     #[snafu(display("project artifact operation failed: {source}"))]
     Filesystem { source: io::Error },
+    #[snafu(display("could not read Cargo workspace metadata: {source}"))]
+    Metadata { source: serde_json::Error },
+    #[snafu(display("Cargo reported a manifest without a parent directory: {manifest}"))]
+    ManifestPath { manifest: String },
     #[snafu(display("expected one built Python wheel, found {count}"))]
     WheelCount { count: usize },
     #[snafu(display("Cargo.lock does not pin one {package} version"))]
@@ -461,16 +465,65 @@ fn doc() -> Result<(), Error> {
     )
 }
 
-// Members with `publish = false` are skipped. `--allow-dirty` lets this run
-// before changes are committed.
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct WorkspaceMetadata {
+    packages: Vec<PackageMetadata>,
+}
+
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct PackageMetadata {
+    name: String,
+    manifest_path: String,
+    publish: Option<Vec<String>>,
+}
+
 fn package() -> Result<(), Error> {
-    cargo([
+    let output = cargo_command()
+        .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
+        .output()
+        .context(SpawnSnafu)?;
+    if !output.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        return Err(Error::Failed {
+            program: "Cargo",
+            status: output.status,
+        });
+    }
+    let metadata: WorkspaceMetadata =
+        serde_json::from_slice(&output.stdout).context(MetadataSnafu)?;
+
+    // Dry-run verification can resolve already published versions. Patch those
+    // dependencies to the checkout so the tarballs are checked together.
+    let mut command = cargo_command();
+    command.args([
         "publish",
         "--workspace",
         "--dry-run",
         "--locked",
         "--allow-dirty",
-    ])
+    ]);
+    for package in metadata.packages {
+        if package
+            .publish
+            .as_ref()
+            .is_some_and(|registries| !registries.iter().any(|registry| registry == "crates-io"))
+        {
+            continue;
+        }
+        let directory =
+            Path::new(&package.manifest_path)
+                .parent()
+                .ok_or_else(|| Error::ManifestPath {
+                    manifest: package.manifest_path.clone(),
+                })?;
+        let path = serde_json::to_string(directory).context(MetadataSnafu)?;
+        command
+            .arg("--config")
+            .arg(format!("patch.crates-io.{}.path={path}", package.name));
+    }
+    run_command("Cargo", &mut command)
 }
 
 fn test_rust() -> Result<(), Error> {

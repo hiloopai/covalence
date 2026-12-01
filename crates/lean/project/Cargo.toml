@@ -1,0 +1,23 @@
+[package]
+name = "covalence-lean-project"
+description = "Experimental Lean project audits and statement locks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+[dependencies]
+covalence-lib-error = { workspace = true }
+covalence-lib-cli = { path = "../../lib/cli" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+data-encoding = "2.11"
+walkdir = "2.5"
+[lints]
+workspace = true
+
+[[bin]]
+name = "lean-project"
+path = "src/main.rs"

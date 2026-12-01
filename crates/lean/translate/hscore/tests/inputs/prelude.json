@@ -1,0 +1,95 @@
+{
+  "format": "silmaril-hscore/0",
+  "module": "Prelude",
+  "namespace": "Silmaril.Haskell.Core.ToLean.Examples.Prelude",
+  "data": [
+    {
+      "name": "List",
+      "tycon": 100000,
+      "params": ["a"],
+      "builtin": "List",
+      "cons": [
+        { "name": "[]", "con": 0, "fields": [] },
+        { "name": ":", "con": 1,
+          "fields": [ { "var": "a" }, { "con": { "name": "List", "args": [ { "var": "a" } ] } } ] }
+      ]
+    }
+  ],
+  "binds": [
+    {
+      "name": "map", "id": 10, "tyvars": ["a", "b"],
+      "type": { "fun": [ { "fun": [ { "var": "a" }, { "var": "b" } ] },
+                         { "fun": [ { "con": { "name": "List", "args": [ { "var": "a" } ] } },
+                                    { "con": { "name": "List", "args": [ { "var": "b" } ] } } ] } ] },
+      "recursion": { "structural": { "arg": 1 } },
+      "expr": { "lam": { "x": 20, "body": { "lam": { "x": 21, "body":
+        { "case": { "scrut": { "var": 21 }, "bndr": 26, "alts": [
+          { "con": { "data": 0 }, "vars": [], "rhs": { "con": { "con": 0, "args": [] } } },
+          { "con": { "data": 1 }, "vars": [22, 23], "rhs":
+            { "letrec": {
+                "binds": [
+                  { "x": 24, "rhs": { "app": { "f": { "var": 20 }, "arg": 22 } } },
+                  { "x": 25, "rhs": { "app": { "f": { "app": { "f": { "var": 10 }, "arg": 20 } }, "arg": 23 } } }
+                ],
+                "body": { "con": { "con": 1, "args": [24, 25] } } } } }
+        ] } } } } } }
+    },
+    {
+      "name": "foldr", "id": 11, "tyvars": ["a", "b"],
+      "type": { "fun": [ { "fun": [ { "var": "a" }, { "fun": [ { "var": "b" }, { "var": "b" } ] } ] },
+                         { "fun": [ { "var": "b" },
+                                    { "fun": [ { "con": { "name": "List", "args": [ { "var": "a" } ] } },
+                                               { "var": "b" } ] } ] } ] },
+      "recursion": { "structural": { "arg": 2 } },
+      "expr": { "lam": { "x": 27, "body": { "lam": { "x": 28, "body": { "lam": { "x": 21, "body":
+        { "case": { "scrut": { "var": 21 }, "bndr": 26, "alts": [
+          { "con": { "data": 0 }, "vars": [], "rhs": { "var": 28 } },
+          { "con": { "data": 1 }, "vars": [22, 23], "rhs":
+            { "letrec": {
+                "binds": [
+                  { "x": 29, "rhs": { "app": { "f": { "app": { "f": { "app": { "f": { "var": 11 }, "arg": 27 } }, "arg": 28 } }, "arg": 23 } } }
+                ],
+                "body": { "app": { "f": { "app": { "f": { "var": 27 }, "arg": 22 } }, "arg": 29 } } } } }
+        ] } } } } } } } }
+    },
+    {
+      "name": "length", "id": 15, "tyvars": ["a"],
+      "type": { "fun": [ { "con": { "name": "List", "args": [ { "var": "a" } ] } }, "int#" ] },
+      "recursion": { "structural": { "arg": 0 } },
+      "expr": { "lam": { "x": 100, "body":
+        { "case": { "scrut": { "var": 100 }, "bndr": 101, "alts": [
+          { "con": { "data": 0 }, "vars": [], "rhs": { "lit": { "int": 0 } } },
+          { "con": { "data": 1 }, "vars": [102, 103], "rhs":
+            { "case": { "scrut": { "app": { "f": { "var": 15 }, "arg": 103 } }, "bndr": 104, "alts": [
+              { "con": "default", "vars": [], "rhs":
+                { "letrec": {
+                    "binds": [ { "x": 105, "rhs": { "lit": { "int": 1 } } } ],
+                    "body": { "prim": { "op": "+#", "args": [104, 105] } } } } }
+            ] } } }
+        ] } } } }
+    },
+    {
+      "name": "append", "id": 16, "tyvars": ["a"],
+      "type": { "fun": [ { "con": { "name": "List", "args": [ { "var": "a" } ] } },
+                         { "fun": [ { "con": { "name": "List", "args": [ { "var": "a" } ] } },
+                                    { "con": { "name": "List", "args": [ { "var": "a" } ] } } ] } ] },
+      "recursion": { "structural": { "arg": 0 } },
+      "expr": { "lam": { "x": 110, "body": { "lam": { "x": 111, "body":
+        { "case": { "scrut": { "var": 110 }, "bndr": 112, "alts": [
+          { "con": { "data": 0 }, "vars": [], "rhs": { "var": 111 } },
+          { "con": { "data": 1 }, "vars": [113, 114], "rhs":
+            { "letrec": {
+                "binds": [
+                  { "x": 115, "rhs": { "app": { "f": { "app": { "f": { "var": 16 }, "arg": 114 } }, "arg": 111 } } }
+                ],
+                "body": { "con": { "con": 1, "args": [113, 115] } } } } }
+        ] } } } } } }
+    }
+  ],
+  "occ": {
+    "20": "f", "21": "xs", "22": "y", "23": "ys", "24": "fy", "25": "r", "26": "wild",
+    "27": "k", "28": "z", "29": "rest",
+    "100": "xs", "101": "wild", "102": "y", "103": "ys", "104": "n", "105": "one",
+    "110": "xs", "111": "ys", "112": "wild", "113": "z", "114": "zs", "115": "r"
+  }
+}

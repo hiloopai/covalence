@@ -1,0 +1,4 @@
+[[rc::parameters("p : loc", "n : Z")]]
+[[rc::args("p @ &own<n @ int<u8>>")]]
+[[rc::requires("{n < 255}")]]
+[[rc::ensures("own p : {n + 1} @ int<u8>")]]

@@ -1,0 +1,19 @@
+[package]
+name = "covalence-lean-graph-analyze"
+description = "Graph analyses over lean-graph views, as plug-ins with stable metric names"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lean-graph-model.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+covalence-lib-error.workspace = true
+
+[lints]
+workspace = true

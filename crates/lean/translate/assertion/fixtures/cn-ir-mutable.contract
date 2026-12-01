@@ -1,0 +1,2 @@
+requires 0 <= n && n < 4294967296;
+ensures return == local && ((n < 4294967295 && local == n + 1) || (n == 4294967295 && local == 0));

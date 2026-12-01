@@ -1,0 +1,4 @@
+[[rc::parameters("n : Z")]]
+[[rc::args("n @ int<i32>")]]
+[[rc::requires("{n + 1 ≤ max_int i32}")]]
+[[rc::returns("{n + 1} @ int<i32>")]]

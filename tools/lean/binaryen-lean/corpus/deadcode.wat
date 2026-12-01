@@ -1,0 +1,12 @@
+(module
+  (func $f (export "f") (param $x i32) (result i32)
+    (block $b (result i32)
+      (br $b (i32.add (local.get $x) (i32.const 1)))
+      (drop (i32.const 5))
+      (i32.const 99)))
+  (func $g (export "g") (param $x i32) (result i32)
+    (if (i32.const 0) (then (drop (i32.div_s (local.get $x) (i32.const 0)))))
+    (drop (i32.add (local.get $x) (i32.const 3)))
+    (nop)
+    (return (local.get $x))
+    (unreachable)))

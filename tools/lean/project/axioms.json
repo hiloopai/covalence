@@ -1,0 +1,5 @@
+[
+  {"name": "propext", "reason": "Propositional extensionality."},
+  {"name": "Classical.choice", "reason": "Classical choice."},
+  {"name": "Quot.sound", "reason": "Soundness of quotient equality."}
+]

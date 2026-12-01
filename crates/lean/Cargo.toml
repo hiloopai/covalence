@@ -1,0 +1,18 @@
+[package]
+name = "covalence-lean"
+description = "Lean tooling for content-addressed workflows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-lean-source = { path = "source" }
+covalence-lean-export = { path = "export" }
+covalence-lean-check = { path = "check" }
+covalence-lean-olean.workspace = true
+
+[lints]
+workspace = true

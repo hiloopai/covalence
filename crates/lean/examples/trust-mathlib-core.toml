@@ -1,0 +1,11 @@
+# A trusted base: Mathlib and the Lean toolchain (Init, Std, Lean, Lake) mean
+# what we think. Cones reach their declarations but do not enter them, so a
+# Silmaril statement's remaining surface is Silmaril's own definitions (and
+# those of other dependencies). `lean-graph analyze --trust-profile FILE`.
+name = "Mathlib + core"
+trust = ["package:mathlib", "package:lean4"]
+
+# Surfaces are broken down by library: by default a declaration's package;
+# these rename or regroup some.
+[libraries]
+core = ["package:lean4"]

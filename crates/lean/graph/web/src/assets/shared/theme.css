@@ -1,0 +1,24 @@
+/* Theme tokens shared by every page; dark mode follows the system. */
+:root {
+  --bg: #ffffff; --panel: #fafafa; --fg: #18181b; --muted: #71717a;
+  --node: #f4f4f5; --line: #a1a1aa; --group: #d4d4d8; --open: #e0e7ff;
+  --accent: #2563eb; --bad: #dc2626; --private: #fef3c7;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18181b; --panel: #1f1f23; --fg: #f4f4f5; --muted: #a1a1aa;
+    --node: #27272a; --line: #71717a; --group: #3f3f46; --open: #1e293b;
+    --accent: #60a5fa; --bad: #f87171; --private: #422006;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+             font: 13px/1.45 -apple-system, system-ui, Helvetica, sans-serif; }
+button { font: inherit; padding: 2px 9px; border-radius: 6px; border: 1px solid var(--group);
+         background: var(--node); color: var(--fg); cursor: pointer; }
+.muted { color: var(--muted); }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px 14px;
+           border-bottom: 1px solid var(--group); background: var(--bg); }
+.toolbar h1 { font-size: 15px; margin: 0; }
+.toolbar .end { margin-left: auto; display: flex; gap: 4px; }

@@ -1,0 +1,3 @@
+/*@ requires 0 <= n && n <= 65535;
+    ensures 2 * \result == n * (n + 1);
+*/

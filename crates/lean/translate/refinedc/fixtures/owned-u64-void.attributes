@@ -1,0 +1,5 @@
+[[rc::parameters("p : loc", "n : Z")]]
+[[rc::args("n @ int<i32>", "p @ &own<n @ int<u64>>")]]
+[[rc::returns("void")]]
+[[rc::requires("{0 <= n}")]]
+[[rc::ensures("own p : n @ int<u64>", "{n = n}")]]

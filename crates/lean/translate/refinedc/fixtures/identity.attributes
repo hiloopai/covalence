@@ -1,0 +1,3 @@
+[[rc::parameters("n : Z")]]
+[[rc::args("n @ int<i32>")]]
+[[rc::returns("n @ int<i32>")]]

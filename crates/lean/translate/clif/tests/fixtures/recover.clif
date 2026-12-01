@@ -1,0 +1,25 @@
+/* Test fixture for tools/clif-lean (not COLORE content): recoveries. */
+
+// A line comment.
+(cl-text http://example.org/fixtures/recover.clif
+
+(cl-commennt 'misspelt keyword')
+
+(cl-comment ‘typographic quotes’)
+
+(cl-comment 'an apostrophe: it's recovered')
+
+(forall (x)
+	(if	(chain x ...)
+		(chain ...)))
+
+(exists x (p x))
+
+(cl-text http://example.org/fixtures/nested.clif
+	(q "enclosed name" 42))
+)
+
+(cl-domain region (cl-excludes point) (cl-imports http://example.org/fixtures/poset.clif))
+
+/* a later block comment, skipped */
+(forall ((x region)) (= (f x) x)))

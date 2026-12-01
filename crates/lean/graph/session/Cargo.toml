@@ -1,0 +1,20 @@
+[package]
+name = "covalence-lean-graph-session"
+description = "An opened lean-graph database: filtered views, analyses, cones, paths and stored results, shared by the CLI and the Python package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lean-graph-analyze.workspace = true
+lean-graph-model.workspace = true
+lean-graph-store.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+covalence-lib-error.workspace = true
+
+[lints]
+workspace = true

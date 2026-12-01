@@ -1,0 +1,3 @@
+/*@ requires 0 <= input && input < 18446744073709551616;
+ensures returned == input && stored == input && frame == frame_before;
+@*/

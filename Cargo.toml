@@ -1,5 +1,84 @@
 [workspace]
-members = ["crates/lib/error", "crates/lib/object", "crates/lib/cli", "tools/glu", "crates/lib/serde", "crates/lib/config", "crates/lib/data", "crates/lib/python", "crates/python", "crates/lib/cid", "crates/lib/sqlite", "crates/lib/dasl", "crates/cas/trait", "crates/cas/car", "crates/cas/memory", "crates/lib/rand", "crates/cas/sqlite", "crates/cas/redb", "crates/cas/prolly", "crates/kv/trait", "crates/kv/memory", "crates/kv/object-store", "crates/kv/s3", "crates/cas/kv", "crates/blob/trait", "crates/blob/verify", "crates/lean/cache", "crates/lean/kernel-checker", "crates/lean/ltar", "crates/js", "crates/app/cli", "crates/app/wiki", "crates/app/prover", "crates/cas/object-index", "crates/cas/vfs", "crates/cas/workspace", "crates/cas/oci", "crates/cas/oci-registry", "crates/cas/oci-serve", "crates/oci/spec", "crates/lib/git", "crates/cas/profile", "crates/cas/xorb", "crates/git/object", "crates/git/gix", "crates/git/pack", "crates/git/import", "crates/git/fs", "crates/git/query", "crates/git/bench", "crates/cas/set", "crates/cas/rosetta", "crates/cas/query", "crates/cas/checked", "crates/cas/checked/test-vectors", "crates/cas/mount", "crates/cas/mount-workspace", "crates/cas/overlay", "experiments/structure-query/guest", "experiments/structure-query/wasm"]
+members = [
+    "crates/lib/error",
+    "crates/lib/object",
+    "crates/lib/cli",
+    "tools/glu",
+    "crates/lib/serde",
+    "crates/lib/config",
+    "crates/lib/data",
+    "crates/lib/python",
+    "crates/python",
+    "crates/lib/cid",
+    "crates/lib/sqlite",
+    "crates/lib/dasl",
+    "crates/cas/trait",
+    "crates/cas/car",
+    "crates/cas/memory",
+    "crates/lib/rand",
+    "crates/cas/sqlite",
+    "crates/cas/redb",
+    "crates/cas/prolly",
+    "crates/kv/trait",
+    "crates/kv/memory",
+    "crates/kv/object-store",
+    "crates/kv/s3",
+    "crates/cas/kv",
+    "crates/blob/trait",
+    "crates/blob/verify",
+    "crates/lean/cache",
+    "crates/lean/kernel-checker",
+    "crates/lean/ltar",
+    "crates/js",
+    "crates/app/cli",
+    "crates/app/wiki",
+    "crates/app/prover",
+    "crates/cas/object-index",
+    "crates/cas/vfs",
+    "crates/cas/workspace",
+    "crates/cas/oci",
+    "crates/cas/oci-registry",
+    "crates/cas/oci-serve",
+    "crates/oci/spec",
+    "crates/lib/git",
+    "crates/cas/profile",
+    "crates/cas/xorb",
+    "crates/git/object",
+    "crates/git/gix",
+    "crates/git/pack",
+    "crates/git/import",
+    "crates/git/fs",
+    "crates/git/query",
+    "crates/git/bench",
+    "crates/cas/set",
+    "crates/cas/rosetta",
+    "crates/cas/query",
+    "crates/cas/checked",
+    "crates/cas/checked/test-vectors",
+    "crates/cas/mount",
+    "crates/cas/mount-workspace",
+    "crates/cas/overlay",
+    "experiments/structure-query/guest",
+    "experiments/structure-query/wasm",
+    "crates/lean/project",
+    "crates/lean/export",
+    "crates/lean/check",
+    "crates/lean/translate/wasm",
+    "crates/lean/translate/hscore",
+    "crates/lean/translate/clif",
+    "crates/lean/translate/casl",
+    "crates/lean/translate/assertion",
+    "crates/lean/translate/refinedc",
+    "crates/lean/graph/model",
+    "crates/lean/graph/store",
+    "crates/lean/graph/analyze",
+    "crates/lean/graph/session",
+    "crates/lean/graph/web",
+    "crates/lean/graph/cli",
+    "crates/lean/source",
+    "crates/lean",
+    "crates/lean/olean",
+]
 resolver = "3"
 exclude = ["vendor/fuser"]
 
@@ -12,6 +91,23 @@ repository = "https://github.com/hiloopai/covalence"
 publish = false
 
 [workspace.dependencies]
+rusqlite = { version = "0.40.0", features = ["bundled"] }
+lean-graph-model = { package = "covalence-lean-graph-model", path = "crates/lean/graph/model" }
+lean-graph-store = { package = "covalence-lean-graph-store", path = "crates/lean/graph/store" }
+lean-graph-analyze = { package = "covalence-lean-graph-analyze", path = "crates/lean/graph/analyze" }
+lean-graph-session = { package = "covalence-lean-graph-session", path = "crates/lean/graph/session" }
+lean-graph-web = { package = "covalence-lean-graph-web", path = "crates/lean/graph/web" }
+lean-graph-cli = { package = "covalence-lean-graph-cli", path = "crates/lean/graph/cli" }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+rustc-hash = "2.1"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.20"
+tiny_http = "0.12"
+toml = "1.1"
+olean = { package = "covalence-lean-olean", path = "crates/lean/olean" }
+covalence-lean-olean = { path = "crates/lean/olean", version = "=0.1.0-dev.12" }
 tracing = "0.1.44"
 blake3 = "1.8.7"
 clap = { version = "4.6.7", features = ["derive"] }

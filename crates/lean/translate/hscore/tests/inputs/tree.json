@@ -1,0 +1,47 @@
+{
+  "format": "silmaril-hscore/0",
+  "module": "Tree",
+  "namespace": "Silmaril.Haskell.Core.ToLean.Examples.Tree",
+  "data": [
+    {
+      "name": "Tree",
+      "tycon": 100001,
+      "params": [],
+      "cons": [
+        { "name": "Leaf", "con": 2, "fields": [] },
+        { "name": "Node", "con": 3,
+          "fields": [ { "con": { "name": "Tree", "args": [] } }, "int#",
+                      { "con": { "name": "Tree", "args": [] } } ] }
+      ]
+    }
+  ],
+  "binds": [
+    {
+      "name": "sumTree", "id": 17, "tyvars": [],
+      "type": { "fun": [ { "con": { "name": "Tree", "args": [] } }, "int#" ] },
+      "recursion": { "structural": { "arg": 0 } },
+      "expr": { "lam": { "x": 90, "body":
+        { "case": { "scrut": { "var": 90 }, "bndr": 91, "alts": [
+          { "con": { "data": 2 }, "vars": [], "rhs": { "lit": { "int": 0 } } },
+          { "con": { "data": 3 }, "vars": [92, 93, 94], "rhs":
+            { "case": { "scrut": { "app": { "f": { "var": 17 }, "arg": 92 } }, "bndr": 95, "alts": [
+              { "con": "default", "vars": [], "rhs":
+                { "case": { "scrut": { "var": 93 }, "bndr": 96, "alts": [
+                  { "con": "default", "vars": [], "rhs":
+                    { "case": { "scrut": { "prim": { "op": "+#", "args": [95, 96] } }, "bndr": 97, "alts": [
+                      { "con": "default", "vars": [], "rhs":
+                        { "case": { "scrut": { "app": { "f": { "var": 17 }, "arg": 94 } }, "bndr": 98, "alts": [
+                          { "con": "default", "vars": [], "rhs":
+                            { "prim": { "op": "+#", "args": [97, 98] } } }
+                        ] } } }
+                    ] } } }
+                ] } } }
+            ] } } }
+        ] } } } }
+    }
+  ],
+  "occ": {
+    "90": "t", "91": "wild", "92": "l", "93": "x", "94": "r", "95": "a", "96": "c",
+    "97": "d", "98": "e"
+  }
+}

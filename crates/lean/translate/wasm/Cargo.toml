@@ -1,0 +1,22 @@
+[package]
+name = "covalence-lean-translate-wasm"
+description = "Experimental wasm to Lean translation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wasm-lean"
+path = "src/main.rs"
+
+[dependencies]
+covalence-lib-error.workspace = true
+covalence-lib-cli = { path = "../../../lib/cli" }
+wasmparser = "0.261"
+wat = "1.261"
+
+[lints]
+workspace = true

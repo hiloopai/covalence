@@ -1,0 +1,34 @@
+<div id="explorer">
+  <aside id="panel">
+    <h1 id="title"></h1>
+    <div class="muted" id="subtitle"></div>
+
+    <h2>Navigate</h2>
+    <div class="muted">Click a box to open it, and the shaded area of an open group to close it. Shift-click selects without opening.</div>
+    <div class="row"><button data-action="close-all">Close all</button><button data-action="open-level">Open one level</button></div>
+    <input type="search" id="search" list="module-names" placeholder="Find a module…">
+    <datalist id="module-names"></datalist>
+
+    <h2>Group by</h2>
+    <label><input type="radio" name="mode" value="region" checked> region, then module path</label>
+    <label><input type="radio" name="mode" value="name"> module path</label>
+
+    <h2>Edges</h2>
+    <div id="kinds"></div>
+    <label><input type="checkbox" name="skipUmbrella" checked> skip imports from umbrella modules</label>
+    <label><input type="checkbox" name="onlyViolations"> only against declared dependencies</label>
+    <label><input type="checkbox" name="touchSelection"> only edges touching the selection</label>
+    <label><input type="checkbox" name="reduce" checked> hide edges implied by others</label>
+    <label>at least <input type="number" name="min" value="1" min="1" style="width:56px"> imports per edge</label>
+
+    <h2>Selection</h2>
+    <div id="details" class="muted">Nothing selected.</div>
+  </aside>
+  <div id="main">
+    <div class="toolbar">
+      <span id="count" class="muted"></span>
+      <span class="end"><button data-zoom="out">−</button><button data-zoom="fit">fit</button><button data-zoom="in">+</button></span>
+    </div>
+    <div id="view"><p class="muted" style="padding:16px">Loading the layout engine…</p></div>
+  </div>
+</div>

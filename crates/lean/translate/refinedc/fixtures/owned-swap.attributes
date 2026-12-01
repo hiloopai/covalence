@@ -1,0 +1,5 @@
+[[rc::parameters("p : loc", "q : loc", "n : Z", "m : Z")]]
+[[rc::args("p @ &own<n @ int<u8>>", "q @ &own<m @ int<u8>>")]]
+[[rc::requires("{0 <= n}", "{m <= 255}")]]
+[[rc::returns("void")]]
+[[rc::ensures("own p : m @ int<u8>", "{n = n}", "own q : n @ int<u8>", "True")]]

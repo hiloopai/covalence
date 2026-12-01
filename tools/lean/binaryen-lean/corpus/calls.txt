@@ -1,0 +1,178 @@
+# Calls per corpus module: `== name` starts a module's block; then `export arg...`.
+# run-diff.sh splits this file; exec.mjs runs each block.
+== fib
+fib i32:0
+fib i32:1
+fib i32:10
+fib i32:46
+fib i32:100
+== fib_rec
+fib i32:0
+fib i32:1
+fib i32:15
+fib i32:20
+== factorial
+fact i64:0
+fact i64:1
+fact i64:5
+fact i64:20
+fact i64:25
+fact i64:2
+== gcd
+gcd i32:0 i32:0
+gcd i32:12 i32:18
+gcd i32:17 i32:5
+gcd i32:-6 i32:4
+gcd i32:1071 i32:462
+== collatz
+steps i32:1
+steps i32:6
+steps i32:27
+steps i32:97
+steps i32:-1
+== popcount_loop
+pop i32:0
+pop i32:255
+pop i32:-1
+pop i32:305419896
+popref i32:305419896
+== constfold
+k
+k64
+mix i32:0
+mix i32:-6
+trapfold
+== peephole
+f i32:3 i64:5
+f i32:-1 i64:-9223372036854775808
+g i32:12345
+g i32:-7
+h i32:99
+== deadcode
+f i32:0
+f i32:2147483647
+g i32:5
+g i32:-5
+== inline_helpers
+f i32:0
+f i32:7
+f i32:65536
+g i32:3 i32:4
+g i32:-3 i32:46341
+== unused_func
+live i32:0
+live i32:-2147483648
+== globals
+bump i64:5
+bump i64:-1
+k
+# Session: the second bump sees the first.
+bump i64:5 ; bump i64:2
+bump i64:1 ; bump i64:1 ; bump i64:-2 ; k
+== br_table
+sel i32:0
+sel i32:1
+sel i32:2
+sel i32:3
+sel i32:4
+sel i32:-1
+== select_bits
+max i32:3 i32:4
+max i32:-3 i32:-4
+rot i64:1 i64:63
+rot i64:-1 i64:7
+clz i32:0
+clz i32:4096
+== isprime
+isprime i32:0
+isprime i32:2
+isprime i32:91
+isprime i32:97
+isprime i32:7919
+isprime i32:-1
+== imports
+f i32:4
+f i32:-1
+== oop_memory
+sum i32:0
+sum i32:10
+sum i32:100
+== oop_float
+hyp f64:3 f64:4
+hyp f64:-0 f64:0
+== oop_table
+call i32:0
+call i32:1
+call i32:2
+== counter
+# Session lines (`;`): one instance, state carries over between the calls.
+inc
+peek
+inc ; inc ; peek
+inc ; reset ; inc ; inc ; inc ; peek
+peek ; inc ; peek
+== oop_exceptions
+f i32:3
+f i32:0
+f i32:-4
+f i32:-2147483648
+== oop_simd
+dot i32:0 i32:0
+dot i32:1 i32:2
+dot i32:-5 i32:7
+dot i32:2147483647 i32:3
+== oop_tailcall
+fact i64:0
+fact i64:5
+fact i64:20
+even i32:0
+even i32:7
+even i32:1000000
+even i32:1000001
+== rust_o1_i32
+isqrt i32:0
+isqrt i32:1
+isqrt i32:99
+isqrt i32:1000000
+isqrt i32:-1
+bitrev i32:1
+bitrev i32:305419896
+bitrev i32:-1
+tri i32:0
+tri i32:100
+tri i32:-5
+tri i32:100000
+hash i32:0
+hash i32:12345
+hash i32:-1
+== oop_rust_o1
+isqrt i32:0
+isqrt i32:1
+isqrt i32:99
+isqrt i32:1000000
+isqrt i32:-1
+powmod i32:2 i32:10 i32:1000
+powmod i32:3 i32:200 i32:1000000007
+powmod i32:-1 i32:-1 i32:-1
+powmod i32:5 i32:3 i32:0
+bitrev i32:1
+bitrev i32:305419896
+digits i64:0
+digits i64:9
+digits i64:10
+digits i64:-1
+tri i32:0
+tri i32:100
+tri i32:-5
+tri i32:100000
+hash i32:0
+hash i32:12345
+== oop_rust_o0
+isqrt i32:0
+isqrt i32:99
+isqrt i32:-1
+powmod i32:3 i32:200 i32:1000000007
+bitrev i32:305419896
+digits i64:-1
+tri i32:100000
+hash i32:12345

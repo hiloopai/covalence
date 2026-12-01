@@ -1,4 +1,5 @@
 import builtins
+from pathlib import Path
 from collections.abc import Iterable, Sequence
 from os import PathLike
 from typing import Any, BinaryIO, Literal, Protocol, Self, TypeAlias, final
@@ -32,6 +33,11 @@ __all__ = [
     "UnavailableError",
     "UnsupportedError",
     "config",
+    "LeanExport",
+    "LeanGraphDatabase",
+    "LeanGraphView",
+    "lean_graph_extract",
+    "lean_olean_facts",
 ]
 
 __version__: str
@@ -803,3 +809,125 @@ class Vfs:
         A removed path has new_entry None. A directory added or removed as a
         whole contributes one edit.
         """
+
+@final
+class LeanGraphDatabase:
+    """An opened lean-graph database and its loaded graph."""
+
+    def __new__(cls, path: Path) -> Self:
+        """Opens a database written by `lean-graph extract` and loads its graph."""
+        ...
+
+    @property
+    def path(self) -> Path:
+        """The path of the opened graph database."""
+        ...
+
+    def meta(self) -> list[tuple[str, str]]:
+        """Provenance: project, commit, toolchain, … (the `meta` table)."""
+        ...
+
+    def counts(self) -> tuple[int, int, int, int]:
+        """Counts: declarations (scanned), all nodes, edges, modules."""
+        ...
+
+    def view(self, toml: str | None=None, file: Path | None=None, set: list[str]=...) -> LeanGraphView:
+        """A view from a filter configuration: TOML text, a file (TOML or
+JSON), and `KEY=VALUE` overrides, in that order."""
+        ...
+
+    def analyze(self, view: LeanGraphView, analyses: list[str]=..., roots: list[str]=..., params: str | None=None, trust: list[str]=..., trust_profile: Path | None=None, top: int=15) -> str:
+        """Runs analyses on a view; returns JSON `{analysis: {metrics,
+decl_scores, module_scores, groups, notes}}`."""
+        ...
+
+    def store(self, scope: str, analysis: str, output: str, params: str | None=None, filter: str | None=None) -> int:
+        """Stores an analysis output (JSON as `covalence.LeanGraphDatabase.analyze` returns
+per analysis) under a scope; returns the run id. The viewer shows the
+scores under "Top" and the metrics under "Metrics"."""
+        ...
+
+    def cone(self, roots: list[str], mode: str='statement', subjects: list[str]=..., trust: list[str]=..., trust_profile: Path | None=None, reverse: bool=False) -> list[str]:
+        """The cone of some declarations (keys) on the raw graph."""
+        ...
+
+    def path_between(self, view: LeanGraphView, a: str, b: str) -> list[str] | None:
+        """A shortest dependency path between two declarations in a view."""
+        ...
+
+    def decl(self, key: str) -> str:
+        """One declaration's record, as JSON."""
+        ...
+
+    @staticmethod
+    def analyses() -> list[tuple[str, str, bool]]:
+        """The names of the analyses, with their descriptions."""
+        ...
+
+@final
+class LeanGraphView:
+    """A filtered, folded view: its nodes and edges, materialised."""
+
+    def __len__(self) -> int:
+        """Return the number of declarations in this view."""
+        ...
+
+    def edge_count(self) -> int:
+        """The number of (deduplicated) edges."""
+        ...
+
+    def config(self) -> str:
+        """The filter configuration, as JSON."""
+        ...
+
+    def keys(self) -> list[str]:
+        """The node keys, in local order."""
+        ...
+
+    def export(self, format: str) -> str:
+        """The view in an export format: `json` (`lean-graph.subgraph.v1`),
+`node-link` (NetworkX), `graphml`, `sil-graph`."""
+        ...
+
+    def node_columns(self) -> dict[str, list | tuple[bytes, str]]:
+        """Node columns: strings as lists, numbers as `(bytes, dtype)`."""
+        ...
+
+    def edge_columns(self) -> dict[str, list | tuple[bytes, str]]:
+        """Edge columns: `source`, `target` (local node indices), `kinds` (a
+bit mask over `kind_names`), `weight` (merged declaration edges)."""
+        ...
+
+def lean_graph_extract(db: Path, facts: Path | None=None, roots: list[str]=..., cache: Path | None=None, only: list[str]=..., force: bool=False) -> str:
+    ...
+
+@final
+class LeanExport:
+    """A structurally validated Lean-NDJSON 3.1.0 export; this does not check proofs."""
+    @staticmethod
+    def from_ndjson(data: bytes, *, max_bytes: int = 268435456, max_line_bytes: int = 16777216, max_events: int = 4000000) -> LeanExport:
+        """Decode NDJSON with byte, line and event budgets."""
+        ...
+    def to_ndjson(self) -> bytes:
+        """Return the export as one compact JSON event per line."""
+        ...
+    def to_dag(self) -> tuple[str, dict[str, bytes]]:
+        """Return the manifest CID and a dictionary of CID to encoded DRISL blocks."""
+        ...
+    @staticmethod
+    def from_dag(root: str, blocks: dict[str, bytes], *, max_bytes: int = 268435456) -> LeanExport:
+        """Verify supplied DAG blocks and reconstruct a validated NDJSON export."""
+        ...
+    def dependencies(self, max_visits: int = 20000000) -> str:
+        """Return declaration dependency names as JSON, preserving name segments."""
+        ...
+    def axiom_closure_digest(self, name: str) -> str:
+        """Compute the declaration-closure CID of an axiom in a trusted export."""
+        ...
+    def check_nanoda(self, executable: Path, digest: str, allowed_axioms: list[tuple[str, str]] | None = None, *, timeout: float = 60.0, threads: int = 1, nat_extension: bool = False, string_extension: bool = False) -> str:
+        """Run a pinned nanoda executable with an explicit axiom policy and timeout."""
+        ...
+
+def lean_olean_facts(module: str, parts: list[Path]) -> str:
+    """Decode local-module facts from the explicitly supplied ordered object-file parts."""
+    ...

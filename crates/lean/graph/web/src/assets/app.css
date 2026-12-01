@@ -1,0 +1,35 @@
+/* lean-graph viewer layout; colours come from sil's theme.css tokens. */
+.main { display: flex; height: calc(100% - 46px); }
+#side { width: 380px; min-width: 260px; overflow: auto; border-right: 1px solid var(--group); background: var(--panel); padding: 8px 12px; }
+#side nav { display: flex; gap: 4px; margin-bottom: 8px; position: sticky; top: 0; background: var(--panel); padding-bottom: 4px; }
+#side nav button.on { background: var(--open); border-color: var(--accent); }
+#view { flex: 1; }
+#side h2 { font-size: 14px; margin: 8px 0 4px; word-break: break-all; }
+#side h3 { font-size: 12px; margin: 10px 0 2px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+#side table { border-collapse: collapse; width: 100%; font-size: 12px; }
+#side td { padding: 1px 4px; vertical-align: top; word-break: break-all; }
+#side td.num { text-align: right; white-space: nowrap; color: var(--muted); }
+#side a { color: var(--accent); cursor: pointer; text-decoration: none; }
+#side a:hover { text-decoration: underline; }
+#side ul { margin: 0; padding-left: 16px; font-size: 12px; }
+.tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--node); border: 1px solid var(--group); margin-right: 4px; }
+.toolbar label { font-size: 12px; color: var(--muted); }
+.toolbar input[type=search] { font: inherit; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--group); background: var(--bg); color: var(--fg); }
+/* Node classes: kinds and communities. */
+.graph-view .node.theorem path, .graph-view .node.theorem polygon { fill: var(--open); }
+.graph-view .node.root path, .graph-view .node.root polygon { stroke: var(--accent); stroke-width: 2.5; }
+.graph-view .edge.value path { stroke-dasharray: 4 3; }
+.graph-view .node.trusted path, .graph-view .node.trusted polygon { stroke-dasharray: 3 2; opacity: .75; }
+.graph-view .node.c0 polygon, .graph-view .node.c0 path { fill: #fde68a; }
+.graph-view .node.c1 polygon, .graph-view .node.c1 path { fill: #bfdbfe; }
+.graph-view .node.c2 polygon, .graph-view .node.c2 path { fill: #bbf7d0; }
+.graph-view .node.c3 polygon, .graph-view .node.c3 path { fill: #fecaca; }
+.graph-view .node.c4 polygon, .graph-view .node.c4 path { fill: #ddd6fe; }
+.graph-view .node.c5 polygon, .graph-view .node.c5 path { fill: #fbcfe8; }
+.graph-view .node.c6 polygon, .graph-view .node.c6 path { fill: #a5f3fc; }
+.graph-view .node.c7 polygon, .graph-view .node.c7 path { fill: #fed7aa; }
+.graph-view .node.c8 polygon, .graph-view .node.c8 path { fill: #d9f99d; }
+.graph-view .node.c9 polygon, .graph-view .node.c9 path { fill: #e5e7eb; }
+@media (prefers-color-scheme: dark) {
+  .graph-view .node[class*=" c"] text { fill: #18181b; }
+}

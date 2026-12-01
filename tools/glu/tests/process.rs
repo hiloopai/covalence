@@ -35,6 +35,9 @@ if [ "${3:-}" = pytest ]; then
 fi
 case "${0##*/}" in
   cargo)
+    if [ "${1:-}" = metadata ]; then
+      printf '%s\n' '{"packages":[{"name":"public-crate","manifest_path":"/some path/public/Cargo.toml","publish":null},{"name":"private-crate","manifest_path":"/some path/private/Cargo.toml","publish":[]}]}'
+    fi
     if [ "${1:-}" = install ]; then
       while [ "$1" != --root ]; do shift; done
       mkdir -p "$2/bin"
@@ -301,6 +304,7 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
             "cargo",
             "cargo",
             "cargo",
+            "cargo",
             "maturin",
             "cargo",
             "cargo",
@@ -416,11 +420,18 @@ fn package_dry_runs_publishing_the_workspace() {
     assert_eq!(
         fixture.args(),
         [
+            "metadata",
+            "--no-deps",
+            "--locked",
+            "--format-version",
+            "1",
             "publish",
             "--workspace",
             "--dry-run",
             "--locked",
-            "--allow-dirty"
+            "--allow-dirty",
+            "--config",
+            r#"patch.crates-io.public-crate.path="/some path/public""#
         ]
     );
 }

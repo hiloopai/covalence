@@ -1,0 +1,6 @@
+# Silmaril's own declarations, helpers folded into their parents, core and
+# dependencies dropped. `lean-graph analyze --filter examples/silmaril.toml`
+packages = ["silmaril"]
+fold = "aux"
+drop_core = true
+edge_kinds = ["type", "value", "ctor"]
