@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use covalence_cas_memory::MemoryCas;
+use covalence_cas_trait::Cas;
 use covalence_lib_cid::Cid;
 use covalence_lib_dasl::Value;
 use covalence_sqlite_search::{
-    Change, Checkpoint, DocId, Entry, Error, Index, Outcome, Query, Schema, Tokenizer, Update,
+    Change, Checkpoint, DocId, Entry, Error, Index, Outcome, Query, Schema, Snapshot,
+    SnapshotOptions, Tokenizer, Update,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -297,6 +300,59 @@ fn reopening_checks_the_schema_and_keeps_state() -> Result {
         Err(Error::Layout { .. })
     ));
     Ok(())
+}
+
+#[test]
+fn sqlite_keywords_are_searchable_fields() -> Result {
+    let fields = ["from", "select", "values", "order", "and", "body"];
+    let schema = Schema::new(fields)?;
+    assert_eq!(schema.fields().collect::<Vec<_>>(), fields);
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("search.db");
+    let mut index = Index::open(&path, schema.clone())?;
+    let mut updates = Vec::new();
+    for (field, n) in [("body", 1), ("from", 2), ("and", 3)] {
+        let value = Value::Map(BTreeMap::from([(
+            field.into(),
+            Value::String("basil".into()),
+        )]));
+        updates.push(Update {
+            id: id(n),
+            seq: 1,
+            change: Change::Put {
+                source: value.cid()?.into(),
+                document: schema.project(&value)?,
+            },
+        });
+    }
+    assert_eq!(index.apply(checkpoint(1), updates)?, [Outcome::Applied; 3]);
+    let query = Query::words("basil").in_fields(["from", "and"]);
+    let hits = index.search(&query, 2)?;
+    assert_eq!(
+        hits.iter().map(|hit| &hit.id).collect::<Vec<_>>(),
+        [&id(2), &id(3)]
+    );
+    drop(index);
+
+    let mut index = Index::open(&path, schema.clone())?;
+    assert_eq!(index.search(&query, 1)?, hits[..1]);
+
+    let cas = MemoryCas::default().into_dyn();
+    let cid = index.snapshot(&*cas)?;
+    let snapshot = Snapshot::open(cas, &cid, SnapshotOptions::default(), schema)?;
+    assert_eq!(snapshot.search(&query, 1)?, hits[..1]);
+    Ok(())
+}
+
+#[test]
+fn internal_column_names_are_rejected_by_schema() {
+    for field in ["rank", "rowid", "oid", "_rowid_", "search_text", "id"] {
+        assert!(
+            matches!(Schema::new([field]), Err(Error::Schema { .. })),
+            "{field}"
+        );
+    }
 }
 
 #[test]

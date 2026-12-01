@@ -96,9 +96,9 @@ sources that are not DASL.
 | a live document         | `Applied`              | `Unchanged` for the same source, else conflict | `Stale` |
 | a tombstone (deleted)   | `Applied`              | `Unchanged` for a delete, else conflict        | `Stale` |
 
-- A put replaces the document's text; a delete removes it and keeps a
-  tombstone with its `seq`. A put newer than the tombstone recreates the
-  document.
+- A put replaces the document's text. A delete removes it and keeps a
+  tombstone with the document ID and delete sequence number. A put newer
+  than the tombstone recreates the document.
 - Stale updates are ignored, so changes may arrive out of order: a put that
   arrives after a newer delete does not bring the document back.
 - `Unchanged` compares `seq` and the source CID only. The index cannot
@@ -113,17 +113,19 @@ Each batch carries a `Checkpoint`: a position in the caller's source and the
 CID of the source state there, stored in the same transaction as the batch.
 It never goes back: a smaller `seq` fails with
 `Error::CheckpointRegressed`, and the same `seq` with another CID with
-`Error::CheckpointConflict`, and the batch is rolled back. The same
-checkpoint again is accepted, so a batch can be replayed after a crash. The
-index does not relate the checkpoint to the documents' sequence numbers.
+`Error::CheckpointConflict`, and the batch is rolled back. Reusing an identical
+checkpoint is allowed. Each update is still checked by document and sequence
+number. The caller ties the batch to its checkpoint and decides what to replay.
 
 ## Queries and results
 
 - `Query::words` requires every whitespace-separated word, each quoted so
   that FTS5 operators in user text are only text.
-- `Query::raw` passes FTS5 query syntax through; a malformed one fails with
+- `Query::raw` passes FTS5 syntax through. Use it only with trusted expressions,
+  even when using `Query::in_fields`. A malformed expression fails with
   `Error::Sqlite`.
-- `Query::in_fields` restricts a query to fields of the schema.
+- `Query::in_fields` adds an FTS5 column filter. Use `Query::words` with
+  untrusted text so it cannot change the filter.
 - Results are live documents only, ordered by SQLite's `bm25`, then by ID
   bytes. They carry the ID, `seq` and source CID: the text is not stored.
 
@@ -139,11 +141,14 @@ tokens may differ with another SQLite.
 the database with `VACUUM INTO`, and puts the copy in a store as one blob.
 `Snapshot::open` opens that CID read-only through `covalence-sqlite-cas`,
 with its `Options` for how far the store is trusted (re-exported here as
-`SnapshotOptions`), and checks that it is an index of the expected schema
-and tokenizer. A snapshot keeps the index's checkpoint, so a reader knows
-how far its source it covers.
+`SnapshotOptions`). Opening checks the search object names and stored format,
+fields and tokenizer. A snapshot keeps the index's checkpoint, which records
+the source position the caller supplied.
 
 - The snapshot is a plain SQLite file; there is no other format.
+- Tombstones retain document IDs and delete sequence numbers in snapshots.
+  Earlier snapshots retain their original contents for as long as the store
+  keeps them.
 - Text of fields outside the schema never reaches it. The tests check that
   tokens of deleted and replaced text are not in its bytes after the merge.
 - The tokens of live text are in its bytes, readable by anyone who can
@@ -165,8 +170,8 @@ how far its source it covers.
 
 ## Limits
 
-- The caller computes updates and their order; the index does not read the
-  source. Tombstones are kept forever.
+- The caller computes updates and their order. The index keeps tombstones for
+  deleted documents until they are recreated.
 - The live index file is a local SQLite file. Until `Index::snapshot`
   merges it, deleted text's tokens can remain in it, and SQLite free pages
   can keep old bytes.

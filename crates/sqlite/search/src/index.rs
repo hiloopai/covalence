@@ -9,6 +9,7 @@ use covalence_lib_sqlite::{Connection, Transaction, ValueRef};
 use crate::{
     Change, Checkpoint, DocId, Entry, Error, Hit, Outcome, Query, Schema, Update,
     read::{self, FORMAT},
+    schema::quoted_fields,
     update::seq_to_sql,
 };
 
@@ -29,13 +30,16 @@ pub struct Index {
 impl Index {
     /// Open the index at `path`, or create it there with `schema`.
     ///
+    /// Opening an existing index checks the search object names and stored
+    /// format, fields and tokenizer.
+    ///
     /// # Errors
     ///
     /// - [`Error::Unsupported`] if the linked SQLite lacks FTS5 or is older
     ///   than 3.43.0.
-    /// - [`Error::Layout`] if the file holds an index of another schema or
-    ///   tokenizer, or other tables of these names.
-    /// - [`Error::Sqlite`] if SQLite cannot open or write the file.
+    /// - [`Error::Layout`] if the expected search objects or metadata are
+    ///   missing, or the stored format, fields or tokenizer differ.
+    /// - [`Error::Sqlite`] if SQLite cannot open, read or write the file.
     pub fn open(path: impl AsRef<Path>, schema: Schema) -> Result<Self, Error> {
         Self::init(Connection::open(path)?, schema)
     }
@@ -58,9 +62,7 @@ impl Index {
             |row| row.column::<i64>(0),
         )? > 0;
         if !exists {
-            // Field names and the tokenizer spec are checked identifiers and
-            // constants, so splicing them into SQL is safe.
-            let fields = read::field_list(&schema).replace(' ', ", ");
+            let fields = quoted_fields(schema.fields(), ", ");
             tx.execute_batch(&format!(
                 "CREATE TABLE search_meta (
                      one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -115,8 +117,9 @@ impl Index {
     ///
     /// The checkpoint must not go back: a smaller `seq` than the index's
     /// fails with [`Error::CheckpointRegressed`], and the same `seq` with
-    /// another source with [`Error::CheckpointConflict`]. The same
-    /// checkpoint again is allowed, so a batch can be replayed after a crash.
+    /// another source with [`Error::CheckpointConflict`]. Reusing the same
+    /// checkpoint is allowed. Each update is still checked by document and
+    /// sequence number. The caller ties the updates to the checkpoint.
     ///
     /// # Errors
     ///
@@ -264,7 +267,7 @@ fn insert_text(
     rowid: i64,
     document: &crate::Document,
 ) -> Result<(), Error> {
-    let columns = read::field_list(schema).replace(' ', ", ");
+    let columns = quoted_fields(schema.fields(), ", ");
     let marks: Vec<String> = (2..=schema.fields().len() + 1)
         .map(|i| format!("?{i}"))
         .collect();

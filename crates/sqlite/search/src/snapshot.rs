@@ -27,8 +27,8 @@ impl std::fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
-    /// Open the snapshot `cid` in `cas`, and check that it is an index of
-    /// `schema`.
+    /// Open the snapshot `cid` in `cas`, checking its search object names
+    /// and stored format, fields and tokenizer.
     ///
     /// `options` say how far the store is trusted and how it is read; the
     /// default downloads the whole file and checks it against `cid` first.
@@ -38,8 +38,9 @@ impl Snapshot {
     ///
     /// - [`Error::Snapshot`] if the store or the file fails, as
     ///   `covalence_sqlite_cas` reports it.
-    /// - [`Error::Layout`] if the file is not an index of `schema` and its
-    ///   tokenizer.
+    /// - [`Error::Layout`] if the expected search objects or metadata are
+    ///   missing, or the stored format, fields or tokenizer differ.
+    /// - [`Error::Sqlite`] if SQLite cannot read the metadata.
     pub fn open(
         cas: Arc<dyn Cas>,
         cid: &Cid,

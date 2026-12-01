@@ -3,7 +3,7 @@
 use covalence_lib_cid::Cid;
 use covalence_lib_sqlite::{Connection, ValueRef};
 
-use crate::{Checkpoint, DocId, Entry, Error, Hit, Schema};
+use crate::{Checkpoint, DocId, Entry, Error, Hit, Schema, schema::quoted_fields};
 
 /// The layout of the tables, stored in each index and checked on open.
 pub(crate) const FORMAT: &str = "vc.cov.sqlite-search.v1";
@@ -45,6 +45,7 @@ impl Query {
     /// Documents that match an expression in
     /// [FTS5 query syntax](https://www.sqlite.org/fts5.html#full_text_query_syntax).
     ///
+    /// Use raw syntax only from a trusted source, even with [`Self::in_fields`].
     /// A malformed expression fails the search with [`Error::Sqlite`].
     pub fn raw(expression: impl Into<String>) -> Self {
         Self {
@@ -53,8 +54,11 @@ impl Query {
         }
     }
 
-    /// This query, matched only in these fields. Searching checks that the
-    /// schema has them.
+    /// Add an FTS5 column filter to this query.
+    ///
+    /// An empty field list leaves the query unrestricted. For a nonempty
+    /// query, searching checks the field names against the schema. Use
+    /// [`Self::words`] with untrusted text so it cannot change the filter.
     pub fn in_fields<S: AsRef<str>>(mut self, fields: impl IntoIterator<Item = S>) -> Self {
         self.fields = fields.into_iter().map(|f| f.as_ref().to_owned()).collect();
         self
@@ -74,16 +78,15 @@ impl Query {
                 });
             }
         }
-        // Field names are checked identifiers, so they need no quoting.
         Ok(Some(format!(
             "{{{}}} : ({})",
-            self.fields.join(" "),
+            quoted_fields(self.fields.iter().map(String::as_str), " "),
             self.expression
         )))
     }
 }
 
-/// Fail unless the connection holds an index of `schema`.
+/// Check the search object names and stored format, fields and tokenizer.
 pub(crate) fn check_layout(connection: &Connection, schema: &Schema) -> Result<(), Error> {
     let tables = connection.query_one_with(
         "SELECT count(*) FROM sqlite_schema

@@ -10,7 +10,7 @@ use crate::Error;
 /// The most fields a schema can have.
 pub const MAX_FIELDS: usize = 32;
 
-/// Names that FTS5 or this crate's tables reserve.
+/// FTS5's hidden columns, SQLite's rowid aliases, and the document ID column.
 const RESERVED: [&str; 6] = ["rank", "rowid", "oid", "_rowid_", "search_text", "id"];
 
 /// One of SQLite's built-in FTS5 tokenizers.
@@ -45,7 +45,8 @@ impl Tokenizer {
 /// Only these fields are ever tokenized; everything else in a source is
 /// dropped by [`Schema::project`]. A field name is 1 to 64 bytes of ASCII
 /// lower-case letters, digits and `_`, starting with a letter, and is not
-/// `rank`, `rowid`, `oid`, `_rowid_`, `search_text` or `id`.
+/// `rank`, `rowid`, `oid`, `_rowid_`, `search_text` or `id`. SQLite keywords
+/// such as `from` are allowed.
 ///
 /// ```
 /// use covalence_sqlite_search::{Schema, Tokenizer};
@@ -207,6 +208,15 @@ fn valid_name(name: &str) -> bool {
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
         && !RESERVED.contains(&name)
+}
+
+/// Join validated field names as double-quoted SQL identifiers or FTS5 strings.
+pub(crate) fn quoted_fields<'a>(fields: impl Iterator<Item = &'a str>, separator: &str) -> String {
+    // Schema validation rules out embedded quotes.
+    fields
+        .map(|field| format!("\"{field}\""))
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 /// The projected text of one source: one optional string for each field of

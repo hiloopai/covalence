@@ -78,8 +78,7 @@ pub enum Error {
         /// The shared sequence number.
         seq: u64,
     },
-    /// The database is not an index of this layout, or not of the schema
-    /// and tokenizer the caller expects.
+    /// The index's metadata, search object names or stored data are unexpected.
     #[snafu(display("not the expected search index: {reason}"))]
     Layout {
         /// What differs.
