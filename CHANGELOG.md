@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The `cas-qr` explorer encodes, renders and verifies QR references to public
+  BLAKE3 blocks, object bindings and assemblies.
+
 - The Rust workspace provides an object-file tooling facade with ELF inspection
   conventions for Rust and Python.
 
