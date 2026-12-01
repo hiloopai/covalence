@@ -17,6 +17,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The experimental `covalence-sqlite-search` Rust crate indexes an allowlist
+  of text fields in a local, contentless SQLite FTS5 index. Updates carry a
+  per-document sequence number and source CID, so replays, stale and
+  out-of-order changes and deletes are handled, and a checkpoint records
+  progress. Snapshots are stored in a CAS and searched read-only.
+
 - The `cas-qr` explorer encodes, renders and verifies QR references to public
   BLAKE3 blocks, object bindings and assemblies.
 

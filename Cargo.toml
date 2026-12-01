@@ -12,6 +12,7 @@ members = [
     "crates/lib/cid",
     "crates/lib/sqlite",
     "crates/sqlite/cas",
+    "crates/sqlite/search",
     "crates/lib/dasl",
     "crates/cas/trait",
     "crates/cas/car",
