@@ -149,6 +149,20 @@ impl Table {
 }
 
 impl MemoryCas {
+    /// Clone a snapshot of the stored facts in raw CID order.
+    pub fn facts(&self) -> Vec<Fact<Blake3>> {
+        let mut facts: Vec<_> = self
+            .0
+            .read()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|block| block.fact.clone())
+            .collect();
+        facts.sort_unstable_by_key(|fact| *fact.claim());
+        facts
+    }
+
     /// The number of stored blocks.
     pub fn len(&self) -> usize {
         self.0.read().unwrap().len()

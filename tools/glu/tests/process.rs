@@ -233,13 +233,28 @@ fn build_selects_the_whole_workspace() {
         .dir
         .join("target/wasm32-unknown-unknown/release/covalence_js.wasm");
     assert_eq!(
-        &args[27..],
+        &args[27..32],
         [
             "--target",
             "web",
             "--out-dir",
             package.to_str().unwrap(),
             wasm.to_str().unwrap()
+        ]
+    );
+    assert_eq!(
+        &args[32..],
+        [
+            "scripts/proofs/build.py",
+            "--output",
+            "target/glu/methane/swap.wasm",
+            "--release",
+            "scripts/proofs/build.py",
+            "--output",
+            "target/glu/hol/hol.wasm",
+            "--hol",
+            "--release",
+            "scripts/proofs/build_api.py",
         ]
     );
     assert_eq!(
@@ -309,6 +324,9 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
             "cargo",
             "cargo",
             "wasm-bindgen",
+            "python3",
+            "python3",
+            "python3",
             "cargo",
             "cargo",
             "cargo",

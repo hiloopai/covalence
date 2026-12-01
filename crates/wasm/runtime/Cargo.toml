@@ -1,0 +1,28 @@
+[package]
+name = "covalence-wasm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-memory = { path = "../../cas/memory" }
+covalence-kernel = { path = "../../kernel" }
+covalence-lib-cid = { path = "../../lib/cid" }
+covalence-lib-dasl = { path = "../../lib/dasl", features = ["json"] }
+covalence-lib-error.workspace = true
+serde_json = "1.0.151"
+wasmtime = { version = "=49.0.1", default-features = false, features = ["runtime", "std", "component-model", "cranelift"] }
+
+[dev-dependencies]
+covalence-math-hol = { path = "../../math/hol" }
+covalence-math-nat = { path = "../../math/nat" }
+covalence-math-list = { path = "../../math/list" }
+covalence-math-bytes = { path = "../../math/bytes" }
+wasm-encoder = "=0.258.3"
+wit-component = "=0.258.3"
+wit-parser = "=0.258.3"
+
+[lints]
+workspace = true

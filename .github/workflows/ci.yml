@@ -28,7 +28,8 @@ jobs:
       - run: bash crates/cas/mount/clients/independent/check.sh
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Include cold builds, the codec test matrix, and the standalone checks.
+    timeout-minutes: 120
     env:
       # Limit disk use across the workspace build and codec test matrix.
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -43,6 +44,8 @@ jobs:
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install toolchain for proof WebAssembly artifacts
+        run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
       - name: Check, build, and test
         run: nix develop --no-update-lock-file --command ./bin/glu ci
       - name: Test and lint the Milawa corpus prototype

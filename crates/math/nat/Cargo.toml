@@ -1,0 +1,24 @@
+[package]
+name = "covalence-math-nat"
+description = "Untrusted precomputed standard arithmetic and logic definitions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-lib-cid = { path = "../../lib/cid" }
+covalence-lib-dasl = { path = "../../lib/dasl", features = ["json"] }
+covalence-lib-num = { path = "../../lib/num" }
+covalence-lib-term = { path = "../../lib/term" }
+serde_json = "1.0.151"
+base64 = "0.23.1"
+
+[dev-dependencies]
+covalence-cas-memory = { path = "../../cas/memory" }
+covalence-kernel = { path = "../../kernel" }
+covalence-tcb-kernel = { path = "../../tcb/kernel" }
+
+[lints]
+workspace = true

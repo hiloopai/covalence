@@ -1,0 +1,16 @@
+{
+  "$type": "vc.cov.data#group",
+  "version": 1,
+  "flavor": "inductive",
+  "types": [{
+    "name": "List",
+    "params": ["A"],
+    "constructors": [
+      {"name": "Nil", "fields": []},
+      {"name": "Cons", "fields": [
+        {"$type": "vc.cov.ty#var", "name": "A"},
+        {"$type": "vc.cov.data.ty#local", "type": 0, "args": [{"$type": "vc.cov.ty#var", "name": "A"}]}
+      ]}
+    ]
+  }]
+}

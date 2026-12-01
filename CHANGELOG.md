@@ -17,6 +17,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The experimental HOL kernel checks content-addressed proof certificates.
+  The proof runner executes WebAssembly components and checks their returned
+  certificates in the host kernel.
+
 - The experimental `covalence-sqlite-search` Rust crate indexes an allowlist
   of text fields in a local, contentless SQLite FTS5 index. Updates carry a
   per-document sequence number and source CID, so replays, stale and

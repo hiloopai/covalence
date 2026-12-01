@@ -1,0 +1,133 @@
+{
+  "$type": "vc.cov.proofs#index",
+  "entries": {
+    "copy_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4ibxb2nimqplxenchb2kbw5etcoi4oigit6pzjcgvwi6vqr6u5pcju"
+      },
+      "proof": {
+        "$link": "bafyr4igdkbd2uqiy3hberia6jckpispum2rg5difwuk5hqpbd6o4bbzo2u"
+      }
+    },
+    "copy_bool_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4ibqnkiob4iorwe6q4bpsewldw33bd6nyktkf7idkzv7yv3jb5luxq"
+      },
+      "proof": {
+        "$link": "bafyr4ia3ss4bzmvq4pgi2sg5v2abmp4pnc2g64fpefvnbtjnypkqnwa2gy"
+      }
+    },
+    "copy_bool_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4ietg746kfebrob5hmr7gfhbq5w5iwa7ec5qwaum7vjlwgdp5me6fu"
+      },
+      "proof": {
+        "$link": "bafyr4icmd2bq6mkoipy57gw2bpomwfyyrbcvjhu26dys3namyfsygm5sqy"
+      }
+    },
+    "copy_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4igcncbwgzjep465gdnrtra2zpdg5xrsurfyeean6gurppow37gznm"
+      },
+      "proof": {
+        "$link": "bafyr4ibpx4664aw74mkpc2yugivdcgunmv2h46jnwh6wv2kvpcxpdzeoba"
+      }
+    },
+    "function_copy_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4ig7c2nqjkbgspkipp336iya4ddmq3hdad6hvwwtfubbip5gntpduu"
+      },
+      "proof": {
+        "$link": "bafyr4igzeywehavfieylmw5kndkrikgyraka6cjkkdzkgnzzccabkaeelm"
+      }
+    },
+    "function_copy_merged_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4igvjzxjmw3t4iqmgk4w5zo3lte2oobpheka75qefk4tz4crx2pdnm"
+      },
+      "proof": {
+        "$link": "bafyr4iezpzewegy6awyl3owoxqtaenv2ek2xs5x5wqenhro6cjedaig5fa"
+      }
+    },
+    "function_copy_merged_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4ibsf2442os2setmvigazf5kmyjqaeipicfnweyr6sb5iwelhaufsi"
+      },
+      "proof": {
+        "$link": "bafyr4igyn524eriib5frrftnw6hbkhy35ooqtlz3aatzzj3xr2tn3em7ze"
+      }
+    },
+    "function_copy_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4iexxduv5wdggrdwmsgwyaohydpwvy3nageo5cwtxnq75n4jkhq5zu"
+      },
+      "proof": {
+        "$link": "bafyr4iewenhyxzcfowzugfd3pfci2s44v5cc66zi5vrdw45xdf2ubon3xa"
+      }
+    },
+    "hidden_copy_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4iey43ubd4p62z5vjdw6x36px3jzwajqvt6cfxmmt4ndalnahey7fy"
+      },
+      "proof": {
+        "$link": "bafyr4ihfxlrwdyusyuc3komczlkv3j24g6jdws6n5bicxej7lni4fi5zla"
+      }
+    },
+    "hidden_copy_merged_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4idcm6lmxmb7ljdmk6iaasgw73i5fjusdie2w7ugmspknjlxayptka"
+      },
+      "proof": {
+        "$link": "bafyr4icyjs2q7ab443j4rnjh5nupvhiv2ikuglu3gmovl2ddnr6ophrtpe"
+      }
+    },
+    "hidden_copy_merged_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4if7fobvxjovahgdqa23kuyijfza35mavenxehhlzpic6siw4j2uom"
+      },
+      "proof": {
+        "$link": "bafyr4ihbbqf45gej32lgtf4vttmn2wvfjhr2gwselsclpk25lch5ptgbdy"
+      }
+    },
+    "hidden_copy_nested_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4ig5npcrkc5dgpr25iq4w7ozva4b5ugosql3dyd6gwowbrwg6oyzhe"
+      },
+      "proof": {
+        "$link": "bafyr4igja3r64hof4b2zzbwnb3ido4v7l46o3nk2ma3fxz5onttnhxb534"
+      }
+    },
+    "hidden_copy_nested_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4ialgzpbnharijtx5gluyxc7oa4ouien6m6mwniegkytthwqezanku"
+      },
+      "proof": {
+        "$link": "bafyr4iacwa4nx7n5iqzgvykpmiuzgzkkwfbwjarew574lyt3pko7i55hq4"
+      }
+    },
+    "hidden_copy_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4ia7lozydwnawlm2dqhmhura4i526nvbseveda2z4ykiwcnaqeonau"
+      },
+      "proof": {
+        "$link": "bafyr4iauxp6hv2o6u2eyo65tfgp65vv6frevh4vhhdgutjjdrpiys4gvui"
+      }
+    },
+    "hidden_copy_staged_abs_rep": {
+      "judgment": {
+        "$link": "bafyr4idcm6lmxmb7ljdmk6iaasgw73i5fjusdie2w7ugmspknjlxayptka"
+      },
+      "proof": {
+        "$link": "bafyr4ib3ybziktx4fughzgyevffibxo7cu6a34xiu2qtnmujksrddhh45a"
+      }
+    },
+    "hidden_copy_staged_rep_abs": {
+      "judgment": {
+        "$link": "bafyr4if7fobvxjovahgdqa23kuyijfza35mavenxehhlzpic6siw4j2uom"
+      },
+      "proof": {
+        "$link": "bafyr4ib3fw2nbqjqraaszru7yyvmeit53iwfqoxs4bnkwejleprp4rcxtq"
+      }
+    }
+  }
+}
