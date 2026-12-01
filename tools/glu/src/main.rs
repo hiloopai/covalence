@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Build the Rust workspace, Python wheel, JavaScript package and proof artifacts.
+    /// Build the Rust workspace, Python wheel and JavaScript package.
     Build {
         #[arg(long)]
         release: bool,
@@ -403,23 +403,6 @@ fn test_js() -> Result<(), Error> {
     )
 }
 
-fn build_proof_components(release: bool) -> Result<(), Error> {
-    for (output, hol) in [
-        ("target/glu/methane/swap.wasm", false),
-        ("target/glu/hol/hol.wasm", true),
-    ] {
-        let mut args = vec!["scripts/proofs/build.py", "--output", output];
-        if hol {
-            args.push("--hol");
-        }
-        if release {
-            args.push("--release");
-        }
-        subprocess("Proof component build", "python3", args, &root())?;
-    }
-    Ok(())
-}
-
 fn build(release: bool) -> Result<(), Error> {
     let mut args = vec!["build", "--workspace", "--locked"];
     if release {
@@ -427,14 +410,7 @@ fn build(release: bool) -> Result<(), Error> {
     }
     cargo(args)?;
     build_python(release)?;
-    build_js(release)?;
-    build_proof_components(release)?;
-    subprocess(
-        "Proof generator bindings",
-        "python3",
-        ["scripts/proofs/build_api.py"],
-        &root(),
-    )
+    build_js(release)
 }
 
 fn check() -> Result<(), Error> {
@@ -589,7 +565,6 @@ fn test_rust() -> Result<(), Error> {
     ])
 }
 fn test() -> Result<(), Error> {
-    build_proof_components(false)?;
     test_rust()?;
     build_python(false)?;
     test_python()?;

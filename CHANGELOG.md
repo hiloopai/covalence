@@ -17,10 +17,6 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
-- The experimental HOL kernel checks content-addressed proof certificates.
-  The proof runner executes WebAssembly components and checks their returned
-  certificates in the host kernel.
-
 - The `cas-qr` explorer encodes, renders and verifies QR references to public
   BLAKE3 blocks, object bindings and assemblies.
 

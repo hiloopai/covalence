@@ -11,5 +11,4 @@ if ! grep -Fqx "$hook" "$HOME/.bashrc"; then
   printf '\n%s\n' "$hook" >> "$HOME/.bashrc"
 fi
 direnv allow .
-rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
 ./bin/glu build

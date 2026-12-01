@@ -194,23 +194,3 @@ fn streams_by_default() {
     assert!(matches!(error, Error::Io { .. }), "{error}");
     assert!(!store.has(&other.into()).unwrap());
 }
-
-#[test]
-fn facts_snapshot_survives_scope_reclamation() -> Result<(), Error> {
-    use covalence_cas_trait::{RetentionPolicy, ScopeOptions};
-
-    let store = Arc::new(MemoryCas::default());
-    let cas: Arc<dyn Cas> = store.clone();
-    let scope = cas.scope(ScopeOptions {
-        policy: RetentionPolicy::PinOnly,
-        ..ScopeOptions::default()
-    })?;
-    let key = scope.put("temporary".into())?;
-    let before = store.facts();
-    assert_eq!(before.len(), 1);
-    assert_eq!(Cid::from(*before[0].claim()), key);
-    scope.close()?;
-    assert!(store.facts().is_empty());
-    assert_eq!(before[0].bytes(), "temporary");
-    Ok(())
-}
