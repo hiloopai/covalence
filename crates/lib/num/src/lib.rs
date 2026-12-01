@@ -21,6 +21,7 @@ use std::str::FromStr;
 
 use covalence_lib_error::snafu::{self, Snafu};
 use num_bigint::{BigInt, BigUint, Sign};
+use num_integer::Integer;
 use num_traits::ToPrimitive;
 
 /// Default maximum accepted canonical encoding size: one MiB.
@@ -181,7 +182,8 @@ impl Nat {
         if rhs.is_zero() {
             return Err(ArithmeticError::DivisionByZero);
         }
-        Ok((Self(&self.0 / &rhs.0), Self(&self.0 % &rhs.0)))
+        let (quotient, remainder) = self.0.div_rem(&rhs.0);
+        Ok((Self(quotient), Self(remainder)))
     }
 }
 
@@ -277,7 +279,8 @@ impl Int {
         if rhs.is_zero() {
             return Err(ArithmeticError::DivisionByZero);
         }
-        Ok((Self(&self.0 / &rhs.0), Self(&self.0 % &rhs.0)))
+        let (quotient, remainder) = self.0.div_rem(&rhs.0);
+        Ok((Self(quotient), Self(remainder)))
     }
 }
 

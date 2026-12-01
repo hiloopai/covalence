@@ -206,3 +206,54 @@ fn partial_arithmetic_and_signed_results_are_explicit() {
         Err(ArithmeticError::DivisionByZero)
     );
 }
+
+#[test]
+fn multi_limb_division_preserves_quotient_remainder_and_truncation_signs() {
+    let two = Nat::from(2_u8);
+    let divisor = &two.pow(257) + &Nat::from(12345_u16);
+    let quotient = &two.pow(193) + &Nat::from(987_u16);
+    let remainder = &two.pow(128) + &Nat::from(35_u8);
+    let dividend = &(&divisor * &quotient) + &remainder;
+    assert_eq!(
+        dividend.div_rem(&divisor).unwrap(),
+        (quotient.clone(), remainder.clone())
+    );
+    assert_eq!(
+        remainder.div_rem(&divisor).unwrap(),
+        (Nat::ZERO, remainder.clone())
+    );
+
+    let dividend = Int::from(dividend);
+    let divisor = Int::from(divisor);
+    let quotient = Int::from(quotient);
+    let remainder = Int::from(remainder);
+    for negative_dividend in [false, true] {
+        for negative_divisor in [false, true] {
+            let lhs = if negative_dividend {
+                -&dividend
+            } else {
+                dividend.clone()
+            };
+            let rhs = if negative_divisor {
+                -&divisor
+            } else {
+                divisor.clone()
+            };
+            let expected_quotient = if negative_dividend != negative_divisor {
+                -&quotient
+            } else {
+                quotient.clone()
+            };
+            let expected_remainder = if negative_dividend {
+                -&remainder
+            } else {
+                remainder.clone()
+            };
+            let (actual_quotient, actual_remainder) = lhs.div_rem(&rhs).unwrap();
+            assert_eq!(actual_quotient, expected_quotient);
+            assert_eq!(actual_remainder, expected_remainder);
+            assert_eq!(&(&actual_quotient * &rhs) + &actual_remainder, lhs);
+            assert!(actual_remainder.magnitude() < rhs.magnitude());
+        }
+    }
+}

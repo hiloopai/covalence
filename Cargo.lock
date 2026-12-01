@@ -2293,6 +2293,7 @@ version = "0.1.0-dev.12"
 dependencies = [
  "covalence-lib-error",
  "num-bigint",
+ "num-integer",
  "num-traits",
 ]
 
