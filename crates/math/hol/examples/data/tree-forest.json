@@ -1,0 +1,20 @@
+{
+  "$type": "vc.cov.data#group",
+  "version": 1,
+  "flavor": "inductive",
+  "types": [
+    {"name": "Tree", "params": ["A"], "constructors": [
+      {"name": "Node", "fields": [
+        {"$type": "vc.cov.ty#var", "name": "A"},
+        {"$type": "vc.cov.data.ty#local", "type": 1, "args": [{"$type": "vc.cov.ty#var", "name": "A"}]}
+      ]}
+    ]},
+    {"name": "Forest", "params": ["A"], "constructors": [
+      {"name": "Empty", "fields": []},
+      {"name": "More", "fields": [
+        {"$type": "vc.cov.data.ty#local", "type": 0, "args": [{"$type": "vc.cov.ty#var", "name": "A"}]},
+        {"$type": "vc.cov.data.ty#local", "type": 1, "args": [{"$type": "vc.cov.ty#var", "name": "A"}]}
+      ]}
+    ]}
+  ]
+}

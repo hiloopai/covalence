@@ -1,0 +1,25 @@
+[package]
+name = "covalence-kernel"
+description = "Covalence certificate replay and session API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-tcb-kernel = { path = "../tcb/kernel" }
+covalence-cas-trait = { path = "../cas/trait" }
+covalence-lib-cid = { path = "../lib/cid" }
+covalence-lib-dasl = { path = "../lib/dasl", features = ["json"] }
+covalence-lib-data = { path = "../lib/data" }
+covalence-lib-error.workspace = true
+covalence-math-hol = { path = "../math/hol" }
+serde_json = "1.0.151"
+
+[dev-dependencies]
+covalence-math-nat = { path = "../math/nat" }
+covalence-cas-memory = { path = "../cas/memory" }
+
+[lints]
+workspace = true

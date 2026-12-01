@@ -83,6 +83,18 @@ members = [
     "crates/lean/source",
     "crates/lean",
     "crates/lean/olean",
+    "crates/kernel",
+    "crates/tcb/kernel",
+    "crates/math/hol",
+    "crates/math/nat",
+    "crates/math/list",
+    "crates/math/bytes",
+    "crates/app/algebra",
+    "crates/proof/wasm",
+    "crates/wasm/runtime",
+    "crates/ir/wasm",
+    "crates/lib/term",
+    "crates/lib/num",
 ]
 resolver = "3"
 exclude = ["vendor/fuser"]

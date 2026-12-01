@@ -1,0 +1,13 @@
+{
+  "$type": "vc.cov.data#group",
+  "version": 1,
+  "flavor": "inductive",
+  "types": [{
+    "name": "Peano",
+    "params": [],
+    "constructors": [
+      {"name": "Z", "fields": []},
+      {"name": "S", "fields": [{"$type": "vc.cov.data.ty#local", "type": 0, "args": []}]}
+    ]
+  }]
+}
