@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The Rust workspace provides an object-file tooling facade with ELF inspection
+  conventions for Rust and Python.
+
 - The experimental Rust Xorb crate packs large blobs with FastCDC and supports
   verified streaming and indexed range reads from a content-addressed store.
 

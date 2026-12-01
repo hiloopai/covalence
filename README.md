@@ -148,6 +148,7 @@ Configuration:
 
 Internal facades, which re-export other crates for the workspace's own use:
 
+- [`crates/lib/object`](crates/lib/object/README.md): object file tooling facade and initial ELF conventions.
 - `crates/lib/error`: SNAFU and miette facade and `BoxError`; terminal rendering is opt-in.
 - `crates/lib/cli`: Clap facade.
 - `crates/lib/data`: shared byte buffers and containers.
