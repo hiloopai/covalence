@@ -25,7 +25,10 @@ adapter is `Clone` when its backend is `Clone`.
 
 Construct and configure backends with the upstream builders. The default `fs`
 feature includes local storage; `aws`, `azure`, `gcp`, and `http` enable the
-corresponding upstream backends. Memory storage needs no feature.
+corresponding upstream backends. Memory storage needs no feature. The
+`integration` feature enables `object_store::integration`, the upstream
+conformance tests for `ObjectStore` implementations; enable it in
+dev-dependencies only.
 
 `ObjectStoreKv::with_attributes` sets upstream object attributes for values at
 or above a byte-size threshold, including multipart uploads. Smaller values

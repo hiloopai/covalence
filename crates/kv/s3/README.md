@@ -45,3 +45,30 @@ assert!(matches!(source.downcast_ref(), Some(Error::Key { .. })));
   signed range downloads and caller-owned readers and writers.
 - Configure S3 lifecycle cleanup for multipart uploads interrupted by
   cancellation or process termination.
+
+## Versioned S3 requests
+
+`VersionedS3` sends async requests to one bucket for callers that manage
+[S3 object versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html)
+themselves. It shares the AWS configuration, credential refresh, SigV4
+signer and async HTTP client setup of `S3Kv`, without a key prefix or
+key-value semantics. It trusts the platform's TLS roots and connects
+directly, ignoring proxy variables.
+
+- `VersionedS3::from_aws` reads the AWS configuration as `S3Kv::from_aws`
+  does. `VersionedS3::at` takes an endpoint, region and identity directly.
+  Plain HTTP is accepted only for `localhost` and loopback or private
+  addresses.
+- PUT can require that the key is free (`If-None-Match: *`), send
+  `Content-MD5` and request SSE-S3 encryption. It returns the version ID S3
+  assigns.
+- GET can pin a version and an exact byte range. It returns once the headers
+  arrive and streams the body, checking its length.
+- Version listings page with key and version markers and keep delete markers
+  apart. Bucket versioning and default encryption can be read.
+- `presign` signs URLs for a fixed instant with one leased identity, with
+  `UNSIGNED-PAYLOAD` and no checksum headers, for clients such as multipart
+  uploaders. `lease_valid_for` refreshes cached credentials that would
+  expire before the URLs do.
+- Errors keep the HTTP status and S3 error code, never the URL, query or
+  response body.

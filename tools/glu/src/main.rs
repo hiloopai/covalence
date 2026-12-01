@@ -448,6 +448,20 @@ fn check() -> Result<(), Error> {
         "-D",
         "warnings",
     ])?;
+    // Consumers enable this feature for upstream conformance tests; nothing
+    // here does, so lint it on its own.
+    cargo([
+        "clippy",
+        "-p",
+        "covalence-kv-object-store",
+        "--all-targets",
+        "--features",
+        "integration",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
     cargo([
         "clippy",
         "-p",

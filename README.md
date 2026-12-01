@@ -68,7 +68,8 @@ disabled and with each codec family enabled separately, and
 `covalence-blob-verify` without its Tokio feature. They run every
 `crates/js/tests/*.test.mjs` file with Node.js against the built JavaScript
 package. `glu check` lints `covalence-js`, and `glu doc` documents it, for
-`wasm32-unknown-unknown`.
+`wasm32-unknown-unknown`. `glu check` also lints `covalence-kv-object-store`
+with its `integration` feature.
 
 `glu check` (also run by `glu ci`) checks the changelog's
 [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/) conventions:

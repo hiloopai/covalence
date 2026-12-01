@@ -161,7 +161,7 @@ impl object_store::CredentialProvider for Credentials {
             crate::Source::Static(credentials) => credentials.clone(),
             crate::Source::Provider(provider) => {
                 provider
-                    .lease_async()
+                    .lease_async(std::time::Duration::ZERO)
                     .await
                     .map_err(|source| object_store::Error::Generic {
                         store: "S3 credentials",
@@ -192,23 +192,7 @@ pub(crate) fn store(
     let config_error = |source: &dyn std::error::Error| Error::Runtime {
         message: source.to_string(),
     };
-    let mut client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(crate::TIMEOUT)
-        .read_timeout(crate::TIMEOUT)
-        .no_gzip()
-        .no_brotli()
-        .no_zstd()
-        .no_deflate();
-    if let ureq::tls::RootCerts::Specific(certs) = tls.root_certs() {
-        let certs = certs
-            .iter()
-            .map(|cert| reqwest::Certificate::from_der(cert.der()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| config_error(&error))?;
-        client = client.tls_certs_only(certs);
-    }
-    let client = client.build().map_err(|error| config_error(&error))?;
+    let client = client(tls)?;
     let store = aws::AmazonS3Builder::new()
         .with_region(region)
         .with_bucket_name(location.bucket())
@@ -232,6 +216,38 @@ pub(crate) fn store(
     let prefix = Path::parse(location.prefix().trim_end_matches('/'))
         .map_err(|error| config_error(&error))?;
     Ok(ObjectStoreKv::new(PrefixStore::new(store, prefix)))
+}
+
+/// The HTTP client for S3 requests: no redirects, no response decompression,
+/// and [`crate::TIMEOUT`] to connect and for each read.
+pub(crate) fn client(tls: &ureq::tls::TlsConfig) -> Result<reqwest::Client, Error> {
+    builder(tls)?.build().map_err(|error| Error::Runtime {
+        message: error.to_string(),
+    })
+}
+
+/// A builder for [`client`], for callers that change more settings.
+pub(crate) fn builder(tls: &ureq::tls::TlsConfig) -> Result<reqwest::ClientBuilder, Error> {
+    let config_error = |source: &dyn std::error::Error| Error::Runtime {
+        message: source.to_string(),
+    };
+    let mut client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(crate::TIMEOUT)
+        .read_timeout(crate::TIMEOUT)
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate();
+    if let ureq::tls::RootCerts::Specific(certs) = tls.root_certs() {
+        let certs = certs
+            .iter()
+            .map(|cert| reqwest::Certificate::from_der(cert.der()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| config_error(&error))?;
+        client = client.tls_certs_only(certs);
+    }
+    Ok(client)
 }
 
 pub(crate) fn storage_error(error: covalence_kv_trait::Error) -> covalence_kv_trait::Error {

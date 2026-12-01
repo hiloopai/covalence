@@ -314,6 +314,7 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
             "cargo",
             "cargo",
             "cargo",
+            "cargo",
             "python3",
             "cargo",
             "cargo",
