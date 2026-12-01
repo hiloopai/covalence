@@ -5,7 +5,7 @@ use covalence_lib_sqlite::{Connection, Transaction};
 
 use super::*;
 
-/// A failure in the local arena's retention authority.
+/// A failure in the local domain's retention authority.
 #[derive(Debug, Snafu)]
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
@@ -22,17 +22,17 @@ pub enum RetainError {
         /// The closure walk error.
         source: Error,
     },
-    /// The operating system could not generate an arena identity.
-    #[snafu(display("unable to generate arena identity"))]
+    /// The operating system could not generate a domain identity.
+    #[snafu(display("unable to generate domain identity"))]
     Entropy,
     /// SQLite could not enable its write-ahead log for the authority.
-    #[snafu(display("arena database requires write-ahead logging"))]
+    #[snafu(display("domain database requires write-ahead logging"))]
     WalUnavailable,
     /// The authority could not find a snapshot claim with the given name.
     #[snafu(display("unknown snapshot claim"))]
     UnknownSnapshot,
     /// The authority has exhausted its number or generation space.
-    #[snafu(display("arena number or publication generation space exhausted"))]
+    #[snafu(display("domain number or publication generation space exhausted"))]
     Exhausted,
     /// The claim name is assigned to a different root or was released.
     #[snafu(display("claim name is already assigned or was released"))]

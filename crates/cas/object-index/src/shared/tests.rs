@@ -9,8 +9,8 @@ use covalence_lib_dasl::Value;
 use serde_json::json;
 use std::{collections::BTreeSet, sync::atomic::AtomicBool, thread};
 
-fn arena(n: u8) -> ArenaId {
-    ArenaId(O256::from_array([n; 32]))
+fn domain(n: u8) -> DomainId {
+    DomainId(O256::from_array([n; 32]))
 }
 fn obj(n: u8) -> ObjectId {
     ObjectId(O256::from_array([n; 32]))
@@ -22,7 +22,7 @@ fn base(cas: Arc<dyn Cas>) -> ObjectIndex {
     }
     for a in 0..3 {
         for i in 0..=a {
-            h = h.attach(arena(a), obj(i)).unwrap().0;
+            h = h.attach(domain(a), obj(i)).unwrap().0;
         }
     }
     h
@@ -103,8 +103,8 @@ impl Control {
         let committed =
             ObjectIndex::open(cas, self.recorded.lock().unwrap()[&t.generation]).unwrap();
         for v in [committed, current] {
-            assert_eq!(v.slot_for(arena(a), obj(i)).unwrap(), Some(t.number));
-            assert_eq!(v.identify(arena(a), t.number).unwrap(), Some(obj(i)));
+            assert_eq!(v.slot_for(domain(a), obj(i)).unwrap(), Some(t.number));
+            assert_eq!(v.identify(domain(a), t.number).unwrap(), Some(obj(i)));
         }
     }
 }
@@ -122,13 +122,13 @@ fn scheduled_publication_races() {
         move |blocks: &[Bytes], g, r| c.commit(&*s, blocks, g, r)
     });
     let ack = |a: u8, i: u8| {
-        let t = h.attach(arena(a), obj(i))?;
+        let t = h.attach(domain(a), obj(i))?;
         log.check(&h, back.clone(), a, i, t);
         Ok::<_, Error>(t)
     };
     // Detached publish overlaps an actual pre-reserve read and 36 attachers
     // (12 distinct tickets). The detached winner consumes their first number.
-    let winner = b.attach(arena(0), obj(10)).unwrap().0;
+    let winner = b.attach(domain(0), obj(10)).unwrap().0;
     thread::scope(|s| {
         back.hold.store(true, Ordering::SeqCst);
         let stale = thread::Builder::new()
@@ -262,12 +262,12 @@ fn scheduled_publication_races() {
             }
         }
         let len = wanted.len() as u64;
-        assert_eq!(last.cursor(arena(a)).unwrap(), len);
+        assert_eq!(last.cursor(domain(a)).unwrap(), len);
         for n in 1..=len {
             assert!(
                 wanted.remove(
                     &last
-                        .identify(arena(a), NonZeroU64::new(n).unwrap())
+                        .identify(domain(a), NonZeroU64::new(n).unwrap())
                         .unwrap()
                         .unwrap()
                 )
@@ -283,7 +283,7 @@ fn scheduled_publication_races() {
     );
 }
 
-/// A reopened arena can have a bound number above its stored counter. The
+/// A reopened domain can have a bound number above its stored counter. The
 /// scenario is also checked by `ArenaGroupCommit.Stored`.
 fn reopened_vector() -> serde_json::Value {
     serde_json::from_str(include_str!(
@@ -296,10 +296,10 @@ fn small(value: &serde_json::Value) -> u8 {
     u8::try_from(value.as_u64().unwrap()).unwrap()
 }
 
-/// Store the vector's arena: its counter and reciprocal bindings, over the
+/// Store the vector's domain: its counter and reciprocal bindings, over the
 /// objects of `base`. Hashes are valid; only the rows disagree.
 fn inconsistent(cas: Arc<dyn Cas>, v: &serde_json::Value) -> ObjectIndex {
-    let a = arena(small(&v["arena"]));
+    let a = domain(small(&v["arena"]));
     let number = |n: u64| crate::encode_number(NonZeroU64::new(n).unwrap());
     let b = base(cas.clone());
     let mut edits = vec![(
@@ -313,7 +313,7 @@ fn inconsistent(cas: Arc<dyn Cas>, v: &serde_json::Value) -> ObjectIndex {
         edits.push((crate::key(a, 2, id.0.as_bytes()), number(n)));
     }
     edits.sort_by(|x, y| x.0.cmp(&y.0));
-    // Replace the arena's rows from `base` with the vector's.
+    // Replace the domain's rows from `base` with the vector's.
     let mut names = b.names.clone();
     for (key, _) in b.names.range(..).unwrap().map(Result::unwrap) {
         if key[..32] == a.0.as_bytes()[..] {
@@ -328,8 +328,8 @@ fn inconsistent(cas: Arc<dyn Cas>, v: &serde_json::Value) -> ObjectIndex {
     ObjectIndex::open(cas, fixture.root()).unwrap()
 }
 
-fn is_behind<T>(result: &Result<T, Error>, a: ArenaId, counter: u64, bound: u64) -> bool {
-    matches!(result, Err(Error::InconsistentCounter { arena: x, counter: c, bound: b })
+fn is_behind<T>(result: &Result<T, Error>, a: DomainId, counter: u64, bound: u64) -> bool {
+    matches!(result, Err(Error::InconsistentCounter { domain: x, counter: c, bound: b })
         if *x == a && *c == counter && b.get() == bound)
 }
 
@@ -339,7 +339,7 @@ fn is_behind<T>(result: &Result<T, Error>, a: ArenaId, counter: u64, bound: u64)
 fn batch_preserves_earlier_ack_on_inconsistent_cursor(check_counters: bool) {
     let v = reopened_vector();
     let cas = MemoryCas::default().into_dyn();
-    let a = arena(small(&v["arena"]));
+    let a = domain(small(&v["arena"]));
     let counter = v["counter"].as_u64().unwrap();
     let (old, three) = (
         obj(small(&v["existing"][0])),
@@ -348,7 +348,7 @@ fn batch_preserves_earlier_ack_on_inconsistent_cursor(check_counters: bool) {
     let group = v["group"].as_array().unwrap();
     let (fresh_x, fresh_y) = (obj(small(&group[0][0])), obj(small(&group[1][0])));
     let opened = inconsistent(cas.clone(), &v);
-    // The sequential writer refuses the arena too.
+    // The sequential writer refuses the domain too.
     assert!(is_behind(&opened.attach(a, fresh_x), a, counter, three));
     let ctl = Arc::new(Control::default());
     let mut shared = SharedHead::new(opened, 1, {
@@ -359,7 +359,7 @@ fn batch_preserves_earlier_ack_on_inconsistent_cursor(check_counters: bool) {
     let before = shared.attach(a, old).unwrap();
     assert_eq!((before.number.get(), before.generation), (three, 1));
     let (x, y) = thread::scope(|s| {
-        let leader = s.spawn(|| shared.attach(arena(0), obj(30)));
+        let leader = s.spawn(|| shared.attach(domain(0), obj(30)));
         ctl.at(1);
         let x = s.spawn(|| shared.attach(a, fresh_x));
         if check_counters {
@@ -386,7 +386,7 @@ fn batch_preserves_earlier_ack_on_inconsistent_cursor(check_counters: bool) {
         (x.join().unwrap(), y.join().unwrap())
     });
     let (head, g) = shared.head();
-    assert_eq!(g, 2, "only the arena-0 group publishes");
+    assert_eq!(g, 2, "only the domain-0 group publishes");
     assert!(!v["group_published"].as_bool().unwrap());
     let number_3 = head.identify(a, before.number).unwrap();
     assert_eq!(number_3, Some(obj(small(&v["group_number_3"]))));
@@ -431,7 +431,7 @@ impl Rng {
     }
 }
 
-/// One arena of a random reopened head: its counter and reciprocal bindings.
+/// One domain of a random reopened head: its counter and reciprocal bindings.
 struct Rows {
     counter: u64,
     bound: BTreeMap<u64, u8>,
@@ -444,13 +444,13 @@ impl Rows {
     }
 }
 
-/// Write `rows` for arenas 0..3 over objects 0..48 as one stored snapshot.
+/// Write `rows` for domains 0..3 over objects 0..48 as one stored snapshot.
 fn random_head(cas: Arc<dyn Cas>, rng: &mut Rng) -> (ObjectIndex, Vec<Rows>) {
     let mut index = ObjectIndex::empty(cas.clone()).unwrap();
     for i in 0..48 {
         index = index.put(obj(i), &Value::Null).unwrap();
     }
-    let mut arenas = Vec::new();
+    let mut domains = Vec::new();
     let mut edits = Vec::new();
     for a in 0..3 {
         let counter = rng.below(6);
@@ -471,14 +471,14 @@ fn random_head(cas: Arc<dyn Cas>, rng: &mut Rng) -> (ObjectIndex, Vec<Rows>) {
         let number = |n: u64| crate::encode_number(NonZeroU64::new(n).unwrap());
         // A zero counter has no row.
         if counter > 0 {
-            edits.push((crate::key(arena(a), 0, &[]), number(counter)));
+            edits.push((crate::key(domain(a), 0, &[]), number(counter)));
         }
         for (&n, &id) in &bound {
             let target = Value::Bytes(Bytes::copy_from_slice(obj(id).0.as_bytes()));
-            edits.push((crate::key(arena(a), 1, &n.to_be_bytes()), target));
-            edits.push((crate::key(arena(a), 2, obj(id).0.as_bytes()), number(n)));
+            edits.push((crate::key(domain(a), 1, &n.to_be_bytes()), target));
+            edits.push((crate::key(domain(a), 2, obj(id).0.as_bytes()), number(n)));
         }
-        arenas.push(Rows { counter, bound });
+        domains.push(Rows { counter, bound });
     }
     edits.sort_by(|x, y| x.0.cmp(&y.0));
     let edits = edits
@@ -486,7 +486,7 @@ fn random_head(cas: Arc<dyn Cas>, rng: &mut Rng) -> (ObjectIndex, Vec<Rows>) {
         .map(|(k, v)| covalence_cas_prolly::Edit::Insert(k, v));
     let names = index.names.apply(edits).unwrap();
     let stored = ObjectIndex::snapshot(cas.clone(), index.objects.clone(), names, None).unwrap();
-    (ObjectIndex::open(cas, stored.root()).unwrap(), arenas)
+    (ObjectIndex::open(cas, stored.root()).unwrap(), domains)
 }
 
 /// Random reopened heads, consistent or not, with eight concurrent writers.
@@ -494,8 +494,8 @@ fn random_head(cas: Arc<dyn Cas>, rng: &mut Rng) -> (ObjectIndex, Vec<Rows>) {
 /// - Never a rebound ACK: every number returned keeps its object in the head
 ///   recorded for its generation and in the final head, and bindings that
 ///   existed before keep their numbers.
-/// - Dense or a clean error: new numbers in an arena are exactly the next
-///   ones after its counter. With the counter check, an arena whose counter is
+/// - Dense or a clean error: new numbers in a domain are exactly the next
+///   ones after its counter. With the counter check, a domain whose counter is
 ///   below a bound number numbers nothing and every new object fails with
 ///   `InconsistentCounter`. Without it, groups stop below the bound number.
 fn reopened_heads_never_rebind(check_counters: bool, seed: u64, cases: u64) {
@@ -503,7 +503,7 @@ fn reopened_heads_never_rebind(check_counters: bool, seed: u64, cases: u64) {
     let mut tally = BTreeMap::<&str, usize>::new();
     for case in 0..cases {
         let cas = MemoryCas::default().into_dyn();
-        let (opened, arenas) = random_head(cas.clone(), &mut rng);
+        let (opened, domains) = random_head(cas.clone(), &mut rng);
         let recorded = Arc::new(Mutex::new(BTreeMap::new()));
         let mut shared = SharedHead::new(opened.clone(), 0, {
             let (cas, recorded) = (cas.clone(), recorded.clone());
@@ -530,7 +530,7 @@ fn reopened_heads_never_rebind(check_counters: bool, seed: u64, cases: u64) {
                     let shared = &shared;
                     s.spawn(move || {
                         plan.iter()
-                            .map(|&(a, i)| (a, i, shared.attach(arena(a), obj(i))))
+                            .map(|&(a, i)| (a, i, shared.attach(domain(a), obj(i))))
                             .collect::<Vec<_>>()
                     })
                 })
@@ -541,21 +541,21 @@ fn reopened_heads_never_rebind(check_counters: bool, seed: u64, cases: u64) {
         let recorded = recorded.lock().unwrap();
         let mut numbers = BTreeMap::new();
         for (a, i, result) in results.into_iter().flatten() {
-            let rows = &arenas[usize::from(a)];
+            let rows = &domains[usize::from(a)];
             let before = rows.bound.iter().find(|(_, id)| **id == i).map(|(n, _)| *n);
-            let context = format!("seed {seed} case {case} arena {a} object {i}: {result:?}");
+            let context = format!("seed {seed} case {case} domain {a} object {i}: {result:?}");
             let attached = match result {
                 Ok(attached) => attached,
                 Err(Error::InconsistentCounter {
-                    arena: failed,
+                    domain: failed,
                     counter,
                     bound,
                 }) => {
                     // Only a new object needs a number. Without the counter
-                    // check, the leader of a group that spans arenas reports
-                    // whichever arena failed.
-                    let f = (0..3).find(|&f| arena(f) == failed).expect("known arena");
-                    let rows = &arenas[usize::from(f)];
+                    // check, the leader of a group that spans domains reports
+                    // whichever domain failed.
+                    let f = (0..3).find(|&f| domain(f) == failed).expect("known domain");
+                    let rows = &domains[usize::from(f)];
                     assert!(before.is_none() && counter >= rows.counter, "{context}");
                     assert!(
                         !check_counters || (f, counter) == (a, rows.counter),
@@ -598,30 +598,30 @@ fn reopened_heads_never_rebind(check_counters: bool, seed: u64, cases: u64) {
             };
             for view in [&at, &head] {
                 assert_eq!(
-                    view.identify(arena(a), attached.number).unwrap(),
+                    view.identify(domain(a), attached.number).unwrap(),
                     Some(obj(i)),
                     "{context}"
                 );
                 assert_eq!(
-                    view.slot_for(arena(a), obj(i)).unwrap(),
+                    view.slot_for(domain(a), obj(i)).unwrap(),
                     Some(attached.number),
                     "{context}"
                 );
             }
         }
-        for (a, rows) in arenas.iter().enumerate() {
+        for (a, rows) in domains.iter().enumerate() {
             let a8 = a as u8;
             // Bindings from before still resolve, whatever happened since.
             for (&n, &id) in &rows.bound {
                 let number = NonZeroU64::new(n).unwrap();
                 assert_eq!(
-                    head.identify(arena(a8), number).unwrap(),
+                    head.identify(domain(a8), number).unwrap(),
                     Some(obj(id)),
-                    "seed {seed} case {case}: number {n} in arena {a} was rebound"
+                    "seed {seed} case {case}: number {n} in domain {a} was rebound"
                 );
             }
             // New numbers extend the counter without a gap.
-            let counter = head.cursor(arena(a8)).unwrap();
+            let counter = head.cursor(domain(a8)).unwrap();
             let fresh: Vec<u64> = (rows.counter + 1..=counter).collect();
             let assigned: Vec<u64> = numbers
                 .keys()
@@ -630,15 +630,15 @@ fn reopened_heads_never_rebind(check_counters: bool, seed: u64, cases: u64) {
                 .collect();
             assert_eq!(
                 assigned, fresh,
-                "seed {seed} case {case}: arena {a} numbering"
+                "seed {seed} case {case}: domain {a} numbering"
             );
             if let Some(bound) = rows.behind() {
-                *tally.entry("inconsistent arenas").or_default() += 1;
-                assert!(counter < bound, "seed {seed} case {case}: arena {a}");
+                *tally.entry("inconsistent domains").or_default() += 1;
+                assert!(counter < bound, "seed {seed} case {case}: domain {a}");
                 if check_counters {
                     assert_eq!(
                         counter, rows.counter,
-                        "seed {seed} case {case}: arena {a} refused"
+                        "seed {seed} case {case}: domain {a} refused"
                     );
                 }
             }

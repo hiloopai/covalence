@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_object_index::{ArenaId, Error, ObjectId, ObjectIndex};
+use covalence_cas_object_index::{DomainId, Error, ObjectId, ObjectIndex};
 use covalence_cas_prolly::Map;
 #[cfg(feature = "retention")]
 use covalence_cas_sqlite::SqliteCas;
@@ -14,8 +14,8 @@ fn object(n: u8) -> ObjectId {
     ObjectId(O256::from_array([n; 32]))
 }
 
-fn arena(n: u8) -> ArenaId {
-    ArenaId(O256::from_array([n; 32]))
+fn domain(n: u8) -> DomainId {
+    DomainId(O256::from_array([n; 32]))
 }
 
 #[cfg(feature = "retention")]
@@ -31,12 +31,12 @@ fn reopened_sqlite_preserves_local_aliases_and_historical_null()
         let state = ObjectIndex::empty(cas)?
             .put(task, &Value::Null)?
             .put(other, &Value::Integer(9))?;
-        let (a, first_slot) = state.attach(arena(2), task)?;
-        let (b, _) = a.attach(arena(3), other)?;
-        let (both, second_slot) = b.attach(arena(3), task)?;
+        let (a, first_slot) = state.attach(domain(2), task)?;
+        let (b, _) = a.attach(domain(3), other)?;
+        let (both, second_slot) = b.attach(domain(3), task)?;
         assert_eq!((first_slot.get(), second_slot.get()), (1, 2));
         assert_eq!(both.objects_root(), state.objects_root());
-        let (retried, slot) = both.attach(arena(3), task)?;
+        let (retried, slot) = both.attach(domain(3), task)?;
         assert_eq!((retried.root(), slot), (both.root(), second_slot));
         let edited = both.put(task, &Value::String("checked".into()))?;
         assert_ne!(both.objects_root(), edited.objects_root());
@@ -52,9 +52,9 @@ fn reopened_sqlite_preserves_local_aliases_and_historical_null()
     );
     assert_eq!(before.get(task)?, Some(Value::Null));
     assert_eq!(before.get(object(99))?, None);
-    assert_eq!(before.resolve(arena(88), first_slot)?, None);
+    assert_eq!(before.resolve(domain(88), first_slot)?, None);
     let after = ObjectIndex::open(cas, edited_root)?;
-    for (scope, slot) in [(arena(2), first_slot), (arena(3), second_slot)] {
+    for (scope, slot) in [(domain(2), first_slot), (domain(3), second_slot)] {
         assert_eq!(before.identify(scope, slot)?, Some(task));
         assert_eq!(after.slot_for(scope, task)?, Some(slot));
         assert_eq!(
@@ -62,7 +62,7 @@ fn reopened_sqlite_preserves_local_aliases_and_historical_null()
             Some((task, Value::String("checked".into())))
         );
     }
-    assert_eq!(after.identify(arena(3), first_slot)?, Some(other));
+    assert_eq!(after.identify(domain(3), first_slot)?, Some(other));
     Ok(())
 }
 
@@ -72,22 +72,22 @@ fn branch_local_numbers_require_publication_on_the_expected_head() -> Result<(),
         .put(object(1), &Value::Null)?
         .put(object(2), &Value::Bool(true))?;
     let base_root = state.root();
-    assert_eq!(state.slot_for(arena(1), object(1))?, None);
+    assert_eq!(state.slot_for(domain(1), object(1))?, None);
     assert_eq!(state.root(), base_root);
-    let (left, first) = state.attach(arena(1), object(1))?;
-    let (right, contested) = state.attach(arena(1), object(2))?;
+    let (left, first) = state.attach(domain(1), object(1))?;
+    let (right, contested) = state.attach(domain(1), object(2))?;
     assert_eq!(first, contested);
     assert_ne!(left.root(), right.root());
-    assert_eq!(state.slot_for(arena(1), object(1))?, None);
-    assert_eq!(left.slot_for(arena(1), object(1))?, Some(first));
-    assert_eq!(right.slot_for(arena(1), object(1))?, None);
-    assert_eq!(state.identify(arena(1), first)?, None);
-    assert_eq!(right.identify(arena(1), first)?, Some(object(2)));
-    let (replayed, next) = left.attach(arena(1), object(2))?;
+    assert_eq!(state.slot_for(domain(1), object(1))?, None);
+    assert_eq!(left.slot_for(domain(1), object(1))?, Some(first));
+    assert_eq!(right.slot_for(domain(1), object(1))?, None);
+    assert_eq!(state.identify(domain(1), first)?, None);
+    assert_eq!(right.identify(domain(1), first)?, Some(object(2)));
+    let (replayed, next) = left.attach(domain(1), object(2))?;
     assert_eq!(next.get(), 2);
-    assert_eq!(replayed.identify(arena(1), first)?, Some(object(1)));
+    assert_eq!(replayed.identify(domain(1), first)?, Some(object(1)));
     assert!(matches!(
-        state.attach(arena(1), object(3)),
+        state.attach(domain(1), object(3)),
         Err(Error::UnknownObject { .. })
     ));
     Ok(())
@@ -122,6 +122,6 @@ fn a_link_to_an_unavailable_value_is_an_error() -> Result<(), Box<dyn std::error
         "../../../../prototypes/cas-provider-laws/vectors/object-index.json"
     ))?;
     assert_eq!(observation, vector["incomplete"]);
-    assert_eq!(partial.identify(arena(1), NonZeroU64::MIN)?, None);
+    assert_eq!(partial.identify(domain(1), NonZeroU64::MIN)?, None);
     Ok(())
 }

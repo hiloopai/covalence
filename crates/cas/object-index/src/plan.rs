@@ -635,12 +635,12 @@ impl<'a> DetachedPlanBuilder<'a> {
         })
     }
 
-    /// Find or allocate an arena-local number for a bound object.
-    pub fn attach(&mut self, arena: ArenaId, object: ObjectId) -> Result<NonZeroU64, PlanError> {
+    /// Find or allocate a domain-local number for a bound object.
+    pub fn attach(&mut self, domain: DomainId, object: ObjectId) -> Result<NonZeroU64, PlanError> {
         let scratch = self.scratch.clone();
         let limit = self.limits.max_index_work;
         self.edit(0, |index, overlay| {
-            index.attach_with(arena, object, &|value| overlay.encode_value(value), || {
+            index.attach_with(domain, object, &|value| overlay.encode_value(value), || {
                 charge(&mut scratch.lock().unwrap().usage.index_work, 3, limit)
             })
         })

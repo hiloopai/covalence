@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, num::NonZeroU64, rc::Rc};
 
 use covalence_cas_kv::KvCas;
-use covalence_cas_object_index::{ArenaId, ObjectId, ObjectIndex as Index};
+use covalence_cas_object_index::{DomainId, ObjectId, ObjectIndex as Index};
 use covalence_cas_prolly::LexiconTree;
 use covalence_cas_trait::Get;
 use covalence_lib_cid::{Bdasl, Cid, O256};
@@ -135,9 +135,9 @@ fn indexed(id: ObjectId, cid: Cid<Bdasl>) -> Object {
     ])
 }
 
-fn local(arena: ArenaId, slot: NonZeroU64, object: ObjectId, cid: Cid<Bdasl>) -> JsValue {
+fn local(domain: DomainId, slot: NonZeroU64, object: ObjectId, cid: Cid<Bdasl>) -> JsValue {
     let result = indexed(object, cid);
-    dasl::set(&result, "arenaId", &arena.0.to_string().into());
+    dasl::set(&result, "arenaId", &domain.0.to_string().into());
     dasl::set(&result, "localNumber", &local_number(slot.get()));
     result.into()
 }
@@ -156,10 +156,10 @@ fn slot(bytes: &[u8]) -> Result<NonZeroU64, JsValue> {
         .ok()
         .map(u64::from_be_bytes)
         .and_then(NonZeroU64::new)
-        .ok_or_else(|| errors::invalid("invalid arena local number"))
+        .ok_or_else(|| errors::invalid("invalid domain-local number"))
 }
 
-/// A checked object index snapshot with global IDs and arena-local numbers.
+/// A checked object index snapshot with global IDs and domain-local numbers.
 #[wasm_bindgen]
 pub struct ObjectIndex {
     host: Rc<KvCas>,
@@ -197,7 +197,7 @@ impl ObjectIndex {
         self.root.to_string()
     }
 
-    /// Read the snapshot's map roots, counts and arena IDs.
+    /// Read the snapshot's map roots, counts and domain IDs.
     #[wasm_bindgen(unchecked_return_type = "ObjectIndexSummary")]
     pub async fn summary(&self) -> Result<JsValue, JsValue> {
         let bridge = Bridge::new(&self.host);
@@ -207,14 +207,18 @@ impl ObjectIndex {
             .relations
             .map(|root| LexiconTree::open(bridge.cas(), root));
         let names = LexiconTree::open(bridge.cas(), self.snapshot.names);
-        let (object_count, relation_count, arenas) = bridge
+        let (object_count, relation_count, domains) = bridge
             .drive_js(|| {
                 let object_count = objects.len().map_err(native)?;
                 let relation_count = relations
                     .as_ref()
                     .map_or(Ok(0), LexiconTree::len)
                     .map_err(native)?;
-                Ok((object_count, relation_count, arena_ids(&names, usize::MAX)?))
+                Ok((
+                    object_count,
+                    relation_count,
+                    domain_ids(&names, usize::MAX)?,
+                ))
             })
             .await?;
         let roots = dasl::object([
@@ -228,13 +232,13 @@ impl ObjectIndex {
             ("root", self.root().into()),
             ("profile", self.snapshot.profile.into()),
             ("objectCount", dasl::exact_number(object_count)?.into()),
-            ("arenaCount", (arenas.len() as f64).into()),
+            ("arenaCount", (domains.len() as f64).into()),
             ("relationCount", dasl::exact_number(relation_count)?.into()),
             (
                 "arenas",
-                arenas
+                domains
                     .into_iter()
-                    .map(|arena| JsValue::from(arena.0.to_string()))
+                    .map(|domain| JsValue::from(domain.0.to_string()))
                     .collect::<Array>()
                     .into(),
             ),
@@ -296,9 +300,9 @@ impl ObjectIndex {
             .into())
     }
 
-    /// List arenas in ID order with their live mappings and highest allocated numbers.
+    /// List domains in ID order with their live mappings and highest allocated numbers.
     #[wasm_bindgen(js_name = listArenas, unchecked_return_type = "IndexedArena[]")]
-    pub async fn list_arenas(
+    pub async fn list_domains(
         &self,
         #[wasm_bindgen(unchecked_optional_param_type = "ArenaListOptions")] options: Option<
             JsValue,
@@ -310,13 +314,13 @@ impl ObjectIndex {
         let result = bridge
             .drive_js(|| {
                 let index = Index::open(bridge.cas(), self.root).map_err(native)?;
-                arena_ids(&names, limit)?
+                domain_ids(&names, limit)?
                     .into_iter()
-                    .map(|arena| {
-                        let mut key = arena.0.as_bytes().to_vec();
+                    .map(|domain| {
+                        let mut key = domain.0.as_bytes().to_vec();
                         key.push(0);
                         let Some(Value::Bytes(counter)) = names.get(&key).map_err(native)? else {
-                            return Err(errors::invalid("missing arena counter"));
+                            return Err(errors::invalid("missing domain counter"));
                         };
                         let counter = slot(&counter)?;
                         key[32] = 1;
@@ -329,30 +333,30 @@ impl ObjectIndex {
                                 let number = slot(&key[33..])?;
                                 if number > counter {
                                     return Err(errors::invalid(
-                                        "arena number exceeds its counter",
+                                        "domain number exceeds its counter",
                                     ));
                                 }
                                 let (object, cid) =
-                                    resolve(&index, arena, number)?.ok_or_else(|| {
+                                    resolve(&index, domain, number)?.ok_or_else(|| {
                                         errors::invalid("missing local object binding")
                                     })?;
                                 Ok((number, object, cid))
                             })
                             .collect::<Result<Vec<_>, JsValue>>()?;
-                        Ok((arena, counter, mappings))
+                        Ok((domain, counter, mappings))
                     })
                     .collect::<Result<Vec<_>, JsValue>>()
             })
             .await?;
         Ok(result
             .into_iter()
-            .map(|(arena, counter, mappings)| {
+            .map(|(domain, counter, mappings)| {
                 let mappings = mappings
                     .into_iter()
-                    .map(|(number, object, cid)| local(arena, number, object, cid))
+                    .map(|(number, object, cid)| local(domain, number, object, cid))
                     .collect::<Array>();
                 JsValue::from(dasl::object([
-                    ("arenaId", arena.0.to_string().into()),
+                    ("arenaId", domain.0.to_string().into()),
                     ("highWaterMark", local_number(counter.get())),
                     ("mappingCount", mappings.length().into()),
                     ("mappings", mappings.into()),
@@ -366,10 +370,10 @@ impl ObjectIndex {
     #[wasm_bindgen(js_name = resolveLocal, unchecked_return_type = "LocalObject | null")]
     pub async fn resolve_local(
         &self,
-        arena_id_hex: String,
+        domain_id_hex: String,
         local_number: f64,
     ) -> Result<JsValue, JsValue> {
-        let arena = ArenaId(text_id(&arena_id_hex)?);
+        let domain = DomainId(text_id(&domain_id_hex)?);
         let slot = crate::whole(local_number)
             .and_then(NonZeroU64::new)
             .ok_or_else(|| errors::invalid("expected a positive safe integer local number"))?;
@@ -377,10 +381,10 @@ impl ObjectIndex {
         let found = bridge
             .drive_js(|| {
                 let index = Index::open(bridge.cas(), self.root).map_err(native)?;
-                resolve(&index, arena, slot)
+                resolve(&index, domain, slot)
             })
             .await?;
-        Ok(found.map_or(JsValue::NULL, |(id, cid)| local(arena, slot, id, cid)))
+        Ok(found.map_or(JsValue::NULL, |(id, cid)| local(domain, slot, id, cid)))
     }
 
     /// List directed relations, optionally filtered by subject ID and value's type tag.
@@ -508,10 +512,10 @@ fn relation_kind(value: &Value) -> Option<&str> {
 
 fn resolve(
     index: &Index,
-    arena: ArenaId,
+    domain: DomainId,
     number: NonZeroU64,
 ) -> Result<Option<(ObjectId, Cid<Bdasl>)>, JsValue> {
-    let Some(id) = index.identify(arena, number).map_err(native)? else {
+    let Some(id) = index.identify(domain, number).map_err(native)? else {
         return Ok(None);
     };
     let cid = index
@@ -521,10 +525,10 @@ fn resolve(
     Ok(Some((id, cid)))
 }
 
-fn arena_ids(tree: &LexiconTree, limit: usize) -> Result<Vec<ArenaId>, JsValue> {
-    let mut arenas = Vec::new();
+fn domain_ids(tree: &LexiconTree, limit: usize) -> Result<Vec<DomainId>, JsValue> {
+    let mut domains = Vec::new();
     let mut start = None;
-    while arenas.len() < limit {
+    while domains.len() < limit {
         let Some(row) = tree
             .range(bounds(start.as_deref(), None))
             .map_err(native)?
@@ -534,18 +538,18 @@ fn arena_ids(tree: &LexiconTree, limit: usize) -> Result<Vec<ArenaId>, JsValue> 
         };
         let (key, counter) = row.map_err(native)?;
         let Some((0, raw)) = key.split_last() else {
-            return Err(errors::invalid("missing arena counter"));
+            return Err(errors::invalid("missing domain counter"));
         };
-        let arena = id(raw)?;
+        let domain = id(raw)?;
         let Value::Bytes(counter) = counter else {
-            return Err(errors::invalid("invalid arena counter"));
+            return Err(errors::invalid("invalid domain counter"));
         };
         slot(&counter)?;
-        arenas.push(ArenaId(arena));
+        domains.push(DomainId(domain));
         start = prefix_end(raw);
         if start.is_none() {
             break;
         }
     }
-    Ok(arenas)
+    Ok(domains)
 }

@@ -6,7 +6,7 @@ use std::{
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::{Sha256Policy, SqliteCas};
 use covalence_cas_trait::{
-    ArenaError, ArenaOptions, Cas, Error, GetExt, Reclaimed, RetentionPolicy, map,
+    Cas, Error, GetExt, Reclaimed, RetentionPolicy, ScopeError, ScopeOptions, map,
 };
 use covalence_lib_cid::{Blake3, Cid, Format, Sha256};
 use covalence_lib_dasl::Value;
@@ -21,10 +21,10 @@ fn both(run: impl Fn(Arc<dyn Cas>)) {
         .into_dyn());
 }
 
-fn options(policy: RetentionPolicy) -> ArenaOptions {
-    ArenaOptions {
+fn options(policy: RetentionPolicy) -> ScopeOptions {
+    ScopeOptions {
         policy,
-        ..ArenaOptions::default()
+        ..ScopeOptions::default()
     }
 }
 
@@ -54,11 +54,11 @@ fn counted(blocks: u64, bytes: u64) -> Reclaimed {
 #[test]
 fn shared_claims_delete_and_unscoped_put() {
     both(|root| {
-        let a = root.arena(ArenaOptions::default()).unwrap();
-        let b = root.arena(ArenaOptions::default()).unwrap();
-        assert!(a.collects_arenas());
+        let a = root.scope(ScopeOptions::default()).unwrap();
+        let b = root.scope(ScopeOptions::default()).unwrap();
+        assert!(a.collects_scopes());
         assert!(Arc::ptr_eq(&a.parent().unwrap(), &root));
-        assert_ne!(a.arena_id(), b.arena_id());
+        assert_ne!(a.scope_id(), b.scope_id());
 
         let shared = a.put("shared".into()).unwrap();
         assert_eq!(b.put("shared".into()).unwrap(), shared);
@@ -82,7 +82,7 @@ fn shared_claims_delete_and_unscoped_put() {
         assert!(a.get(&shared).unwrap().is_none());
         check(&root, &[durable]);
         assert!(
-            matches!(a.put("late".into()), Err(Error::Arena { source }) if matches!(*source, ArenaError::Closed { .. }))
+            matches!(a.put("late".into()), Err(Error::Scope { source }) if matches!(*source, ScopeError::Closed { .. }))
         );
     });
 }
@@ -91,18 +91,18 @@ fn shared_claims_delete_and_unscoped_put() {
 fn memory_retain_respects_scope_claims() {
     let store = std::sync::Arc::new(MemoryCas::default());
     let root: Arc<dyn Cas> = store.clone();
-    let arena = root.arena(ArenaOptions::default()).unwrap();
-    let kept = arena.put("scoped".into()).unwrap();
-    assert!(arena.get_retained_fact(&kept, 5).unwrap().is_none());
+    let scope = root.scope(ScopeOptions::default()).unwrap();
+    let kept = scope.put("scoped".into()).unwrap();
+    assert!(scope.get_retained_fact(&kept, 5).unwrap().is_none());
     assert_eq!(
-        arena.get_retained_fact(&kept, 6).unwrap().unwrap().bytes(),
+        scope.get_retained_fact(&kept, 6).unwrap().unwrap().bytes(),
         "scoped"
     );
     let old = root.put("unscoped".into()).unwrap();
     assert_eq!(store.retain(&HashSet::new()), 1);
     assert!(!root.has(&old).unwrap());
     check(&root, &[kept]);
-    assert_eq!(arena.close().unwrap(), counted(1, 6));
+    assert_eq!(scope.close().unwrap(), counted(1, 6));
 }
 
 #[test]
@@ -138,19 +138,19 @@ fn policy_sweeps_preserve_checked_pins_and_report_exact_payload() {
     ];
     for (policy, sweep, close) in policies {
         both(|root| {
-            let arena = root.arena(options(policy)).unwrap();
-            let old = arena.put("aa".into()).unwrap();
-            let new = arena.put("bbb".into()).unwrap();
-            let leaf = arena.put("four".into()).unwrap();
-            let node = link(&*arena, &[leaf]);
-            let node_len = arena.size(&node).unwrap().unwrap();
-            arena.pin(&node).unwrap();
-            arena.pin(&node).unwrap();
+            let scope = root.scope(options(policy)).unwrap();
+            let old = scope.put("aa".into()).unwrap();
+            let new = scope.put("bbb".into()).unwrap();
+            let leaf = scope.put("four".into()).unwrap();
+            let node = link(&*scope, &[leaf]);
+            let node_len = scope.size(&node).unwrap().unwrap();
+            scope.pin(&node).unwrap();
+            scope.pin(&node).unwrap();
             // A repeat write refreshes TTL, while preserving quota order.
-            assert_eq!(arena.put("aa".into()).unwrap(), old);
-            assert_eq!(arena.gc().unwrap(), sweep, "{policy:?}");
-            assert_eq!(arena.close().unwrap(), close, "{policy:?}");
-            check(&arena, &[node, leaf]);
+            assert_eq!(scope.put("aa".into()).unwrap(), old);
+            assert_eq!(scope.gc().unwrap(), sweep, "{policy:?}");
+            assert_eq!(scope.close().unwrap(), close, "{policy:?}");
+            check(&scope, &[node, leaf]);
             let expected = if policy == RetentionPolicy::ExplicitSweep {
                 counted(2, 5)
             } else {
@@ -159,8 +159,8 @@ fn policy_sweeps_preserve_checked_pins_and_report_exact_payload() {
             assert_eq!(root.gc().unwrap(), expected);
             assert!(!root.has(&old).unwrap());
             assert!(!root.has(&new).unwrap());
-            assert!(arena.unpin(&node).unwrap());
-            assert!(!arena.unpin(&node).unwrap());
+            assert!(scope.unpin(&node).unwrap());
+            assert!(!scope.unpin(&node).unwrap());
             assert_eq!(root.gc().unwrap(), counted(2, node_len + 4));
         });
     }
@@ -169,14 +169,14 @@ fn policy_sweeps_preserve_checked_pins_and_report_exact_payload() {
 #[test]
 fn nesting_and_handoff_are_atomic() {
     both(|root| {
-        let parent = root.arena(options(RetentionPolicy::PinOnly)).unwrap();
+        let parent = root.scope(options(RetentionPolicy::PinOnly)).unwrap();
         let child = parent
-            .arena(options(RetentionPolicy::PromoteOnClose))
+            .scope(options(RetentionPolicy::PromoteOnClose))
             .unwrap();
-        assert!(root.open_arena(child.arena_id().unwrap()).is_err());
+        assert!(root.open_scope(child.scope_id().unwrap()).is_err());
         assert!(parent.close().is_err());
         let ephemeral = child
-            .arena(options(RetentionPolicy::Ttl { milliseconds: 0 }))
+            .scope(options(RetentionPolicy::Ttl { milliseconds: 0 }))
             .unwrap();
         let shared = ephemeral.put("shared".into()).unwrap();
         let left = link(&*ephemeral, &[shared]);
@@ -205,7 +205,7 @@ fn nesting_and_handoff_are_atomic() {
         assert_eq!(root.gc().unwrap().blocks, 3);
 
         let generation = root
-            .arena(options(RetentionPolicy::PromoteOnClose))
+            .scope(options(RetentionPolicy::PromoteOnClose))
             .unwrap();
         let durable = generation.put("old generation".into()).unwrap();
         assert_eq!(generation.close().unwrap(), counted(0, 0));
@@ -217,17 +217,17 @@ fn nesting_and_handoff_are_atomic() {
 #[test]
 fn invalid_handoff_preserves_neither_partial_pins_nor_partial_claims() {
     both(|root| {
-        let arena = root.arena(ArenaOptions::default()).unwrap();
-        let a = arena.put("a".into()).unwrap();
+        let scope = root.scope(ScopeOptions::default()).unwrap();
+        let a = scope.put("a".into()).unwrap();
         let missing: Cid = Blake3::of(b"missing").into();
-        let dag = link(&*arena, &[a, missing]);
+        let dag = link(&*scope, &[a, missing]);
         assert!(
-            matches!(arena.promote(&dag), Err(Error::Arena { source }) if matches!(*source, ArenaError::Missing { key } if key == missing))
+            matches!(scope.promote(&dag), Err(Error::Scope { source }) if matches!(*source, ScopeError::Missing { key } if key == missing))
         );
-        let invalid = arena.put(vec![0xff].into()).unwrap();
+        let invalid = scope.put(vec![0xff].into()).unwrap();
         let invalid = Cid::new(Format::DRISL_BLAKE3, invalid.digest()).unwrap();
-        assert!(arena.pin(&invalid).is_err());
-        assert_eq!(arena.close().unwrap().blocks, 3);
+        assert!(scope.pin(&invalid).is_err());
+        assert_eq!(scope.close().unwrap().blocks, 3);
         assert!(!root.unpin(&dag).unwrap());
     });
 }
@@ -235,19 +235,19 @@ fn invalid_handoff_preserves_neither_partial_pins_nor_partial_claims() {
 #[test]
 fn async_facts_and_streamed_puts_claim_blocks() {
     both(|root| {
-        let arena = root.arena(ArenaOptions::default()).unwrap();
-        let a = pollster::block_on(arena.aput("async".into())).unwrap();
+        let scope = root.scope(ScopeOptions::default()).unwrap();
+        let a = pollster::block_on(scope.aput("async".into())).unwrap();
         let fact = root.get_fact(&a).unwrap().unwrap();
-        assert_eq!(pollster::block_on(arena.aput_fact(fact)).unwrap(), a);
+        assert_eq!(pollster::block_on(scope.aput_fact(fact)).unwrap(), a);
         let bytes = b"stream";
-        let b = arena
+        let b = scope
             .put_from(Blake3::of(bytes), &mut &bytes[..], bytes.len() as u64)
             .unwrap();
         assert_eq!(
-            pollster::block_on(arena.aget(&b)).unwrap().unwrap(),
+            pollster::block_on(scope.aget(&b)).unwrap().unwrap(),
             &bytes[..]
         );
-        assert_eq!(arena.close().unwrap(), counted(2, 11));
+        assert_eq!(scope.close().unwrap(), counted(2, 11));
     });
 }
 
@@ -255,42 +255,42 @@ fn async_facts_and_streamed_puts_claim_blocks() {
 fn reopen_restores_scope_hierarchy_policy_and_pin_closure() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cas.db");
-    let policy = ArenaOptions {
+    let policy = ScopeOptions {
         policy: RetentionPolicy::Ttl { milliseconds: 0 },
         meta: map([("hint", Value::String("scratch".into()))]),
     };
     let (outer_id, id, pinned, leaf, scratch) = {
         let root = SqliteCas::open(&path).unwrap().into_dyn();
-        let outer = root.arena(ArenaOptions::default()).unwrap();
-        let arena = outer.arena(policy.clone()).unwrap();
-        let leaf = arena.put("leaf".into()).unwrap();
-        let pinned = link(&*arena, &[leaf]);
-        arena.pin(&pinned).unwrap();
-        let scratch = arena.put("scratch".into()).unwrap();
+        let outer = root.scope(ScopeOptions::default()).unwrap();
+        let scope = outer.scope(policy.clone()).unwrap();
+        let leaf = scope.put("leaf".into()).unwrap();
+        let pinned = link(&*scope, &[leaf]);
+        scope.pin(&pinned).unwrap();
+        let scratch = scope.put("scratch".into()).unwrap();
         (
-            outer.arena_id().unwrap(),
-            arena.arena_id().unwrap(),
+            outer.scope_id().unwrap(),
+            scope.scope_id().unwrap(),
             pinned,
             leaf,
             scratch,
         )
     };
     let root = SqliteCas::open(&path).unwrap().into_dyn();
-    let outer = root.open_arena(outer_id).unwrap();
-    let arena = outer.open_arena(id).unwrap();
-    let info = arena.arena_info().unwrap();
+    let outer = root.open_scope(outer_id).unwrap();
+    let scope = outer.open_scope(id).unwrap();
+    let info = scope.scope_info().unwrap();
     assert_eq!(info.options, policy);
     assert_eq!(info.parent, Some(outer_id));
     assert!(!info.closed);
-    assert_eq!(arena.gc().unwrap(), counted(1, 7));
-    assert_eq!(arena.close().unwrap(), counted(0, 0));
+    assert_eq!(scope.gc().unwrap(), counted(1, 7));
+    assert_eq!(scope.close().unwrap(), counted(0, 0));
     assert!(!root.has(&scratch).unwrap());
-    drop((arena, outer, root));
+    drop((scope, outer, root));
     let root = SqliteCas::open(&path).unwrap().into_dyn();
-    let arena = root.open_arena(outer_id).unwrap().open_arena(id).unwrap();
-    assert!(arena.arena_info().unwrap().closed);
-    check(&arena, &[pinned, leaf]);
-    assert!(arena.unpin(&pinned).unwrap());
+    let scope = root.open_scope(outer_id).unwrap().open_scope(id).unwrap();
+    assert!(scope.scope_info().unwrap().closed);
+    check(&scope, &[pinned, leaf]);
+    assert!(scope.unpin(&pinned).unwrap());
     assert_eq!(root.gc().unwrap().blocks, 2);
     assert_eq!(root.gc().unwrap(), counted(0, 0));
 }
@@ -300,9 +300,9 @@ fn reopen_migrated_database_while_another_connection_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cas.db");
     let root = SqliteCas::open(&path).unwrap().into_dyn();
-    let arena = root.arena(ArenaOptions::default()).unwrap();
-    let key = arena.put("scope payload".into()).unwrap();
-    let id = arena.arena_id().unwrap();
+    let scope = root.scope(ScopeOptions::default()).unwrap();
+    let key = scope.put("scope payload".into()).unwrap();
+    let id = scope.scope_id().unwrap();
 
     let writer = Connection::open(&path).unwrap();
     writer
@@ -310,10 +310,10 @@ fn reopen_migrated_database_while_another_connection_writes() {
         .unwrap();
 
     let reopened = SqliteCas::open(&path).unwrap().into_dyn();
-    let reopened_arena = reopened.open_arena(id).unwrap();
-    check(&reopened_arena, &[key]);
+    let reopened_scope = reopened.open_scope(id).unwrap();
+    check(&reopened_scope, &[key]);
     writer.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(reopened_arena.close().unwrap(), counted(1, 13));
+    assert_eq!(reopened_scope.close().unwrap(), counted(1, 13));
 }
 
 #[test]
@@ -333,12 +333,12 @@ fn sqlite_legacy_data_and_hash_aliases() {
     let root = SqliteCas::open_with(&path, Sha256Policy::Always)
         .unwrap()
         .into_dyn();
-    let arena = root.arena(ArenaOptions::default()).unwrap();
-    let key = arena.put("alias".into()).unwrap();
+    let scope = root.scope(ScopeOptions::default()).unwrap();
+    let key = scope.put("alias".into()).unwrap();
     let sha = Sha256::of(b"alias").into();
     check(&root, &[old.into(), key, sha]);
-    assert!(arena.delete(&sha).unwrap());
-    assert_eq!(arena.gc().unwrap(), counted(1, 5));
+    assert!(scope.delete(&sha).unwrap());
+    assert_eq!(scope.gc().unwrap(), counted(1, 5));
     assert!(!root.has(&sha).unwrap());
     assert!(!root.has(&key).unwrap());
     check(&root, &[old.into()]);
@@ -347,9 +347,9 @@ fn sqlite_legacy_data_and_hash_aliases() {
 #[test]
 fn concurrent_readers_writers_and_close_across_handles() {
     fn race(root: Arc<dyn Cas>, second: Arc<dyn Cas>) {
-        let a = root.arena(ArenaOptions::default()).unwrap();
-        let b = root.arena(ArenaOptions::default()).unwrap();
-        let peer_b = second.open_arena(b.arena_id().unwrap()).unwrap();
+        let a = root.scope(ScopeOptions::default()).unwrap();
+        let b = root.scope(ScopeOptions::default()).unwrap();
+        let peer_b = second.open_scope(b.scope_id().unwrap()).unwrap();
         let bytes = Bytes::from(vec![0x42; 8192]);
         let leaf = b.put(bytes.clone()).unwrap();
         let node = link(&*b, &[leaf]);
@@ -402,8 +402,8 @@ fn concurrent_readers_writers_and_close_across_handles() {
 #[test]
 fn selective_collection_agrees_with_a_claim_set_model() {
     both(|root| {
-        let arenas: Vec<_> = (0..4)
-            .map(|_| root.arena(ArenaOptions::default()).unwrap())
+        let scopes: Vec<_> = (0..4)
+            .map(|_| root.scope(ScopeOptions::default()).unwrap())
             .collect();
         let mut claims: [HashSet<usize>; 4] = std::array::from_fn(|_| HashSet::new());
         let payloads: Vec<_> = (1..=37).map(|n| vec![n as u8; n]).collect();
@@ -415,13 +415,13 @@ fn selective_collection_agrees_with_a_claim_set_model() {
             let scope = (state >> 32) as usize % 4;
             let index = (state >> 40) as usize % keys.len();
             if state >> 63 == 0 {
-                let key = arenas[scope].put(payloads[index].clone().into()).unwrap();
+                let key = scopes[scope].put(payloads[index].clone().into()).unwrap();
                 assert_eq!(key, keys[index]);
                 claims[scope].insert(index);
                 stored.insert(index);
             } else {
                 assert_eq!(
-                    arenas[scope].delete(&keys[index]).unwrap(),
+                    scopes[scope].delete(&keys[index]).unwrap(),
                     claims[scope].remove(&index)
                 );
             }
@@ -449,26 +449,26 @@ fn aborted_sqlite_close_and_gc_roll_back_every_change() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cas.db");
     let root = SqliteCas::open(&path).unwrap().into_dyn();
-    let arena = root.arena(options(RetentionPolicy::PinOnly)).unwrap();
-    let id = arena.arena_id().unwrap();
-    let loose = arena.put("loose".into()).unwrap();
-    let kept = arena.put("kept".into()).unwrap();
-    arena.pin(&kept).unwrap();
+    let scope = root.scope(options(RetentionPolicy::PinOnly)).unwrap();
+    let id = scope.scope_id().unwrap();
+    let loose = scope.put("loose".into()).unwrap();
+    let kept = scope.put("kept".into()).unwrap();
+    scope.pin(&kept).unwrap();
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER fail_delete BEFORE DELETE ON blobs
          BEGIN SELECT RAISE(ABORT, 'forced GC failure'); END;",
     )
     .unwrap();
-    assert!(arena.gc().is_err());
-    assert!(arena.close().is_err());
-    drop((arena, root));
+    assert!(scope.gc().is_err());
+    assert!(scope.close().is_err());
+    drop((scope, root));
     let root = SqliteCas::open(&path).unwrap().into_dyn();
-    let arena = root.open_arena(id).unwrap();
-    assert!(!arena.arena_info().unwrap().closed);
+    let scope = root.open_scope(id).unwrap();
+    assert!(!scope.scope_info().unwrap().closed);
     check(&root, &[loose, kept]);
     db.execute_batch("DROP TRIGGER fail_delete").unwrap();
-    assert_eq!(arena.close().unwrap(), counted(1, 5));
+    assert_eq!(scope.close().unwrap(), counted(1, 5));
     check(&root, &[kept]);
     assert_eq!(
         db.query_row_with("SELECT COUNT(*) FROM pragma_foreign_key_check", (), |row| {

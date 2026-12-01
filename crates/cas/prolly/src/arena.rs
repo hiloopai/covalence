@@ -1,3 +1,9 @@
+//! In-memory handles for Prolly maps.
+//!
+//! - **Scope** (`covalence_cas_trait::ScopeId`) is a store-local CAS lifetime and garbage-collection retention scope.
+//! - **Domain** (`covalence_cas_object_index::DomainId`) is a persistent 256-bit numbering domain for mutable objects.
+//! - **Arena** (`covalence_cas_prolly::Arena`, upcoming `BlobArena` and `FsArena`) is an in-memory `u32`-indexed handle slab over a shared CAS.
+
 use std::sync::Arc;
 
 use covalence_cas_trait::Cas;

@@ -1,7 +1,7 @@
 #![cfg(feature = "retention")]
 
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_object_index::{ArenaServer, ClaimKind, Limits};
+use covalence_cas_object_index::{ClaimKind, DomainServer, Limits};
 use covalence_cas_trait::{Cas, Put};
 use covalence_lib_cid::{Bdasl, Cid, Codec, HashFn};
 use covalence_lib_dasl::Value;
@@ -37,7 +37,7 @@ fn independent_claims_replay_lean_vectors() {
         let shared = Cid::<Bdasl>::of(Codec::Raw, HashFn::Blake3, bytes);
         let _: Cid = source.put(bytes.to_vec().into()).unwrap();
         let dir = TempDir::new().unwrap();
-        let mut server = ArenaServer::open(dir.path().join("server.db")).unwrap();
+        let mut server = DomainServer::open(dir.path().join("server.db")).unwrap();
         let kinds: Vec<_> = case["guards"]
             .as_array()
             .unwrap()

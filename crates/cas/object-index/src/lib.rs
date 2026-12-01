@@ -10,10 +10,10 @@ use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
 
-#[cfg(feature = "retention")]
-mod arena;
 pub mod assembly;
 pub mod citation;
+#[cfg(feature = "retention")]
+mod domain;
 mod history;
 mod merge;
 pub mod plan;
@@ -22,7 +22,7 @@ mod policy;
 mod retention;
 mod shared;
 #[cfg(feature = "retention")]
-pub use arena::{ArenaServer, ClaimKind, Published};
+pub use domain::{ClaimKind, DomainServer, Published};
 pub use history::{Admission, Commit, Limits};
 pub use merge::{AliasRemap, Conflict, MergeKey, MergeLimits, MergeResult, Pending};
 pub use policy::{MergeRule, PolicyMap};
@@ -39,7 +39,7 @@ pub struct ObjectId(pub O256);
 
 /// A stable 256-bit identity assigned to a numbering domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ArenaId(pub O256);
+pub struct DomainId(pub O256);
 
 /// Errors reading or editing one object-index snapshot.
 #[derive(Debug, Snafu)]
@@ -82,18 +82,18 @@ pub enum Error {
         /// The object being attached.
         id: ObjectId,
     },
-    /// This arena has allocated the largest representable number.
-    #[snafu(display("arena has exhausted its local numbers"))]
+    /// This domain has allocated the largest representable number.
+    #[snafu(display("domain has exhausted its local numbers"))]
     Exhausted,
-    /// The arena's stored counter is below a number that it already binds.
+    /// The domain's stored counter is below a number that it already binds.
     ///
     /// Only a damaged or foreign index has such rows, and
     /// [`ObjectIndex::admit_history`] rejects it. Numbering from that counter
-    /// would reuse a bound number, so nothing is numbered in the arena.
-    #[snafu(display("arena counter {counter} is below its bound number {bound}"))]
+    /// would reuse a bound number, so nothing is numbered in the domain.
+    #[snafu(display("domain counter {counter} is below its bound number {bound}"))]
     InconsistentCounter {
-        /// The arena whose rows disagree.
-        arena: ArenaId,
+        /// The domain whose rows disagree.
+        domain: DomainId,
         /// The stored counter: the highest number allocated, or zero.
         counter: u64,
         /// The lowest bound number above the counter.
@@ -198,9 +198,9 @@ fn content_link(value: Value) -> Result<Cid<Bdasl>, Error> {
     }
 }
 
-fn key(arena: ArenaId, tag: u8, suffix: &[u8]) -> Bytes {
+fn key(domain: DomainId, tag: u8, suffix: &[u8]) -> Bytes {
     let mut bytes = Vec::with_capacity(33 + suffix.len());
-    bytes.extend_from_slice(arena.0.as_bytes());
+    bytes.extend_from_slice(domain.0.as_bytes());
     bytes.push(tag);
     bytes.extend_from_slice(suffix);
     bytes.into()
@@ -426,15 +426,15 @@ impl ObjectIndex {
             .transpose()
     }
 
-    fn reverse(&self, arena: ArenaId, id: ObjectId) -> Result<Option<NonZeroU64>, Error> {
+    fn reverse(&self, domain: DomainId, id: ObjectId) -> Result<Option<NonZeroU64>, Error> {
         self.names
-            .get(&key(arena, 2, id.0.as_bytes()))?
+            .get(&key(domain, 2, id.0.as_bytes()))?
             .map(number)
             .transpose()
     }
 
-    fn forward(&self, arena: ArenaId, slot: NonZeroU64) -> Result<Option<ObjectId>, Error> {
-        let Some(value) = self.names.get(&key(arena, 1, &slot.get().to_be_bytes()))? else {
+    fn forward(&self, domain: DomainId, slot: NonZeroU64) -> Result<Option<ObjectId>, Error> {
+        let Some(value) = self.names.get(&key(domain, 1, &slot.get().to_be_bytes()))? else {
             return Ok(None);
         };
         let Value::Bytes(bytes) = value else {
@@ -448,59 +448,59 @@ impl ObjectIndex {
     }
 
     /// Look up a local number and check its reciprocal binding in this snapshot.
-    pub fn identify(&self, arena: ArenaId, slot: NonZeroU64) -> Result<Option<ObjectId>, Error> {
-        let Some(id) = self.forward(arena, slot)? else {
+    pub fn identify(&self, domain: DomainId, slot: NonZeroU64) -> Result<Option<ObjectId>, Error> {
+        let Some(id) = self.forward(domain, slot)? else {
             return Ok(None);
         };
-        if self.reverse(arena, id)? != Some(slot) {
+        if self.reverse(domain, id)? != Some(slot) {
             return Err(Error::InvalidRecord);
         }
         Ok(Some(id))
     }
 
-    /// Find an object's current number in an arena and check the reciprocal binding.
-    pub fn slot_for(&self, arena: ArenaId, id: ObjectId) -> Result<Option<NonZeroU64>, Error> {
-        let Some(slot) = self.reverse(arena, id)? else {
+    /// Find an object's current number in a domain and check the reciprocal binding.
+    pub fn slot_for(&self, domain: DomainId, id: ObjectId) -> Result<Option<NonZeroU64>, Error> {
+        let Some(slot) = self.reverse(domain, id)? else {
             return Ok(None);
         };
-        if self.forward(arena, slot)? != Some(id) {
+        if self.forward(domain, slot)? != Some(id) {
             return Err(Error::InvalidRecord);
         }
         Ok(Some(slot))
     }
 
-    /// Assign an existing object its first number in this arena, or return its existing one.
+    /// Assign an existing object its first number in this domain, or return its existing one.
     ///
     /// Errors:
     ///
     /// - [`Error::UnknownObject`] if this snapshot does not bind the object.
     /// - [`Error::InvalidRecord`] if the object's number rows disagree.
-    /// - [`Error::InconsistentCounter`] if the arena binds a number above its
-    ///   counter. Nothing is numbered in such an arena.
-    /// - [`Error::Exhausted`] if the arena has no numbers left.
-    pub fn attach(&self, arena: ArenaId, id: ObjectId) -> Result<(Self, NonZeroU64), Error> {
-        self.attach_with(arena, id, &Value::encode, || Ok(()))
+    /// - [`Error::InconsistentCounter`] if the domain binds a number above its
+    ///   counter. Nothing is numbered in such a domain.
+    /// - [`Error::Exhausted`] if the domain has no numbers left.
+    pub fn attach(&self, domain: DomainId, id: ObjectId) -> Result<(Self, NonZeroU64), Error> {
+        self.attach_with(domain, id, &Value::encode, || Ok(()))
     }
 
     fn attach_with<E: From<Error>>(
         &self,
-        arena: ArenaId,
+        domain: DomainId,
         id: ObjectId,
         encoder: &NodeEncoder<'_>,
         before_insert: impl FnOnce() -> Result<(), E>,
     ) -> Result<(Self, NonZeroU64), E> {
         self.content_cid(id)?.ok_or(Error::UnknownObject { id })?;
-        if let Some(slot) = self.slot_for(arena, id)? {
+        if let Some(slot) = self.slot_for(domain, id)? {
             return Ok((self.clone(), slot));
         }
         let slot = self
-            .counter(arena)?
+            .counter(domain)?
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
         before_insert()?;
-        let cursor_key = key(arena, 0, &[]);
-        let slot_key = key(arena, 1, &slot.get().to_be_bytes());
+        let cursor_key = key(domain, 0, &[]);
+        let slot_key = key(domain, 1, &slot.get().to_be_bytes());
         let names = self
             .names
             .apply_with_encoder(
@@ -510,7 +510,7 @@ impl ObjectIndex {
                         slot_key,
                         Value::Bytes(Bytes::copy_from_slice(id.0.as_bytes())),
                     ),
-                    Edit::Insert(key(arena, 2, id.0.as_bytes()), encode_number(slot)),
+                    Edit::Insert(key(domain, 2, id.0.as_bytes()), encode_number(slot)),
                 ],
                 encoder,
             )
@@ -530,36 +530,36 @@ impl ObjectIndex {
     /// Resolve a scoped number to its object and checked value at this version.
     pub fn resolve(
         &self,
-        arena: ArenaId,
+        domain: DomainId,
         slot: NonZeroU64,
     ) -> Result<Option<(ObjectId, Value)>, Error> {
-        let Some(id) = self.identify(arena, slot)? else {
+        let Some(id) = self.identify(domain, slot)? else {
             return Ok(None);
         };
         let value = self.get(id)?.ok_or(Error::InvalidRecord)?;
         Ok(Some((id, value)))
     }
-    /// The highest number allocated in an arena, or zero.
-    fn cursor(&self, arena: ArenaId) -> Result<u64, Error> {
+    /// The highest number allocated in a domain, or zero.
+    fn cursor(&self, domain: DomainId) -> Result<u64, Error> {
         Ok(self
             .names
-            .get(&key(arena, 0, &[]))?
+            .get(&key(domain, 0, &[]))?
             .map(number)
             .transpose()?
             .map_or(0, NonZeroU64::get))
     }
 
-    /// The arena's counter, after checking that it binds no higher number.
+    /// The domain's counter, after checking that it binds no higher number.
     ///
     /// Reads the counter row and one bounded range of number rows. Fails with
     /// [`Error::InconsistentCounter`] if a number above the counter is bound.
-    fn counter(&self, arena: ArenaId) -> Result<u64, Error> {
-        let counter = self.cursor(arena)?;
+    fn counter(&self, domain: DomainId) -> Result<u64, Error> {
+        let counter = self.cursor(domain)?;
         if let Some(from) = counter.checked_add(1).and_then(NonZeroU64::new)
-            && let Some(bound) = self.lowest_bound(arena, from, NonZeroU64::MAX)?
+            && let Some(bound) = self.lowest_bound(domain, from, NonZeroU64::MAX)?
         {
             return Err(Error::InconsistentCounter {
-                arena,
+                domain,
                 counter,
                 bound,
             });
@@ -567,15 +567,15 @@ impl ObjectIndex {
         Ok(counter)
     }
 
-    /// The lowest number from `from` through `to` that the arena binds.
+    /// The lowest number from `from` through `to` that the domain binds.
     fn lowest_bound(
         &self,
-        arena: ArenaId,
+        domain: DomainId,
         from: NonZeroU64,
         to: NonZeroU64,
     ) -> Result<Option<NonZeroU64>, Error> {
-        let start = key(arena, 1, &from.get().to_be_bytes());
-        let end = key(arena, 1, &to.get().to_be_bytes());
+        let start = key(domain, 1, &from.get().to_be_bytes());
+        let end = key(domain, 1, &to.get().to_be_bytes());
         let bounds = (Bound::Included(&start[..]), Bound::Included(&end[..]));
         let Some(entry) = self.names.range(bounds)?.next() else {
             return Ok(None);
@@ -601,47 +601,47 @@ impl ObjectIndex {
 
     /// Bind new numbers in one rewrite, writing the successor's blocks to `cas`.
     ///
-    /// Each arena's numbers must be distinct, extend its counter without a
+    /// Each domain's numbers must be distinct, extend its counter without a
     /// gap and be unbound in this snapshot; otherwise nothing is written.
     /// Callers check that the objects exist and are not yet numbered.
     fn bind_all(
         &self,
         cas: Arc<dyn Cas>,
-        rows: &[(ArenaId, ObjectId, NonZeroU64)],
+        rows: &[(DomainId, ObjectId, NonZeroU64)],
     ) -> Result<Self, Error> {
         let base = self.rebase(cas.clone());
         let mut ranges = std::collections::BTreeMap::new();
         let mut edits = Vec::with_capacity(rows.len() * 2 + 1);
-        for &(arena, id, slot) in rows {
-            let (first, last, count) = ranges.entry(arena).or_insert((slot, slot, 0u64));
+        for &(domain, id, slot) in rows {
+            let (first, last, count) = ranges.entry(domain).or_insert((slot, slot, 0u64));
             *first = (*first).min(slot);
             *last = (*last).max(slot);
             *count += 1;
             edits.push(Edit::Insert(
-                key(arena, 1, &slot.get().to_be_bytes()),
+                key(domain, 1, &slot.get().to_be_bytes()),
                 Value::Bytes(Bytes::copy_from_slice(id.0.as_bytes())),
             ));
             edits.push(Edit::Insert(
-                key(arena, 2, id.0.as_bytes()),
+                key(domain, 2, id.0.as_bytes()),
                 encode_number(slot),
             ));
         }
-        for (arena, (first, last, count)) in ranges {
-            let counter = base.cursor(arena)?;
+        for (domain, (first, last, count)) in ranges {
+            let counter = base.cursor(domain)?;
             let contiguous = last.get() - first.get() + 1 == count;
             if !contiguous || counter.checked_add(1) != Some(first.get()) {
                 return Err(Error::InvalidRecord);
             }
             // Every destination, not just the first: a damaged counter can
             // sit below numbers that are already bound and acknowledged.
-            if let Some(bound) = base.lowest_bound(arena, first, last)? {
+            if let Some(bound) = base.lowest_bound(domain, first, last)? {
                 return Err(Error::InconsistentCounter {
-                    arena,
+                    domain,
                     counter,
                     bound,
                 });
             }
-            edits.push(Edit::Insert(key(arena, 0, &[]), encode_number(last)));
+            edits.push(Edit::Insert(key(domain, 0, &[]), encode_number(last)));
         }
         edits.sort_by(|a, b| a.key().cmp(b.key()));
         let names = base.names.apply(edits)?;

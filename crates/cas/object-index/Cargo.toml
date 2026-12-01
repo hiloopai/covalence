@@ -1,6 +1,6 @@
 [package]
 name = "covalence-cas-object-index"
-description = "Versioned global object identities and arena-local numbers on a CAS"
+description = "Versioned global object identities and domain-local numbers on a CAS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,17 +1,21 @@
 # Scoped object index
 
-This experimental Rust API keeps a mutable object's identity across edits and gives it a short number in each arena that uses it. A content-addressed store (CAS) holds the bytes. A [CID](https://dasl.ing/cid.html) names one immutable version of those bytes. Object and arena IDs wrap a caller-assigned 256-bit GUID. [DASL](https://dasl.ing/) defines the data model. [DRISL](https://dasl.ing/drisl.html) is its deterministic encoding. Local numbers start at one.
+This experimental Rust API keeps a mutable object's identity across edits and gives it a short number in each domain that uses it. A content-addressed store (CAS) holds the bytes. A [CID](https://dasl.ing/cid.html) names one immutable version of those bytes. Object and domain IDs wrap a caller-assigned 256-bit GUID. [DASL](https://dasl.ing/) defines the data model. [DRISL](https://dasl.ing/drisl.html) is its deterministic encoding. Local numbers start at one.
+
+- **Scope** (`covalence_cas_trait::ScopeId`) is a store-local CAS lifetime and garbage-collection retention scope.
+- **Domain** (`covalence_cas_object_index::DomainId`) is a persistent 256-bit numbering domain for mutable objects.
+- **Arena** (`covalence_cas_prolly::Arena`, upcoming `BlobArena` and `FsArena`) is an in-memory `u32`-indexed handle slab over a shared CAS.
 
 ```rust
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_object_index::{ArenaId, ObjectId, ObjectIndex};
+use covalence_cas_object_index::{DomainId, ObjectId, ObjectIndex};
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::O256;
 use covalence_lib_dasl::Value;
 
 let cas = MemoryCas::default().into_dyn();
 let task = ObjectId(O256::from_array([1; 32]));
-let repo = ArenaId(O256::from_array([2; 32]));
+let repo = DomainId(O256::from_array([2; 32]));
 let draft = ObjectIndex::empty(cas.clone())?.put(task, &Value::Null)?;
 let (first, local) = draft.attach(repo, task)?;
 let edited = first.put(task, &Value::String("done".into()))?;
@@ -25,9 +29,9 @@ assert_eq!(edited.get(task)?, Some(Value::String("done".into())));
 
 The descriptor is a [DRISL](https://dasl.ing/drisl.html) map with three fields. `$type` is `vc.cov.object-index.v1`. `objects` and `names` are links to persistent Prolly maps. The primary `objects` map has 32-byte object IDs as keys and links to ordinary [DASL](https://dasl.ing/) values as entries. `objects_root()` supports equality and map differences independently of local numbering.
 
-The auxiliary `names` map has three kinds of row. Keys start with the 32 arena-ID bytes. Tag byte 0 with an empty suffix records the highest allocated number. Tag 1 with a number suffix yields the object ID. Tag 2 with an object-ID suffix yields that object's number. Numbers use eight unsigned big-endian bytes in keys and byte-string values. All content links, both map roots and map child links are native DASL links traversable from the version descriptor. IDs and local numbers are byte strings. Object content uses raw or DRISL CIDs with BLAKE3 or SHA-256. Reading a raw binding through the value API returns a byte string.
+The auxiliary `names` map has three kinds of row. Keys start with the 32 domain-ID bytes. Tag byte 0 with an empty suffix records the highest allocated number. Tag 1 with a number suffix yields the object ID. Tag 2 with an object-ID suffix yields that object's number. Numbers use eight unsigned big-endian bytes in keys and byte-string values. All content links, both map roots and map child links are native DASL links traversable from the version descriptor. IDs and local numbers are byte strings. Object content uses raw or DRISL CIDs with BLAKE3 or SHA-256. Reading a raw binding through the value API returns a byte string.
 
-`attach` allocates in a derived snapshot and preserves aliases in that lineage. `slot_for` performs the reverse lookup without allocating. Numbers can differ across arenas. Repeating an attachment in the same state returns the same root and number. `put` sets the current value and retains earlier immutable versions wherever their roots are retained. A present null has the ordinary CID of the encoded null value. An unknown object or slot yields `Ok(None)` on lookup. A missing linked block, failed store read, or malformed encountered record yields an error.
+`attach` allocates in a derived snapshot and preserves aliases in that lineage. `slot_for` performs the reverse lookup without allocating. Numbers can differ across domains. Repeating an attachment in the same state returns the same root and number. `put` sets the current value and retains earlier immutable versions wherever their roots are retained. A present null has the ordinary CID of the encoded null value. An unknown object or slot yields `Ok(None)` on lookup. A missing linked block, failed store read, or malformed encountered record yields an error.
 
 A caller publishing a head must compare the expected head generation and publish the entire candidate root atomically. Two forks can independently allocate the same next number to different objects. Only expose a new canonical number after that publish is acknowledged. A losing writer replays the attachment on the winning state by object ID. A provisional handle is meaningful when paired with its source snapshot. Retrying a detached edit on the same root and inputs produces the same result. This prototype implements append-only object identities and local membership.
 
@@ -80,7 +84,7 @@ available with retention disabled and use no SQLite dependency in that build.
 optional profile. A native DASL link carries an immutable CID.
 [`AtCutCitation`](citation::AtCutCitation) names the commit, object and value
 CID of one asserted binding. [`AliasCitation`](citation::AliasCitation) resolves
-an arena-local number at a chosen commit.
+a domain-local number at a chosen commit.
 
 [`verify_binding`](citation::verify_binding) checks the index lookup against
 the asserted full CID. [`verify_binding_with_value`](citation::verify_binding_with_value)
@@ -114,7 +118,7 @@ for a named observation while preserving each layout's original CID.
 
 - For a binding on which both sides agree, take their binding. If only one differs from the base, take that side's binding. These decisions compare links, not payload bytes.
 - Otherwise, a rule from the policy decides. `manual` records a conflict. `fields` applies the same three-way comparison to the union of top-level DASL map fields. It treats an absent base row as an empty map, not a present null. A non-map operand, an absent side, or an incompatible field change conflicts the whole row. For conflicts and pending rows, the draft retains the first parent's binding, including absence.
-- Alias membership is append-only. Keep the first parent's assignments and replay differing assignments from the second parent in arena and original-number order. Reuse a number already assigned to the same object in the first parent; otherwise append after the current counter. Report every changed second-parent number with its arena and object ID. A second-parent number remains meaningful at that parent's snapshot, including across successive merges. Reversing parent order can change both the state and the commit CID.
+- Alias membership is append-only. Keep the first parent's assignments and replay differing assignments from the second parent in domain and original-number order. Reuse a number already assigned to the same object in the first parent; otherwise append after the current counter. Report every changed second-parent number with its domain and object ID. A second-parent number remains meaningful at that parent's snapshot, including across successive merges. Reversing parent order can change both the state and the commit CID.
 
 `PolicyMap::store` writes a `vc.cov.merge-policy.v1` record: `$type`, a Prolly map link `objects` containing 32-byte object IDs and rule strings, and the rule strings `object_default` and `relation_default`. Rule strings are `manual` or `fields`. Relation pairs use the relation default. Policy selection is explicit and does not read wall clocks or caller metadata.
 
@@ -125,16 +129,16 @@ A missing payload needed by the selected rule produces a pending row. A concurre
 ## Shared numbering head
 
 `SharedHead` serves many writers that number objects on one shared head,
-for example a busy repository arena. It gives the same numbers as attaching
+for example a busy repository domain. It gives the same numbers as attaching
 each object in turn and publishing every successor, in the order the writers
 took its lock. That lock admits writers first come, first served, and only
 covers reserving a number in memory. One waiting writer then rewrites the
 index once for all waiting reservations, stores the new blocks through the
 caller's `GroupStore` and publishes the successor as one generation.
 
-- Numbers in each arena stay dense, and an object keeps its first number,
+- Numbers in each domain stay dense, and an object keeps its first number,
   including when several writers attach it at once.
-- A bound number is never assigned again. An arena whose stored counter is
+- A bound number is never assigned again. A domain whose stored counter is
   below one of its bound numbers, which only a damaged or foreign index has,
   is refused with `Error::InconsistentCounter`. Each group also checks all of
   its numbers against the published head before anything is stored.
@@ -157,10 +161,10 @@ The model also covers reopened heads whose counter disagrees with their
 bindings: `acked_never_rebound` proves that no acknowledged number is ever
 rebound, from any stored head.
 
-## Local arena authority
+## Local domain authority
 
-Enable the `retention` feature to use `ArenaServer`. A new database generates
-a random arena ID and persists it before serving requests. Reopening the same
+Enable the `retention` feature to use `DomainServer`. A new database generates
+a random domain ID and persists it before serving requests. Reopening the same
 database preserves its ID and numbering. A database restored as the same
 logical server keeps that identity. To create an independent server, open a
 fresh database and copy the closures it should serve.

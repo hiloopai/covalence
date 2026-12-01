@@ -204,13 +204,13 @@ impl ObjectIndex {
             charge(&mut admission.rows, 1, limit)?;
             index_work()?;
             let (key, value) = entry?;
-            let Some((arena, rest)) = key.split_at_checked(32) else {
+            let Some((domain, rest)) = key.split_at_checked(32) else {
                 return Err(Error::InvalidRecord);
             };
-            let arena = array::<32>(arena)?;
+            let domain = array::<32>(domain)?;
             match rest {
                 [0] => {
-                    counters.insert(arena, number(value)?.get());
+                    counters.insert(domain, number(value)?.get());
                 }
                 [1, suffix @ ..] => {
                     let n = u64::from_be_bytes(array::<8>(suffix)?);
@@ -218,25 +218,25 @@ impl ObjectIndex {
                         return Err(Error::InvalidRecord);
                     };
                     let id = array::<32>(&bytes)?;
-                    if !objects.contains(&id) || forwards.insert((arena, id), n).is_some() {
+                    if !objects.contains(&id) || forwards.insert((domain, id), n).is_some() {
                         return Err(Error::InvalidRecord);
                     }
-                    // The counter row sorts before any forward row in its arena.
-                    let count = counters.get(&arena).ok_or(Error::InvalidRecord)?;
+                    // The counter row sorts before any forward row in its domain.
+                    let count = counters.get(&domain).ok_or(Error::InvalidRecord)?;
                     if n == 0 || n > *count {
                         return Err(Error::InvalidRecord);
                     }
                 }
                 [2, suffix @ ..] => {
-                    reverses.insert((arena, array::<32>(suffix)?), number(value)?.get());
+                    reverses.insert((domain, array::<32>(suffix)?), number(value)?.get());
                 }
                 _ => return Err(Error::InvalidRecord),
             }
         }
         // Distinct forward keys in [1, high] with exactly high rows imply no holes.
         let mut counts = BTreeMap::<_, u64>::new();
-        for (arena, _) in forwards.keys() {
-            *counts.entry(*arena).or_default() += 1;
+        for (domain, _) in forwards.keys() {
+            *counts.entry(*domain).or_default() += 1;
         }
         if forwards != reverses || counts != counters {
             return Err(Error::InvalidRecord);
@@ -332,23 +332,23 @@ mod tests {
     #[test]
     fn admission_rejects_foreign_alias_rows_even_when_hashes_are_correct() {
         let cas = MemoryCas::default().into_dyn();
-        let arena = ArenaId(O256::from_array([8; 32]));
+        let domain = DomainId(O256::from_array([8; 32]));
         let id = ObjectId(O256::from_array([1; 32]));
         let s = ObjectIndex::empty(cas.clone())
             .unwrap()
             .put(id, &Value::Null)
             .unwrap();
-        let (s, n) = s.attach(arena, id).unwrap();
+        let (s, n) = s.attach(domain, id).unwrap();
         let two = encode_number(n.checked_add(1).unwrap());
-        let one_key = key(arena, 1, &n.get().to_be_bytes());
-        let reverse_key = key(arena, 2, id.0.as_bytes());
+        let one_key = key(domain, 1, &n.get().to_be_bytes());
+        let reverse_key = key(domain, 2, id.0.as_bytes());
         let candidates = [
             s.names.remove(reverse_key.clone()).unwrap(),
             s.names.insert(reverse_key, two.clone()).unwrap(),
-            s.names.insert(key(arena, 0, &[]), two).unwrap(),
+            s.names.insert(key(domain, 0, &[]), two).unwrap(),
             s.names
                 .insert(
-                    key(arena, 1, &0u64.to_be_bytes()),
+                    key(domain, 1, &0u64.to_be_bytes()),
                     s.names.get(&one_key).unwrap().unwrap(),
                 )
                 .unwrap(),

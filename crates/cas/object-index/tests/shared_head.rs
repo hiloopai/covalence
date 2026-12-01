@@ -18,7 +18,7 @@ use std::{
 
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_object_index::{
-    ArenaId, Attached, Error, GroupStore, ObjectId, ObjectIndex, SharedHead,
+    Attached, DomainId, Error, GroupStore, ObjectId, ObjectIndex, SharedHead,
 };
 #[cfg(feature = "retention")]
 use covalence_cas_sqlite::SqliteCas;
@@ -38,8 +38,8 @@ fn object(n: u64) -> ObjectId {
     ObjectId(guid(n))
 }
 
-fn arena(n: u64) -> ArenaId {
-    ArenaId(guid(n))
+fn domain(n: u64) -> DomainId {
+    DomainId(guid(n))
 }
 
 fn index(cas: Arc<dyn Cas>, objects: u64) -> Result<ObjectIndex, Error> {
@@ -128,7 +128,7 @@ fn pair(attached: &Attached) -> serde_json::Value {
 }
 
 #[test]
-fn hot_arena_numbers_are_dense_and_published_before_acknowledgment()
+fn hot_domain_numbers_are_dense_and_published_before_acknowledgment()
 -> Result<(), Box<dyn std::error::Error>> {
     const THREADS: u64 = 16;
     const EACH: u64 = 150;
@@ -147,7 +147,7 @@ fn hot_arena_numbers_are_dense_and_published_before_acknowledgment()
                     (0..EACH)
                         .map(|i| {
                             let n = 1 + lane + i * THREADS;
-                            (n, shared.attach(arena(1), object(n)).unwrap())
+                            (n, shared.attach(domain(1), object(n)).unwrap())
                         })
                         .collect::<Vec<_>>()
                 })
@@ -179,13 +179,13 @@ fn hot_arena_numbers_are_dense_and_published_before_acknowledgment()
         // The head stored for the acknowledged generation already binds it.
         let stored = ObjectIndex::open(cas.clone(), heads[&attached.generation])?;
         assert_eq!(
-            stored.identify(arena(1), attached.number)?,
+            stored.identify(domain(1), attached.number)?,
             Some(object(*n))
         );
-        assert_eq!(head.slot_for(arena(1), object(*n))?, Some(attached.number));
+        assert_eq!(head.slot_for(domain(1), object(*n))?, Some(attached.number));
     }
     let next = NonZeroU64::new(THREADS * EACH + 1).unwrap();
-    assert_eq!(head.identify(arena(1), next)?, None);
+    assert_eq!(head.identify(domain(1), next)?, None);
     Ok(())
 }
 
@@ -197,17 +197,17 @@ fn concurrent_writers_of_one_object_share_its_first_number()
     let shared = SharedHead::new(index(cas.clone(), 2)?, 0, gate.store(cas));
     let numbers: Vec<u64> = thread::scope(|s| {
         let workers: Vec<_> = (0..16)
-            .map(|_| s.spawn(|| shared.attach(arena(3), object(2)).unwrap().number.get()))
+            .map(|_| s.spawn(|| shared.attach(domain(3), object(2)).unwrap().number.get()))
             .collect();
         workers.into_iter().map(|w| w.join().unwrap()).collect()
     });
     assert_eq!(numbers, vec![1; 16]);
     let (head, generation) = shared.head();
     assert_eq!(generation, 1);
-    assert_eq!(head.slot_for(arena(3), object(1))?, None);
-    assert_eq!(shared.attach(arena(3), object(1))?.number.get(), 2);
+    assert_eq!(head.slot_for(domain(3), object(1))?, None);
+    assert_eq!(shared.attach(domain(3), object(1))?.number.get(), 2);
     assert!(matches!(
-        shared.attach(arena(3), object(9)),
+        shared.attach(domain(3), object(9)),
         Err(Error::UnknownObject { .. })
     ));
     Ok(())
@@ -219,9 +219,9 @@ fn failed_group_fails_its_followers_and_leaves_no_gap() -> Result<(), Box<dyn st
     let gate = Arc::new(Gate::default());
     let shared = SharedHead::new(index(cas.clone(), 3)?, 0, gate.store(cas));
     let (first, second) = thread::scope(|s| {
-        let first = s.spawn(|| shared.attach(arena(5), object(1)));
+        let first = s.spawn(|| shared.attach(domain(5), object(1)));
         gate.wait_entered(1);
-        let second = s.spawn(|| shared.attach(arena(5), object(2)));
+        let second = s.spawn(|| shared.attach(domain(5), object(2)));
         // Usually queued behind the failing group; either way it must not
         // see number 1 published by the failed group.
         thread::sleep(std::time::Duration::from_millis(50));
@@ -236,14 +236,14 @@ fn failed_group_fails_its_followers_and_leaves_no_gap() -> Result<(), Box<dyn st
         assert!(matches!(error, Error::Aborted), "{error}");
     }
     let (head, _) = shared.head();
-    assert_eq!(head.slot_for(arena(5), object(1))?, None);
+    assert_eq!(head.slot_for(domain(5), object(1))?, None);
     let second = match second {
         Ok(attached) => attached.number.get(),
-        Err(_) => shared.attach(arena(5), object(2))?.number.get(),
+        Err(_) => shared.attach(domain(5), object(2))?.number.get(),
     };
     assert_eq!(second, 1);
-    assert_eq!(shared.attach(arena(5), object(1))?.number.get(), 2);
-    assert_eq!(shared.attach(arena(5), object(3))?.number.get(), 3);
+    assert_eq!(shared.attach(domain(5), object(1))?.number.get(), 2);
+    assert_eq!(shared.attach(domain(5), object(3))?.number.get(), 3);
     Ok(())
 }
 
@@ -256,7 +256,7 @@ fn replay_lean_group_commit() -> Result<(), Box<dyn std::error::Error>> {
     let base = index(cas.clone(), 8)?;
     let gate = Arc::new(Gate::default());
     let shared = SharedHead::new(base.clone(), 0, gate.store(cas.clone()));
-    let a = arena(11);
+    let a = domain(11);
 
     gate.allow(true);
     let first = shared.attach(a, object(1))?;
@@ -370,7 +370,7 @@ fn replay_lean_group_commit() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "retention")]
 const OBJECTS: u64 = 240;
 #[cfg(feature = "retention")]
-const KILL_ARENA: u64 = 77;
+const KILL_DOMAIN: u64 = 77;
 
 #[cfg(feature = "retention")]
 fn head_file(dir: &Path) -> std::path::PathBuf {
@@ -429,7 +429,7 @@ fn shared_head_worker() -> Result<(), Box<dyn std::error::Error>> {
             let shared = &shared;
             s.spawn(move || {
                 for n in (1 + lane..=OBJECTS).step_by(8) {
-                    let attached = shared.attach(arena(KILL_ARENA), object(n)).unwrap();
+                    let attached = shared.attach(domain(KILL_DOMAIN), object(n)).unwrap();
                     report(&format!(
                         "ack {n} {} {}\n",
                         attached.number, attached.generation
@@ -497,7 +497,7 @@ fn check_recovered(
     let (head, generation) = read_head(dir, cas)?;
     let mut seen = BTreeSet::new();
     let mut count = 0;
-    while let Some(id) = head.identify(arena(KILL_ARENA), NonZeroU64::new(count + 1).unwrap())? {
+    while let Some(id) = head.identify(domain(KILL_DOMAIN), NonZeroU64::new(count + 1).unwrap())? {
         assert!(seen.insert(id), "object numbered twice");
         count += 1;
     }
@@ -507,7 +507,7 @@ fn check_recovered(
             "acknowledged an unrecorded head"
         );
         let number = NonZeroU64::new(number).unwrap();
-        assert_eq!(head.identify(arena(KILL_ARENA), number)?, Some(object(n)));
+        assert_eq!(head.identify(domain(KILL_DOMAIN), number)?, Some(object(n)));
         assert!(number.get() <= count);
     }
     Ok(count)

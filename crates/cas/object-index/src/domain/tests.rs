@@ -43,7 +43,7 @@ fn worker() {
             std::process::exit(HALTED);
         }
     };
-    let mut server = ArenaServer::open(path).unwrap();
+    let mut server = DomainServer::open(path).unwrap();
     if operation == "restart" {
         let (_, object, _, _) = object_fixture();
         let number = NonZeroU64::new(stop as u64).unwrap();
@@ -79,7 +79,7 @@ fn worker() {
 
 fn run_worker(path: &Path, operation: &str, stop: usize) -> std::process::Output {
     Command::new(env::current_exe().unwrap())
-        .args(["--exact", "arena::tests::worker", "--nocapture"])
+        .args(["--exact", "domain::tests::worker", "--nocapture"])
         .env("COV_G5_WORKER_DB", path)
         .env("COV_G5_WORKER_OP", operation)
         .env("COV_G5_WORKER_STOP", stop.to_string())
@@ -104,7 +104,7 @@ fn every_durable_checkpoint_recovers() {
     let old_root = crate::store(&source, &Value::Bool(false)).unwrap();
     for operation in ["copy", "publish", "collect"] {
         let prepare = |db: &Path| {
-            let mut server = ArenaServer::open(db).unwrap();
+            let mut server = DomainServer::open(db).unwrap();
             if operation != "copy" {
                 server.copy(&source, root, LIMITS, "one").unwrap();
             }
@@ -130,7 +130,7 @@ fn every_durable_checkpoint_recovers() {
                 "{operation} {stop}: {output:?}"
             );
             let committed = stop == steps;
-            let mut server = ArenaServer::open(&db).unwrap();
+            let mut server = DomainServer::open(&db).unwrap();
             match operation {
                 "copy" => {
                     assert_eq!(server.has_copy(root, "one").unwrap(), committed);
@@ -172,7 +172,7 @@ fn independent_processes_reopen_after_moving_retained_versions() {
     let mut ids = Vec::new();
     for suffix in ["a", "b"] {
         let db = dir.path().join(suffix);
-        let mut server = ArenaServer::open(&db).unwrap();
+        let mut server = DomainServer::open(&db).unwrap();
         ids.push(server.id());
         for (name, root) in [("old", old), ("new", new)] {
             server.copy(source.as_ref(), root, LIMITS, "one").unwrap();
@@ -201,7 +201,7 @@ fn independent_processes_reopen_after_moving_retained_versions() {
             "COV_G5_ID=",
         );
         assert_eq!(actual, expected_id);
-        let mut server = ArenaServer::open(&db).unwrap();
+        let mut server = DomainServer::open(&db).unwrap();
         for root in [old, new] {
             server.replicate(root, LIMITS, "two").unwrap();
         }
@@ -231,7 +231,7 @@ fn independent_processes_reopen_after_moving_retained_versions() {
             );
             assert_eq!(actual, expected_id);
         }
-        let mut server = ArenaServer::open(&db).unwrap();
+        let mut server = DomainServer::open(&db).unwrap();
         assert!(server.retire(number).unwrap());
         assert!(!server.retire(number).unwrap());
         assert!(server.resolve("old", number).unwrap().is_none());
@@ -244,7 +244,7 @@ fn independent_processes_reopen_after_moving_retained_versions() {
         assert!(server.assign("old", object).unwrap() > number);
     }
     assert_ne!(ids[0], ids[1]);
-    let fresh = ArenaServer::open(dir.path().join("fresh")).unwrap();
+    let fresh = DomainServer::open(dir.path().join("fresh")).unwrap();
     assert!(!ids.contains(&fresh.id()));
 }
 
@@ -260,7 +260,7 @@ fn strace_worker(db: &Path, operation: &str, syscall: &str, when: usize) -> std:
         .arg(format!("--trace={syscall}"))
         .arg(format!("--inject={syscall}:signal=KILL:when={when}"))
         .arg(env::current_exe().unwrap())
-        .args(["--exact", "arena::tests::worker", "--nocapture"])
+        .args(["--exact", "domain::tests::worker", "--nocapture"])
         .env("COV_G5_WORKER_DB", db)
         .env("COV_G5_WORKER_OP", operation)
         .env("COV_G5_WORKER_STOP", "0")
@@ -282,7 +282,7 @@ fn sigkill_at_each_wal_write_or_sync_recovers() {
     let mut total = 0;
     for operation in ["copy", "publish", "collect"] {
         let prepare = |db: &Path| {
-            let mut server = ArenaServer::open(db).unwrap();
+            let mut server = DomainServer::open(db).unwrap();
             if operation != "copy" {
                 server.copy(&source, root, LIMITS, "one").unwrap();
             }
@@ -306,7 +306,7 @@ fn sigkill_at_each_wal_write_or_sync_recovers() {
                     break;
                 }
                 kills += 1;
-                let mut server = ArenaServer::open(&db).unwrap();
+                let mut server = DomainServer::open(&db).unwrap();
                 let committed = match operation {
                     "copy" => {
                         let copied = server.has_copy(root, "one").unwrap();

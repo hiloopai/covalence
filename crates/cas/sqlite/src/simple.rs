@@ -40,8 +40,8 @@ use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
 use covalence_lib_sqlite::{self as sqlite, Blob, Connection, ResultCode, Statement, Transaction};
 
-#[path = "arena.rs"]
-mod arena;
+#[path = "scope.rs"]
+mod scope;
 
 /// A store in SQLite.
 ///
@@ -81,7 +81,7 @@ mod arena;
 /// - [`Cas::info`] is `{"name": "sqlite", "id": <hex id or null>}`;
 ///   [`Cas::stats`] counts `blocks` and the `bytes` of inline data.
 ///
-/// Arena metadata, write claims and checked closure pins persist across
+/// Scope metadata, write claims and checked closure pins persist across
 /// reopens. Reader guards use persistent claims so other connections honor
 /// them. A process that exits without releasing a guard leaves its claim
 /// in the database. See [`Cas::hold`] for guard semantics.
@@ -221,7 +221,7 @@ impl SimpleSqliteCas {
     /// policy recorded there, or the default. Fails with a backend error,
     /// [`UnknownHashes`], if the recorded policy is not one this store knows.
     ///
-    /// An existing database with an initialized arena schema can be opened
+    /// An existing database with an initialized scope schema can be opened
     /// while another connection is writing.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::new(open_file(path.as_ref())?, None)
@@ -281,7 +281,7 @@ impl SimpleSqliteCas {
             );",
         )
         .map_err(backend)?;
-        arena::initialize(&db)?;
+        scope::initialize(&db)?;
         let policy = match policy {
             Some(policy) => {
                 let [hashes, on_demand] = policy.codes();
@@ -1065,7 +1065,7 @@ impl AsyncPut<Sha256> for SimpleSqliteCas {
 }
 
 impl Cas for SimpleSqliteCas {
-    fn arena_storage(&self) -> Option<&dyn covalence_cas_trait::ArenaStorage> {
+    fn scope_storage(&self) -> Option<&dyn covalence_cas_trait::ScopeStorage> {
         Some(self)
     }
 

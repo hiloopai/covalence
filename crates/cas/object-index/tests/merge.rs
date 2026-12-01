@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_object_index::{
-    ArenaId, Commit, Error, Limits, MergeKey, MergeLimits, MergeRule, ObjectId, ObjectIndex,
+    Commit, DomainId, Error, Limits, MergeKey, MergeLimits, MergeRule, ObjectId, ObjectIndex,
     PolicyMap,
 };
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Get, GetExt, Put, map, ready};
@@ -19,8 +19,8 @@ const BUDGET: MergeLimits = MergeLimits {
 fn object(n: u8) -> ObjectId {
     ObjectId(O256::from_array([n; 32]))
 }
-fn arena() -> ArenaId {
-    ArenaId(O256::from_array([13; 32]))
+fn domain() -> DomainId {
+    DomainId(O256::from_array([13; 32]))
 }
 fn save(cas: &dyn Cas, state: &ObjectIndex, parents: &[Cid<Bdasl>]) -> Result<Cid<Bdasl>, Error> {
     Commit {
@@ -46,11 +46,11 @@ fn model_manual_rows_ordered_pins_and_exact_alias_remaps() -> Result<(), Error> 
     let initial = ObjectIndex::empty(cas.clone())?
         .put(object(1), &Value::Null)?
         .put(object(2), &Value::Null)?;
-    let (mut left, _) = initial.attach(arena(), object(1))?;
-    let (right, _) = initial.attach(arena(), object(2))?;
-    let (mut right, _) = right.attach(arena(), object(1))?;
-    // Unchanged second-parent alias in a different arena must not be reported.
-    let (r, _) = right.attach(ArenaId(O256::from_array([14; 32])), object(1))?;
+    let (mut left, _) = initial.attach(domain(), object(1))?;
+    let (right, _) = initial.attach(domain(), object(2))?;
+    let (mut right, _) = right.attach(domain(), object(1))?;
+    // Unchanged second-parent alias in a different domain must not be reported.
+    let (r, _) = right.attach(DomainId(O256::from_array([14; 32])), object(1))?;
     right = r;
     let mut base_state = initial;
     let other = object(99);
@@ -103,8 +103,8 @@ fn model_manual_rows_ordered_pins_and_exact_alias_remaps() -> Result<(), Error> 
     let merged = ObjectIndex::open(cas.clone(), header.state)?;
     assert_eq!(
         json!([
-            merged.slot_for(arena(), object(1))?,
-            merged.slot_for(arena(), object(2))?
+            merged.slot_for(domain(), object(1))?,
+            merged.slot_for(domain(), object(2))?
         ]),
         expected["aliases"]
     );
@@ -114,9 +114,9 @@ fn model_manual_rows_ordered_pins_and_exact_alias_remaps() -> Result<(), Error> 
                 .remaps
                 .iter()
                 .map(|m| {
-                    assert_eq!(m.arena, arena());
-                    assert_eq!(right.identify(m.arena, m.from).unwrap(), Some(m.object));
-                    assert_eq!(merged.identify(m.arena, m.to).unwrap(), Some(m.object));
+                    assert_eq!(m.domain, domain());
+                    assert_eq!(right.identify(m.domain, m.from).unwrap(), Some(m.object));
+                    assert_eq!(merged.identify(m.domain, m.to).unwrap(), Some(m.object));
                     (m.object.0.as_bytes()[0], m.from.get(), m.to.get())
                 })
                 .collect::<Vec<_>>()
@@ -375,8 +375,8 @@ fn first_parent_aliases_are_not_rewritten_to_fit_an_older_second_parent() -> Res
         .put(object(1), &Value::Null)?
         .put(object(2), &Value::Null)?;
     let base = save(&*cas, &initial, &[])?;
-    let (left, _) = initial.attach(arena(), object(1))?;
-    let (right, _) = initial.attach(arena(), object(2))?;
+    let (left, _) = initial.attach(domain(), object(1))?;
+    let (right, _) = initial.attach(domain(), object(2))?;
     let l = save(&*cas, &left, &[base])?;
     let r = save(&*cas, &right, &[base])?;
     let merged = Commit::merge(cas.clone(), base, [l, r], policy, BUDGET)?.commit;

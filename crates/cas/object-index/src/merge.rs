@@ -48,8 +48,8 @@ pub struct Pending {
 /// A changed assignment from the second parent, expressed by stable identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AliasRemap {
-    /// The arena containing both numbers.
-    pub arena: ArenaId,
+    /// The domain containing both numbers.
+    pub domain: DomainId,
     /// The object identified by both assignments in their respective snapshots.
     pub object: ObjectId,
     /// The number in the second parent.
@@ -67,7 +67,7 @@ pub struct MergeResult {
     pub conflicts: Vec<Conflict>,
     /// Missing payloads encountered when evaluating a rule, in the same key order.
     pub pending: Vec<Pending>,
-    /// Changed second-parent numbers, ordered by arena and original number.
+    /// Changed second-parent numbers, ordered by domain and original number.
     pub remaps: Vec<AliasRemap>,
 }
 
@@ -372,28 +372,28 @@ fn merge_aliases(
 ) -> Result<(Map, Vec<AliasRemap>), Error> {
     let mut edits = BTreeMap::<Bytes, Value>::new();
     let mut remaps = Vec::new();
-    // Membership is append-only; union by (arena, object) regardless of
+    // Membership is append-only; union by (domain, object) regardless of
     // numbers at the base. Equal forward rows need neither replay nor report.
     for change in left.names.diff_iter(&right.names)? {
         let Change {
             key: changed, new, ..
         } = change?;
         tick(remaining)?;
-        let Some((arena, [1, slot @ ..])) = changed.split_at_checked(32) else {
+        let Some((domain, [1, slot @ ..])) = changed.split_at_checked(32) else {
             continue;
         };
         let Some(new) = new else { continue };
         let Value::Bytes(id) = new else {
             return Err(Error::InvalidRecord);
         };
-        let arena = ArenaId(O256::from_array(history::array(arena)?));
+        let domain = DomainId(O256::from_array(history::array(domain)?));
         let from = NonZeroU64::new(u64::from_be_bytes(history::array(slot)?))
             .ok_or(Error::InvalidRecord)?;
         let object = ObjectId(O256::from_array(history::array(&id)?));
-        let to = match left.slot_for(arena, object)? {
+        let to = match left.slot_for(domain, object)? {
             Some(slot) => slot,
             None => {
-                let cursor = key(arena, 0, &[]);
+                let cursor = key(domain, 0, &[]);
                 let last = match edits.get(&cursor) {
                     Some(value) => Some(number(value.clone())?),
                     None => left.names.get(&cursor)?.map(number).transpose()?,
@@ -404,16 +404,16 @@ fn merge_aliases(
                 };
                 edits.insert(cursor, encode_number(slot));
                 edits.insert(
-                    key(arena, 1, &slot.get().to_be_bytes()),
+                    key(domain, 1, &slot.get().to_be_bytes()),
                     Value::Bytes(Bytes::copy_from_slice(object.0.as_bytes())),
                 );
-                edits.insert(key(arena, 2, object.0.as_bytes()), encode_number(slot));
+                edits.insert(key(domain, 2, object.0.as_bytes()), encode_number(slot));
                 slot
             }
         };
         if from != to {
             remaps.push(AliasRemap {
-                arena,
+                domain,
                 object,
                 from,
                 to,
@@ -495,7 +495,8 @@ fn evidence(
                     .iter()
                     .map(|item| {
                         map([
-                            ("arena", id(item.arena.0)),
+                            // The v1 wire key is "arena".
+                            ("arena", id(item.domain.0)),
                             ("object", id(item.object.0)),
                             ("from", encode_number(item.from)),
                             ("to", encode_number(item.to)),

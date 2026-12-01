@@ -532,15 +532,15 @@ fn has_and_missing_default_to_unchecked_reads() {
 }
 
 #[test]
-fn noncollecting_arenas_forward_and_keep_parent_identity() {
-    use covalence_cas_trait::{ArenaOptions, Op, Reclaimed};
+fn noncollecting_scopes_forward_and_keep_parent_identity() {
+    use covalence_cas_trait::{Op, Reclaimed, ScopeOptions};
 
     let root = Map::default().into_dyn();
-    let parent = root.arena(ArenaOptions::default()).unwrap();
-    let child = parent.arena(ArenaOptions::default()).unwrap();
+    let parent = root.scope(ScopeOptions::default()).unwrap();
+    let child = parent.scope(ScopeOptions::default()).unwrap();
     assert!(std::sync::Arc::ptr_eq(&parent.parent().unwrap(), &root));
     assert!(std::sync::Arc::ptr_eq(&child.parent().unwrap(), &parent));
-    assert!(!child.collects_arenas());
+    assert!(!child.collects_scopes());
     let cid = pollster::block_on(child.aput("forwarded".into())).unwrap();
     assert_eq!(
         pollster::block_on(child.aclose()).unwrap(),

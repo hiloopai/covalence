@@ -55,10 +55,10 @@
 //! `wasm32`, where stores backed by JavaScript are neither (see
 //! [`MaybeSend`]).
 //!
-//! Storage arenas track write lifetimes and keep reads store-wide. Open an
-//! arena on a shared store with [`ArenaScope::create`] or the equivalent
-//! `store.arena(options)` method. Memory and SQLite can collect blocks
-//! after scopes release their claims. Other stores can forward arena I/O.
+//! Storage scopes track write lifetimes and keep reads store-wide. Open an
+//! scope on a shared store with [`ScopedCas::create`] or the equivalent
+//! `store.scope(options)` method. Memory and SQLite can collect blocks
+//! after scopes release their claims. Other stores can forward scope I/O.
 //! Pinning follows DRISL links and verifies the bytes of every block.
 //!
 //! A store needs only `get_unchecked`, `aget_unchecked`, `put` and `aput`;
@@ -129,13 +129,13 @@ use covalence_lib_error::{
     snafu::{Snafu, ensure},
 };
 
-mod arena;
-pub use arena::{
-    ArenaError, ArenaId, ArenaInfo, ArenaOptions, ArenaReader, ArenaScope, Reclaimed,
-    RetentionPolicy,
+mod scope;
+pub use scope::{
+    Reclaimed, RetentionPolicy, ScopeError, ScopeId, ScopeInfo, ScopeOptions, ScopeReader,
+    ScopedCas,
 };
 #[doc(hidden)]
-pub use arena::{ArenaStorage, storage as arena_storage};
+pub use scope::{ScopeStorage, storage as scope_storage};
 
 /// The future an async store method returns: `Send`, except on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -432,48 +432,48 @@ impl<K: Key, T: AsyncGet<K> + ?Sized> AsyncGetExt<K> for T {}
 /// local cache), but `get_fact` and `aget_fact` are correct either way. Do not
 /// call the sync methods on an async runtime thread: they may block.
 pub trait Cas: Get + Put + AsyncGet + AsyncPut {
-    /// The storage authority for collecting arena views.
+    /// The storage authority for collecting scope views.
     #[doc(hidden)]
-    fn arena_storage(&self) -> Option<&dyn ArenaStorage> {
+    fn scope_storage(&self) -> Option<&dyn ScopeStorage> {
         None
     }
 
-    /// Whether this store implements arena collection.
-    fn collects_arenas(&self) -> bool {
-        self.arena_storage().is_some()
+    /// Whether this store implements scope collection.
+    fn collects_scopes(&self) -> bool {
+        self.scope_storage().is_some()
     }
 
-    /// This collecting arena's ID, or `None` for a store or forwarding view.
-    fn arena_id(&self) -> Option<ArenaId> {
+    /// This collecting scope's ID, or `None` for a store or forwarding view.
+    fn scope_id(&self) -> Option<ScopeId> {
         None
     }
 
-    /// The handle this arena was opened on, if any.
+    /// The handle this scope was opened on, if any.
     fn parent(&self) -> Option<Arc<dyn Cas>> {
         None
     }
 
     /// The options and lifecycle state of this collecting scope.
-    fn arena_info(&self) -> Result<ArenaInfo, Error> {
-        self.arena_storage()
-            .ok_or_else(|| Op::ArenaInfo.unsupported())?
-            .describe(self.arena_id().unwrap_or(ArenaId::ROOT))
+    fn scope_info(&self) -> Result<ScopeInfo, Error> {
+        self.scope_storage()
+            .ok_or_else(|| Op::ScopeInfo.unsupported())?
+            .describe(self.scope_id().unwrap_or(ScopeId::ROOT))
     }
 
-    /// Close this arena and apply its close policy.
+    /// Close this scope and apply its close policy.
     ///
     /// Close is explicit and idempotent. A collecting scope must have no
     /// open children. Its pins and reader guards survive. Reads still see
     /// the store, and new writes fail. For the root and forwarding views
     /// close does nothing.
     fn close(&self) -> Result<Reclaimed, Error> {
-        match (self.arena_id(), self.arena_storage()) {
+        match (self.scope_id(), self.scope_storage()) {
             (Some(id), Some(storage)) => storage.close_scope(id),
             _ => Ok(Reclaimed::default()),
         }
     }
 
-    /// Close this arena asynchronously. Local stores may block.
+    /// Close this scope asynchronously. Local stores may block.
     fn aclose(&self) -> CasFuture<'_, Reclaimed> {
         ready(self.close())
     }
@@ -482,7 +482,7 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     ///
     /// Does not release pins or reader guards. Collect with [`Cas::gc`].
     fn delete(&self, key: &Cid) -> Result<bool, Error> {
-        match (self.arena_id(), self.arena_storage()) {
+        match (self.scope_id(), self.scope_storage()) {
             (Some(id), Some(storage)) => storage.delete_in(id, key),
             _ => Err(Op::Delete.unsupported()),
         }
@@ -494,9 +494,9 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     /// reclaims already unclaimed blocks. Returned counts describe payloads,
     /// regardless of when storage pages or allocator memory are reused.
     fn gc(&self) -> Result<Reclaimed, Error> {
-        self.arena_storage()
+        self.scope_storage()
             .ok_or_else(|| Op::Gc.unsupported())?
-            .sweep(self.arena_id().unwrap_or(ArenaId::ROOT))
+            .sweep(self.scope_id().unwrap_or(ScopeId::ROOT))
     }
 
     /// Pin a checked root and its transitive DRISL links in this scope.
@@ -506,16 +506,16 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     /// the entire operation. Walks allow up to 1,048,576 distinct CIDs and
     /// 1 GiB of checked payload, counting codec and hash aliases separately.
     fn pin(&self, root: &Cid) -> Result<(), Error> {
-        self.arena_storage()
+        self.scope_storage()
             .ok_or_else(|| Op::Pin.unsupported())?
-            .pin_root(self.arena_id().unwrap_or(ArenaId::ROOT), root, false)
+            .pin_root(self.scope_id().unwrap_or(ScopeId::ROOT), root, false)
     }
 
     /// Release this scope's pin on a root, even after close.
     fn unpin(&self, root: &Cid) -> Result<bool, Error> {
-        self.arena_storage()
+        self.scope_storage()
             .ok_or_else(|| Op::Unpin.unsupported())?
-            .unpin_root(self.arena_id().unwrap_or(ArenaId::ROOT), root)
+            .unpin_root(self.scope_id().unwrap_or(ScopeId::ROOT), root)
     }
 
     /// Atomically pin a checked root closure in this scope's parent.
@@ -524,7 +524,7 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     /// collection of the source scope. Release it with [`Cas::unpin`]
     /// on the parent. Uses the same walk and limits as [`Cas::pin`].
     fn promote(&self, root: &Cid) -> Result<(), Error> {
-        match (self.arena_id(), self.arena_storage()) {
+        match (self.scope_id(), self.scope_storage()) {
             (Some(id), Some(storage)) => storage.pin_root(id, root, true),
             _ => Err(Op::Promote.unsupported()),
         }
@@ -534,9 +534,9 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     ///
     /// Acquire the guard before other threads release claims on the root.
     /// Uses the same walk and limits as [`Cas::pin`].
-    fn hold(&self, root: &Cid) -> Result<ArenaReader<'_>, Error> {
-        let storage = self.arena_storage().ok_or_else(|| Op::Hold.unsupported())?;
-        ArenaReader::new(storage, self.arena_id().unwrap_or(ArenaId::ROOT), root)
+    fn hold(&self, root: &Cid) -> Result<ScopeReader<'_>, Error> {
+        let storage = self.scope_storage().ok_or_else(|| Op::Hold.unsupported())?;
+        ScopeReader::new(storage, self.scope_id().unwrap_or(ScopeId::ROOT), root)
     }
 
     /// Whether the store holds bytes for `key`, unchecked, as
@@ -787,20 +787,20 @@ impl AsyncPut for Arc<dyn Cas> {
 }
 
 impl Cas for Arc<dyn Cas> {
-    fn arena_storage(&self) -> Option<&dyn ArenaStorage> {
-        (**self).arena_storage()
+    fn scope_storage(&self) -> Option<&dyn ScopeStorage> {
+        (**self).scope_storage()
     }
-    fn arena_id(&self) -> Option<ArenaId> {
-        (**self).arena_id()
+    fn scope_id(&self) -> Option<ScopeId> {
+        (**self).scope_id()
     }
     fn parent(&self) -> Option<Arc<dyn Cas>> {
         (**self).parent()
     }
-    fn collects_arenas(&self) -> bool {
-        (**self).collects_arenas()
+    fn collects_scopes(&self) -> bool {
+        (**self).collects_scopes()
     }
-    fn arena_info(&self) -> Result<ArenaInfo, Error> {
-        (**self).arena_info()
+    fn scope_info(&self) -> Result<ScopeInfo, Error> {
+        (**self).scope_info()
     }
     fn close(&self) -> Result<Reclaimed, Error> {
         (**self).close()
@@ -820,7 +820,7 @@ impl Cas for Arc<dyn Cas> {
     fn promote(&self, root: &Cid) -> Result<(), Error> {
         (**self).promote(root)
     }
-    fn hold(&self, root: &Cid) -> Result<ArenaReader<'_>, Error> {
+    fn hold(&self, root: &Cid) -> Result<ScopeReader<'_>, Error> {
         (**self).hold(root)
     }
     fn aclose(&self) -> CasFuture<'_, Reclaimed> {
@@ -872,7 +872,7 @@ pub enum Op {
     /// A write.
     Put,
     /// A scope query or reopen.
-    ArenaInfo,
+    ScopeInfo,
     /// A scoped claim release.
     Delete,
     /// A garbage collection sweep.
@@ -923,11 +923,11 @@ pub enum Error {
         /// The operation.
         op: Op,
     },
-    /// An arena operation failed.
+    /// A scope operation failed.
     #[snafu(display("{source}"))]
-    Arena {
-        /// The arena failure.
-        source: Box<ArenaError>,
+    Scope {
+        /// The scope failure.
+        source: Box<ScopeError>,
     },
     /// A failure in the storage under a store.
     #[snafu(display("backend: {source}"))]

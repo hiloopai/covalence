@@ -11,7 +11,7 @@ use covalence_lib_data::Bytes;
 use covalence_lib_rand::{TryRngCore, rngs::OsRng};
 use covalence_lib_sqlite::{Connection, Transaction};
 
-use crate::{ArenaId, Limits, ObjectId, ObjectIndex, RetainError, retention};
+use crate::{DomainId, Limits, ObjectId, ObjectIndex, RetainError, retention};
 
 const HEAD: &str = "head";
 
@@ -52,13 +52,13 @@ pub struct Published {
 ///
 /// Each authority owns a SQLite file and its adjacent journal files. Multiple
 /// handles to the same file refer to the same logical server.
-pub struct ArenaServer {
+pub struct DomainServer {
     writer: Connection,
     reader: Arc<Mutex<Connection>>,
-    id: ArenaId,
+    id: DomainId,
 }
 
-impl ArenaServer {
+impl DomainServer {
     /// Open an authority, creating its identity on first use.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RetainError> {
         let path = path.as_ref();
@@ -71,6 +71,7 @@ impl ArenaServer {
         writer.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = Transaction::immediate(&writer)?;
         retention::init(&tx)?;
+        // Keep the original table and index names for existing databases.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS arena_identity (
                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -113,12 +114,12 @@ impl ArenaServer {
         Ok(Self {
             writer,
             reader: Arc::new(Mutex::new(db)),
-            id: ArenaId(O256::from_array(id)),
+            id: DomainId(O256::from_array(id)),
         })
     }
 
     /// Return the identity persisted in this authority's database.
-    pub fn id(&self) -> ArenaId {
+    pub fn id(&self) -> DomainId {
         self.id
     }
 
@@ -308,7 +309,7 @@ impl ArenaServer {
             }
         };
         tx.commit()?;
-        Ok(NonZeroU64::new(assigned as u64).expect("positive arena number"))
+        Ok(NonZeroU64::new(assigned as u64).expect("positive domain number"))
     }
 
     /// Retire a live number permanently, leaving the former row as a tombstone.

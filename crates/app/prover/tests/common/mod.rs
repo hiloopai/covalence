@@ -1,4 +1,4 @@
-//! The library fixture shared by the integration tests and the `arena` example.
+//! The library fixture shared by the integration tests and the `domain` example.
 #![allow(dead_code)]
 
 use std::collections::HashSet;

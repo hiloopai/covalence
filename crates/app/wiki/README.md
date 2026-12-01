@@ -4,7 +4,7 @@ Build a small searchable library from a generalized [ObjectIndex commit](../../c
 
 ## `vc.cov.wiki.catalogue.v1`
 
-`Catalogue::scan` admits the caller's pinned history under its block, byte and row limits. It then walks the selected commit's **primary object map** in ascending 32-byte ID order. That map's root is the extraction source. Commits differing only in metadata or arena numbers can reuse all three blocks. Pass an already authorized store with stable reads.
+`Catalogue::scan` admits the caller's pinned history under its block, byte and row limits. It then walks the selected commit's **primary object map** in ascending 32-byte ID order. That map's root is the extraction source. Commits differing only in metadata or domain numbers can reuse all three blocks. Pass an already authorized store with stable reads.
 
 | `kind` of object | Fields observed by the extractor |
 | --- | --- |

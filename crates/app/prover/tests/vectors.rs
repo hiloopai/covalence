@@ -104,7 +104,7 @@ fn retention_cases() {
         let Outcome::Decided { cid, .. } = check(cas.clone(), stored).unwrap() else {
             panic!("the fixture is complete");
         };
-        let job = authority.arena("job").unwrap();
+        let job = authority.domain("job").unwrap();
         authority.hold(job, cid).unwrap();
         let retained = case["retained"].as_bool().unwrap();
         if retained {

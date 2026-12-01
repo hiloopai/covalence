@@ -121,11 +121,11 @@ pub enum Error {
         /// The claim name.
         name: String,
     },
-    /// The arena is unknown or already closed.
-    #[snafu(display("arena {arena} is not open"))]
+    /// The domain is unknown or already closed.
+    #[snafu(display("domain {domain} is not open"))]
     Closed {
-        /// The arena.
-        arena: u64,
+        /// The domain.
+        domain: u64,
     },
     /// The store is in use, so it cannot be checkpointed or collected.
     #[snafu(display("the block store is busy"))]
@@ -135,7 +135,7 @@ pub enum Error {
     /// The path now names another directory or none (the directory was
     /// moved, replaced or swapped for a symlink), or the block store file in
     /// it was replaced. Retaining and collecting check this before their
-    /// commit points, so this error leaves the store, refs, arenas and claims
+    /// commit points, so this error leaves the store, refs, domains and claims
     /// unchanged; [`Authority::retain`] may leave an unreferenced receipt
     /// block. SQLite opens files by path, so a check after an open can only
     /// see that the path changed meanwhile. SQLite may then have opened an

@@ -1,4 +1,4 @@
-//! A local storage authority: one SQLite block store with refs, arenas and
+//! A local storage authority: one SQLite block store with refs, domains and
 //! retention claims kept beside it, and a lock file that makes collection
 //! exclusive. An authority is bound to the directory it opened.
 
@@ -180,7 +180,7 @@ pub struct Claim {
 /// What [`Authority::collect`] kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Collected {
-    /// Live roots: ref targets, holds of open arenas, claimed roots and receipts.
+    /// Live roots: ref targets, holds of open domains, claimed roots and receipts.
     pub roots: u64,
     /// Blocks and bytes before collection.
     pub before: (u64, u64),
@@ -583,12 +583,12 @@ impl Cas for Blocks {
     }
 }
 
-/// A block store with generation-checked refs, arenas and retention claims.
+/// A block store with generation-checked refs, domains and retention claims.
 ///
 /// Everything lives in one directory: the SQLite block store, a separate
-/// SQLite file for refs, arenas, holds and claims (synchronous `FULL`), and
+/// SQLite file for refs, domains, holds and claims (synchronous `FULL`), and
 /// the lock file `authority.lock`. Live roots are ref targets, roots held by
-/// open arenas, and claimed roots with their receipts. [`Authority::collect`]
+/// open domains, and claimed roots with their receipts. [`Authority::collect`]
 /// keeps exactly their closures.
 ///
 /// A ref is either a data ref or a checker ref, for good:
@@ -613,7 +613,7 @@ impl Cas for Blocks {
 /// has open.
 ///
 /// Each write has one commit point; an error before it leaves the refs,
-/// arenas, holds and claims unchanged:
+/// domains, holds and claims unchanged:
 ///
 /// - [`Authority::publish`], [`Authority::install`], [`Authority::hold`] and
 ///   [`Authority::close`]: their table transaction;
@@ -990,54 +990,55 @@ impl Authority {
         Ok(Ok((expected.generation + 1, receipt)))
     }
 
-    /// Open an arena: a scope whose holds keep roots live until it closes.
-    pub fn arena(&self, meta: &str) -> Result<u64, Error> {
+    /// Open a job domain whose holds keep roots live until it closes.
+    pub fn domain(&self, meta: &str) -> Result<u64, Error> {
         self.store()?;
         self.meta
             .execute("INSERT INTO arenas (meta, open) VALUES (?1, 1)", (meta,))?;
         Ok(self.meta.last_insert_rowid() as u64)
     }
 
-    /// Keep `root` and its closure live while `arena` is open.
+    /// Keep `root` and its closure live while `domain` is open.
     ///
-    /// The arena check and the hold are one transaction, so a hold never
+    /// The domain check and the hold are one transaction, so a hold never
     /// outlives a [`Authority::close`] that ran first. Fails with
-    /// [`Error::Closed`] if the arena is unknown or closed.
-    pub fn hold(&self, arena: u64, root: Cid<Bdasl>) -> Result<(), Error> {
+    /// [`Error::Closed`] if the domain is unknown or closed.
+    pub fn hold(&self, domain: u64, root: Cid<Bdasl>) -> Result<(), Error> {
         self.store()?;
         closure(&*self.blocks, root)?;
         let tx = begin(&self.meta)?;
         let open: Option<i64> = tx.query_row_with(
             "SELECT open FROM arenas WHERE id = ?1",
-            (arena as i64,),
+            (domain as i64,),
             |r| r.column(0),
         )?;
         if open != Some(1) {
-            return Err(Error::Closed { arena });
+            return Err(Error::Closed { domain });
         }
         tx.execute(
             "INSERT OR IGNORE INTO holds (arena, root) VALUES (?1, ?2)",
-            (&(arena as i64), &(text(root))),
+            (&(domain as i64), &(text(root))),
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Close an arena and release its holds; returns how many it released.
+    /// Close a job domain and return the number of holds released.
     ///
     /// Blocks it held stay readable until [`Authority::collect`], and after
     /// that only if another live root reaches them.
-    pub fn close(&self, arena: u64) -> Result<u64, Error> {
+    pub fn close(&self, domain: u64) -> Result<u64, Error> {
         self.store()?;
         let tx = begin(&self.meta)?;
         if tx.execute_changed(
             "UPDATE arenas SET open = 0 WHERE id = ?1 AND open = 1",
-            (arena as i64,),
+            (domain as i64,),
         )? != 1
         {
-            return Err(Error::Closed { arena });
+            return Err(Error::Closed { domain });
         }
-        let released = tx.execute_changed("DELETE FROM holds WHERE arena = ?1", (arena as i64,))?;
+        let released =
+            tx.execute_changed("DELETE FROM holds WHERE arena = ?1", (domain as i64,))?;
         tx.commit()?;
         Ok(released as u64)
     }
@@ -1346,7 +1347,7 @@ mod tests {
         assert!(matches!(a.id(), Err(Error::Failed)));
         assert!(matches!(a.collect(), Err(Error::Failed)));
         assert!(matches!(a.retain("late", seeded.root), Err(Error::Failed)));
-        assert!(matches!(a.arena("late"), Err(Error::Failed)));
+        assert!(matches!(a.domain("late"), Err(Error::Failed)));
         assert!(a.cas().has(&seeded.root.into()).is_err());
         assert!(a.claim("claim").unwrap().is_some());
         assert!(a.claim("late").unwrap().is_none());

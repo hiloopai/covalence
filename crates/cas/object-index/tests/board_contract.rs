@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_object_index::{
-    ArenaId, Commit, Error, ObjectId, ObjectIndex,
+    Commit, DomainId, Error, ObjectId, ObjectIndex,
     assembly::{
         AssemblyClaim, AssemblyError, AssemblyProfile, AssemblyRule, ByteVerified, Cardinality,
         ChildProfileRule, ChildSelector, MembershipMode, ObservationEquivalence, ObservationLaw,
@@ -42,8 +42,8 @@ fn object(n: u8) -> ObjectId {
     ObjectId(O256::from_array([n; 32]))
 }
 
-fn arena(n: u8) -> ArenaId {
-    ArenaId(O256::from_array([n; 32]))
+fn domain(n: u8) -> DomainId {
+    DomainId(O256::from_array([n; 32]))
 }
 
 fn raw(bytes: &[u8]) -> BlockId {
@@ -114,7 +114,7 @@ fn draft(base: &Local, limits: PlanLimits) -> Result<DetachedPlan, PlanError> {
         object(2),
         &Value::List(vec![Value::Link(board.cid().unwrap())]),
     )?;
-    builder.attach(arena(1), object(2))?;
+    builder.attach(domain(1), object(2))?;
     builder.finish(vec![], Value::Null)
 }
 
@@ -447,9 +447,9 @@ fn replay_binding() -> Json {
         .stage(StagedBlock::new(raw(&[0xf6]), [0xf6].as_slice().into()).unwrap())
         .unwrap();
     builder.bind(object(6), raw).unwrap();
-    let alias = builder.attach(arena(1), object(1)).unwrap();
+    let alias = builder.attach(domain(1), object(1)).unwrap();
     assert_eq!(alias, NonZeroU64::MIN);
-    assert_eq!(builder.attach(arena(2), object(2)).unwrap(), alias);
+    assert_eq!(builder.attach(domain(2), object(2)).unwrap(), alias);
     let plan = builder.finish(vec![other], Value::Null).unwrap();
     plan.validate(&base, Some(prior), 5, &LIMITS).unwrap();
     for block in plan.writes {
@@ -476,7 +476,7 @@ fn replay_binding() -> Json {
         assert_eq!(
             AliasCitation {
                 commit: cut,
-                arena: arena(scope),
+                domain: domain(scope),
                 number: alias
             }
             .resolve(store.clone())

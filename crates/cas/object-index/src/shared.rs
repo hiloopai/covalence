@@ -16,7 +16,7 @@ use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Get, Put, ready};
 use covalence_lib_cid::{Bdasl, Blake3, Cid};
 use covalence_lib_data::Bytes;
 
-use crate::{ArenaId, Error, ObjectId, ObjectIndex};
+use crate::{DomainId, Error, ObjectId, ObjectIndex};
 
 /// The most reservations one group commit carries.
 const MAX_GROUP: usize = 1024;
@@ -47,7 +47,7 @@ where
 /// A number that [`SharedHead::attach`] has made durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attached {
-    /// The object's number in the arena.
+    /// The object's number in the domain.
     pub number: NonZeroU64,
     /// A published generation whose head binds the number.
     pub generation: u64,
@@ -57,7 +57,7 @@ pub struct Attached {
     pub lock_hold: Duration,
 }
 
-/// A head shared by concurrent writers that number objects in its arenas.
+/// A head shared by concurrent writers that number objects in its domains.
 ///
 /// [`SharedHead::attach`] gives the same results as attaching each object to
 /// the head in turn and publishing every successor, in the order the writers
@@ -65,11 +65,11 @@ pub struct Attached {
 /// writers hold it only to reserve a number in memory. One writer then
 /// stores the waiting reservations as a single successor:
 ///
-/// - Numbers in each arena stay dense: a group extends the counter by its
+/// - Numbers in each domain stay dense: a group extends the counter by its
 ///   own numbers, and groups publish in reservation order.
 /// - An object already bound, or already reserved, keeps its first number.
 /// - A bound number is never assigned again. As with [`ObjectIndex::attach`],
-///   an arena whose stored counter is below one of its bound numbers is
+///   a domain whose stored counter is below one of its bound numbers is
 ///   refused with [`Error::InconsistentCounter`]. A group also checks all of
 ///   its numbers against the published head before storing anything.
 /// - `attach` returns only after [`GroupStore::commit`] has stored the group
@@ -89,7 +89,7 @@ pub struct SharedHead {
     queue: Fifo<Queue>,
     // Callers between reading a head and reserving; see `Queue::reserved`.
     reading: AtomicUsize,
-    // Refuse arenas whose counter is below a bound number. Tests turn this
+    // Refuse domains whose counter is below a bound number. Tests turn this
     // off to exercise the group's own destination check.
     check_counters: bool,
 }
@@ -113,11 +113,11 @@ struct Queue {
     // Every reservation since the head was last idle: callers may have read
     // a head that predates some of them. Cleared only with no pending
     // reservation and no caller between reading a head and reserving.
-    reserved: BTreeMap<(ArenaId, ObjectId), Arc<Ticket>>,
-    // Highest reserved and highest published number per arena, for the
-    // same period. Other arenas take their counter from the caller's head.
-    next: BTreeMap<ArenaId, u64>,
-    durable: BTreeMap<ArenaId, u64>,
+    reserved: BTreeMap<(DomainId, ObjectId), Arc<Ticket>>,
+    // Highest reserved and highest published number per domain, for the
+    // same period. Other domains take their counter from the caller's head.
+    next: BTreeMap<DomainId, u64>,
+    durable: BTreeMap<DomainId, u64>,
 }
 
 impl SharedHead {
@@ -125,7 +125,7 @@ impl SharedHead {
     ///
     /// ```
     /// use covalence_cas_memory::MemoryCas;
-    /// use covalence_cas_object_index::{ArenaId, Error, ObjectId, ObjectIndex, SharedHead};
+    /// use covalence_cas_object_index::{DomainId, Error, ObjectId, ObjectIndex, SharedHead};
     /// use covalence_cas_trait::Cas;
     /// use covalence_lib_cid::{Bdasl, Cid, O256};
     /// use covalence_lib_dasl::Value;
@@ -133,7 +133,7 @@ impl SharedHead {
     ///
     /// let cas = MemoryCas::default().into_dyn();
     /// let (a, b) = (ObjectId(O256::from_array([1; 32])), ObjectId(O256::from_array([2; 32])));
-    /// let repo = ArenaId(O256::from_array([9; 32]));
+    /// let repo = DomainId(O256::from_array([9; 32]));
     /// let index = ObjectIndex::empty(cas.clone())?.put(a, &Value::Null)?.put(b, &Value::Null)?;
     /// let store = move |blocks: &[Bytes], _: u64, _: Cid<Bdasl>| -> Result<(), Error> {
     ///     for block in blocks {
@@ -187,25 +187,25 @@ impl SharedHead {
             .clone()
     }
 
-    /// Return an object's number in an arena, assigning the next one if needed.
+    /// Return an object's number in a domain, assigning the next one if needed.
     ///
     /// Blocks until a published head binds the number. Errors:
     ///
     /// - [`Error::UnknownObject`] if the head does not bind the object.
-    /// - [`Error::InconsistentCounter`] if the arena binds a number above its
-    ///   stored counter. Nothing is reserved in such an arena.
-    /// - [`Error::Exhausted`] if the arena has no numbers left.
+    /// - [`Error::InconsistentCounter`] if the domain binds a number above its
+    ///   stored counter. Nothing is reserved in such a domain.
+    /// - [`Error::Exhausted`] if the domain has no numbers left.
     /// - The store's or the index's error for a failed group, to the caller
     ///   that stored it; [`Error::Aborted`] to every other caller in it. A
     ///   group fails, and publishes nothing, if any of its numbers is bound.
-    pub fn attach(&self, arena: ArenaId, id: ObjectId) -> Result<Attached, Error> {
+    pub fn attach(&self, domain: DomainId, id: ObjectId) -> Result<Attached, Error> {
         loop {
             let reading = Reading::enter(&self.reading);
             let head = self.read();
             head.index
                 .content_cid(id)?
                 .ok_or(Error::UnknownObject { id })?;
-            if let Some(number) = head.index.slot_for(arena, id)? {
+            if let Some(number) = head.index.slot_for(domain, id)? {
                 return Ok(Attached {
                     number,
                     generation: head.generation,
@@ -214,9 +214,9 @@ impl SharedHead {
                 });
             }
             let cursor = if self.check_counters {
-                head.index.counter(arena)?
+                head.index.counter(domain)?
             } else {
-                head.index.cursor(arena)?
+                head.index.cursor(domain)?
             };
 
             let asked = Instant::now();
@@ -225,17 +225,17 @@ impl SharedHead {
             if queue.epoch != head.epoch {
                 continue;
             }
-            let (ticket, owner) = match queue.reserved.get(&(arena, id)) {
+            let (ticket, owner) = match queue.reserved.get(&(domain, id)) {
                 Some(ticket) => (ticket.clone(), false),
                 None => {
-                    let last = queue.next.entry(arena).or_insert(cursor);
+                    let last = queue.next.entry(domain).or_insert(cursor);
                     let number = last
                         .checked_add(1)
                         .and_then(NonZeroU64::new)
                         .ok_or(Error::Exhausted)?;
                     *last = number.get();
-                    let ticket = Arc::new(Ticket::new(arena, id, number));
-                    queue.reserved.insert((arena, id), ticket.clone());
+                    let ticket = Arc::new(Ticket::new(domain, id, number));
+                    queue.reserved.insert((domain, id), ticket.clone());
                     queue.open.push_back(ticket.clone());
                     (ticket, true)
                 }
@@ -282,7 +282,7 @@ impl SharedHead {
             // The CAS trait uses Arc on all targets and permits local stores on WASM.
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             let staging = Arc::new(Staging::new(base.cas.clone()));
-            let rows: Vec<_> = group.iter().map(|t| (t.arena, t.id, t.number)).collect();
+            let rows: Vec<_> = group.iter().map(|t| (t.domain, t.id, t.number)).collect();
             let next = base.bind_all(staging.clone(), &rows)?;
             self.store
                 .commit(&staging.take(), generation, next.root())?;
@@ -300,7 +300,7 @@ impl SharedHead {
                 };
                 queue.generation = generation;
                 for ticket in &group {
-                    let durable = queue.durable.entry(ticket.arena).or_default();
+                    let durable = queue.durable.entry(ticket.domain).or_default();
                     *durable = (*durable).max(ticket.number.get());
                     ticket.set(Turn::Durable(generation));
                 }
@@ -310,7 +310,7 @@ impl SharedHead {
                 // Later reservations were numbered after this group.
                 let later: Vec<_> = queue.open.drain(..).collect();
                 for ticket in group.iter().chain(&later) {
-                    queue.reserved.remove(&(ticket.arena, ticket.id));
+                    queue.reserved.remove(&(ticket.domain, ticket.id));
                     ticket.set(Turn::Failed);
                 }
                 queue.next = queue.durable.clone();
@@ -408,7 +408,7 @@ enum Turn {
 }
 
 struct Ticket {
-    arena: ArenaId,
+    domain: DomainId,
     id: ObjectId,
     number: NonZeroU64,
     turn: Mutex<Turn>,
@@ -416,9 +416,9 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn new(arena: ArenaId, id: ObjectId, number: NonZeroU64) -> Self {
+    fn new(domain: DomainId, id: ObjectId, number: NonZeroU64) -> Self {
         Self {
-            arena,
+            domain,
             id,
             number,
             turn: Mutex::new(Turn::Waiting),

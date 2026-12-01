@@ -33,14 +33,14 @@ pub struct AtCutCitation {
     pub profile: Option<String>,
 }
 
-/// A number scoped to an arena at a particular cut.
+/// A number scoped to a domain at a particular cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AliasCitation {
     /// The commit in which the alias is interpreted.
     pub commit: Cid<Bdasl>,
-    /// The arena that allocated the number.
-    pub arena: ArenaId,
-    /// The positive arena-local number.
+    /// The domain that allocated the number.
+    pub domain: DomainId,
+    /// The positive domain-local number.
     pub number: NonZeroU64,
 }
 
@@ -48,7 +48,7 @@ impl AliasCitation {
     /// Resolve the alias to its global identity at the cited cut.
     pub fn resolve(&self, cas: Arc<dyn Cas>) -> Result<Option<ObjectId>, Error> {
         let commit = Commit::open(&*cas, self.commit)?;
-        ObjectIndex::open(cas, commit.state)?.identify(self.arena, self.number)
+        ObjectIndex::open(cas, commit.state)?.identify(self.domain, self.number)
     }
 }
 

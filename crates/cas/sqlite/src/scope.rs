@@ -1,6 +1,8 @@
+// SQLite schema names retain their original spelling for on-disk compatibility.
+
 use covalence_cas_trait::{
-    ArenaError, ArenaId, ArenaInfo, ArenaOptions, ArenaStorage, Error, Reclaimed, RetentionPolicy,
-    arena_storage::{closure, deadline, encode_meta, now},
+    Error, Reclaimed, RetentionPolicy, ScopeError, ScopeId, ScopeInfo, ScopeOptions, ScopeStorage,
+    scope_storage::{closure, deadline, encode_meta, now},
 };
 use covalence_lib_cid::{Cid, Fact, Hashed, storage};
 use covalence_lib_dasl::Value;
@@ -23,7 +25,7 @@ pub(super) fn initialize(db: &Connection) -> Result<(), Error> {
         return Ok(());
     }
     // Existing payloads predate collection and all have a permanent claim.
-    if !has_arena_root(&tx)? {
+    if !has_scope_root(&tx)? {
         tx.execute_batch("ALTER TABLE blobs ADD COLUMN arena_root INTEGER NOT NULL DEFAULT 1")
             .map_err(backend)?;
     }
@@ -70,7 +72,7 @@ pub(super) fn initialize(db: &Connection) -> Result<(), Error> {
     tx.commit().map_err(backend)
 }
 
-fn has_arena_root(db: &Connection) -> Result<bool, Error> {
+fn has_scope_root(db: &Connection) -> Result<bool, Error> {
     db.query_row_with(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('blobs') WHERE name = 'arena_root')",
         (),
@@ -95,7 +97,7 @@ fn initialized(db: &Connection) -> Result<bool, Error> {
         )
         .and_then(require_row)
         .map_err(backend)?;
-    if !complete || !has_arena_root(db)? {
+    if !complete || !has_scope_root(db)? {
         return Ok(false);
     }
     db.query_row_with(
@@ -115,7 +117,7 @@ fn encode_policy(policy: RetentionPolicy) -> Result<(i64, [u8; 8]), Error> {
         RetentionPolicy::Quota { bytes } => (3, bytes),
         RetentionPolicy::ExplicitSweep => (4, 0),
         RetentionPolicy::PromoteOnClose => (5, 0),
-        _ => return Err(backend(InvalidArenaMetadata)),
+        _ => return Err(backend(InvalidScopeMetadata)),
     };
     Ok((kind, value.to_be_bytes()))
 }
@@ -131,21 +133,21 @@ fn decode_policy(kind: i64, value: [u8; 8]) -> Result<RetentionPolicy, Error> {
         3 => RetentionPolicy::Quota { bytes: value },
         4 => RetentionPolicy::ExplicitSweep,
         5 => RetentionPolicy::PromoteOnClose,
-        _ => return Err(backend(InvalidArenaMetadata)),
+        _ => return Err(backend(InvalidScopeMetadata)),
     };
     Ok(policy)
 }
 
 #[derive(Debug, covalence_lib_error::snafu::Snafu)]
 #[snafu(crate_root(covalence_lib_error::snafu))]
-#[snafu(display("invalid SQLite arena metadata"))]
-struct InvalidArenaMetadata;
+#[snafu(display("invalid SQLite scope metadata"))]
+struct InvalidScopeMetadata;
 
-fn decode_id(value: i64) -> Result<ArenaId, Error> {
-    ArenaId::new(value).ok_or_else(|| backend(InvalidArenaMetadata))
+fn decode_id(value: i64) -> Result<ScopeId, Error> {
+    ScopeId::new(value).ok_or_else(|| backend(InvalidScopeMetadata))
 }
 
-fn describe(db: &Connection, id: ArenaId) -> Result<ArenaInfo, Error> {
+fn describe(db: &Connection, id: ScopeId) -> Result<ScopeInfo, Error> {
     let row = db
         .prepare(
             "SELECT parent, policy, argument, metadata, closed FROM arena_scopes WHERE id = ?1",
@@ -162,19 +164,19 @@ fn describe(db: &Connection, id: ArenaId) -> Result<ArenaInfo, Error> {
             })
         })
         .map_err(backend)?;
-    let (parent, kind, argument, meta, closed) = row.ok_or(ArenaError::Unknown { id })?;
-    Ok(ArenaInfo {
+    let (parent, kind, argument, meta, closed) = row.ok_or(ScopeError::Unknown { id })?;
+    Ok(ScopeInfo {
         id,
         parent: parent.map(decode_id).transpose()?,
-        options: ArenaOptions {
+        options: ScopeOptions {
             policy: decode_policy(kind, argument)?,
-            meta: Value::decode(&meta).map_err(ArenaError::from)?,
+            meta: Value::decode(&meta).map_err(ScopeError::from)?,
         },
         closed,
     })
 }
 
-fn require_open(db: &Connection, id: ArenaId) -> Result<(RetentionPolicy, Option<ArenaId>), Error> {
+fn require_open(db: &Connection, id: ScopeId) -> Result<(RetentionPolicy, Option<ScopeId>), Error> {
     let row = db
         .prepare("SELECT parent, policy, argument, closed FROM arena_scopes WHERE id = ?1")
         .and_then(|mut query| {
@@ -188,9 +190,9 @@ fn require_open(db: &Connection, id: ArenaId) -> Result<(RetentionPolicy, Option
             })
         })
         .map_err(backend)?;
-    let (parent, kind, argument, closed) = row.ok_or(ArenaError::Unknown { id })?;
+    let (parent, kind, argument, closed) = row.ok_or(ScopeError::Unknown { id })?;
     if closed {
-        return Err(ArenaError::Closed { id }.into());
+        return Err(ScopeError::Closed { id }.into());
     }
     Ok((
         decode_policy(kind, argument)?,
@@ -199,7 +201,7 @@ fn require_open(db: &Connection, id: ArenaId) -> Result<(RetentionPolicy, Option
 }
 
 impl SimpleSqliteCas {
-    fn arena_transaction<T>(
+    fn scope_transaction<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -285,10 +287,10 @@ fn trim(tx: &Connection, id: i64, budget: u64) -> Result<(), Error> {
     Ok(())
 }
 
-fn move_claims(tx: &Connection, id: ArenaId, parent: ArenaId) -> Result<(), Error> {
+fn move_claims(tx: &Connection, id: ScopeId, parent: ScopeId) -> Result<(), Error> {
     let (policy, _) = require_open(tx, parent)?;
     let id = id.number();
-    if parent == ArenaId::ROOT {
+    if parent == ScopeId::ROOT {
         tx.execute(
             "UPDATE blobs SET arena_root = 1 WHERE blobid IN
              (SELECT blobid FROM arena_claims WHERE arena = ?1)",
@@ -319,13 +321,13 @@ fn move_claims(tx: &Connection, id: ArenaId, parent: ArenaId) -> Result<(), Erro
     Ok(())
 }
 
-fn guard(tx: &Connection, arena: Option<ArenaId>, root: &Cid) -> Result<i64, Error> {
+fn guard(tx: &Connection, scope: Option<ScopeId>, root: &Cid) -> Result<i64, Error> {
     let encoded = root.to_bytes();
-    let arena = arena.map(ArenaId::number);
-    if let Some(arena) = arena
+    let scope = scope.map(ScopeId::number);
+    if let Some(scope) = scope
         && let Some(existing) = tx
             .prepare("SELECT id FROM arena_guards WHERE arena = ?1 AND root = ?2")
-            .and_then(|mut query| query.query_row_with((arena, &encoded), |row| row.column(0)))
+            .and_then(|mut query| query.query_row_with((scope, &encoded), |row| row.column(0)))
             .map_err(backend)?
     {
         return Ok(existing);
@@ -354,7 +356,7 @@ fn guard(tx: &Connection, arena: Option<ArenaId>, root: &Cid) -> Result<i64, Err
             .transpose()
     })?;
     tx.prepare("INSERT INTO arena_guards (arena, root) VALUES (?1, ?2)")
-        .and_then(|mut statement| statement.execute((arena, encoded)))
+        .and_then(|mut statement| statement.execute((scope, encoded)))
         .map_err(backend)?;
     let id = tx.last_insert_rowid();
     let mut insert = tx
@@ -366,11 +368,11 @@ fn guard(tx: &Connection, arena: Option<ArenaId>, root: &Cid) -> Result<i64, Err
     Ok(id)
 }
 
-impl ArenaStorage for SimpleSqliteCas {
-    fn create(&self, parent: ArenaId, options: ArenaOptions) -> Result<ArenaId, Error> {
+impl ScopeStorage for SimpleSqliteCas {
+    fn create(&self, parent: ScopeId, options: ScopeOptions) -> Result<ScopeId, Error> {
         let (kind, argument) = encode_policy(options.policy)?;
         let meta = encode_meta(&options.meta)?;
-        self.arena_transaction(|tx| {
+        self.scope_transaction(|tx| {
             require_open(tx, parent)?;
             tx.prepare(
                 "INSERT INTO arena_scopes (parent, policy, argument, metadata) VALUES (?1, ?2, ?3, ?4)",
@@ -380,11 +382,11 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn describe(&self, id: ArenaId) -> Result<ArenaInfo, Error> {
+    fn describe(&self, id: ScopeId) -> Result<ScopeInfo, Error> {
         describe(&self.reader(), id)
     }
 
-    fn put_in(&self, id: ArenaId, fact: Fact) -> Result<Cid, Error> {
+    fn put_in(&self, id: ScopeId, fact: Fact) -> Result<Cid, Error> {
         let fact = match fact.raw_blake3() {
             Some(fact) => fact,
             None => Fact::of(fact.bytes().clone()),
@@ -395,12 +397,12 @@ impl ArenaStorage for SimpleSqliteCas {
                 .then(|| storage::Sha256::digest_of(fact.bytes())),
             data: fact.bytes().clone(),
         };
-        self.arena_transaction(|tx| {
+        self.scope_transaction(|tx| {
             let (policy, _) = require_open(tx, id)?;
             let block = write
-                .store_block(tx, id == ArenaId::ROOT)
+                .store_block(tx, id == ScopeId::ROOT)
                 .map_err(backend)?;
-            if id != ArenaId::ROOT {
+            if id != ScopeId::ROOT {
                 let expires = deadline(policy);
                 tx.prepare(
                     "INSERT INTO arena_claims (arena, blobid, expires) VALUES (?1, ?2, ?3)
@@ -414,11 +416,11 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn delete_in(&self, id: ArenaId, key: &Cid) -> Result<bool, Error> {
-        if id == ArenaId::ROOT || (key.raw_blake3().is_none() && key.raw_sha256().is_none()) {
+    fn delete_in(&self, id: ScopeId, key: &Cid) -> Result<bool, Error> {
+        if id == ScopeId::ROOT || (key.raw_blake3().is_none() && key.raw_sha256().is_none()) {
             return Ok(false);
         }
-        self.arena_transaction(|tx| {
+        self.scope_transaction(|tx| {
             let Some(block) = Self::find_blob(tx, key.hash(), key.digest())? else {
                 return Ok(false);
             };
@@ -431,11 +433,11 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn close_scope(&self, id: ArenaId) -> Result<Reclaimed, Error> {
-        if id == ArenaId::ROOT {
+    fn close_scope(&self, id: ScopeId) -> Result<Reclaimed, Error> {
+        if id == ScopeId::ROOT {
             return Ok(Reclaimed::default());
         }
-        self.arena_transaction(|tx| {
+        self.scope_transaction(|tx| {
             let info = describe(tx, id)?;
             if info.closed {
                 return Ok(Reclaimed::default());
@@ -449,13 +451,13 @@ impl ArenaStorage for SimpleSqliteCas {
                 .and_then(require_row)
                 .map_err(backend)?;
             if children {
-                return Err(ArenaError::OpenChildren { id }.into());
+                return Err(ScopeError::OpenChildren { id }.into());
             }
             if info.options.policy == RetentionPolicy::PromoteOnClose {
                 move_claims(
                     tx,
                     id,
-                    info.parent.ok_or_else(|| backend(InvalidArenaMetadata))?,
+                    info.parent.ok_or_else(|| backend(InvalidScopeMetadata))?,
                 )?;
             }
             tx.execute("DELETE FROM arena_claims WHERE arena = ?1", (id.number(),))
@@ -472,8 +474,8 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn sweep(&self, id: ArenaId) -> Result<Reclaimed, Error> {
-        self.arena_transaction(|tx| {
+    fn sweep(&self, id: ScopeId) -> Result<Reclaimed, Error> {
+        self.scope_transaction(|tx| {
             let id_number = id.number();
             match describe(tx, id)?.options.policy {
                 RetentionPolicy::PinOnly => {
@@ -494,11 +496,11 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn pin_root(&self, id: ArenaId, root: &Cid, promote: bool) -> Result<(), Error> {
-        self.arena_transaction(|tx| {
+    fn pin_root(&self, id: ScopeId, root: &Cid, promote: bool) -> Result<(), Error> {
+        self.scope_transaction(|tx| {
             let (_, parent) = require_open(tx, id)?;
             let target = if promote {
-                parent.ok_or(ArenaError::Unknown { id })?
+                parent.ok_or(ScopeError::Unknown { id })?
             } else {
                 id
             };
@@ -507,8 +509,8 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn unpin_root(&self, id: ArenaId, root: &Cid) -> Result<bool, Error> {
-        self.arena_transaction(|tx| {
+    fn unpin_root(&self, id: ScopeId, root: &Cid) -> Result<bool, Error> {
+        self.scope_transaction(|tx| {
             tx.execute(
                 "DELETE FROM arena_guards WHERE arena = ?1 AND root = ?2",
                 (id.number(), root.to_bytes()),
@@ -518,15 +520,15 @@ impl ArenaStorage for SimpleSqliteCas {
         })
     }
 
-    fn hold(&self, id: ArenaId, root: &Cid) -> Result<i64, Error> {
-        self.arena_transaction(|tx| {
+    fn hold(&self, id: ScopeId, root: &Cid) -> Result<i64, Error> {
+        self.scope_transaction(|tx| {
             require_open(tx, id)?;
             guard(tx, None, root)
         })
     }
 
     fn release(&self, reader: i64) -> Result<(), Error> {
-        self.arena_transaction(|tx| {
+        self.scope_transaction(|tx| {
             tx.prepare("DELETE FROM arena_guards WHERE id = ?1 AND arena IS NULL")
                 .and_then(|mut query| query.execute((reader,)))
                 .map_err(backend)?;
@@ -545,17 +547,17 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use covalence_cas_trait::{ArenaOptions, Cas, Reclaimed};
+    use covalence_cas_trait::{Cas, Reclaimed, ScopeOptions};
     use covalence_lib_cid::{Blake3, Cid};
 
     use super::SimpleSqliteCas;
 
-    const CHILD_DB: &str = "COVALENCE_ARENA_CRASH_DB";
-    const CHILD_ID: &str = "COVALENCE_ARENA_CRASH_ID";
+    const CHILD_DB: &str = "COVALENCE_SCOPE_CRASH_DB";
+    const CHILD_ID: &str = "COVALENCE_SCOPE_CRASH_ID";
 
     #[test]
     fn kill_during_close_before_commit() {
-        use covalence_cas_trait::ArenaId;
+        use covalence_cas_trait::ScopeId;
 
         if let Some(path) = std::env::var_os(CHILD_DB) {
             let marker = PathBuf::from(&path).with_extension("db.committing");
@@ -578,27 +580,27 @@ mod tests {
             let id = std::env::var(CHILD_ID).unwrap().parse().unwrap();
             store
                 .into_dyn()
-                .open_arena(ArenaId::new(id).unwrap())
+                .open_scope(ScopeId::new(id).unwrap())
                 .unwrap()
                 .close()
                 .unwrap();
             unreachable!("the parent kills the blocked writer");
         }
         let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("arena.db");
-        let marker = tmp.path().join("arena.db.committing");
+        let db = tmp.path().join("scope.db");
+        let marker = tmp.path().join("scope.db.committing");
         let root = SimpleSqliteCas::open(&db).unwrap().into_dyn();
-        let arena = root.arena(ArenaOptions::default()).unwrap();
-        let pinned = arena.put(vec![1; 4096].into()).unwrap();
-        arena.pin(&pinned).unwrap();
+        let scope = root.scope(ScopeOptions::default()).unwrap();
+        let pinned = scope.put(vec![1; 4096].into()).unwrap();
+        scope.pin(&pinned).unwrap();
         let loose: Cid = Blake3::of(&[2; 4096]).into();
-        assert_eq!(arena.put(vec![2; 4096].into()).unwrap(), loose);
-        let id = arena.arena_id().unwrap();
-        drop((root, arena));
+        assert_eq!(scope.put(vec![2; 4096].into()).unwrap(), loose);
+        let id = scope.scope_id().unwrap();
+        drop((root, scope));
 
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("simple::arena::tests::kill_during_close_before_commit")
+            .arg("simple::scope::tests::kill_during_close_before_commit")
             .env(CHILD_DB, &db)
             .env(CHILD_ID, id.number().to_string())
             .spawn()
@@ -616,12 +618,12 @@ mod tests {
         );
 
         let root = SimpleSqliteCas::open(&db).unwrap().into_dyn();
-        let arena = root.open_arena(id).unwrap();
-        assert!(!arena.arena_info().unwrap().closed);
+        let scope = root.open_scope(id).unwrap();
+        assert!(!scope.scope_info().unwrap().closed);
         assert!(root.has(&loose).unwrap());
         assert!(root.has(&pinned).unwrap());
         assert_eq!(
-            arena.close().unwrap(),
+            scope.close().unwrap(),
             Reclaimed {
                 blocks: 1,
                 bytes: 4096

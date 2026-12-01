@@ -24,19 +24,19 @@
 //! # Ok::<(), covalence_cas_trait::Error>(())
 //! ```
 //!
-//! A child arena can hand off a root before releasing its writes.
+//! A child scope can hand off a root before releasing its writes.
 //!
 //! ```
 //! use covalence_cas_memory::MemoryCas;
-//! use covalence_cas_trait::{ArenaOptions, Cas, RetentionPolicy};
+//! use covalence_cas_trait::{ScopeOptions, Cas, RetentionPolicy};
 //! let store = MemoryCas::default().into_dyn();
-//! let arena = store.arena(ArenaOptions {
+//! let scope = store.scope(ScopeOptions {
 //!     policy: RetentionPolicy::PinOnly,
-//!     ..ArenaOptions::default()
+//!     ..ScopeOptions::default()
 //! })?;
-//! let key = arena.put("keep".into())?;
-//! arena.promote(&key)?;
-//! assert_eq!(arena.close()?.blocks, 0);
+//! let key = scope.put("keep".into())?;
+//! scope.promote(&key)?;
+//! assert_eq!(scope.close()?.blocks, 0);
 //! assert_eq!(store.get(&key)?.unwrap(), "keep");
 //! store.unpin(&key)?;
 //! assert_eq!(store.gc()?.bytes, 4);
@@ -47,13 +47,13 @@
 use std::sync::RwLock;
 
 use covalence_cas_trait::{
-    ArenaStorage, AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, map, ready,
+    AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, ScopeStorage, map, ready,
 };
 use covalence_lib_cid::{Blake3, Cid, Fact};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::{Bytes, HashTable};
 
-mod arena;
+mod scope;
 
 /// An in-memory store of BLAKE3 facts; see the [crate] docs.
 ///
@@ -94,7 +94,7 @@ pub struct MemoryCas(RwLock<Table>);
 #[derive(Default)]
 pub struct Table {
     blocks: HashTable<Block>,
-    arenas: arena::Arenas,
+    scopes: scope::Scopes,
 }
 
 struct Block {
@@ -255,7 +255,7 @@ impl AsyncPut for MemoryCas {
 }
 
 impl Cas for MemoryCas {
-    fn arena_storage(&self) -> Option<&dyn ArenaStorage> {
+    fn scope_storage(&self) -> Option<&dyn ScopeStorage> {
         Some(self)
     }
 
@@ -282,7 +282,7 @@ impl MemoryCas {
     /// Replace the unscoped live set and return the count of blocks removed.
     ///
     /// The caller supplies every unscoped root and in-flight write it needs.
-    /// Ordinary arena claims, pins and reader guards still protect their blocks.
+    /// Ordinary scope claims, pins and reader guards still protect their blocks.
     pub fn retain(&self, live: &std::collections::HashSet<Blake3>) -> usize {
         let mut table = self.0.write().unwrap();
         for block in &mut table.blocks {

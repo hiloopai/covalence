@@ -1,20 +1,20 @@
-//! Drive the arena gate 4 scenario one process per step.
+//! Drive the domain gate 4 scenario one process per step.
 //!
 //! ```text
-//! arena setup DIR
-//! arena check DIR (a|b|detached) (proof|bad|wide) JOB [CLAIM]
-//! arena advance DIR
-//! arena close DIR JOB...
-//! arena collect DIR
-//! arena replay DIR CLAIM
-//! arena isolated DIR CLAIM EMPTY_DIR
-//! arena resubmit DIR JOB
-//! arena promote DIR
-//! arena protect DIR
-//! arena exclusive DIR
+//! domain setup DIR
+//! domain check DIR (a|b|detached) (proof|bad|wide) JOB [CLAIM]
+//! domain advance DIR
+//! domain close DIR JOB...
+//! domain collect DIR
+//! domain replay DIR CLAIM
+//! domain isolated DIR CLAIM EMPTY_DIR
+//! domain resubmit DIR JOB
+//! domain promote DIR
+//! domain protect DIR
+//! domain exclusive DIR
 //! ```
 //!
-//! `exclusive` starts a second process (`arena hold DIR`) that keeps the
+//! `exclusive` starts a second process (`domain hold DIR`) that keeps the
 //! authority open while this one tries to collect.
 //!
 //! Each step prints one JSON object. `DIR/state.json` carries CIDs between
@@ -144,20 +144,20 @@ fn check_step(
         "wide" => wide_id(),
         other => return Err(format!("unknown object {other}").into()),
     };
-    let arena = authority.arena(job)?;
+    let domain = authority.domain(job)?;
     let request = pin(cas.clone(), commit_cid, object_id, cid(&state, "checker")?)?.store(&*cas)?;
     fs::write(
         dir.join(format!("{job}.request")),
         cas.get(&request.into())?.ok_or("request")?,
     )?;
-    authority.hold(arena, request).or_else(|e| match e {
+    authority.hold(domain, request).or_else(|e| match e {
         Error::Missing { .. } => Ok(()),
         e => Err(e),
     })?;
     let result = check(cas.clone(), request)?;
     let mut out = outcome(&result);
     if let Outcome::Decided { cid: verdict, .. } = &result {
-        authority.hold(arena, *verdict)?;
+        authority.hold(domain, *verdict)?;
         if let Some(claim) = claim {
             let (rc, r) = authority.retain(claim, *verdict)?;
             out["receipt"] = receipt(rc, &r);
@@ -165,7 +165,7 @@ fn check_step(
         state["jobs"][job]["verdict"] = json!(verdict.to_string());
     }
     out["job"] = json!(job);
-    out["arena"] = json!(arena);
+    out["arena"] = json!(domain);
     out["commit"] = json!(commit_cid.to_string());
     out["request"] = json!(request.to_string());
     out["head"] = json!(
@@ -173,7 +173,7 @@ fn check_step(
             .head("library")?
             .map(|h| (h.target.to_string(), h.generation))
     );
-    state["jobs"][job]["arena"] = json!(arena);
+    state["jobs"][job]["arena"] = json!(domain);
     state["jobs"][job]["request"] = json!(request.to_string());
     save(dir, &state)?;
     Ok(out)
@@ -199,8 +199,8 @@ fn close(dir: &Path, jobs: &[String]) -> Result<Json> {
     let authority = Authority::open(dir)?;
     let mut released = serde_json::Map::new();
     for job in jobs {
-        let arena = state["jobs"][job]["arena"].as_u64().ok_or("arena")?;
-        released.insert(job.clone(), json!(authority.close(arena)?));
+        let domain = state["jobs"][job]["arena"].as_u64().ok_or("arena")?;
+        released.insert(job.clone(), json!(authority.close(domain)?));
     }
     Ok(json!({"released_holds": released}))
 }
@@ -561,7 +561,7 @@ fn exclusive(dir: &Path) -> Result<Json> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let dir = Path::new(args.get(1).ok_or("usage: arena STEP DIR ...")?);
+    let dir = Path::new(args.get(1).ok_or("usage: domain STEP DIR ...")?);
     let out = match (args[0].as_str(), &args[2..]) {
         ("setup", []) => setup(dir)?,
         ("check", [commit, object, job]) => check_step(dir, commit, object, job, None)?,

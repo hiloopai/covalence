@@ -79,7 +79,7 @@ try {
   a stored null from an absent key. `diff` reports changes from the receiver
   to the other map and skips equal subtrees.
 - `ObjectIndex` browses v1 and v2 snapshots. Object bindings carry a content
-  CID. Arena-local numbers are available via `resolveLocal` and
+  CID. Domain-local numbers are available via `resolveLocal` and
   `listArenas`. Relations may carry a kind in their value's `$type` or
   `kind` field. Assembly inspection shows link-bearing fields as roles and
   decodes the fields of assembly claims.

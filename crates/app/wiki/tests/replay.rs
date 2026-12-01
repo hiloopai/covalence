@@ -1,6 +1,6 @@
 use covalence_app_wiki::{Catalogue, Error, Kind};
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_object_index::{ArenaId, Commit, Limits, ObjectId, ObjectIndex};
+use covalence_cas_object_index::{Commit, DomainId, Limits, ObjectId, ObjectIndex};
 use covalence_cas_trait::{Cas, GetExt, map};
 use covalence_lib_cid::{Bdasl, Cid, O256};
 use covalence_lib_dasl::Value;
@@ -83,7 +83,7 @@ fn lean_membership_and_external_index_admission() -> Result<(), BoxError> {
     let b_index = Catalogue::scan(cas.clone(), b_root, LIMITS)?;
     let first = a_index.store(&*cas, Kind::Name)?;
     // A different state/commit with only an alias edit is the same extraction source.
-    let (aliased, _) = a.attach(ArenaId(O256::from_array([7; 32])), object(1))?;
+    let (aliased, _) = a.attach(DomainId(O256::from_array([7; 32])), object(1))?;
     let with_alias = commit(&*cas, &aliased, vec![a_root])?;
     assert_ne!(with_alias, a_root);
     let other_pin = Catalogue::scan(cas.clone(), with_alias, LIMITS)?;

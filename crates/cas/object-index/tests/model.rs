@@ -2,7 +2,7 @@
 use std::num::NonZeroU64;
 
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_object_index::{ArenaId, Commit, Error, Limits, ObjectId, ObjectIndex};
+use covalence_cas_object_index::{Commit, DomainId, Error, Limits, ObjectId, ObjectIndex};
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::O256;
 use covalence_lib_dasl::Value;
@@ -12,13 +12,13 @@ fn object(n: u8) -> ObjectId {
     ObjectId(O256::from_array([n; 32]))
 }
 
-fn arena(n: u8) -> ArenaId {
-    ArenaId(O256::from_array([n; 32]))
+fn domain(n: u8) -> DomainId {
+    DomainId(O256::from_array([n; 32]))
 }
 
 fn identify(state: &ObjectIndex, owner: u8, number: NonZeroU64) -> Result<Option<u8>, Error> {
     Ok(state
-        .identify(arena(owner), number)?
+        .identify(domain(owner), number)?
         .map(|id| id.0.as_bytes()[0]))
 }
 
@@ -40,14 +40,14 @@ fn replay_lean_object_index() -> Result<(), Box<dyn std::error::Error>> {
     let base = ObjectIndex::empty(MemoryCas::default().into_dyn())?
         .put(object(1), &Value::Null)?
         .put(object(2), &done)?;
-    let (left, first) = base.attach(arena(11), object(1))?;
-    let (right, contested) = base.attach(arena(11), object(2))?;
-    let (both, second) = left.attach(arena(11), object(2))?;
-    let (all, other) = both.attach(arena(12), object(2))?;
-    let (_, retried) = all.attach(arena(11), object(2))?;
+    let (left, first) = base.attach(domain(11), object(1))?;
+    let (right, contested) = base.attach(domain(11), object(2))?;
+    let (both, second) = left.attach(domain(11), object(2))?;
+    let (all, other) = both.attach(domain(12), object(2))?;
+    let (_, retried) = all.attach(domain(11), object(2))?;
     let (three, third) = all
         .put(object(3), &Value::Null)?
-        .attach(arena(11), object(3))?;
+        .attach(domain(11), object(3))?;
     let edited = all.put(object(1), &done)?;
 
     assert_eq!(
@@ -65,7 +65,7 @@ fn replay_lean_object_index() -> Result<(), Box<dyn std::error::Error>> {
         expected["identities"]
     );
     let reverse = |id| -> Result<_, Error> {
-        Ok(three.slot_for(arena(11), object(id))?.map(NonZeroU64::get))
+        Ok(three.slot_for(domain(11), object(id))?.map(NonZeroU64::get))
     };
     assert_eq!(
         json!({
@@ -105,9 +105,9 @@ fn replay_lean_ordered_commit_and_alias_collision() -> Result<(), Box<dyn std::e
         .store(&*cas)
     };
     let root = save(&base, vec![])?;
-    let (winner, first) = base.attach(arena(11), object(1))?;
-    let (loser, collision) = base.attach(arena(11), object(2))?;
-    let (merged, second) = winner.attach(arena(11), object(2))?;
+    let (winner, first) = base.attach(domain(11), object(1))?;
+    let (loser, collision) = base.attach(domain(11), object(2))?;
+    let (merged, second) = winner.attach(domain(11), object(2))?;
     let l = save(&winner, vec![root])?;
     let r = save(&loser, vec![root])?;
     let m = save(&merged, vec![l, r])?;

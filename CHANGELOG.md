@@ -142,6 +142,13 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- **Breaking:** Rust CAS storage lifetime APIs now use `Scope*` names, such as
+  `ScopeId` and `store.scope(options)`. Migrate `ArenaScope` handles to
+  `ScopedCas`. Object-index callers use `DomainId` and `DomainServer` for
+  persistent numbering and `domain` for the corresponding fields. Prover job
+  callers use `Authority::domain`. Existing SQLite databases and encoded
+  records remain compatible.
+
 - The bundled SQLite Rust wrapper provides owned prepared statements and typed
   results. **Breaking:** Replace direct `rusqlite` calls through the old facade
   with the wrapper’s `Connection`, `Statement`, and `query_row_with` APIs.

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use covalence_cas_trait::{
-    ArenaError, ArenaId, ArenaInfo, ArenaOptions, ArenaStorage, Error, Reclaimed, RetentionPolicy,
-    arena_storage::{closure, deadline, encode_meta, now},
+    Error, Reclaimed, RetentionPolicy, ScopeError, ScopeId, ScopeInfo, ScopeOptions, ScopeStorage,
+    scope_storage::{closure, deadline, encode_meta, now},
 };
 use covalence_lib_cid::{Blake3, Cid, Fact};
 
@@ -13,15 +13,15 @@ use super::{Block, MemoryCas, Table, find, hash};
 type Coverage = HashSet<Blake3>;
 
 #[derive(Default)]
-pub(super) struct Arenas {
+pub(super) struct Scopes {
     next: i64,
-    scopes: HashMap<ArenaId, Scope>,
-    pins: HashMap<(ArenaId, Cid), Coverage>,
+    scopes: HashMap<ScopeId, Scope>,
+    pins: HashMap<(ScopeId, Cid), Coverage>,
     readers: HashMap<i64, Coverage>,
 }
 
 struct Scope {
-    info: ArenaInfo,
+    info: ScopeInfo,
     claims: HashMap<Blake3, Claim>,
 }
 
@@ -30,40 +30,40 @@ struct Claim {
     expires: Option<i64>,
 }
 
-impl Arenas {
+impl Scopes {
     fn next(&mut self) -> Result<i64, Error> {
-        self.next = self.next.checked_add(1).ok_or(ArenaError::Limit {
+        self.next = self.next.checked_add(1).ok_or(ScopeError::Limit {
             what: "identifiers",
         })?;
         Ok(self.next)
     }
 
-    fn scope(&self, id: ArenaId) -> Result<&Scope, Error> {
+    fn scope(&self, id: ScopeId) -> Result<&Scope, Error> {
         self.scopes
             .get(&id)
-            .ok_or_else(|| ArenaError::Unknown { id }.into())
+            .ok_or_else(|| ScopeError::Unknown { id }.into())
     }
 
-    fn describe(&self, id: ArenaId) -> Result<ArenaInfo, Error> {
-        if id == ArenaId::ROOT {
-            return Ok(ArenaInfo {
+    fn describe(&self, id: ScopeId) -> Result<ScopeInfo, Error> {
+        if id == ScopeId::ROOT {
+            return Ok(ScopeInfo {
                 id,
                 parent: None,
-                options: ArenaOptions::default(),
+                options: ScopeOptions::default(),
                 closed: false,
             });
         }
         Ok(self.scope(id)?.info.clone())
     }
 
-    fn require_open(&self, id: ArenaId) -> Result<(), Error> {
-        if id != ArenaId::ROOT && self.scope(id)?.info.closed {
-            return Err(ArenaError::Closed { id }.into());
+    fn require_open(&self, id: ScopeId) -> Result<(), Error> {
+        if id != ScopeId::ROOT && self.scope(id)?.info.closed {
+            return Err(ScopeError::Closed { id }.into());
         }
         Ok(())
     }
 
-    fn claim(&mut self, id: ArenaId, key: Blake3) -> Result<(), Error> {
+    fn claim(&mut self, id: ScopeId, key: Blake3) -> Result<(), Error> {
         let order = self.next()?;
         let scope = self.scopes.get_mut(&id).expect("open child");
         let expires = deadline(scope.info.options.policy);
@@ -79,14 +79,14 @@ impl Arenas {
 impl Table {
     pub(super) fn collect(&mut self) -> Reclaimed {
         let mut covered = HashSet::new();
-        for scope in self.arenas.scopes.values() {
+        for scope in self.scopes.scopes.values() {
             covered.extend(scope.claims.keys().copied());
         }
         for coverage in self
-            .arenas
+            .scopes
             .pins
             .values()
-            .chain(self.arenas.readers.values())
+            .chain(self.scopes.readers.values())
         {
             covered.extend(coverage);
         }
@@ -131,19 +131,19 @@ fn trim(claims: &mut HashMap<Blake3, Claim>, blocks: &HashTable<Block>, budget: 
     }
 }
 
-impl ArenaStorage for MemoryCas {
-    fn create(&self, parent: ArenaId, options: ArenaOptions) -> Result<ArenaId, Error> {
+impl ScopeStorage for MemoryCas {
+    fn create(&self, parent: ScopeId, options: ScopeOptions) -> Result<ScopeId, Error> {
         encode_meta(&options.meta)?;
         let mut table = self.0.write().unwrap();
-        table.arenas.require_open(parent)?;
-        let id = ArenaId::new(table.arenas.next()?).unwrap();
-        let info = ArenaInfo {
+        table.scopes.require_open(parent)?;
+        let id = ScopeId::new(table.scopes.next()?).unwrap();
+        let info = ScopeInfo {
             id,
             parent: Some(parent),
             options,
             closed: false,
         };
-        table.arenas.scopes.insert(
+        table.scopes.scopes.insert(
             id,
             Scope {
                 info,
@@ -153,61 +153,61 @@ impl ArenaStorage for MemoryCas {
         Ok(id)
     }
 
-    fn describe(&self, id: ArenaId) -> Result<ArenaInfo, Error> {
-        self.0.read().unwrap().arenas.describe(id)
+    fn describe(&self, id: ScopeId) -> Result<ScopeInfo, Error> {
+        self.0.read().unwrap().scopes.describe(id)
     }
 
-    fn put_in(&self, id: ArenaId, fact: Fact) -> Result<Cid, Error> {
+    fn put_in(&self, id: ScopeId, fact: Fact) -> Result<Cid, Error> {
         let fact = match fact.raw_blake3() {
             Some(fact) => fact,
             None => Fact::of(fact.bytes().clone()),
         };
         let key = *fact.claim();
         let mut table = self.0.write().unwrap();
-        table.arenas.require_open(id)?;
-        if id != ArenaId::ROOT {
-            table.arenas.claim(id, key)?;
+        table.scopes.require_open(id)?;
+        if id != ScopeId::ROOT {
+            table.scopes.claim(id, key)?;
         }
-        table.insert_block(fact, id == ArenaId::ROOT);
+        table.insert_block(fact, id == ScopeId::ROOT);
         Ok(key.into())
     }
 
-    fn delete_in(&self, id: ArenaId, key: &Cid) -> Result<bool, Error> {
+    fn delete_in(&self, id: ScopeId, key: &Cid) -> Result<bool, Error> {
         let mut table = self.0.write().unwrap();
         let scope = table
-            .arenas
+            .scopes
             .scopes
             .get_mut(&id)
-            .ok_or(ArenaError::Unknown { id })?;
+            .ok_or(ScopeError::Unknown { id })?;
         Ok(key
             .raw_blake3()
             .is_some_and(|key| scope.claims.remove(&key).is_some()))
     }
 
-    fn close_scope(&self, id: ArenaId) -> Result<Reclaimed, Error> {
-        if id == ArenaId::ROOT {
+    fn close_scope(&self, id: ScopeId) -> Result<Reclaimed, Error> {
+        if id == ScopeId::ROOT {
             return Ok(Reclaimed::default());
         }
         let mut table = self.0.write().unwrap();
-        let scope = table.arenas.scope(id)?;
+        let scope = table.scopes.scope(id)?;
         if scope.info.closed {
             return Ok(Reclaimed::default());
         }
         if table
-            .arenas
+            .scopes
             .scopes
             .values()
             .any(|scope| scope.info.parent == Some(id) && !scope.info.closed)
         {
-            return Err(ArenaError::OpenChildren { id }.into());
+            return Err(ScopeError::OpenChildren { id }.into());
         }
-        let scope = table.arenas.scopes.get_mut(&id).unwrap();
+        let scope = table.scopes.scopes.get_mut(&id).unwrap();
         let policy = scope.info.options.policy;
         let parent = scope.info.parent.unwrap();
         scope.info.closed = true;
         let claims = std::mem::take(&mut scope.claims);
         if policy == RetentionPolicy::PromoteOnClose {
-            if parent == ArenaId::ROOT {
+            if parent == ScopeId::ROOT {
                 for key in claims.keys() {
                     table
                         .blocks
@@ -216,7 +216,7 @@ impl ArenaStorage for MemoryCas {
                         .durable = true;
                 }
             } else {
-                let parent = table.arenas.scopes.get_mut(&parent).unwrap();
+                let parent = table.scopes.scopes.get_mut(&parent).unwrap();
                 let expires = deadline(parent.info.options.policy);
                 for (key, mut claim) in claims {
                     claim.expires = expires;
@@ -235,14 +235,14 @@ impl ArenaStorage for MemoryCas {
         })
     }
 
-    fn sweep(&self, id: ArenaId) -> Result<Reclaimed, Error> {
+    fn sweep(&self, id: ScopeId) -> Result<Reclaimed, Error> {
         let mut table = self.0.write().unwrap();
-        let Table { arenas, blocks } = &mut *table;
-        if id != ArenaId::ROOT {
-            let scope = arenas
+        let Table { scopes, blocks } = &mut *table;
+        if id != ScopeId::ROOT {
+            let scope = scopes
                 .scopes
                 .get_mut(&id)
-                .ok_or(ArenaError::Unknown { id })?;
+                .ok_or(ScopeError::Unknown { id })?;
             match scope.info.options.policy {
                 RetentionPolicy::PinOnly => scope.claims.clear(),
                 RetentionPolicy::Ttl { .. } => {
@@ -258,43 +258,43 @@ impl ArenaStorage for MemoryCas {
         Ok(table.collect())
     }
 
-    fn pin_root(&self, id: ArenaId, root: &Cid, promote: bool) -> Result<(), Error> {
+    fn pin_root(&self, id: ScopeId, root: &Cid, promote: bool) -> Result<(), Error> {
         let mut table = self.0.write().unwrap();
-        table.arenas.require_open(id)?;
+        table.scopes.require_open(id)?;
         let target = if promote {
-            table.arenas.scope(id)?.info.parent.unwrap()
+            table.scopes.scope(id)?.info.parent.unwrap()
         } else {
             id
         };
-        if !table.arenas.pins.contains_key(&(target, *root)) {
+        if !table.scopes.pins.contains_key(&(target, *root)) {
             let coverage = table.closure(root)?;
-            table.arenas.pins.insert((target, *root), coverage);
+            table.scopes.pins.insert((target, *root), coverage);
         }
         Ok(())
     }
 
-    fn unpin_root(&self, id: ArenaId, root: &Cid) -> Result<bool, Error> {
+    fn unpin_root(&self, id: ScopeId, root: &Cid) -> Result<bool, Error> {
         Ok(self
             .0
             .write()
             .unwrap()
-            .arenas
+            .scopes
             .pins
             .remove(&(id, *root))
             .is_some())
     }
 
-    fn hold(&self, id: ArenaId, root: &Cid) -> Result<i64, Error> {
+    fn hold(&self, id: ScopeId, root: &Cid) -> Result<i64, Error> {
         let mut table = self.0.write().unwrap();
-        table.arenas.require_open(id)?;
+        table.scopes.require_open(id)?;
         let coverage = table.closure(root)?;
-        let reader = table.arenas.next()?;
-        table.arenas.readers.insert(reader, coverage);
+        let reader = table.scopes.next()?;
+        table.scopes.readers.insert(reader, coverage);
         Ok(reader)
     }
 
     fn release(&self, reader: i64) -> Result<(), Error> {
-        self.0.write().unwrap().arenas.readers.remove(&reader);
+        self.0.write().unwrap().scopes.readers.remove(&reader);
         Ok(())
     }
 }

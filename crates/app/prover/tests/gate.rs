@@ -1,5 +1,5 @@
-//! The arena gate 4 acceptance tests: pinned checks, missing data, retention
-//! across a head move and arena close, a fresh-process replay, and checker
+//! The domain gate 4 acceptance tests: pinned checks, missing data, retention
+//! across a head move and domain close, a fresh-process replay, and checker
 //! promotion.
 
 mod common;
@@ -144,7 +144,7 @@ fn reader_checks_bytes_and_pins() {
     ));
 }
 
-/// Runs only as a child of `retained_verdict_survives_head_move_and_arena_close`.
+/// Runs only as a child of `retained_verdict_survives_head_move_and_domain_close`.
 #[test]
 fn replay_child() {
     let Ok(dir) = std::env::var("PROVER_REPLAY_DIR") else {
@@ -178,7 +178,7 @@ fn replay_in_child(dir: &std::path::Path, claim: &str) -> String {
 }
 
 #[test]
-fn retained_verdict_survives_head_move_and_arena_close() {
+fn retained_verdict_survives_head_move_and_domain_close() {
     let dir = tempfile::tempdir().unwrap();
     let mut authority = Authority::open(dir.path()).unwrap();
     let cas = authority.cas();
@@ -193,7 +193,7 @@ fn retained_verdict_survives_head_move_and_arena_close() {
         Err(Error::Missing { blocks }) if blocks == vec![f.remote]
     ));
 
-    let job = authority.arena("job 1: idi at A").unwrap();
+    let job = authority.domain("job 1: idi at A").unwrap();
     let r1 = request(&cas, f.a, proof_id(), f.checker);
     let (v1, verdict, _) = decided(&cas, r1);
     assert!(verdict.accepted);
@@ -215,7 +215,7 @@ fn retained_verdict_survives_head_move_and_arena_close() {
         receipt_cid
     );
 
-    let job2 = authority.arena("job 2: broken copy at A").unwrap();
+    let job2 = authority.domain("job 2: broken copy at A").unwrap();
     let r2 = request(&cas, f.a, bad_id(), f.checker);
     let (v2, verdict2, _) = decided(&cas, r2);
     assert!(!verdict2.accepted);
@@ -266,7 +266,7 @@ fn unretained_check_reports_missing_after_collection() {
     let f = fixture(&cas);
     authority.install("checker", f.checker).unwrap();
     authority.publish("library", 0, f.a).unwrap();
-    let job = authority.arena("job").unwrap();
+    let job = authority.domain("job").unwrap();
     let r1 = request(&cas, f.a, proof_id(), f.checker);
     let bytes = cas.get(&r1.into()).unwrap().unwrap();
     let (v1, _, _) = decided(&cas, r1);

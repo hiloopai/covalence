@@ -106,11 +106,11 @@ It refuses includes, compressed or incomplete proofs, non-ASCII bytes, scopes le
 
 ## Storage authority
 
-`Authority` keeps a SQLite block store and, in a separate SQLite file with `synchronous = FULL`, refs, arenas and claims. A ref is a data ref or a checker ref, for good.
+`Authority` keeps a SQLite block store and, in a separate SQLite file with `synchronous = FULL`, refs, domains and claims. A ref is a data ref or a checker ref, for good.
 
 - `publish` creates and moves data refs. It moves a ref only if its generation is still the one observed, and only to a root whose whole closure is present and checked. It refuses a checker ref with `Error::Protected`, whatever generation it names, also after reopening.
 - `install` creates a checker ref at generation 1, once per name: any existing ref of that name, data or checker, is `Error::Stale`. After that, only a certified promotion moves it (see below).
-- `arena`, `hold` and `close` scope a job's roots. Closing releases the holds; a hold checks that its arena is open in the same transaction.
+- `domain`, `hold` and `close` scope a job's roots. Closing releases the holds; a hold checks that its domain is open in the same transaction.
 - `retain` claims a root under a name and writes a `vc.cov.prover.receipt.v1`: the root, the claim, the store identity, the closure's block and byte counts, and the durability claim. That claim is what a `FULL` WAL checkpoint, run with `synchronous = FULL`, observed: the journal mode, the frames found and the frames copied into the synced database file. The scope is always `single-host`; a receipt promises nothing after loss of that disk or host. Claims are first-writer-wins: the same root under a taken name returns the first receipt, another root is `Error::Claimed`.
 - `collect` copies the closures of every ref target, held root, claimed root and receipt into a new store and renames it over the old one. Anything else is reclaimed.
 
@@ -141,7 +141,7 @@ Each write has one commit point, and every check that can refuse the write runs 
 
 | Call | Commit point | After an error before it |
 | --- | --- | --- |
-| `publish`, `install`, `hold`, `close` | the table transaction | no ref, arena or hold changed |
+| `publish`, `install`, `hold`, `close` | the table transaction | no ref, domain or hold changed |
 | `retain` | the claim's insert, after the receipt is durable | no claim recorded; a stored receipt stays as an unreferenced block |
 | `collect` | the rename of the new store over the old one | the store unchanged; at most a staging file stays, which the next open or collection removes |
 
