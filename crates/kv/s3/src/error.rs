@@ -90,6 +90,13 @@ impl FailureKind {
                 ureq::Error::Io(error) if unavailable_io(error.kind()) => Some(Self::Unavailable),
                 _ => None,
             },
+            Error::Transport { kind, io, .. } => {
+                if *kind == crate::TransportKind::Timeout || io.is_some_and(unavailable_io) {
+                    Some(Self::Unavailable)
+                } else {
+                    None
+                }
+            }
             Error::Abort { cause, .. } => Self::from_s3(cause),
             _ => None,
         }

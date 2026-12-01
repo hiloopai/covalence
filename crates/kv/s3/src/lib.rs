@@ -7,11 +7,13 @@ mod list;
 mod read;
 mod resolve;
 mod sign;
+pub mod versioned;
 mod write;
 
 pub use error::FailureKind;
 use error::status_error;
 pub use list::{ListPage, ObjectInfo};
+pub use versioned::VersionedS3;
 pub use write::UploadPlan;
 use write::Write;
 
@@ -38,6 +40,7 @@ use aws_credential_types::provider::{
     ProvideCredentials, SharedCredentialsProvider, error::CredentialsError,
 };
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+use aws_types::service_config::ServiceConfigKey;
 use covalence_kv_trait::{Kv, KvFuture};
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::{OptionExt, ResultExt, Snafu};
@@ -213,6 +216,48 @@ pub enum Error {
         /// The AWS SDK's error.
         source: CredentialsError,
     },
+    /// An async request failed before a complete response arrived, after
+    /// any retries.
+    ///
+    /// It holds no URL or message text, so it cannot reveal a signed query.
+    #[snafu(display(
+        "S3 {operation} request failed: {kind}{}",
+        io.map(|io| format!(" ({io})")).unwrap_or_default()
+    ))]
+    Transport {
+        /// The S3 operation, such as `GetObject`.
+        operation: &'static str,
+        /// What failed.
+        kind: TransportKind,
+        /// The underlying I/O error's kind, if there is one.
+        io: Option<io::ErrorKind>,
+    },
+    /// A response body ended before, or ran past, its `Content-Length`.
+    #[snafu(display("S3 response body does not have its {expected}-byte Content-Length"))]
+    BodyLength {
+        /// The announced length.
+        expected: u64,
+    },
+    /// A successful response is malformed.
+    #[snafu(display("invalid S3 {operation} response: {reason}"))]
+    Response {
+        /// The S3 operation, such as `GetBucketVersioning`.
+        operation: &'static str,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A request was refused before it was sent.
+    #[snafu(display("invalid S3 request: {reason}"))]
+    Argument {
+        /// Why.
+        reason: &'static str,
+    },
+    /// An endpoint is not an origin [`VersionedS3`] may use.
+    #[snafu(display(
+        "invalid S3 endpoint: expected an HTTPS origin, or HTTP to localhost or a loopback or \
+         private address, without credentials, path, query or fragment"
+    ))]
+    Origin,
     /// The Tokio runtime for AWS configuration could not start, or a thread
     /// for AWS configuration and credentials or for moving parts could not
     /// start or ended early.
@@ -221,6 +266,31 @@ pub enum Error {
         /// What failed.
         message: String,
     },
+}
+
+/// The stage at which an async request failed; see [`Error::Transport`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TransportKind {
+    /// Connecting to the endpoint failed.
+    Connect,
+    /// The connection or a read timed out.
+    Timeout,
+    /// Reading the response body failed.
+    Body,
+    /// Sending the request or reading the response head failed.
+    Other,
+}
+
+impl fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "could not connect",
+            Self::Timeout => "timed out",
+            Self::Body => "response body failed",
+            Self::Other => "request failed",
+        })
+    }
 }
 
 impl From<Error> for covalence_kv_trait::Error {
@@ -421,6 +491,11 @@ enum Source {
     Provider(Arc<Cached>),
 }
 
+/// Whether credentials expiring at `expiry` can still be used for a request.
+fn fresh(expiry: &Option<SystemTime>) -> bool {
+    expiry.is_none_or(|expiry| SystemTime::now() + REFRESH < expiry)
+}
+
 /// An AWS credential provider and its last answer.
 struct Cached {
     runtime: Runtime,
@@ -451,11 +526,16 @@ impl Cached {
         block_on(self.runtime.get(), self.lease_async())?
     }
 
+    /// The last credentials, if they are not within [`REFRESH`] of expiry
+    /// and no fetch holds the cache. Never waits.
+    fn fresh(&self) -> Option<(Credentials, Option<SystemTime>)> {
+        let last = self.last.try_lock().ok()?;
+        let (credentials, expiry) = last.as_ref()?;
+        fresh(expiry).then(|| (credentials.clone(), *expiry))
+    }
+
     async fn lease_async(&self) -> Result<(Credentials, Option<SystemTime>), Error> {
         let mut last = self.last.lock().await;
-        let fresh = |expiry: &Option<SystemTime>| {
-            expiry.is_none_or(|expiry| SystemTime::now() + REFRESH < expiry)
-        };
         if let Some((credentials, expiry)) = &*last
             && fresh(expiry)
         {
@@ -474,6 +554,92 @@ impl Cached {
         };
         *last = Some((credentials.clone(), aws.expiry()));
         Ok((credentials, aws.expiry()))
+    }
+}
+
+/// What the AWS configuration gives a store: the region, any configured
+/// endpoint, and refreshable credentials.
+struct Ambient {
+    region: String,
+    endpoint: Option<String>,
+    source: Source,
+}
+
+impl Ambient {
+    /// Load the configuration as described on [`S3Kv::from_aws`], blocking.
+    fn load(
+        options: &AwsOptions,
+        seed: Option<(Credentials, Option<SystemTime>)>,
+    ) -> Result<Self, Error> {
+        let runtime = Runtime::new()?;
+        let http = aws_smithy_http_client::Builder::new()
+            .tls_provider(Provider::Rustls(CryptoMode::Ring))
+            .build_https();
+        let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(http.clone());
+        if let Some(region) = &options.region {
+            loader = loader.region(aws_config::Region::new(region.clone()));
+        }
+        if let Some(profile) = &options.profile {
+            let config = ProviderConfig::without_region().with_http_client(http);
+            let credentials = ProfileFileCredentialsProvider::builder()
+                .configure(&config)
+                .profile_name(profile)
+                .build();
+            loader = loader
+                .profile_name(profile)
+                .credentials_provider(credentials);
+        }
+        let config = block_on(runtime.get(), loader.load())?;
+        let region = config.region().context(RegionSnafu)?.to_string();
+        let endpoint = configured_endpoint(&config);
+        let provider = config
+            .credentials_provider()
+            .ok_or_else(|| Error::Credentials {
+                source: CredentialsError::not_loaded("no credential provider configured"),
+            })?;
+        let source = Source::Provider(Arc::new(Cached::new(runtime, provider, seed)));
+        Ok(Self {
+            region,
+            endpoint,
+            source,
+        })
+    }
+}
+
+/// The S3 endpoint set in the AWS configuration, resolved as the AWS SDK for
+/// S3 does: `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, then the profile's
+/// `services` section for S3, then the profile's `endpoint_url`. None of them
+/// count when `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` or the profile's
+/// `ignore_configured_endpoint_urls` is set.
+fn configured_endpoint(config: &aws_types::SdkConfig) -> Option<String> {
+    let key = ServiceConfigKey::builder()
+        .service_id("S3")
+        .env("AWS_ENDPOINT_URL")
+        .profile("endpoint_url")
+        .build()
+        .expect("every field is set");
+    config
+        .service_config()
+        .and_then(|service| service.load_config(key))
+        .or_else(|| config.endpoint_url().map(str::to_owned))
+}
+
+/// The AWS endpoint for `region` when none is configured, and its URL style.
+fn default_endpoint(region: &str, accelerate: bool) -> (String, UrlStyle) {
+    if accelerate {
+        // Acceleration answers only on the bucket's own host name.
+        (
+            "https://s3-accelerate.amazonaws.com".to_owned(),
+            UrlStyle::VirtualHost,
+        )
+    } else if region.starts_with("cn-") {
+        // Other partitions, such as the ISO regions, need AWS_ENDPOINT_URL.
+        (
+            format!("https://s3.{region}.amazonaws.com.cn"),
+            UrlStyle::Path,
+        )
+    } else {
+        (format!("https://s3.{region}.amazonaws.com"), UrlStyle::Path)
     }
 }
 
@@ -738,7 +904,8 @@ impl S3Kv {
     /// - Region: `options.region`, else `AWS_REGION`, `AWS_DEFAULT_REGION`,
     ///   the profile, or EC2 instance metadata, in that order; else
     ///   [`Error::Region`].
-    /// - Endpoint: `AWS_ENDPOINT_URL` or the profile's `endpoint_url`, else
+    /// - Endpoint: `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, the profile's
+    ///   `services` S3 `endpoint_url` or its `endpoint_url`, in that order, else
     ///   with `options.accelerate` `https://<bucket>.s3-accelerate.amazonaws.com`,
     ///   else `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for a
     ///   region starting `cn-`. Other partitions need `AWS_ENDPOINT_URL`.
@@ -818,47 +985,19 @@ impl S3Kv {
         endpoint: Option<&str>,
         tls: TlsConfig,
     ) -> Result<Self, Error> {
-        let runtime = Runtime::new()?;
-        let http = aws_smithy_http_client::Builder::new()
-            .tls_provider(Provider::Rustls(CryptoMode::Ring))
-            .build_https();
-        let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(http.clone());
-        if let Some(region) = &options.region {
-            loader = loader.region(aws_config::Region::new(region.clone()));
-        }
-        if let Some(profile) = &options.profile {
-            let config = ProviderConfig::without_region().with_http_client(http);
-            let credentials = ProfileFileCredentialsProvider::builder()
-                .configure(&config)
-                .profile_name(profile)
-                .build();
-            loader = loader
-                .profile_name(profile)
-                .credentials_provider(credentials);
-        }
-        let config = block_on(runtime.get(), loader.load())?;
-        let region = config.region().context(RegionSnafu)?.to_string();
-        let (endpoint, style) = match endpoint.or_else(|| config.endpoint_url()) {
-            Some(endpoint) => (endpoint.to_owned(), UrlStyle::Path),
-            // Acceleration answers only on the bucket's own host name.
-            None if options.accelerate => (
-                "https://s3-accelerate.amazonaws.com".to_owned(),
-                UrlStyle::VirtualHost,
-            ),
-            // Other partitions, such as the ISO regions, need AWS_ENDPOINT_URL.
-            None if region.starts_with("cn-") => (
-                format!("https://s3.{region}.amazonaws.com.cn"),
-                UrlStyle::Path,
-            ),
-            None => (format!("https://s3.{region}.amazonaws.com"), UrlStyle::Path),
+        let ambient = Ambient::load(options, seed)?;
+        let (endpoint, style) = match endpoint.map(str::to_owned).or(ambient.endpoint) {
+            Some(endpoint) => (endpoint, UrlStyle::Path),
+            None => default_endpoint(&ambient.region, options.accelerate),
         };
-        let provider = config
-            .credentials_provider()
-            .ok_or_else(|| Error::Credentials {
-                source: CredentialsError::not_loaded("no credential provider configured"),
-            })?;
-        let source = Source::Provider(Arc::new(Cached::new(runtime, provider, seed)));
-        Self::with_source(&endpoint, style, &region, location, source, tls)
+        Self::with_source(
+            &endpoint,
+            style,
+            &ambient.region,
+            location,
+            ambient.source,
+            tls,
+        )
     }
 
     /// The credentials to sign the next request with.

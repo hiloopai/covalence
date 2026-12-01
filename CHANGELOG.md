@@ -17,6 +17,15 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust callers can use `covalence_kv_s3::VersionedS3` for async S3 requests
+  on whole keys and exact version IDs: conditional and encrypted PUT, HEAD,
+  streaming GET of a version or exact byte range, version listings with delete
+  markers kept apart, version deletion, bucket versioning and default
+  encryption, multipart create and abort, and presigned URLs signed at a
+  caller-chosen instant. Its errors hold no URL, query or response body.
+- `covalence-kv-object-store` has an `integration` feature that enables the
+  upstream `object_store::integration` conformance tests.
+
 - The experimental HOL kernel checks content-addressed proof certificates.
   The proof runner executes WebAssembly components and checks their returned
   certificates in the host kernel.
@@ -198,6 +207,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   ambiguous cleanup failures now surface as storage errors.
 
 ### Fixed
+
+- `S3Kv::from_aws` and its variants honour `AWS_ENDPOINT_URL_S3` and a
+  profile's `services` S3 endpoint before `AWS_ENDPOINT_URL`, as the AWS SDK
+  for S3 does.
 
 - The Git import, filesystem and query crates can be used alongside other
   SQLite bindings. Their regular dependencies no longer enable the SQLite
