@@ -92,6 +92,7 @@ jobs:
           done
           test -d "target/release/lake-overlay/$(lean --githash)"
       - name: Check and test the native Lake protocol
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 24 || 30 }}
         run: |
           cargo clippy --locked -p covalence-lean-cache --all-targets --features lake-tests -- -D warnings
           cargo test --locked --release -p covalence-lean-cache --features lake-tests

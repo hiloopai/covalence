@@ -42,7 +42,10 @@ jobs:
       # glu builds the package into target/glu/js and checks that
       # crates/js/package.json gives the workspace version.
       - name: Build and test the package
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 65 || 75 }}
+        shell: bash
         run: |
+          source .github/scripts/ci-step-timing.sh 'JavaScript build and tests' 20
           nix develop --no-update-lock-file --command ./bin/glu build --release
           nix develop --no-update-lock-file --command \
             sh -c 'COVALENCE_JS=target/glu/js node --test crates/js/tests/*.test.mjs'

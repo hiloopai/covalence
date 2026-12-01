@@ -28,8 +28,8 @@ jobs:
       - run: bash crates/cas/mount/clients/independent/check.sh
   check:
     runs-on: ubuntu-24.04
-    # Include cold builds, the codec test matrix, and the standalone checks.
-    timeout-minutes: 120
+    # Leave room after Glu for the standalone checks on cold runners.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 110 || 120 }}
     env:
       # Limit disk use across the workspace build and codec test matrix.
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -47,7 +47,11 @@ jobs:
       - name: Install toolchain for proof WebAssembly artifacts
         run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
       - name: Check, build, and test
-        run: nix develop --no-update-lock-file --command ./bin/glu ci
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 100 || 120 }}
+        shell: bash
+        run: |
+          source .github/scripts/ci-step-timing.sh 'Glu CI' 30
+          nix develop --no-update-lock-file --command ./bin/glu ci
       - name: Test and lint the Milawa corpus prototype
         run: |
           nix develop --no-update-lock-file --command cargo test --locked --manifest-path prototypes/milawa-corpus/Cargo.toml
@@ -128,7 +132,7 @@ jobs:
         run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_admission.py target/debug/casfs-workspace
   mounted-overlayfs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +157,7 @@ jobs:
           ./configure
           make pjdfstest
       - name: Mount, cut, restore and run the upstream POSIX suite
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 30 }}
         env:
           CAS_OVERLAY_BASE: ${{ matrix.base }}
           CAS_OVERLAY_BACKING: ${{ matrix.backing }}
@@ -185,6 +190,7 @@ jobs:
           sudo unshare -m --propagation private python3 -B crates/cas/mount/tests/mounted_lookup_scale.py \
             target/release/examples/casfs-fixture-source "$stage/mounted_compat.py"
       - name: Verify kernel FORGET during a 2,000,000-name scan
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 11 || 20 }}
         run: |
           stage=$(mktemp -d /tmp/covalence-forget.XXXXXX)
           chmod 755 "$stage"

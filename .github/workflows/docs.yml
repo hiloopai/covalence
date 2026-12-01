@@ -8,10 +8,10 @@ on:
 
 permissions: {}
 
-# All publishing runs share a queue: each replaces the whole Pages site.
+# Serialize the full build and deploy for Pages so each publishing run can finish.
 concurrency:
-  group: docs-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: docs-${{ github.event_name == 'pull_request' && github.run_id || 'publish' }}
+  queue: max
 
 jobs:
   build:
@@ -20,6 +20,9 @@ jobs:
       (github.repository_id == '1382624821' && github.ref == 'refs/heads/develop')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    concurrency:
+      group: docs-build-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.run_id, matrix.ref) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions:
       contents: read
     strategy:
@@ -38,6 +41,7 @@ jobs:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build the Rust docs
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 17 || 20 }}
         run: nix develop --no-update-lock-file --command ./bin/glu doc
       # rustdoc writes no workspace index without unstable flags, so list the
       # crates on a small root page. No generated files are committed to Git.

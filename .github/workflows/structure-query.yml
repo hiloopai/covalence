@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   replay:
     runs-on: ubuntu-24.04
@@ -32,6 +36,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the locked query module and native serving path
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 15 }}
         run: |
           rustup target add wasm32-unknown-unknown
           experiments/structure-query/build.sh
