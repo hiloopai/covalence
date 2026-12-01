@@ -27,7 +27,7 @@ pub(crate) const MAX_HEIGHT: usize = 64;
 /// The level byte makes each level's choice independent: with `BLAKE3(key)`
 /// alone, only single-child nodes could end at upper levels. With at least two
 /// items per closed node, each level at most halves.
-fn ends_node(level: usize, key: &[u8], width: usize) -> bool {
+pub(crate) fn ends_node(level: usize, key: &[u8], width: usize) -> bool {
     if width >= MAX_WIDTH {
         return true;
     }
@@ -38,18 +38,6 @@ fn ends_node(level: usize, key: &[u8], width: usize) -> bool {
     let digest = HashFn::Blake3.digest(&[&[level], key].concat());
     let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     u64::from(head) < (1 << 32) / TARGET_WIDTH
-}
-
-/// Whether the rule cuts a node of `level` with items keyed `keys`: no item
-/// but the last ends a node, and the last does if `closed`, that is, if the
-/// node is not the last of its level.
-pub(crate) fn is_chunk(level: usize, keys: &[&[u8]], closed: bool) -> bool {
-    let Some((last, init)) = keys.split_last() else {
-        return false;
-    };
-    let mut init = init.iter().enumerate();
-    init.all(|(i, key)| !ends_node(level, key, i + 1))
-        && (!closed || ends_node(level, last, keys.len()))
 }
 
 /// Build a root from sorted entries, passing each encoded block to `emit`.

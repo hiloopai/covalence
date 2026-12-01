@@ -17,6 +17,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust can pack Prolly branches across checkpoints using a shared CID dictionary
+  and runs of unchanged children. The decoded Prolly cache stores compressed
+  branches while preserving existing map CIDs and node records.
+
 - The experimental HOL kernel checks content-addressed proof certificates.
   The proof runner executes WebAssembly components and checks their returned
   certificates in the host kernel.

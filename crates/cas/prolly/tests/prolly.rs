@@ -8,7 +8,10 @@ use std::{
 };
 
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_prolly::{Arena, Change, Edit, Error, LexiconLayout, LexiconTree, Map};
+use covalence_cas_prolly::{
+    Arena, BranchPack, Change, Edit, Error, Layout, LexiconLayout, LexiconTree, Map, Node,
+    PackBranch,
+};
 use covalence_cas_trait::{
     AsyncGet, AsyncPut, Cas, CasFuture, Error as CasError, Get, GetExt, Op, Put, ready,
 };
@@ -440,6 +443,22 @@ fn lexicon_opens_and_rebuilds_original_blocks() {
     ];
     let root = blocks[0].0.parse().unwrap();
     let empty = blocks[3].0.parse().unwrap();
+    let Some(Node::Branch(children)) = LexiconLayout::decode(Value::decode(blocks[0].1).unwrap())
+    else {
+        panic!("fixture root must be a branch");
+    };
+    let pack = BranchPack::encode(&[PackBranch {
+        children: &children,
+        parent_or_base: None,
+    }])
+    .unwrap();
+    let restored = BranchPack::decode(&pack).unwrap().pop().unwrap();
+    let wire = LexiconLayout::encode(&Node::Branch(restored))
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert_eq!(wire, blocks[0].1);
+    assert_eq!(Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &wire), root);
     let opened = LexiconTree::open(original, root);
     opened.verify().unwrap();
     assert!(opened.at(empty).is_empty());
@@ -459,6 +478,8 @@ fn lexicon_opens_and_rebuilds_original_blocks() {
     assert_eq!(edited.root(), root);
 
     let fresh = MemoryCas::default().into_dyn();
+    let arena = Arena::<LexiconLayout>::new(fresh.clone());
+    assert_eq!(arena.map_cid(entries.clone()).unwrap(), root);
     assert_eq!(
         LexiconTree::build(fresh.clone(), entries).unwrap().root(),
         root
@@ -545,6 +566,35 @@ impl AsyncPut for Counting {
 }
 
 impl Cas for Counting {}
+
+#[test]
+fn read_through_checks_store_again_on_compact_branch_hit() {
+    let store = Arc::new(Counting::default());
+    let built = LexiconTree::build(
+        store.clone(),
+        (0..2000).map(|i| (Bytes::from(format!("key{i:05}")), Value::Integer(i))),
+    )
+    .unwrap();
+    let tree = LexiconTree::open_read_through(store.clone(), built.root());
+    let mut keys = 0;
+    tree.visit_root::<Error>(|_, value| {
+        assert!(value.is_none());
+        keys += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert!(keys >= 2);
+
+    store.fail_reads.store(true, Relaxed);
+    store.take();
+    assert!(matches!(
+        tree.visit_root::<Error>(|_, _| panic!("read was denied")),
+        Err(Error::Cas { .. })
+    ));
+    assert_eq!(store.take(), (1, 0));
+    store.fail_reads.store(false, Relaxed);
+    assert_eq!(tree.get(b"key00042").unwrap(), Some(Value::Integer(42)));
+}
 
 #[test]
 fn arena_build_paths_share_roots_and_only_insert_allocates() {

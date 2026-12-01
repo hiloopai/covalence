@@ -23,6 +23,14 @@ pub trait Layout {
     /// The value kept alongside each key.
     type Value: Clone + PartialEq + Send + Sync;
 
+    /// Recover a typed branch key from the bytes that determine its identity.
+    ///
+    /// Return None for layouts that need to retain their decoded key objects.
+    /// A layout opting in must recover every valid branch key from its bytes.
+    fn decode_key(_bytes: &[u8]) -> Option<Self::Key> {
+        None
+    }
+
     /// Convert a logical leaf or branch into its DASL record.
     fn encode(node: &Node<Self::Key, Self::Value>) -> Result<Value, Error>;
 
@@ -39,6 +47,10 @@ const BRANCH: &str = "vc.cov.prolly.branch";
 impl Layout for LexiconLayout {
     type Key = Bytes;
     type Value = Value;
+
+    fn decode_key(bytes: &[u8]) -> Option<Self::Key> {
+        Some(Bytes::copy_from_slice(bytes))
+    }
 
     fn encode(node: &Node) -> Result<Value, Error> {
         let (kind, field, items) = match node {

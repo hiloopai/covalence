@@ -7,10 +7,11 @@ use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_error::snafu::ensure;
 
 use crate::{
-    Child, Error, Layout, MalformedSnafu, Node, NodeOf, RekeyedSnafu,
+    Error, Layout, MalformedSnafu, RekeyedSnafu,
     build::MAX_HEIGHT,
     cache::Cache,
-    node::{Block, upper_of},
+    decoded::{Branch, Decoded, Upper, upper_key},
+    node::Block,
 };
 
 /// Store an encoded node, checking that the store finds it by its CID.
@@ -30,12 +31,15 @@ pub(crate) struct Loader<L: Layout> {
     cache: Arc<Cache<L>>,
     height: Option<usize>,
     waiting: Vec<Waiting<L>>,
+    child_key: Vec<u8>,
+    upper_key: Vec<u8>,
+    fit_key: Vec<u8>,
 }
 
 /// A loaded node whose level is not yet known.
 struct Waiting<L: Layout> {
     cid: Cid<Bdasl>,
-    node: Arc<NodeOf<L>>,
+    node: Arc<Decoded<L>>,
     depth: usize,
     leaf: bool,
     /// Whether the node is not the last of its level.
@@ -49,6 +53,9 @@ impl<L: Layout> Loader<L> {
             cache,
             height: None,
             waiting: Vec::new(),
+            child_key: Vec::new(),
+            upper_key: Vec::new(),
+            fit_key: Vec::new(),
         }
     }
 
@@ -57,36 +64,60 @@ impl<L: Layout> Loader<L> {
     }
 
     /// Load the root at `cid`: a leaf, or a branch of at least two children.
-    pub(crate) fn root(&mut self, cid: Cid<Bdasl>) -> Result<Arc<NodeOf<L>>, Error> {
+    pub(crate) fn root(&mut self, cid: Cid<Bdasl>) -> Result<Arc<Decoded<L>>, Error> {
         let node = self.cache.load(&*self.cas, cid)?;
-        let one_child = matches!(&*node, Node::Branch(children) if children.len() < 2);
+        let one_child = node.branch().is_some_and(|branch| branch.len() < 2);
         ensure!(!one_child, MalformedSnafu { cid });
         self.check(cid, &node, 0, false)?;
         Ok(node)
     }
 
-    /// Load `child`, at `depth`, whose keys must be below `upper`. Only the
-    /// last node of a level has no `upper`.
+    /// Load a child and check its count, key, upper bound and position.
     pub(crate) fn child(
         &mut self,
-        child: &Child<L::Key>,
-        upper: &Option<L::Key>,
+        branch: &Branch<'_, L::Key>,
+        i: usize,
+        upper: &Upper<L>,
         depth: usize,
-    ) -> Result<Arc<NodeOf<L>>, Error> {
-        let node = self.cache.load(&*self.cas, child.cid)?;
-        ensure!(node.fits(child, upper), MalformedSnafu { cid: child.cid });
-        self.check(child.cid, &node, depth, upper.is_some())?;
+    ) -> Result<Arc<Decoded<L>>, Error> {
+        let cid = branch.cid(i);
+        let node = self.cache.load(&*self.cas, cid)?;
+        let key = branch.key(i, &mut self.child_key);
+        let upper = upper_key(upper, &mut self.upper_key);
+        ensure!(
+            node.fits(key, branch.count(i), upper, &mut self.fit_key),
+            MalformedSnafu { cid }
+        );
+        let closed = upper.is_some();
+        self.check(cid, &node, depth, closed)?;
+        Ok(node)
+    }
+
+    pub(crate) fn load_child(
+        &mut self,
+        cid: Cid<Bdasl>,
+        key: &[u8],
+        count: u64,
+        upper: Option<&[u8]>,
+        depth: usize,
+    ) -> Result<Arc<Decoded<L>>, Error> {
+        let node = self.cache.load(&*self.cas, cid)?;
+        ensure!(
+            node.fits(key, count, upper, &mut self.fit_key),
+            MalformedSnafu { cid }
+        );
+        self.check(cid, &node, depth, upper.is_some())?;
         Ok(node)
     }
 
     /// Load the leftmost path below `root`, which this loaded, and return
     /// the height.
-    pub(crate) fn spine(&mut self, root: &Arc<NodeOf<L>>) -> Result<usize, Error> {
+    pub(crate) fn spine(&mut self, root: &Arc<Decoded<L>>) -> Result<usize, Error> {
         let (mut node, mut upper, mut depth) = (root.clone(), None, 0);
-        while let Node::Branch(children) = &*node {
-            upper = upper_of(children, 0, &upper);
+        while let Some(branch) = node.branch() {
+            upper = node.upper(0, &upper);
             depth += 1;
-            node = self.child(&children[0], &upper, depth)?;
+            node = self.child(&branch, 0, &upper, depth)?;
         }
         Ok(depth)
     }
@@ -100,11 +131,11 @@ impl<L: Layout> Loader<L> {
     fn check(
         &mut self,
         cid: Cid<Bdasl>,
-        node: &Arc<NodeOf<L>>,
+        node: &Arc<Decoded<L>>,
         depth: usize,
         closed: bool,
     ) -> Result<(), Error> {
-        let leaf = matches!(&**node, Node::Leaf(_));
+        let leaf = node.branch().is_none();
         ensure!(leaf || depth < MAX_HEIGHT, MalformedSnafu { cid });
         if leaf {
             match self.height {
@@ -113,7 +144,7 @@ impl<L: Layout> Loader<L> {
             }
             // Only the root, the empty map, can be empty: others must fit a
             // child.
-            if node.count() == Some(0) {
+            if node.count() == 0 {
                 return Ok(());
             }
         }

@@ -13,8 +13,8 @@ use covalence_lib_error::snafu::{OptionExt, ensure};
 use hashlink::LruCache;
 
 use crate::{
-    Error, Layout, MalformedSnafu, MissingSnafu, NodeOf,
-    build::is_chunk,
+    Error, Layout, MalformedSnafu, MissingSnafu,
+    decoded::{Decoded, Dictionary},
     node::{decode, names_node},
 };
 
@@ -36,6 +36,7 @@ const MAX_NODES: usize = 4096;
 pub(crate) struct Cache<L: Layout> {
     nodes: Mutex<Nodes<L>>,
     read_through: bool,
+    dict: Dictionary,
 }
 
 impl<L: Layout> Default for Cache<L> {
@@ -43,6 +44,7 @@ impl<L: Layout> Default for Cache<L> {
         Self {
             nodes: Mutex::default(),
             read_through: false,
+            dict: Arc::default(),
         }
     }
 }
@@ -60,7 +62,7 @@ impl<L: Layout> Default for Nodes<L> {
 }
 
 struct Kept<L: Layout> {
-    node: Arc<NodeOf<L>>,
+    node: Arc<Decoded<L>>,
     size: usize,
     // The allowed levels are 0 through 64. Bitsets also prevent concurrent
     // misses for the same level from accumulating duplicate records.
@@ -81,7 +83,7 @@ impl<L: Layout> Cache<L> {
     }
 
     /// The node at `cid`, checked as [`decode`] checks it.
-    pub(crate) fn load(&self, cas: &dyn Cas, cid: Cid<Bdasl>) -> Result<Arc<NodeOf<L>>, Error> {
+    pub(crate) fn load(&self, cas: &dyn Cas, cid: Cid<Bdasl>) -> Result<Arc<Decoded<L>>, Error> {
         ensure!(names_node(cid), MalformedSnafu { cid });
         // The store may enforce live authorization. In read-through mode the
         // cache skips decoding, never the checked read (not even on a miss).
@@ -97,21 +99,25 @@ impl<L: Layout> Cache<L> {
             Some(fact) => fact,
             None => cas.get_fact(&cid.into())?.context(MissingSnafu { cid })?,
         };
-        let node = Arc::new(decode::<L>(fact.bytes()).context(MalformedSnafu { cid })?);
+        let raw = decode::<L>(fact.bytes()).context(MalformedSnafu { cid })?;
         let size = fact.bytes().len();
-        if size <= BUDGET {
-            self.nodes()
-                .keep(cid, node.clone(), size, self.read_through);
+        if size > BUDGET {
+            return Ok(Arc::new(Decoded::new(raw, None)));
         }
+        let mut nodes = self.nodes();
+        if let Some(node) = nodes.lru.get(&cid).map(|kept| kept.node.clone()) {
+            return Ok(node);
+        }
+        let node = Arc::new(Decoded::new(raw, Some(&self.dict)));
+        nodes.keep(cid, node.clone(), size, self.read_through);
         Ok(node)
     }
 
-    /// Whether the rule ends `node`, loaded from `cid`, at `level`, as
-    /// [`is_chunk`] decides. A node that ends closed also ends open.
+    /// Whether the rule ends `node`, loaded from `cid`, at `level`, by the chunking rule. A node that ends closed also ends open.
     pub(crate) fn is_chunk(
         &self,
         cid: Cid<Bdasl>,
-        node: &NodeOf<L>,
+        node: &Decoded<L>,
         level: usize,
         closed: bool,
     ) -> bool {
@@ -127,7 +133,7 @@ impl<L: Layout> Cache<L> {
         if known {
             return true;
         }
-        let ends = is_chunk(level, &node.keys(), closed);
+        let ends = node.is_chunk(level, closed);
         if ends && let Some(kept) = self.nodes().lru.peek_mut(&cid) {
             kept.open_ends |= bit;
             if closed {
@@ -139,7 +145,7 @@ impl<L: Layout> Cache<L> {
 }
 
 impl<L: Layout> Nodes<L> {
-    fn keep(&mut self, cid: Cid<Bdasl>, node: Arc<NodeOf<L>>, size: usize, limit_nodes: bool) {
+    fn keep(&mut self, cid: Cid<Bdasl>, node: Arc<Decoded<L>>, size: usize, limit_nodes: bool) {
         let kept = Kept {
             node,
             size,
@@ -164,6 +170,52 @@ mod tests {
     use covalence_cas_memory::MemoryCas;
     use covalence_cas_trait::Cas;
     use covalence_lib_cid::{Codec, HashFn};
+
+    #[test]
+    fn eviction_reclaims_unpinned_slots_and_preserves_shared_cids() {
+        use crate::{Child, LexiconLayout, Node, node::encode};
+        use covalence_lib_dasl::Value;
+
+        let store = MemoryCas::default().into_dyn();
+        let cache = Cache::<LexiconLayout>::read_through();
+        let shared = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, b"shared");
+        let roots: Vec<_> = (0..MAX_NODES + 128)
+            .map(|i| {
+                let unique = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &i.to_le_bytes());
+                let node = Node::Branch(vec![
+                    Child {
+                        key: "a".into(),
+                        count: 1,
+                        cid: shared,
+                    },
+                    Child {
+                        key: "b".into(),
+                        count: 1,
+                        cid: unique,
+                    },
+                ]);
+                let (root, bytes) = encode::<LexiconLayout>(&node, &Value::encode).unwrap();
+                store.put(bytes).unwrap();
+                (root, unique)
+            })
+            .collect();
+
+        let pinned = cache.load(&*store, roots[0].0).unwrap();
+        for (root, _) in &roots[1..] {
+            let node = cache.load(&*store, *root).unwrap();
+            assert!(matches!(&*node, Decoded::Compact(_)));
+        }
+        assert_eq!(cache.nodes().lru.len(), MAX_NODES);
+        assert_eq!(cache.dict.lock().unwrap().len(), MAX_NODES + 2);
+        assert_eq!(pinned.branch().unwrap().cid(1), roots[0].1);
+        drop(pinned);
+        let dict = cache.dict.lock().unwrap();
+        assert_eq!(dict.len(), MAX_NODES + 1);
+        assert!(dict.find(shared).is_some());
+        for (i, (_, unique)) in roots.iter().enumerate() {
+            assert_eq!(dict.find(*unique).is_some(), i >= 128);
+        }
+    }
 
     #[test]
     fn read_through_reuses_decode_and_bounds_both_dimensions() {

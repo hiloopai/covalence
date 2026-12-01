@@ -109,8 +109,11 @@
 #![deny(missing_docs)]
 
 mod arena;
+mod branch_pack;
 mod build;
 mod cache;
+mod compact;
+mod decoded;
 mod io;
 mod layout;
 mod node;
@@ -134,10 +137,13 @@ pub type NodeEncoder<'a> = dyn Fn(&Value) -> Result<Vec<u8>, covalence_lib_dasl:
 
 use build::{Builder, build_root};
 use cache::Cache;
+use decoded::{Branch, Decoded, Upper, upper_key};
 use io::{Loader, store};
-use node::{encode, upper_of};
+use node::encode;
 
 pub use arena::{Arena, MapId};
+pub use branch_pack::{BranchPack, PackBranch, PackHeader};
+pub use compact::{CidDict, CompactBranch, SlotId, baseline_branch_memory_bytes};
 pub use layout::{Layout, LexiconLayout};
 pub use node::{Child, Node};
 
@@ -196,6 +202,12 @@ pub enum Error {
         /// The first key out of order.
         key: Bytes,
     },
+    /// A compact branch or pack exceeds a representation limit.
+    #[snafu(display("the compact Prolly representation exceeds a format limit"))]
+    CompactLimit,
+    /// A compact branch or pack has invalid data.
+    #[snafu(display("invalid compact Prolly branch or pack"))]
+    InvalidCompact,
     /// The next arena slot index does not fit in a `u32`.
     #[snafu(display("the Prolly arena has no more map IDs"))]
     ArenaFull,
@@ -322,10 +334,12 @@ impl<L: Layout> Tree<L> {
 
     /// Check the stored root and skip any branches with only one child.
     fn collapse_root(mut self) -> Result<Self, Error> {
-        while let Node::Branch(children) = &*self.cache.load(&*self.cas, self.root)?
-            && let [child] = &children[..]
-        {
-            self.root = child.cid;
+        loop {
+            let node = self.cache.load(&*self.cas, self.root)?;
+            let Some(branch) = node.branch().filter(|branch| branch.len() == 1) else {
+                break;
+            };
+            self.root = branch.cid(0);
         }
         Ok(self)
     }
@@ -348,16 +362,14 @@ impl<L: Layout> Tree<L> {
         Failure: From<Error>,
     {
         let node = self.loader().root(self.root)?;
-        match &*node {
-            Node::Leaf(entries) => {
-                for (key, value) in entries {
-                    visit(key.as_ref(), Some(value))?;
-                }
+        if let Some(branch) = node.branch() {
+            let mut scratch = Vec::new();
+            for i in 0..branch.len() {
+                visit(branch.key(i, &mut scratch), None)?;
             }
-            Node::Branch(children) => {
-                for child in children {
-                    visit(child.key.as_ref(), None)?;
-                }
+        } else {
+            for (key, value) in node.entries() {
+                visit(key.as_ref(), Some(value))?;
             }
         }
         Ok(())
@@ -407,7 +419,7 @@ impl<L: Layout> Tree<L> {
         visit: impl FnMut(Cid<Bdasl>),
         inspect: impl FnOnce(Cid<Bdasl>, &[Entry<L>]) -> T,
     ) -> Result<T, Error> {
-        let (cid, leaf) = self.walk(|children| child_for(children, key).unwrap_or(0), visit)?;
+        let (cid, leaf) = self.walk(|children| children.child_for(key).unwrap_or(0), visit)?;
         Ok(inspect(cid, leaf.entries()))
     }
 
@@ -474,7 +486,7 @@ impl<L: Layout> Tree<L> {
         let mut tree = self.loader();
         let node = tree.root(self.root)?;
         tree.spine(&node)?;
-        Ok(node.count().expect("checked on load"))
+        Ok(node.count())
     }
 
     /// Whether the root is the empty leaf. Reads nothing.
@@ -490,8 +502,8 @@ impl<L: Layout> Tree<L> {
                 // Skip whole children until `index` falls inside one, or the
                 // last.
                 let mut i = 0;
-                while i + 1 < children.len() && index >= children[i].count {
-                    index -= children[i].count;
+                while i + 1 < children.len() && index >= children.count(i) {
+                    index -= children.count(i);
                     i += 1;
                 }
                 i
@@ -508,8 +520,8 @@ impl<L: Layout> Tree<L> {
         let mut before = 0;
         let (_, leaf) = self.walk(
             |children| {
-                let i = child_for(children, key).unwrap_or(0);
-                before += children[..i].iter().map(|child| child.count).sum::<u64>();
+                let i = children.child_for(key).unwrap_or(0);
+                before += (0..i).map(|index| children.count(index)).sum::<u64>();
                 i
             },
             |_| {},
@@ -521,19 +533,19 @@ impl<L: Layout> Tree<L> {
     /// return the leaf.
     fn walk(
         &self,
-        mut pick: impl FnMut(&[Child<L::Key>]) -> usize,
+        mut pick: impl FnMut(&Branch<'_, L::Key>) -> usize,
         mut visit: impl FnMut(Cid<Bdasl>),
-    ) -> Result<(Cid<Bdasl>, Arc<NodeOf<L>>), Error> {
+    ) -> Result<(Cid<Bdasl>, Arc<Decoded<L>>), Error> {
         let mut tree = self.loader();
         let mut cid = self.root;
         let (mut node, mut upper, mut depth) = (tree.root(self.root)?, None, 0);
         visit(cid);
-        while let Node::Branch(children) = &*node {
-            let i = pick(children);
-            upper = upper_of(children, i, &upper);
+        while let Some(children) = node.branch() {
+            let i = pick(&children);
+            upper = node.upper(i, &upper);
             depth += 1;
-            cid = children[i].cid;
-            node = tree.child(&children[i], &upper, depth)?;
+            cid = children.cid(i);
+            node = tree.child(&children, i, &upper, depth)?;
             visit(cid);
         }
         Ok((cid, node))
@@ -565,9 +577,10 @@ impl<L: Layout> Tree<L> {
         let mut range = Range {
             tree,
             path: Vec::new(),
-            leaf: Arc::new(Node::Leaf(Vec::new())),
+            leaf: Arc::new(Decoded::Leaf(Vec::new())),
             next: 0,
             end: bounds.end_bound().map(Bytes::copy_from_slice),
+            scratch: Vec::new(),
             done: false,
         };
         range.descend(root, None, bounds.start_bound())?;
@@ -647,6 +660,7 @@ impl<L: Layout> Tree<L> {
         let mut diff = Diff {
             trees: [self.loader(), other.loader()],
             sides: [Vec::new(), Vec::new()],
+            scratch: Default::default(),
             shared: None,
             root: self.root,
             // Equal roots are equal maps: there is nothing to read.
@@ -655,7 +669,7 @@ impl<L: Layout> Tree<L> {
         if !diff.done {
             let roots = [self.root, other.root];
             for ((tree, items), root) in diff.trees.iter_mut().zip(&mut diff.sides).zip(roots) {
-                expand(items, &*tree.root(root)?, 0);
+                expand(items, tree.root(root)?, 0);
             }
         }
         Ok(diff)
@@ -691,14 +705,14 @@ impl<L: Layout> Tree<L> {
 
 fn verify<L: Layout>(
     tree: &mut Loader<L>,
-    node: &NodeOf<L>,
-    upper: &Option<L::Key>,
+    node: &Arc<Decoded<L>>,
+    upper: &Upper<L>,
     depth: usize,
 ) -> Result<(), Error> {
-    if let Node::Branch(children) = node {
-        for (i, child) in children.iter().enumerate() {
-            let upper = upper_of(children, i, upper);
-            let node = tree.child(child, &upper, depth + 1)?;
+    if let Some(branch) = node.branch() {
+        for i in 0..branch.len() {
+            let upper = node.upper(i, upper);
+            let node = tree.child(&branch, i, &upper, depth + 1)?;
             verify(tree, &node, &upper, depth + 1)?;
         }
     }
@@ -722,20 +736,15 @@ impl<L: Layout> Rewrite<'_, L> {
     /// Rebuild `node`, at `depth`, with the edits below `upper` applied.
     /// Untouched children are fed whole. Only the last node of a level has
     /// no `upper`, and it is untouched only when no edits follow.
-    fn node(
-        &mut self,
-        node: Arc<NodeOf<L>>,
-        depth: usize,
-        upper: &Option<L::Key>,
-    ) -> Result<(), Error> {
-        let below = |edit: &Edit<L::Key, L::Value>, upper: &Option<L::Key>| {
-            upper
-                .as_ref()
-                .is_none_or(|upper| edit.key().as_ref() < upper.as_ref())
+    fn node(&mut self, node: Arc<Decoded<L>>, depth: usize, upper: &Upper<L>) -> Result<(), Error> {
+        let below = |edit: &Edit<L::Key, L::Value>, upper: Option<&[u8]>| {
+            upper.is_none_or(|upper| edit.key().as_ref() < upper)
         };
+        let mut bound_key = Vec::new();
         match &*node {
-            Node::Leaf(entries) => {
+            Decoded::Leaf(entries) => {
                 let mut entries = entries.iter().cloned().peekable();
+                let upper = upper_key(upper, &mut bound_key);
                 loop {
                     let edit = self.edits.next_if(|edit| {
                         below(edit, upper)
@@ -757,19 +766,33 @@ impl<L: Layout> Rewrite<'_, L> {
                     }
                 }
             }
-            Node::Branch(children) => {
+            _ => {
+                let branch = node.branch().unwrap();
+                let mut scratch = Vec::new();
                 // The loader checked that branches are above the leaves.
                 let level = self.height - depth;
-                for (i, child) in children.iter().enumerate() {
-                    let child_upper = upper_of(children, i, upper);
+                for i in 0..branch.len() {
+                    let child_upper = node.upper(i, upper);
                     let untouched = self
                         .edits
                         .peek()
-                        .is_none_or(|edit| !below(edit, &child_upper));
+                        .is_none_or(|edit| !below(edit, upper_key(&child_upper, &mut bound_key)));
                     if untouched && self.builder.is_clean(level - 1) {
-                        self.builder.push_child(level, child.clone())?;
+                        let key = match &branch {
+                            Branch::Plain(children) => children[i].key.clone(),
+                            Branch::Compact(_) => L::decode_key(branch.key(i, &mut scratch))
+                                .ok_or(Error::Malformed { cid: branch.cid(i) })?,
+                        };
+                        self.builder.push_child(
+                            level,
+                            Child {
+                                key,
+                                count: branch.count(i),
+                                cid: branch.cid(i),
+                            },
+                        )?;
                     } else {
-                        let node = self.tree.child(child, &child_upper, depth + 1)?;
+                        let node = self.tree.child(&branch, i, &child_upper, depth + 1)?;
                         self.node(node, depth + 1, &child_upper)?;
                     }
                 }
@@ -777,13 +800,6 @@ impl<L: Layout> Rewrite<'_, L> {
             }
         }
     }
-}
-
-/// The child whose range holds `key`, or `None` if `key` is before them all.
-fn child_for<K: AsRef<[u8]>>(children: &[Child<K>], key: &[u8]) -> Option<usize> {
-    children
-        .partition_point(|child| child.key.as_ref() <= key)
-        .checked_sub(1)
 }
 
 /// Whether `key` is within `end`.
@@ -795,7 +811,7 @@ fn before_end(end: &Bound<Bytes>, key: &[u8]) -> bool {
     }
 }
 
-type RangeStep<L> = (Arc<NodeOf<L>>, usize, Option<<L as Layout>::Key>);
+type RangeStep<L> = (Arc<Decoded<L>>, usize, Upper<L>);
 
 /// An iterator over a key range of a map; see [`Tree::range`].
 ///
@@ -805,9 +821,10 @@ pub struct Range<L: Layout = LexiconLayout> {
     /// Branches from the root, each with the child being read and its bound.
     path: Vec<RangeStep<L>>,
     /// The leaf being read, and the index of its next entry.
-    leaf: Arc<NodeOf<L>>,
+    leaf: Arc<Decoded<L>>,
     next: usize,
     end: Bound<Bytes>,
+    scratch: Vec<u8>,
     done: bool,
 }
 
@@ -816,20 +833,20 @@ impl<L: Layout> Range<L> {
     /// `upper`, to the leaf holding the first key after `start`.
     fn descend(
         &mut self,
-        mut node: Arc<NodeOf<L>>,
-        mut upper: Option<L::Key>,
+        mut node: Arc<Decoded<L>>,
+        mut upper: Upper<L>,
         start: Bound<&[u8]>,
     ) -> Result<(), Error> {
-        while let Node::Branch(children) = &*node {
+        while let Some(children) = node.branch() {
             let i = match start {
                 Bound::Included(start) | Bound::Excluded(start) => {
-                    child_for(children, start).unwrap_or(0)
+                    children.child_for(start).unwrap_or(0)
                 }
                 Bound::Unbounded => 0,
             };
-            let child_upper = upper_of(children, i, &upper);
+            let child_upper = node.upper(i, &upper);
             let depth = self.path.len() + 1;
-            let child = self.tree.child(&children[i], &child_upper, depth)?;
+            let child = self.tree.child(&children, i, &child_upper, depth)?;
             self.path.push((node, i, upper));
             (node, upper) = (child, child_upper);
         }
@@ -849,17 +866,17 @@ impl<L: Layout> Range<L> {
             let Some((node, i, upper)) = self.path.last_mut() else {
                 return Ok(false);
             };
-            let children = node.children();
+            let children = node.branch().unwrap();
             if *i + 1 == children.len() {
                 self.path.pop();
                 continue;
             }
             *i += 1;
-            if !before_end(&self.end, children[*i].key.as_ref()) {
+            if !before_end(&self.end, children.key(*i, &mut self.scratch)) {
                 return Ok(false);
             }
-            let child_upper = upper_of(children, *i, upper);
-            let child = self.tree.child(&children[*i], &child_upper, depth)?;
+            let child_upper = node.upper(*i, upper);
+            let child = self.tree.child(&children, *i, &child_upper, depth)?;
             self.descend(child, child_upper, Bound::Unbounded)?;
             return Ok(true);
         }
@@ -902,7 +919,8 @@ pub struct Diff<L: Layout = LexiconLayout> {
     trees: [Loader<L>; 2],
     /// Pending items of each side, in reverse key order. The item under a
     /// child is the next one after it, so its key bounds the child's keys.
-    sides: [Vec<Item<L::Key, L::Value>>; 2],
+    sides: [Vec<Item<L>>; 2],
+    scratch: [Vec<u8>; 4],
     /// The first subtree skipped on both sides, and its depth in each.
     shared: Option<(Cid<Bdasl>, usize, usize)>,
     /// The first map's root.
@@ -914,50 +932,64 @@ impl<L: Layout> Diff<L> {
     /// Walk both trees on to the next change. At the end of both, check
     /// their heights and return `None`.
     fn next_change(&mut self) -> Result<Option<TreeChange<L>>, Error> {
+        let [left_key, right_key, child_key, upper_key] = &mut self.scratch;
         loop {
             let [a, b] = &mut self.sides;
             let side = match (a.last(), b.last()) {
                 (None, None) => break,
-                (Some(Item::Child(x, dx)), Some(Item::Child(y, dy))) if x.cid == y.cid => {
-                    // A subtree is as high in both trees.
-                    let (cid, ex, ey) = *self.shared.get_or_insert((x.cid, *dx, *dy));
-                    ensure!(ex + dy == ey + dx, MalformedSnafu { cid });
-                    a.pop();
-                    b.pop();
-                    continue;
-                }
-                (Some(x), Some(y)) => match (x.key().as_ref().cmp(y.key().as_ref()), x, y) {
-                    (Ordering::Less, ..) => 0,
-                    (Ordering::Greater, ..) => 1,
-                    // At the same key, open children first, the bigger one
-                    // first.
-                    (_, Item::Child(x, _), Item::Child(y, _)) => usize::from(x.count < y.count),
-                    (_, Item::Child(..), _) => 0,
-                    (_, _, Item::Child(..)) => 1,
-                    (_, Item::Entry(..), Item::Entry(..)) => {
-                        let (Some(Item::Entry(key, old)), Some(Item::Entry(_, new))) =
-                            (a.pop(), b.pop())
-                        else {
-                            unreachable!()
-                        };
-                        if old != new {
-                            let (old, new) = (Some(old), Some(new));
-                            return Ok(Some(Change { key, old, new }));
-                        }
+                (Some(x), Some(y)) => {
+                    let left = x.child();
+                    let right = y.child();
+                    if let (Some((cx, _, dx)), Some((cy, _, dy))) = (left, right)
+                        && cx == cy
+                    {
+                        let (cid, ex, ey) = *self.shared.get_or_insert((cx, dx, dy));
+                        ensure!(ex + dy == ey + dx, MalformedSnafu { cid });
+                        advance(a);
+                        advance(b);
                         continue;
                     }
-                },
+                    match x.key(left_key).cmp(y.key(right_key)) {
+                        Ordering::Less => 0,
+                        Ordering::Greater => 1,
+                        Ordering::Equal => match (left, right) {
+                            (Some((_, x, _)), Some((_, y, _))) => usize::from(x < y),
+                            (Some(_), None) => 0,
+                            (None, Some(_)) => 1,
+                            (None, None) => {
+                                let (Some(Item::Entry(key, old)), Some(Item::Entry(_, new))) =
+                                    (a.pop(), b.pop())
+                                else {
+                                    unreachable!()
+                                };
+                                if old != new {
+                                    let (old, new) = (Some(old), Some(new));
+                                    return Ok(Some(Change { key, old, new }));
+                                }
+                                continue;
+                            }
+                        },
+                    }
+                }
                 (Some(_), None) => 0,
                 (None, Some(_)) => 1,
             };
             let items = &mut self.sides[side];
-            match items.pop() {
-                Some(Item::Child(child, depth)) => {
-                    let upper = items.last().map(|item| item.key().clone());
-                    let node = self.trees[side].child(&child, &upper, depth)?;
-                    expand(items, &node, depth);
+            let item = advance(items).expect("selected pending item");
+            match item {
+                Item::Child { .. } => {
+                    let (cid, count, depth) = item.child().unwrap();
+                    let upper = items.last().map(|item| item.key(upper_key));
+                    let node = self.trees[side].load_child(
+                        cid,
+                        item.key(child_key),
+                        count,
+                        upper,
+                        depth,
+                    )?;
+                    expand(items, node, depth);
                 }
-                Some(Item::Entry(key, value)) => {
+                Item::Entry(key, value) => {
                     let (old, new) = if side == 0 {
                         (Some(value), None)
                     } else {
@@ -965,7 +997,6 @@ impl<L: Layout> Diff<L> {
                     };
                     return Ok(Some(Change { key, old, new }));
                 }
-                None => unreachable!(),
             }
         }
         self.check_heights()?;
@@ -1015,36 +1046,63 @@ impl<L: Layout> Iterator for Diff<L> {
     }
 }
 
-/// An item pending in a [`Diff`]: an entry, or a child at its depth.
-enum Item<K, V> {
-    Entry(K, V),
-    Child(Child<K>, usize),
+/// An item pending in a diff. A branch cursor keeps one child pending at a time.
+enum Item<L: Layout> {
+    Entry(L::Key, L::Value),
+    Child {
+        node: Arc<Decoded<L>>,
+        index: usize,
+        depth: usize,
+    },
 }
 
-impl<K, V> Item<K, V> {
-    fn key(&self) -> &K {
+impl<L: Layout> Item<L> {
+    fn key<'a>(&'a self, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
-            Item::Entry(key, _) => key,
-            Item::Child(child, _) => &child.key,
+            Self::Entry(key, _) => key.as_ref(),
+            Self::Child { node, index, .. } => node.branch().unwrap().key(*index, scratch),
+        }
+    }
+
+    fn child(&self) -> Option<(Cid<Bdasl>, u64, usize)> {
+        match self {
+            Self::Child { node, index, depth } => {
+                let branch = node.branch().unwrap();
+                Some((branch.cid(*index), branch.count(*index), *depth))
+            }
+            Self::Entry(..) => None,
         }
     }
 }
 
-/// Push the items of `node`, at `depth`, in reverse key order.
-fn expand<K: Clone, V: Clone>(items: &mut Vec<Item<K, V>>, node: &Node<K, V>, depth: usize) {
-    match node {
-        Node::Leaf(entries) => items.extend(
-            entries
+fn advance<L: Layout>(items: &mut Vec<Item<L>>) -> Option<Item<L>> {
+    let item = items.pop()?;
+    if let Item::Child { node, index, depth } = &item
+        && index + 1 < node.branch().unwrap().len()
+    {
+        items.push(Item::Child {
+            node: node.clone(),
+            index: index + 1,
+            depth: *depth,
+        });
+    }
+    Some(item)
+}
+
+fn expand<L: Layout>(items: &mut Vec<Item<L>>, node: Arc<Decoded<L>>, depth: usize) {
+    if node.branch().is_some() {
+        items.push(Item::Child {
+            node,
+            index: 0,
+            depth: depth + 1,
+        });
+    } else {
+        items.extend(
+            node.entries()
                 .iter()
                 .rev()
-                .map(|(k, v)| Item::Entry(k.clone(), v.clone())),
-        ),
-        Node::Branch(children) => items.extend(
-            children
-                .iter()
-                .rev()
-                .map(|child| Item::Child(child.clone(), depth + 1)),
-        ),
+                .map(|(key, value)| Item::Entry(key.clone(), value.clone())),
+        );
     }
 }
 
