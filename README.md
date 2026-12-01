@@ -111,6 +111,8 @@ Stores:
 - [`crates/cas/redb`](crates/cas/redb/README.md): a local persistent cache.
 - `crates/cas/kv`: a content-addressed store over a key-value store.
 - `crates/cas/prolly`: Prolly maps on a CAS (not published yet). The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
+- [`crates/cas/fs`](crates/cas/fs/README.md): immutable filesystem trees by
+  CID. Unpublished.
 - [`crates/cas/vfs`](crates/cas/vfs/README.md): filesystem trees, chunked files
   and deltas between trees, on a CAS. Experimental format.
 - [`crates/cas/workspace`](crates/cas/workspace/README.md): writable

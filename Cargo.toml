@@ -16,6 +16,7 @@ members = [
     "crates/cas/trait",
     "crates/cas/car",
     "crates/cas/memory",
+    "crates/cas/fs",
     "crates/lib/rand",
     "crates/cas/sqlite",
     "crates/cas/redb",

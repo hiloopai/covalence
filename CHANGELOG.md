@@ -76,6 +76,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   and the replay journal stays in daemon-private state.
 - Immutable Linux source mounts can report kernel `FORGET` traffic and inode
   reclamation at shutdown with `CASFS_FORGET_STATS=1`.
+- Rust workspace support for hashing and storing immutable filesystem
+  directories from child CIDs, with lossless byte names and raw or DASL
+  leaf links.
 - `cov tree hash` and `covalence.tree.hash` hash a Unix directory without a
   destination store. The optional `sqlite-copy` feature enables verified,
   retryable copies into local SQLite.
