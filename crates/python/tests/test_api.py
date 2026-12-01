@@ -340,6 +340,7 @@ class TestCode:
             ("sha1", 0x11),
             ("sha256", 0x12),
             ("sha512", 0x13),
+            ("sha3_256", 0x16),
             ("blake3", 0x1E),
         ),
     )
@@ -347,6 +348,7 @@ class TestCode:
         assert (Hash(name).name, Hash(name).code) == (name, code)
         assert Hash.from_code(code) == Hash(name)
         assert Hash("sha2-256") == Hash("sha256")
+        assert Hash("sha3-256") == Hash("sha3_256")
         for name, code in (("raw", 0x55), ("dag-cbor", 0x71), ("git-raw", 0x78)):
             assert (Codec(name).name, Codec(name).code) == (name, code)
         assert Codec("drisl") == Codec("dag-cbor")
@@ -381,7 +383,7 @@ class TestCidOf:
         assert Cid.of(b"").digest == bytes.fromhex(
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         )
-        for name in ("sha1", "sha256", "sha512"):
+        for name in ("sha1", "sha256", "sha512", "sha3_256"):
             assert Cid.of(b"hello", name).digest == hashlib.new(name, b"hello").digest()
         assert bytes(Cid.of(b"", Hash("sha512")))[:4] == bytes.fromhex("01551340")
         assert str(Cid.of(b"", "blake3", "drisl")).startswith("bafyr4i")
@@ -951,6 +953,7 @@ class TestCas:
         return {
             "memory": Cas.memory(),
             "sqlite": Cas.sqlite(),
+            "fossil": Cas.fossil(),
             "kv": Cas.kv(Kv.memory()),
             "kv-prefix": Cas.kv(Kv.memory(), "p/q"),
         }

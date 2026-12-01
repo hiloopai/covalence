@@ -194,9 +194,9 @@ class Hash:
     """A CID's hash function.
 
     `Hash(name)` takes a multicodec name ("sha1", "sha2-256", "sha2-512",
-    "blake3") or a `hashlib` name ("sha256", "sha512"); other names raise
-    ValueError. `from_code` takes any multicodec code. Hashes compare and
-    hash by code.
+    "sha3-256", "blake3") or a `hashlib` name ("sha256", "sha512",
+    "sha3_256"); other names raise ValueError. `from_code` takes any
+    multicodec code. Hashes compare and hash by code.
 
     >>> from covalence import Hash
     >>> Hash('sha2-256')
@@ -262,7 +262,7 @@ class Cid:
         """The CID of `data`, hashed with `hash` and labelled with `codec`.
 
         The defaults are BLAKE3 and raw. Covalence computes SHA-1, SHA-256,
-        SHA-512 and BLAKE3; another hash raises UnsupportedError.
+        SHA-512, SHA3-256 and BLAKE3; another hash raises UnsupportedError.
         """
     @staticmethod
     def of_file(path: str | PathLike[str]) -> Cid:
@@ -466,8 +466,8 @@ class Blob:
 
         - A CID with a digest over 32 bytes, such as SHA-512's, raises
           ValueError.
-        - Covalence checks SHA-1, SHA-256 and BLAKE3. Another hash, or a
-          digest length the hash does not give, raises UnsupportedError.
+        - Covalence checks SHA-1, SHA-256, SHA3-256 and BLAKE3. Another hash,
+          or a digest length the hash does not give, raises UnsupportedError.
 
         >>> from covalence import Blob, Cid
         >>> blob = Blob(b'hello')
@@ -523,9 +523,10 @@ class BlobFact(Blob, Fact):
 class Cas:
     """A content-addressed store, which finds bytes by their CIDs.
 
-    Build one with `memory`, `sqlite` or `kv`. `put` returns the raw BLAKE3
-    CID of the bytes, and a BLAKE3 CID with another codec finds the same
-    bytes.
+    Build one with `memory`, `sqlite_simple`, `fossil`, `fossil_repository`
+    or `kv`. `sqlite` is an alias for `sqlite_simple`. Writable stores'
+    `put` returns the raw BLAKE3 CID of the bytes, and a BLAKE3 CID with
+    another codec finds the same bytes.
 
     - A CID with a digest over 32 bytes raises ValueError.
     - A failed check raises IntegrityError.
@@ -543,12 +544,42 @@ class Cas:
     def memory() -> Cas:
         """A new, empty store in memory."""
     @staticmethod
-    def sqlite(path: str | PathLike[str] | None = None) -> Cas:
-        """Open a SQLite database.
+    def sqlite(path: str | PathLike[str] | None = None, *, read_only: bool = False) -> Cas:
+        """A simple SQLite store, as `sqlite_simple(path, read_only=read_only)` makes."""
+    @staticmethod
+    def sqlite_simple(path: str | PathLike[str] | None = None, *, read_only: bool = False) -> Cas:
+        """A simple SQLite store at `path`, or in memory without one.
 
-        `None` and `":memory:"` open private in-memory stores. An empty string
-        opens a private temporary database. Paths beginning with `file:` are
-        passed to SQLite as URIs.
+        Keeps uncompressed blobs in the original Covalence SQLite format.
+        In writable mode, `":memory:"` opens a private in-memory store and an
+        empty string opens a private temporary database. SQLite interprets
+        paths starting with `file:` as URIs.
+        With `read_only=True`, requires an existing path and rejects writes
+        with UnsupportedError. A missing path raises ValueError; a missing or
+        invalid file raises StoreError. Read-only opens preserve file settings.
+        """
+    @staticmethod
+    def fossil(path: str | PathLike[str] | None = None, *, read_only: bool = False) -> Cas:
+        """A compressed SQLite store at `path`, or in memory without one.
+
+        Uses Fossil's blob encoding in a Covalence database. It is not a
+        complete Fossil repository. Open an existing Fossil repository with
+        `fossil_repository`.
+        Blobs above 64 MiB raise StoreError.
+        With `read_only=True`, requires an existing path and rejects writes
+        with UnsupportedError. A missing path raises ValueError; a missing or
+        invalid file raises StoreError. Read-only opens preserve file settings.
+        """
+    @staticmethod
+    def fossil_repository(path: str | PathLike[str]) -> Cas:
+        """Read blobs from an existing Fossil repository at `path`.
+
+        Opens the repository read-only, without changing it. Raw SHA-1 and
+        SHA3-256 CIDs address Fossil artifacts by their native hashes.
+        Writes raise UnsupportedError; a missing or invalid repository
+        raises StoreError.
+        Decoding above 64 MiB per fulltext or delta program, or beyond 128
+        delta links, raises StoreError. Ranges decode the complete artifact.
         """
     @staticmethod
     def kv(kv: Kv, prefix: str | None = None, *, compression: Literal["identity", "gzip", "deflate", "zstd", "br"] | None = "identity", level: int = 3) -> Cas:
@@ -730,7 +761,7 @@ class Cas:
     def has(self, cid: Cid) -> bool:
         """Whether the store holds bytes for `cid`, without checking their integrity.
 
-        - `Cas.sqlite` checks its index, without reading the bytes.
+        - SQLite stores check their indexes, without reading the bytes.
         - `Cas.kv` asks its `Kv` whether the key exists (a HEAD on S3).
         - `Cas.memory` looks the bytes up in memory.
         """

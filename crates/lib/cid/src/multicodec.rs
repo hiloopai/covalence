@@ -32,6 +32,8 @@ impl Multicodec {
     pub const SHA2_256: Multicodec = Multicodec(0x12);
     /// SHA-512.
     pub const SHA2_512: Multicodec = Multicodec(0x13);
+    /// SHA3-256, used by current Fossil repositories.
+    pub const SHA3_256: Multicodec = Multicodec(0x16);
     /// BLAKE3.
     pub const BLAKE3: Multicodec = Multicodec(0x1e);
 
@@ -41,6 +43,7 @@ impl Multicodec {
             0x11 => "sha1",
             0x12 => "sha2-256",
             0x13 => "sha2-512",
+            0x16 => "sha3-256",
             0x1e => "blake3",
             0x55 => "raw",
             0x71 => "dag-cbor",
@@ -50,12 +53,13 @@ impl Multicodec {
     }
 
     /// The digest of `bytes`, if this is a hash function this crate computes:
-    /// SHA-1, SHA-256, SHA-512 or BLAKE3 (32 bytes).
+    /// SHA-1, SHA-256, SHA-512, SHA3-256 or BLAKE3 (32 bytes).
     pub fn digest(self, bytes: &[u8]) -> Option<Vec<u8>> {
         Some(match self {
             Multicodec::SHA1 => sha1::Sha1::digest(bytes).to_vec(),
             Multicodec::SHA2_256 => sha2::Sha256::digest(bytes).to_vec(),
             Multicodec::SHA2_512 => sha2::Sha512::digest(bytes).to_vec(),
+            Multicodec::SHA3_256 => sha3::Sha3_256::digest(bytes).to_vec(),
             Multicodec::BLAKE3 => blake3::hash(bytes).as_bytes().to_vec(),
             _ => return None,
         })
@@ -76,6 +80,8 @@ impl Format {
     pub const SHA2_256: Format = Format::raw(Multicodec::SHA2_256);
     /// Raw bytes with SHA-512.
     pub const SHA2_512: Format = Format::raw(Multicodec::SHA2_512);
+    /// Raw bytes with SHA3-256.
+    pub const SHA3_256: Format = Format::raw(Multicodec::SHA3_256);
     /// Raw bytes with BLAKE3.
     pub const BLAKE3: Format = Format::raw(Multicodec::BLAKE3);
     /// Raw bytes with SHA-1.

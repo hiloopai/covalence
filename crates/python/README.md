@@ -116,8 +116,9 @@ same Rust implementation as `covalence-lib-config`.
 - Text is `b` and lowercase base32 only. Invalid CIDs raise `ValueError`.
 - `Hash` and `Codec` wrap multicodec codes. `from_code` takes an int, and
   the constructors take names:
-  - hashes: the multicodec names `"sha1"`, `"sha2-256"`, `"sha2-512"` and
-    `"blake3"`, or the `hashlib` names `"sha256"` and `"sha512"`;
+  - hashes: the multicodec names `"sha1"`, `"sha2-256"`, `"sha2-512"`,
+    `"sha3-256"` and `"blake3"`, or the `hashlib` names `"sha256"`,
+    `"sha512"` and `"sha3_256"`;
   - codecs: `"raw"`, `"dag-cbor"` (or `"drisl"`) and `"git-raw"`.
 - `Cid.of` hashes with `"blake3"` and `"raw"` by default.
 - `Cid.of_file(path)` is the raw BLAKE3 `Cid` of a file, as `Cas.put_file`
@@ -216,7 +217,12 @@ True
 
 - `Cas` is a CAS. Make one with:
   - `Cas.memory()`;
-  - `Cas.sqlite(path)`, in memory without a path;
+  - `Cas.sqlite_simple(path)`, in memory without a path, for uncompressed
+    blobs in the original SQLite format; `Cas.sqlite(path)` is its alias;
+  - `Cas.fossil(path)`, in memory without a path, for compressed blobs using
+    Fossil's encoding in a Covalence database;
+  - `Cas.fossil_repository(path)`, for reading an existing Fossil repository
+    without changing it;
   - `Cas.kv(kv, prefix)`, keeping blocks in a `Kv` under
     `prefix/blake3/<digest>/bytes`.
 - `Cas.kv(kv, compression="zstd", level=3)` keeps Zstandard frames under
@@ -256,7 +262,15 @@ True
   Rust async reads fetch the encoded value whole before decoding; they do not
   collect the expanded block for a size or range.
 - `put` returns the raw BLAKE3 `Cid`, after checking that the store kept the
-  data under it.
+  data under it. `Cas.sqlite`, `Cas.sqlite_simple`, and `Cas.fossil` accept
+  `read_only=True` with an existing database path, preserving its settings and
+  rejecting writes. `Cas.fossil_repository` is read-only: writes raise
+  `UnsupportedError`, and raw SHA-1 and SHA3-256 CIDs address artifacts by
+  their Fossil hashes. `Cas.fossil` databases are not complete Fossil
+  repositories.
+- Fossil stores limit decoded fulltexts and delta programs to 64 MiB and
+  delta chains to 128 links; exceeding these limits raises `StoreError`.
+  Ranges reconstruct the complete artifact before slicing it.
 - `Cas.kv` never replaces a block its `Kv` already holds: on `Kv.s3` each
   write is conditional (`If-None-Match: *`), so concurrent writers of one
   block race safely and the first one's bytes stay.
@@ -268,7 +282,7 @@ True
   the CID; a failed check raises `IntegrityError`.
 - `has` and `missing(cids)` say which CIDs the store holds bytes for,
   without checking their integrity:
-  - `Cas.sqlite` checks its index, without reading the bytes;
+  - SQLite stores check their indexes, without reading the bytes;
   - `Cas.kv` asks its `Kv` whether the key exists (a HEAD on S3);
   - `Cas.memory` looks the bytes up in memory.
 - `info` and `stats` return native values.
@@ -394,7 +408,7 @@ True
   the Rust blob underneath.
 - `Blob.fact(cid)` reads the blob once and returns a `BlobFact` for exactly
   `cid`, checked, or `None` if the bytes do not hash to it:
-  - it checks SHA-1, SHA-256 and BLAKE3 CIDs;
+  - it checks SHA-1, SHA-256, SHA3-256 and BLAKE3 CIDs;
   - a digest over 32 bytes, such as SHA-512's, raises `ValueError`;
   - another hash, or a digest length the hash does not give, raises
     `UnsupportedError`.

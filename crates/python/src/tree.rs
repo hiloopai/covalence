@@ -103,10 +103,12 @@ fn _tree_copy(
     require: &str,
     quiescent: bool,
 ) -> PyResult<(PyCid, String, u64, u64)> {
-    let dst = cas
-        .sqlite_path
-        .as_ref()
-        .ok_or_else(|| raise_as(Class::Unsupported, "copy requires a file-backed Cas.sqlite"))?;
+    let dst = cas.sqlite_path.as_ref().ok_or_else(|| {
+        raise_as(
+            Class::Unsupported,
+            "copy requires a writable file-backed Cas.sqlite",
+        )
+    })?;
     let owned = Owned::extract(source);
     let require = requirement(require)?;
     let receipt = py

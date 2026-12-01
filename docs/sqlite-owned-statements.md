@@ -10,9 +10,10 @@ fields beside their connection. Hash indexing and verification run in Rust,
 without user-defined SQL functions.
 
 Owning this boundary gives Covalence direct control of its SQLite API and
-build dependency, and a place for separately reviewed VFS support. Adoption
-is independent of the proposed Fossil CAS; that backend is not included here.
-The change makes no performance claim.
+build dependency, and a place for separately reviewed VFS support. The Fossil
+backend uses this boundary directly, after the standalone wrapper and simple
+store port. This ordering follows API and build-control goals, without a
+performance claim.
 
 ## Nucleus source review
 
@@ -274,18 +275,49 @@ SQLite transactions belong to the connection, including every owned statement
 prepared from it. A mutable Rust borrow of `Connection` would not isolate a
 transaction from an already-owned statement on another thread. This API does
 not claim that it can: callers coordinate multi-call transactions explicitly.
-The CAS keeps its connection and prepared statements private behind one outer
-mutex and uses `BEGIN IMMEDIATE`, `COMMIT`, and a rollback-on-drop guard.
+Each CAS keeps its connection and prepared statements private behind one outer
+mutex. Native store writes use `BEGIN IMMEDIATE`, `COMMIT`, and a
+rollback-on-drop guard.
 
 `Connection::execute` and `Statement::execute` report success. SQL `RETURNING`
 produces row identifiers as statement output; the CAS obtains its inserted
 `blobid` this way. The wrapper has no connection-global counter accessors.
 `query_row_with` resets its cursor before returning.
 
-The existing database schema and policy values are unchanged. Files written by
-the previous backend remain readable. The port retains incremental range
+The simple store keeps its existing database schema and policy values. Files
+written by the previous backend remain readable. It retains incremental range
 reads and checked CAS reads. Prepared hot statements live as ordinary fields in
 the CAS's `Database` beside its `Connection`.
+
+## Fossil stores and read-only access
+
+`SimpleSqliteCas` and `FossilCas` use the same owned-statement wrapper.
+`SqliteCas` remains an alias for the original simple store, and its databases
+retain their schema and policy values. The compressed store has a separate
+constructor and schema. Fossil's format validation, qualified TEMP aliases,
+snapshot reads and immediate write transactions remain at the CAS boundary.
+The Fossil database struct owns its UUID lookup, alias lookup, metadata,
+payload, size, insert and indexing statements as ordinary fields. The simple
+store retains incremental ranges; Fossil ranges reconstruct the full artifact.
+
+Native stores also offer `open_read_only` constructors. They open with SQLite's
+read-only flag, validate existing schemas and metadata in a read transaction,
+and prepare no insert statements. Puts, persistent hash indexing, and Simple's
+id setter return `Unsupported`. The recorded Simple policy is preserved; an
+`OnDemand` SHA-256 read still only looks for an existing alias. Fossil repository
+handles remain separate: their main database is read-only while their explicit
+TEMP alias index remains writable in memory. `query_only` is therefore not
+enabled for those handles. SQLite may still need WAL coordination sidecars.
+Repository aliases retain stable UUIDs rather than reusable integer row IDs;
+lookups join each UUID to the current artifact row. Reindexing can refresh an
+alias after that UUID disappears without redirecting still-live aliases when
+identical bytes have both SHA-1 and SHA3-256 native names.
+
+Read-only opening retains `FULLMUTEX`. Independently owned statements are
+`Send`, and two statements can share one connection while running on different
+threads. The read-only flag does not make that safe with SQLite's `NOMUTEX`
+mode. This change adds no public connection or statement pool; each CAS still
+coordinates its own statements and transactions through its outer mutex.
 
 ## Validation and scope
 
@@ -310,16 +342,24 @@ boundary motivates the new unsafe boundary. SQLite callbacks, scalar SQL
 functions, general transaction isolation and VFS belong in separately reviewed
 changes with demonstrated callers.
 
-## Historical comparison with the proposed Fossil backend
+## Historical Fossil implementation comparisons
 
 The earlier comparison branch at `2493de69` ported both `SimpleSqliteCas` and
-`FossilCas`, based on the rusqlite implementation at `a2fd865d`. Those names
-refer to that separate experiment, not APIs added by this wrapper change.
+`FossilCas`, based on the rusqlite implementation at `a2fd865d`. These figures
+describe those snapshots rather than the reorganized merge stack.
 The two ports kept their schemas and public CAS behavior, including Fossil's
 format validation, read-only opening, TEMP alias qualification, snapshot reads,
 and immediate write transactions.
 The Fossil database struct owns its UUID lookup, alias lookup, metadata,
 payload, size, insert, and indexing statements as ordinary fields.
+
+The later CAS/statement campaign used those snapshots, the hardened wrapper
+at `e0a28682`, the original simple store at `6cb90533`, and harness `518ab482`.
+The read-only campaign used rusqlite at `ff33facd`, owned SQLite at `461f3ad8`,
+and harness `1bbfa703`. Raw campaign manifests retain full commit IDs,
+executable and lockfile digests, inputs and individual trials. Preserve these
+snapshots when reproducing the results; rewriting the review stack does not
+turn historical timings into measurements of the new commits.
 
 That ownership shape is useful, but this first port did not shorten either CAS.
 The following historical counts compare rusqlite at `a2fd865d` with the first
@@ -366,8 +406,9 @@ other workloads.
 | Pseudorandom | Fossil | Owned | 19,977 | 144,799 | 47,079,424 |
 
 Disk size is unchanged by the SQLite API. Throughput is close in this sample;
-the owned wrapper's simple-store checked reads were about 3% slower. These measurements do not motivate the wrapper adoption or its order
-relative to the Fossil feature. Fossil's compression benefit depends on the bytes: related
+the owned wrapper's simple-store checked reads were about 3% slower. These
+measurements do not motivate wrapper adoption or its order relative to the
+Fossil feature. Fossil's compression benefit depends on the bytes: related
 blobs shrink substantially, while pseudorandom blobs grow slightly and take
 longer to write. Compression/decompression and delta storage research should
 continue separately from changing the Rust SQLite API.

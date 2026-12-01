@@ -76,6 +76,12 @@ def use_stores(path: str) -> None:
     assert_type(cas.get_range(cid, 0, 2), bytes | None)
     assert_type(cas.missing([cid]), list[Cid])
     assert_type(Cas.sqlite(path).put_value([1, 2]), Cid)
+    assert_type(Cas.sqlite_simple(path), Cas)
+    assert_type(Cas.sqlite(path, read_only=True), Cas)
+    assert_type(Cas.sqlite_simple(path, read_only=True), Cas)
+    assert_type(Cas.fossil(path, read_only=True), Cas)
+    assert_type(Cas.fossil(path), Cas)
+    assert_type(Cas.fossil_repository(path).get(Cid.of(b"data", "sha3_256")), bytes | None)
     fact = cas.get_fact(cid)
     if fact is not None:
         assert_type(fact.value(), Value)

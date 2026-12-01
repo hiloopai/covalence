@@ -28,6 +28,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - Rust callers can use `covalence_cas_memory::Table` directly to store and
   look up verified blocks by raw BLAKE3 CID without locking.
+- Rust and Python can open compressed Fossil CAS stores and read existing
+  Fossil repositories by SHA-1 or SHA3-256. The original SQLite store is
+  also available as `SimpleSqliteCas` in Rust and `Cas.sqlite_simple` in
+  Python. Both SQLite store formats support read-only opens.
+
 - Rust and Python expose strict, BDASL and lenient DRISL decoding. Lenient is
   the compatibility default for this release. Its deprecation is planned for
   the next minor version, when default decoding will tighten. Select `bdasl`

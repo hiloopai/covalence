@@ -54,7 +54,7 @@ Content identifiers (CIDs): names for bytes computed from the bytes.
   function, such as `Blake3`.
 - `Fact::with_codec`, `cast`, `widen` and `raw_blake3` relabel a fact
   without hashing again. They keep its hash function, digest and bytes.
-- This crate computes SHA-1, SHA-256, SHA-512 and 32-byte BLAKE3. Checking any
+- This crate computes SHA-1, SHA-256, SHA-512, SHA3-256 and 32-byte BLAKE3. Checking any
   other hash, or a digest of another length, fails with `Error::Hash`.
 - SHA-1 is not collision resistant: two different byte strings can be facts
   for one SHA-1 CID.

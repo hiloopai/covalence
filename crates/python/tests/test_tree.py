@@ -169,6 +169,20 @@ def test_volatile_sqlite_cannot_supply_a_receipt(tmp_path, monkeypatch):
     assert not (tmp_path / ":memory:").exists()
 
 
+def test_read_only_sqlite_cannot_supply_a_copy_receipt(tmp_path):
+    source = tmp_path / "tree"
+    source.mkdir()
+    (source / "payload").write_bytes(b"read-only destination")
+    path = tmp_path / "cas.db"
+    Cas.sqlite(path)
+    before = path.read_bytes()
+
+    with pytest.raises(UnsupportedError, match="writable file-backed"):
+        tree.copy_to(Cas.sqlite(path, read_only=True), source, "read-only")
+
+    assert path.read_bytes() == before
+
+
 def test_missing_saved_payload_refuses_replay_without_recapture(tmp_path):
     source = tmp_path / "tree"
     source.mkdir()

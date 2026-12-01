@@ -20,7 +20,7 @@ use std::{
 use covalence_blob_trait::{Blob, BlobExt, Slice};
 use covalence_cas_kv::{Compression, KvCas};
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_sqlite::SqliteCas;
+use covalence_cas_sqlite::{FossilCas, SimpleSqliteCas};
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_memory::MemoryKv;
 use covalence_kv_s3::{AwsOptions, S3Kv, S3Location};
@@ -160,9 +160,9 @@ code_class!(
     /// A CID's hash function.
     ///
     /// `Hash(name)` takes a multicodec name ("sha1", "sha2-256", "sha2-512",
-    /// "blake3") or a `hashlib` name ("sha256", "sha512"); other names raise
-    /// ValueError. `from_code` takes any multicodec code. Hashes compare and
-    /// hash by code.
+    /// "sha3-256", "blake3") or a `hashlib` name ("sha256", "sha512",
+    /// "sha3_256"); other names raise ValueError. `from_code` takes any
+    /// multicodec code. Hashes compare and hash by code.
     ///
     /// >>> from covalence import Hash
     /// >>> Hash('sha2-256')
@@ -173,6 +173,7 @@ code_class!(
     Multicodec::SHA1 => ["sha1"],
     Multicodec::SHA2_256 => ["sha256", "sha2-256"],
     Multicodec::SHA2_512 => ["sha512", "sha2-512"],
+    Multicodec::SHA3_256 => ["sha3_256", "sha3-256"],
     Multicodec::BLAKE3 => ["blake3"],
 });
 
@@ -287,7 +288,7 @@ impl PyCid {
     /// The CID of `data`, hashed with `hash` and labelled with `codec`.
     ///
     /// The defaults are BLAKE3 and raw. Covalence computes SHA-1, SHA-256,
-    /// SHA-512 and BLAKE3; another hash raises UnsupportedError.
+    /// SHA-512, SHA3-256 and BLAKE3; another hash raises UnsupportedError.
     #[staticmethod]
     #[pyo3(signature = (data, hash = None, codec = None))]
     fn of(
@@ -837,8 +838,8 @@ impl PyBlob {
     ///
     /// - A CID with a digest over 32 bytes, such as SHA-512's, raises
     ///   ValueError.
-    /// - Covalence checks SHA-1, SHA-256 and BLAKE3. Another hash, or a
-    ///   digest length the hash does not give, raises UnsupportedError.
+    /// - Covalence checks SHA-1, SHA-256, SHA3-256 and BLAKE3. Another hash,
+    ///   or a digest length the hash does not give, raises UnsupportedError.
     ///
     /// >>> from covalence import Blob, Cid
     /// >>> blob = Blob(b'hello')
@@ -962,9 +963,10 @@ impl PyBlobFact {
 
 /// A content-addressed store, which finds bytes by their CIDs.
 ///
-/// Build one with `memory`, `sqlite` or `kv`. `put` returns the raw BLAKE3
-/// CID of the bytes, and a BLAKE3 CID with another codec finds the same
-/// bytes.
+/// Build one with `memory`, `sqlite_simple`, `fossil`, `fossil_repository`
+/// or `kv`. `sqlite` is an alias for `sqlite_simple`. Writable stores'
+/// `put` returns the raw BLAKE3 CID of the bytes, and a BLAKE3 CID with
+/// another codec finds the same bytes.
 ///
 /// - A CID with a digest over 32 bytes raises ValueError.
 /// - A failed check raises IntegrityError.
@@ -1044,14 +1046,28 @@ impl PyCas {
         }
     }
 
-    /// Open a SQLite database.
-    ///
-    /// `None` and `":memory:"` open private in-memory stores. An empty string
-    /// opens a private temporary database. Paths beginning with `file:` are
-    /// passed to SQLite as URIs.
+    /// A simple SQLite store, as `sqlite_simple(path, read_only=read_only)` makes.
     #[staticmethod]
-    #[pyo3(signature = (path = None))]
-    fn sqlite(py: Python<'_>, path: Option<PathBuf>) -> PyResult<Self> {
+    #[pyo3(signature = (path = None, *, read_only = false))]
+    fn sqlite(py: Python<'_>, path: Option<PathBuf>, read_only: bool) -> PyResult<Self> {
+        Self::sqlite_simple(py, path, read_only)
+    }
+
+    /// A simple SQLite store at `path`, or in memory without one.
+    ///
+    /// Keeps uncompressed blobs in the original Covalence SQLite format.
+    /// In writable mode, `":memory:"` opens a private in-memory store and an
+    /// empty string opens a private temporary database. SQLite interprets
+    /// paths starting with `file:` as URIs.
+    /// With `read_only=True`, requires an existing path and rejects writes
+    /// with UnsupportedError. A missing path raises ValueError; a missing or
+    /// invalid file raises StoreError. Read-only opens preserve file settings.
+    #[staticmethod]
+    #[pyo3(signature = (path = None, *, read_only = false))]
+    fn sqlite_simple(py: Python<'_>, path: Option<PathBuf>, read_only: bool) -> PyResult<Self> {
+        if read_only && path.is_none() {
+            return Err(PyValueError::new_err("read_only requires an existing path"));
+        }
         let open_path = path.as_deref();
         #[cfg(unix)]
         let sqlite_path = open_path
@@ -1066,14 +1082,64 @@ impl PyCas {
 
         let store = py
             .detach(|| match open_path {
-                Some(path) => SqliteCas::open(path),
-                None => SqliteCas::open_in_memory(),
+                Some(path) if read_only => SimpleSqliteCas::open_read_only(path),
+                Some(path) => SimpleSqliteCas::open(path),
+                None => SimpleSqliteCas::open_in_memory(),
             })
             .map_err(raise)?;
         Ok(Self {
             inner: store.into_dyn(),
             #[cfg(unix)]
-            sqlite_path,
+            sqlite_path: sqlite_path.filter(|_| !read_only),
+        })
+    }
+
+    /// A compressed SQLite store at `path`, or in memory without one.
+    ///
+    /// Uses Fossil's blob encoding in a Covalence database. It is not a
+    /// complete Fossil repository. Open an existing Fossil repository with
+    /// `fossil_repository`.
+    /// Blobs above 64 MiB raise StoreError.
+    /// With `read_only=True`, requires an existing path and rejects writes
+    /// with UnsupportedError. A missing path raises ValueError; a missing or
+    /// invalid file raises StoreError. Read-only opens preserve file settings.
+    #[staticmethod]
+    #[pyo3(signature = (path = None, *, read_only = false))]
+    fn fossil(py: Python<'_>, path: Option<PathBuf>, read_only: bool) -> PyResult<Self> {
+        if read_only && path.is_none() {
+            return Err(PyValueError::new_err("read_only requires an existing path"));
+        }
+        let store = py
+            .detach(|| match path {
+                Some(path) if read_only => FossilCas::open_read_only(path),
+                Some(path) => FossilCas::open(path),
+                None => FossilCas::open_in_memory(),
+            })
+            .map_err(raise)?;
+        Ok(Self {
+            inner: store.into_dyn(),
+            #[cfg(unix)]
+            sqlite_path: None,
+        })
+    }
+
+    /// Read blobs from an existing Fossil repository at `path`.
+    ///
+    /// Opens the repository read-only, without changing it. Raw SHA-1 and
+    /// SHA3-256 CIDs address Fossil artifacts by their native hashes.
+    /// Writes raise UnsupportedError; a missing or invalid repository
+    /// raises StoreError.
+    /// Decoding above 64 MiB per fulltext or delta program, or beyond 128
+    /// delta links, raises StoreError. Ranges decode the complete artifact.
+    #[staticmethod]
+    fn fossil_repository(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let store = py
+            .detach(|| FossilCas::open_repository(path))
+            .map_err(raise)?;
+        Ok(Self {
+            inner: store.into_dyn(),
+            #[cfg(unix)]
+            sqlite_path: None,
         })
     }
 
@@ -1384,7 +1450,7 @@ impl PyCas {
 
     /// Whether the store holds bytes for `cid`, without checking their integrity.
     ///
-    /// - `Cas.sqlite` checks its index, without reading the bytes.
+    /// - SQLite stores check their indexes, without reading the bytes.
     /// - `Cas.kv` asks its `Kv` whether the key exists (a HEAD on S3).
     /// - `Cas.memory` looks the bytes up in memory.
     fn has(&self, py: Python<'_>, cid: PyRef<'_, PyCid>) -> PyResult<bool> {

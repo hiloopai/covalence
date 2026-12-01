@@ -8,7 +8,7 @@ use covalence_lib_data::Bytes;
 use covalence_lib_sqlite::Connection;
 
 use super::{
-    BlockWrite, Sha256Policy, SqliteCas, Transaction, UnknownStorage, backend, require_row,
+    BlockWrite, Sha256Policy, SimpleSqliteCas, Transaction, UnknownStorage, backend, require_row,
 };
 
 pub(super) fn initialize(db: &Connection) -> Result<(), Error> {
@@ -198,11 +198,12 @@ fn require_open(db: &Connection, id: ArenaId) -> Result<(RetentionPolicy, Option
     ))
 }
 
-impl SqliteCas {
+impl SimpleSqliteCas {
     fn arena_transaction<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.require_write()?;
         let db = self.db();
         let tx = Transaction::immediate(&db).map_err(backend)?;
         let result = f(&tx)?;
@@ -365,7 +366,7 @@ fn guard(tx: &Connection, arena: Option<ArenaId>, root: &Cid) -> Result<i64, Err
     Ok(id)
 }
 
-impl ArenaStorage for SqliteCas {
+impl ArenaStorage for SimpleSqliteCas {
     fn create(&self, parent: ArenaId, options: ArenaOptions) -> Result<ArenaId, Error> {
         let (kind, argument) = encode_policy(options.policy)?;
         let meta = encode_meta(&options.meta)?;
@@ -547,7 +548,7 @@ mod tests {
     use covalence_cas_trait::{ArenaOptions, Cas, Reclaimed};
     use covalence_lib_cid::{Blake3, Cid};
 
-    use super::SqliteCas;
+    use super::SimpleSqliteCas;
 
     const CHILD_DB: &str = "COVALENCE_ARENA_CRASH_DB";
     const CHILD_ID: &str = "COVALENCE_ARENA_CRASH_ID";
@@ -558,7 +559,7 @@ mod tests {
 
         if let Some(path) = std::env::var_os(CHILD_DB) {
             let marker = PathBuf::from(&path).with_extension("db.committing");
-            let store = SqliteCas::open(path).unwrap();
+            let store = SimpleSqliteCas::open(path).unwrap();
             {
                 let db = store.db();
                 db.register_deterministic_function("pause_after_delete", 0, move |_| {
@@ -586,7 +587,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("arena.db");
         let marker = tmp.path().join("arena.db.committing");
-        let root = SqliteCas::open(&db).unwrap().into_dyn();
+        let root = SimpleSqliteCas::open(&db).unwrap().into_dyn();
         let arena = root.arena(ArenaOptions::default()).unwrap();
         let pinned = arena.put(vec![1; 4096].into()).unwrap();
         arena.pin(&pinned).unwrap();
@@ -597,7 +598,7 @@ mod tests {
 
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("arena::tests::kill_during_close_before_commit")
+            .arg("simple::arena::tests::kill_during_close_before_commit")
             .env(CHILD_DB, &db)
             .env(CHILD_ID, id.number().to_string())
             .spawn()
@@ -614,7 +615,7 @@ mod tests {
             "writer failed to delete a blob before commit"
         );
 
-        let root = SqliteCas::open(&db).unwrap().into_dyn();
+        let root = SimpleSqliteCas::open(&db).unwrap().into_dyn();
         let arena = root.open_arena(id).unwrap();
         assert!(!arena.arena_info().unwrap().closed);
         assert!(root.has(&loose).unwrap());
