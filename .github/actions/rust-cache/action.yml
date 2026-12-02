@@ -1,0 +1,67 @@
+name: Rust toolchain and trusted dependency cache
+description: >-
+  Install the toolchain and components from rust-toolchain.toml and any targets
+  requested by the action input into a job-local rustup home. When caching is
+  enabled, restore compiled crates.io dependencies. Only pushes to main can
+  save the cache.
+
+inputs:
+  targets:
+    description: Extra rustup targets to install, separated by commas.
+    required: false
+    default: ""
+  shared-key:
+    description: >-
+      Cache shared across jobs that build the same dependencies. Empty keys the
+      cache by job.
+    required: false
+    default: ""
+  workspaces:
+    description: Cargo workspaces and target directories, as rust-cache takes them.
+    required: false
+    default: ". -> target"
+  cache:
+    description: Whether to restore (and on main, save) the dependency cache at all.
+    required: false
+    default: "true"
+  save:
+    description: >-
+      Whether this job may save on a push to main. Set "false" on all but one
+      job that shares a key, so one job writes it.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # rust-cache hashes every toolchain rustup lists into its key, and runner
+    # images differ in their preinstalled toolchains (20261122.23 ships rustc
+    # 1.100.0, 20261129.29 ships 1.100.1). A rustup home holding only the
+    # pinned toolchain gives the same key on every image, while keeping
+    # rust-cache's Cargo.lock and manifest hash and its fallback restore.
+    - name: Install the pinned toolchain
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+        echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
+        read -r channel components < <(python3 -I -c '
+        import sys, tomllib
+        toolchain = tomllib.load(open(sys.argv[1], "rb"))["toolchain"]
+        print(toolchain["channel"], ",".join(toolchain.get("components", [])))
+        ' rust-toolchain.toml)
+        args=(toolchain install "$channel" --profile minimal)
+        if [[ -n "$components" ]]; then args+=(--component "$components"); fi
+        if [[ -n "$TARGETS" ]]; then args+=(--target "$TARGETS"); fi
+        rustup "${args[@]}"
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      if: inputs.cache == 'true'
+      with:
+        # Keep the Nix compiler pin in the prefix, which rust-cache uses for
+        # both per-job and shared cache keys.
+        prefix-key: v0-rust-nix-${{ hashFiles('flake.lock') }}
+        shared-key: ${{ inputs.shared-key }}
+        workspaces: ${{ inputs.workspaces }}
+        save-if: ${{ inputs.save == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}

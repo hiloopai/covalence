@@ -47,25 +47,15 @@ jobs:
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      # rust-cache keys on every toolchain rustup lists, and the toolchains
-      # preinstalled on the runner image change between image releases. A
-      # rustup home holding only the pinned toolchain keeps the key stable.
-      - name: Install toolchain for proof WebAssembly artifacts
-        run: |
-          echo "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
-          RUSTUP_HOME="$RUNNER_TEMP/rustup" rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
-      # Restore the glu launcher's and the package's dependency builds saved by
-      # the last push to main. Only pushes to main save, so pull requests,
-      # forks included, read main's cache and never write one. The cache holds
-      # compiled crates.io dependencies, not workspace crates or credentials,
-      # and a miss only means a cold build.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: env.ARTIFACTS == 'js'
+      # Install the pinned toolchain (with the proof WebAssembly targets) and,
+      # in the package-only lane, restore the dependency builds that the last
+      # push to main saved. Pull requests, forks included, only read them. The
+      # cache holds compiled crates.io dependencies, not workspace crates or
+      # credentials, and a miss only means a cold build.
+      - uses: ./.github/actions/rust-cache
         with:
-          # The Nix shell's compiler builds these artifacts, so its pin is
-          # part of the key; rust-cache sees only the runner's rustc.
-          key: nix-${{ hashFiles('flake.lock') }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          targets: wasm32-wasip2,wasm32-unknown-unknown
+          cache: ${{ env.ARTIFACTS == 'js' }}
       # Releases and manual runs keep building wasm-bindgen from source.
       - uses: ./.github/actions/wasm-bindgen
         if: env.ARTIFACTS == 'js'
