@@ -12,8 +12,11 @@ on:
       - 'crates/blob/**'
       - 'crates/cas/**'
       - 'crates/kv/**'
+      - 'crates/lean/**'
       - 'crates/sqlite/**'
       - 'vendor/**'
+      # Fixtures the Python tests read.
+      - 'prototypes/cas-provider-laws/vectors/**'
     # v<version> releases to GitHub, PyPI and crates.io (crates.yml);
     # python-v<version> only attaches the wheels to a GitHub release.
     tags: ["v*", "python-v*"]
@@ -27,8 +30,11 @@ on:
       - 'crates/blob/**'
       - 'crates/cas/**'
       - 'crates/kv/**'
+      - 'crates/lean/**'
       - 'crates/sqlite/**'
       - 'vendor/**'
+      # Fixtures the Python tests read.
+      - 'prototypes/cas-provider-laws/vectors/**'
   workflow_dispatch:
 
 permissions:
