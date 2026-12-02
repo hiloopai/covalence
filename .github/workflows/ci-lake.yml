@@ -2,6 +2,13 @@ name: Lake cache
 
 on:
   workflow_call:
+    inputs:
+      cache:
+        description: >-
+          Restore the dependency builds and the archive codec that the last
+          push to main saved. Releases build without them.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -24,16 +31,49 @@ jobs:
             package: false
     env:
       LAKE_TEST_TOOLCHAIN: leanprover/lean4:${{ matrix.lean.nightly }}
+      # The Git tree of the archive codec's pinned sources. The build checks
+      # the fetched sources against it and keys the codec cache by it.
+      LEANTAR_TREE: df689da9d52269452b562ef19b25bdcb7de7b47d
+      # The only cache writer: the packaging leg of a push to main, after every
+      # step passed. It restores only an exact key, so each saved cache is one
+      # clean build for one key. Pull requests read; releases use no cache.
+      SAVE_CACHE: ${{ inputs.cache && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.lean.package }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # The installation test downloads another Lean release and stores a copy
-      # in its local object store before restoring it from the pool.
-      - name: Free disk for toolchain installation tests
+      # Cache keys name the runner OS, architecture and image, and the exact
+      # rustc that rust-toolchain.toml selects.
+      - name: Name the caches
+        id: keys
+        if: inputs.cache
         run: |
-          sudo rm --recursive --force -- /usr/local/lib/android
-          df -h "$RUNNER_TEMP"
+          rustc=$(rustc -vV)
+          echo "$rustc"
+          hash=$(printf '%s' "$rustc" | sha256sum | cut -c1-16)
+          echo "prefix=$RUNNER_OS-$RUNNER_ARCH-${ImageOS:-unknown-image}-rustc-$hash" >> "$GITHUB_OUTPUT"
+      # The dependency builds of the last push to main whose Cargo.lock matches
+      # exactly. A pull request whose lockfile differs restores the newest
+      # build for the same prefix instead, and Cargo rebuilds what changed;
+      # the writer never does. Workspace crates always rebuild, because the
+      # checkout is newer.
+      - name: Restore dependency builds
+        id: deps
+        if: inputs.cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: lake-deps-${{ steps.keys.outputs.prefix }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ env.SAVE_CACHE != 'true' && format('lake-deps-{0}-', steps.keys.outputs.prefix) || '' }}
+      # The installation test downloads another Lean release and stores a copy
+      # in its local object store before restoring it from the pool. Removing
+      # the directory takes up to two minutes, so it runs during the build.
+      - name: Free disk for toolchain installation tests
+        run: sudo nohup rm --recursive --force -- /usr/local/lib/android > /dev/null 2>&1 &
       - name: Install the tested Lean release
         shell: bash
         env:
@@ -60,6 +100,7 @@ jobs:
       # Thomas owns these pins until Lean ships the scalar-array, NUL-string,
       # and explicit-stack fixes (leangz#12, #15, and #22).
       - name: Prepare the pinned archive codec
+        id: codec
         shell: bash
         run: |
           set -euo pipefail
@@ -72,12 +113,26 @@ jobs:
           # PR #22 is not merged upstream and predates the NUL-string fix.
           git -c user.name=build -c user.email=build@example.invalid merge --no-commit --no-ff \
             b15180b547e17bda933b7c7706db1a1ca611fcc8
-          test "$(git write-tree)" = df689da9d52269452b562ef19b25bdcb7de7b47d
+          tree=$(git write-tree)
+          test "$tree" = "$LEANTAR_TREE"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      # The key names everything the codec's build and tests depend on: the
+      # verified source tree, which includes its Cargo.lock, and the toolchain.
+      - name: Restore the tested archive codec
+        id: leantar
+        if: inputs.cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/leantar
+          key: leantar-${{ steps.keys.outputs.prefix }}-${{ steps.codec.outputs.tree }}
       - name: Build and test the pinned archive codec
+        if: steps.leantar.outputs.cache-hit != 'true'
         run: |
           cargo test --locked --manifest-path "$RUNNER_TEMP/lake-archiver/Cargo.toml"
           cargo build --locked --release --manifest-path "$RUNNER_TEMP/lake-archiver/Cargo.toml" --bin leantar
-          install -m 755 "$RUNNER_TEMP/lake-archiver/target/release/leantar" "$RUNNER_TEMP/lean/bin/leantar"
+          install -D -m 755 "$RUNNER_TEMP/lake-archiver/target/release/leantar" "$RUNNER_TEMP/leantar/leantar"
+      - name: Install the archive codec
+        run: install -m 755 "$RUNNER_TEMP/leantar/leantar" "$RUNNER_TEMP/lean/bin/leantar"
       # The Lake overlays sit beside the binary the tests run, as in the archive,
       # so every test installs this toolchain's overlay and runs its Lake.
       - name: Unpack the pinned Lake overlays
@@ -95,6 +150,9 @@ jobs:
         timeout-minutes: ${{ github.event_name == 'pull_request' && 24 || 30 }}
         run: |
           cargo clippy --locked -p covalence-lean-cache --all-targets --features lake-tests -- -D warnings
+          cargo test --locked --release -p covalence-lean-cache --features lake-tests --no-run
+          while [ -e /usr/local/lib/android ]; do sleep 2; done
+          df -h "$RUNNER_TEMP"
           cargo test --locked --release -p covalence-lean-cache --features lake-tests
       - name: Check that the tests ran the overlay's Lake
         shell: bash
@@ -124,7 +182,7 @@ jobs:
           cp -a target/release/lake-overlay dist/
           cp crates/lean/cache/lake-overlays dist/LAKE-OVERLAYS
           cp "$RUNNER_TEMP/lean/LICENSE" dist/LAKE-OVERLAY-LICENSE
-          cp "$RUNNER_TEMP/lake-archiver/target/release/leantar" dist/
+          cp "$RUNNER_TEMP/leantar/leantar" dist/
           cp "$RUNNER_TEMP/lake-archiver/LICENSE" dist/LEANTAR-LICENSE
           git -C "$RUNNER_TEMP/lake-archiver" rev-parse HEAD MERGE_HEAD > dist/LEANTAR-REVISIONS
           git -C "$RUNNER_TEMP/lake-archiver" write-tree > dist/LEANTAR-TREE
@@ -141,3 +199,26 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
+      - name: Keep only the dependency builds
+        if: env.SAVE_CACHE == 'true' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          rm -rf target/release/lake-overlay
+          find target/debug target/release \( -name '*covalence[-_]*' -o -name 'cov[-_]lake[-_]cache*' -o -name 'lake-*' \) \
+            -prune -exec rm -rf {} +
+          du -sh target
+      - name: Save dependency builds
+        if: env.SAVE_CACHE == 'true' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Save the tested archive codec
+        if: env.SAVE_CACHE == 'true' && steps.leantar.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/leantar
+          key: ${{ steps.leantar.outputs.cache-primary-key }}

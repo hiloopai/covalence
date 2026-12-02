@@ -12,6 +12,9 @@ jobs:
   build:
     if: github.repository == 'hiloopai/covalence' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci-lake.yml
+    # A release builds and tests from source, without CI caches.
+    with:
+      cache: false
   publish:
     needs: build
     runs-on: ubuntu-24.04
