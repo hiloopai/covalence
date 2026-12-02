@@ -11,6 +11,19 @@ struct Fixture {
     dir: PathBuf,
 }
 
+const NPM_LISTING: &str = r#"[{
+  "filename": "covalence.tgz",
+  "size": 100,
+  "shasum": "0123456789abcdef0123456789abcdef01234567",
+  "files": [
+    {"path": "package.json"},
+    {"path": "covalence_js.js"},
+    {"path": "covalence_js.d.ts"},
+    {"path": "covalence_js_bg.wasm"},
+    {"path": "covalence_js_bg.wasm.d.ts"}
+  ]
+}]"#;
+
 impl Fixture {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("covalence-glu-{}-{name}", std::process::id()));
@@ -91,6 +104,10 @@ case "${0##*/}" in
   wasm-bindgen)
     while [ "$1" != --out-dir ]; do shift; done
     mkdir -p "$2"
+    touch "$2/covalence_js.js" "$2/covalence_js.d.ts" "$2/covalence_js_bg.wasm" "$2/covalence_js_bg.wasm.d.ts"
+    ;;
+  npm)
+    printf '%s\n' "$GLU_TEST_NPM_LISTING"
     ;;
   python3)
     if [ "${1:-}" = -I ] && [ "${2:-}" = -c ]; then
@@ -109,6 +126,7 @@ esac
         fs::copy(&cargo, dir.join("maturin")).unwrap();
         fs::copy(&cargo, dir.join("python3")).unwrap();
         fs::copy(&cargo, dir.join("node")).unwrap();
+        fs::copy(&cargo, dir.join("npm")).unwrap();
         Self { dir }
     }
 
@@ -134,6 +152,7 @@ esac
             .env("GLU_TEST_SKIPPED", self.dir.join("skipped"))
             .env("GLU_TEST_RUSTDOCFLAGS", self.dir.join("rustdocflags"))
             .env("GLU_TEST_PEER_PATH", self.dir.join("peer-path"))
+            .env("GLU_TEST_NPM_LISTING", NPM_LISTING)
             .env_remove("RUSTDOCFLAGS");
         command
     }
@@ -447,7 +466,15 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
             "python",
             "cargo",
             "python",
-            "node"
+            "node",
+            // The release package: build, probe the stub wasm-bindgen,
+            // install it, bind, test and list what npm would pack.
+            "cargo",
+            "wasm-bindgen",
+            "cargo",
+            "wasm-bindgen",
+            "node",
+            "npm"
         ]
     );
     let args = fixture.args();
@@ -496,14 +523,16 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
         PathBuf::from(peer.trim()),
         fixture.dir.join("target/debug/examples/storage_peer")
     );
-    // Python runs in its test environment; the JavaScript tests last, from
-    // the checkout.
+    // Python tests run in the test environment. Node and npm run from the checkout.
     let cwds = fixture.cwds();
-    assert_eq!(
-        cwds[cwds.len() - 2],
-        fixture.dir.join("target/glu/python-test")
-    );
-    assert_eq!(cwds[cwds.len() - 1], root());
+    assert_eq!(cwds.len(), calls.lines().count());
+    for (call, cwd) in calls.lines().zip(cwds) {
+        match call {
+            "python" => assert_eq!(cwd, fixture.dir.join("target/glu/python-test")),
+            "node" | "npm" => assert_eq!(cwd, root()),
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -713,6 +742,120 @@ const PARTIAL: &str = r#"{
     {"package": "covalence-math-hol", "target": "example-test:pin"}
   ]
 }"#;
+
+#[test]
+fn the_js_job_tests_the_debug_and_release_packages_and_what_npm_packs() {
+    let plan = PARTIAL.replace(r#""jobs": ["build""#, r#""jobs": ["js", "build""#);
+    let fixture = Fixture::new("plan-js");
+    let output = fixture.run_plan(&plan, &["--job", "js"]);
+    assert!(output.status.success(), "{output:?}");
+    let package = fixture.dir.join("target/glu/js");
+    let package = package.display();
+    let wasm = |profile: &str| {
+        format!(
+            "wasm-bindgen --target web --out-dir {package} {}/target/wasm32-unknown-unknown/{profile}/covalence_js.wasm",
+            fixture.dir.display()
+        )
+    };
+    let commands = fixture.commands();
+    let commands: Vec<&str> = commands
+        .iter()
+        .map(String::as_str)
+        .filter(|command| {
+            !command.starts_with("cargo install ") && *command != "wasm-bindgen --version"
+        })
+        .collect();
+    let tests = commands
+        .iter()
+        .find(|command| command.starts_with("node --test "))
+        .unwrap();
+    assert!(tests.ends_with(".test.mjs"), "{tests}");
+    assert_eq!(
+        commands,
+        [
+            "cargo build --locked -p covalence-js --target wasm32-unknown-unknown",
+            &wasm("debug"),
+            tests,
+            "cargo build --locked -p covalence-js --target wasm32-unknown-unknown --release",
+            &wasm("release"),
+            tests,
+            &format!("npm pack --dry-run --json --ignore-scripts {package}"),
+        ]
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(
+        "glu: npm would pack covalence.tgz (100 bytes, sha1 0123456789abcdef0123456789abcdef01234567)"
+    ));
+}
+
+#[test]
+fn the_js_job_rejects_invalid_npm_pack_results() {
+    let plan = PARTIAL.replace(r#""jobs": ["build""#, r#""jobs": ["js", "build""#);
+    let mut listing: serde_json::Value = serde_json::from_str(NPM_LISTING).unwrap();
+    listing[0]["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"path": "README.md"}));
+    let extra = listing.to_string();
+    listing[0]["files"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|file| file["path"] != "README.md" && file["path"] != "covalence_js_bg.wasm.d.ts");
+    let missing = listing.to_string();
+    listing[0]["files"][0] = serde_json::json!({});
+    let malformed = listing.to_string();
+
+    for (name, variable, value, code, message) in [
+        (
+            "missing",
+            "GLU_TEST_NPM_LISTING",
+            missing.as_str(),
+            1,
+            r#"missing: ["covalence_js_bg.wasm.d.ts"], unexpected: []"#,
+        ),
+        (
+            "extra",
+            "GLU_TEST_NPM_LISTING",
+            extra.as_str(),
+            1,
+            r#"missing: [], unexpected: ["README.md"]"#,
+        ),
+        (
+            "malformed",
+            "GLU_TEST_NPM_LISTING",
+            malformed.as_str(),
+            1,
+            "could not read the npm pack listing: missing field `path`",
+        ),
+        (
+            "npm-fails",
+            "GLU_TEST_FAIL_PROGRAM",
+            "npm",
+            23,
+            "npm pack failed with exit status: 23",
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("plan-js-{name}"));
+        let path = fixture.dir.join("plan.json");
+        fs::write(&path, &plan).unwrap();
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_glu"))
+            .args(["ci", "--plan"])
+            .arg(&path)
+            .args(["--job", "js"])
+            .env(variable, value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{name}: {stderr}");
+        let diagnostic = stderr
+            .lines()
+            .map(|line| line.trim_start_matches([' ', '│', '×']))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(diagnostic.contains(message), "{name}: {stderr}");
+    }
+}
 
 #[test]
 fn planned_workspace_jobs_match_their_glu_commands() {

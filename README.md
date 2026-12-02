@@ -63,15 +63,19 @@ the Python wheel, the JavaScript package in `target/glu/js`, and the
 [proof components and bindings](crates/proof/wasm/README.md). It installs
 the `wasm-bindgen` command at the version `Cargo.lock` pins under
 `target/glu/tools` on first use. `glu build --release js` builds only the
-JavaScript package, as its packaging workflow does for pull requests.
+JavaScript package, as its packaging workflow does for pushes to `main`
+and for pull requests that change that workflow.
 
 `glu test` and `glu ci` also test `covalence-cas-kv` with its codec features
 disabled and with each codec family enabled separately, and
 `covalence-blob-verify` without its Tokio feature. They run every
 `crates/js/tests/*.test.mjs` file with Node.js against the built JavaScript
-package. `glu check` lints `covalence-js`, and `glu doc` documents it, for
-`wasm32-unknown-unknown`. `glu check` also lints `covalence-kv-object-store`
-with its `integration` feature.
+package. `glu ci` then builds the release package, runs the same tests against
+it, and uses `npm pack --dry-run --ignore-scripts` to check that the tarball
+contains exactly `package.json` and its `files` entries. `glu check`
+lints `covalence-js`, and `glu doc` documents it, for `wasm32-unknown-unknown`.
+`glu check` also lints `covalence-kv-object-store` with its `integration`
+feature.
 
 `glu check` (also run by `glu ci`) checks the changelog's
 [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/) conventions:

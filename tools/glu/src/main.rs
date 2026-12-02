@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
@@ -91,6 +92,19 @@ enum Error {
     Locked { package: &'static str },
     #[snafu(display("crates/js/package.json does not give the workspace version {version}"))]
     PackageVersion { version: &'static str },
+    #[snafu(display(
+        "npm package contents differ from package.json (missing: {missing:?}, unexpected: {unexpected:?})"
+    ))]
+    Packed {
+        missing: Vec<String>,
+        unexpected: Vec<String>,
+    },
+    #[snafu(display("package.json {key} {entry:?} must appear in its files list"))]
+    EntryPoint { key: &'static str, entry: String },
+    #[snafu(display("could not read the JavaScript package manifest: {source}"))]
+    Manifest { source: serde_json::Error },
+    #[snafu(display("could not read the npm pack listing: {source}"))]
+    PackListing { source: serde_json::Error },
     #[snafu(display("could not read the CI plan: {source}"))]
     PlanText { source: serde_json::Error },
     #[snafu(display("invalid CI plan: {message}"))]
@@ -440,6 +454,89 @@ fn test_js() -> Result<(), Error> {
     )
 }
 
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct JsManifest {
+    files: BTreeSet<String>,
+    main: String,
+    types: String,
+}
+
+/// The literal paths the JavaScript package ships.
+fn js_package_files(manifest: &[u8]) -> Result<BTreeSet<String>, Error> {
+    let JsManifest {
+        mut files,
+        main,
+        types,
+    } = serde_json::from_slice(manifest).context(ManifestSnafu)?;
+    for (key, entry) in [("main", main), ("types", types)] {
+        snafu::ensure!(files.contains(&entry), EntryPointSnafu { key, entry });
+    }
+    files.insert("package.json".into());
+    Ok(files)
+}
+
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct NpmPackage {
+    filename: String,
+    size: u64,
+    shasum: String,
+    files: Vec<NpmFile>,
+}
+
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct NpmFile {
+    path: String,
+}
+
+/// Checks the release tarball's file list and reports its checksum.
+fn check_js_package() -> Result<(), Error> {
+    let package = artifacts().join("js");
+    let listed =
+        js_package_files(&fs::read(package.join("package.json")).context(FilesystemSnafu)?)?;
+    let output = Command::new("npm")
+        .args(["pack", "--dry-run", "--json", "--ignore-scripts"])
+        .arg(package)
+        .current_dir(root())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context(SpawnSnafu)?;
+    snafu::ensure!(
+        output.status.success(),
+        FailedSnafu {
+            program: "npm pack",
+            status: output.status
+        }
+    );
+    let [
+        NpmPackage {
+            filename,
+            size,
+            shasum,
+            files,
+        },
+    ] = serde_json::from_slice(&output.stdout).context(PackListingSnafu)?;
+    let packed: BTreeSet<_> = files.into_iter().map(|file| file.path).collect();
+    snafu::ensure!(
+        packed == listed,
+        PackedSnafu {
+            missing: listed.difference(&packed).cloned().collect::<Vec<_>>(),
+            unexpected: packed.difference(&listed).cloned().collect::<Vec<_>>(),
+        }
+    );
+    eprintln!("glu: npm would pack {filename} ({size} bytes, sha1 {shasum})");
+    Ok(())
+}
+
+/// Tests the release build and checks the tarball npm would produce.
+fn check_js_release() -> Result<(), Error> {
+    timed("build JavaScript release package", || build_js(true))?;
+    timed("test JavaScript release package", test_js)?;
+    timed("check JavaScript package files", check_js_package)
+}
+
 fn build_proof_components(release: bool) -> Result<(), Error> {
     for (output, hol) in [
         ("target/glu/methane/swap.wasm", false),
@@ -764,8 +861,9 @@ fn ci_job(plan: &Plan, job: Job, shard: Option<&str>) -> Result<(), Error> {
             test_python()
         }
         Job::Js => {
-            build_js(false)?;
-            test_js()
+            timed("build JavaScript package", || build_js(false))?;
+            timed("test JavaScript", test_js)?;
+            check_js_release()
         }
         Job::Rust => test_shard(shard.expect("the Rust job selects a shard"), plan.known()),
     }
@@ -813,7 +911,8 @@ fn run(task: Task) -> Result<(), Error> {
             build(false, &[])?;
             timed("test Rust", test_rust)?;
             timed("test Python", test_python)?;
-            timed("test JavaScript", test_js)
+            timed("test JavaScript", test_js)?;
+            check_js_release()
         }),
         Task::Cargo { args } => cargo(args),
     }
@@ -854,6 +953,25 @@ mod tests {
     #[test]
     fn command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn js_package_files_requires_a_manifest_and_its_entry_points() {
+        assert!(matches!(
+            js_package_files(br#"{"files": ["#),
+            Err(Error::Manifest { .. })
+        ));
+        for key in ["main", "types"] {
+            let mut manifest = serde_json::json!({
+                "files": ["binding.js", "binding.d.ts"],
+                "main": "binding.js",
+                "types": "binding.d.ts",
+            });
+            manifest[key] = "package.json".into();
+            assert!(matches!(js_package_files(manifest.to_string().as_bytes()),
+                    Err(Error::EntryPoint { key: actual, entry })
+                        if actual == key && entry == "package.json"));
+        }
     }
 
     #[test]

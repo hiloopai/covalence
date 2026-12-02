@@ -3,12 +3,14 @@ name: JavaScript package
 # A v<version> tag attaches the npm package to that GitHub release, next to
 # the Python wheels (python-wheels.yml) and the crates (crates.yml). Pushes to
 # main build and test the package too, and save the dependency cache that
-# pull requests restore.
+# pull requests changing this workflow restore. Other pull requests build,
+# test and check the release package in ci.yml's js job when the plan runs it.
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    paths: [.github/workflows/js-package.yml]
   workflow_dispatch:
     inputs:
       prerelease:
