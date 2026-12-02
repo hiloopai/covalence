@@ -10,6 +10,7 @@ import os
 import pathlib
 import socket
 import sqlite3
+import sys
 import threading
 import uuid
 from collections import UserDict
@@ -36,7 +37,7 @@ from covalence import (
     Value,
 )
 
-from .http_helpers import MultipartFailureS3
+from .http_helpers import MultipartFailureS3, ResetConnection
 
 MAX_DEPTH = 126
 EMPTY_BLAKE3 = "bafkr4ifpcne3t5pzugtkaqcn5i3nzskjtpfslsnnyejlpte2spfoihzsmi"
@@ -701,6 +702,11 @@ class TestS3:
         assert kv.get(b"key") is None
         assert [r[0] for r in s3_server.requests] == ["HEAD"] * 3 + ["GET"] * 2
 
+    # Linux refuses a connection to a bound socket that is not listening;
+    # macOS drops it, so each retry would wait out the connect timeout.
+    @pytest.mark.skipif(
+        sys.platform == "darwin", reason="macOS drops, not refuses, the connection"
+    )
     def test_refused_connection_through_kvcas(self, isolated_aws) -> None:
         with socket.socket() as bound:
             bound.bind(("127.0.0.1", 0))
@@ -714,6 +720,23 @@ class TestS3:
                 cas.get(Cid.of(b"key"))
             assert type(raised.value) is UnavailableError
             assert isinstance(raised.value, ConnectionError)
+
+    def test_reset_connection_through_kvcas(self, http_server, isolated_aws) -> None:
+        # The listener holds its port for the whole test on every platform.
+        server = http_server(ResetConnection)
+        os.environ.update(
+            AWS_ACCESS_KEY_ID="key",
+            AWS_SECRET_ACCESS_KEY="secret",
+            AWS_ENDPOINT_URL=f"http://127.0.0.1:{server.server_address[1]}",
+        )
+        cas = Cas.kv(Kv.s3("bucket", region="us-east-1"))
+        with pytest.raises(StoreError) as raised:
+            cas.get(Cid.of(b"key"))
+        assert type(raised.value) is UnavailableError
+        assert isinstance(raised.value, ConnectionError)
+        # The first try and three retries, each of the same object.
+        assert [method for method, _ in server.requests] == ["GET"] * 4
+        assert len(set(server.requests)) == 1
 
     def test_environment_credentials(self, s3_server) -> None:
         os.environ.update(

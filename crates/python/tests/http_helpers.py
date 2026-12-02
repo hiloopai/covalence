@@ -1,5 +1,7 @@
 """Controlled loopback HTTP handlers; never a native-provider qualification."""
 
+import socket
+import struct
 import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
@@ -87,6 +89,26 @@ class FakeS3(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self.handle_request(True)
+
+    def log_message(self, *args):
+        pass
+
+
+class ResetConnection(BaseHTTPRequestHandler):
+    """Read each request, record its method and path in `server.requests`,
+    then reset the connection instead of answering."""
+
+    def reset(self):
+        self.server.requests.append((self.command, urlsplit(self.path).path))
+        # The client has sent the whole request and waits for a response, so
+        # it reads the reset. With a zero linger timeout, close() sends RST.
+        self.connection.setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+        )
+        self.close_connection = True
+        self.connection.close()
+
+    do_GET = do_HEAD = do_PUT = reset
 
     def log_message(self, *args):
         pass
