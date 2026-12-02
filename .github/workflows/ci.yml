@@ -403,6 +403,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      # Restore the crates.io dependencies, for both builds, that the last push
+      # to main saved. Workspace crates, vendored fuser and the fixture always
+      # build from this checkout.
+      - uses: ./.github/actions/rust-cache
       - run: cargo build --locked --release -p covalence-cas-mount --example casfs-fixture-source
       - name: Scan 100,000 distinct names on an immutable mount
         run: |
