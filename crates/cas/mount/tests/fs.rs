@@ -1,16 +1,20 @@
 #![cfg(all(target_os = "linux", feature = "fuse"))]
 
 use std::io;
-use std::os::unix::net::UnixDatagram;
+use std::os::fd::AsFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use covalence_cas_mount::backend::{Backend, Info, Inode, Kind, Node};
+use covalence_cas_mount::backend::{
+    Backend, Info, Inode, Kind, MAX_MOUNT_THREADS, Node, SessionConfig,
+};
 use covalence_cas_mount::control::{FRAME_SIZE, GET_INFO};
 use covalence_cas_mount::fs::MountFs;
 use covalence_cas_mount::memory::Memory;
+use covalence_cas_mount::service::{ChildMount, serve, serve_pinned_probe};
 use fuser::{Config, InitFlags, Session, SessionACL};
 
 const OWNER: u32 = 65534;
@@ -182,6 +186,7 @@ fn root_bootstrap_is_not_control_authority() {
 
 struct Probe {
     memory: Memory,
+    session_config: SessionConfig,
     deny_fresh: std::sync::atomic::AtomicBool,
     pages: AtomicUsize,
     recycled: Mutex<Option<(Vec<u8>, Node)>>,
@@ -193,6 +198,7 @@ impl Probe {
     fn new() -> Self {
         Self {
             memory: Memory::new(true),
+            session_config: SessionConfig::default(),
             deny_fresh: Default::default(),
             pages: AtomicUsize::new(0),
             recycled: Mutex::default(),
@@ -209,6 +215,10 @@ macro_rules! delegate {
 }
 
 impl Backend for Probe {
+    fn session_config(&self) -> SessionConfig {
+        self.session_config
+    }
+
     fn info(&self) -> io::Result<Info> {
         if self.deny_fresh.load(Ordering::SeqCst) {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -267,6 +277,76 @@ impl Backend for Probe {
             return Err(io::Error::from_raw_os_error(error));
         }
         self.memory.fsync(ino, directory)
+    }
+}
+
+#[test]
+fn invalid_dispatcher_counts_fail_before_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("missing-mount");
+    let socket = dir.path().join("socket");
+    let (_stop, reader) = UnixStream::pair().unwrap();
+    for count in [0, MAX_MOUNT_THREADS + 1, usize::MAX] {
+        let backend = Arc::new(Probe {
+            session_config: SessionConfig::default().with_n_threads(count),
+            // A live backend check would return EACCES. Thread validation must run first.
+            deny_fresh: true.into(),
+            ..Probe::new()
+        });
+        let results = [
+            serve(
+                backend.clone(),
+                &mount,
+                &socket,
+                OWNER,
+                OWNER,
+                FENCE,
+                reader.as_fd(),
+            ),
+            serve_pinned_probe(
+                backend.clone(),
+                &mount,
+                &socket,
+                (OWNER, OWNER),
+                FENCE,
+                reader.as_fd(),
+                (7, 38),
+            ),
+            ChildMount::start(backend, &mount, &socket, OWNER, OWNER, FENCE).map(drop),
+        ];
+        for result in results {
+            assert_eq!(
+                result.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{count}"
+            );
+        }
+        assert!(!socket.exists());
+    }
+}
+
+#[test]
+fn invalid_dispatcher_environment_refuses_daemon_startup() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("missing-mount");
+    let socket = dir.path().join("socket");
+    for value in [b"0".as_slice(), b"65", b"", b"+4", b" 4", b"many", b"\xff"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_casfs-volatile"))
+            .arg(&mount)
+            .arg(&socket)
+            .args(["65534", "65534"])
+            .env("COVALENCE_CAS_MOUNT_THREADS", OsStr::from_bytes(value))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{value:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("InvalidInput"), "{stderr}");
+        assert!(stderr.contains("COVALENCE_CAS_MOUNT_THREADS"), "{stderr}");
+        assert!(!socket.exists());
     }
 }
 

@@ -5,10 +5,13 @@ After revocation a direct request (`read`, or `sendfile`/`splice` of an
 of a plain descriptor fill the page cache before Linux 7.3.6 and 7.4; the test
 sees that with `mincore` while authorized and then takes either fill errno from
 the vectors: the reply's before 6.19, `EIO` from 6.19 through 7.3.5.
+
+The dispatcher cases hold one prepared read per worker across grant removal
+or a fence advance and verify that both those reads and later reads copy no bytes.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
 import json
@@ -26,6 +29,7 @@ MIB = 1 << 20
 PAGE = mmap.PAGESIZE
 UID = 65534
 DISPATCHERS = 8
+MOUNT_THREADS_ENV = "COVALENCE_CAS_MOUNT_THREADS"
 PARALLEL_OFFSETS = (
     tuple(page * PAGE for page in range(DISPATCHERS)),
     (DISPATCHERS * PAGE, (DISPATCHERS + 1) * PAGE),
@@ -290,6 +294,75 @@ def run_parallel(daemon, busy):
     print(f"parallel reads and revocation verified (busy shutdown={busy})")
 
 
+def dispatch_client(base, dispatchers, expected):
+    with ExitStack() as files, ThreadPoolExecutor(dispatchers) as pool:
+        fds = [
+            files.enter_context(source_fd(base / f"mount/data-{i}", os.O_RDONLY, (expected,)))
+            for i in range(dispatchers)
+        ]
+        assert os.pread(fds[0], PAGE, 2 * PAGE) == b"\x01" * PAGE
+
+        def check(fd, offset):
+            before = b"\x5a" * PAGE
+            out = bytearray(before)
+            denied(lambda: os.preadv(fd, [out], offset), expected)
+            assert out == before, "denied read changed its output buffer"
+
+        # The controller changes authority while every worker holds prepared data.
+        list(pool.map(lambda fd: check(fd, 0), fds))
+        # The backend keeps admitting preparations. The reply must still be denied.
+        list(pool.map(lambda fd: check(fd, PAGE), fds))
+
+
+def run_dispatch(daemon, dispatchers, loss):
+    expected = {"grant": errno.EACCES, "fence": errno.ESTALE}[loss]
+    env = os.environ.copy()
+    env.pop(MOUNT_THREADS_ENV, None)
+    mode = "dispatch"
+    if loss == "fence":
+        env[MOUNT_THREADS_ENV] = str(dispatchers)
+        mode = "dispatch-env"
+    with tempfile.TemporaryDirectory(prefix="cas-dispatch-") as tmp:
+        base = Path(tmp)
+        base.chmod(0o755)
+        mount = base / "mount"
+        mount.mkdir()
+        signals = base / "signals"
+        signals.mkdir()
+        with subprocess.Popen([daemon, base, str(UID), mode, str(dispatchers), loss], env=env) as service:
+            try:
+                wait_for(base / "socket", service)
+                with subprocess.Popen(
+                    [sys.executable, __file__, "dispatch-client", base, str(dispatchers), str(expected)],
+                    user=UID,
+                    group=UID,
+                    extra_groups=[],
+                ) as reader:
+                    try:
+                        for index in range(dispatchers):
+                            wait_for(signals / f"prepared-{index}", reader)
+                        (signals / "change").touch()
+                        wait_for(base / "applied", service)
+                        for index in range(dispatchers):
+                            (signals / f"release-{index}").touch()
+                        assert reader.wait(timeout=15) == 0
+                    finally:
+                        if reader.poll() is None:
+                            for index in range(dispatchers):
+                                (signals / f"release-{index}").touch()
+                            reader.kill()
+                service.terminate()
+                assert service.wait(timeout=15) == 0
+                assert not is_mounted(mount)
+                assert not (base / "socket").exists()
+            finally:
+                if service.poll() is None:
+                    service.kill()
+    print(f"{dispatchers} dispatchers, {loss} loss: "
+          f"{dispatchers} prepared and {dispatchers} later reads returned {errno.errorcode[expected]}, "
+          "zero bytes copied, clean shutdown")
+
+
 def run(daemon, expected, mode):
     with tempfile.TemporaryDirectory(prefix="cas-revoke-") as tmp:
         base = Path(tmp)
@@ -326,11 +399,18 @@ if __name__ == "__main__":
         client(Path(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4])
     elif sys.argv[1] == "parallel-client":
         parallel_client(Path(sys.argv[2]), bool(int(sys.argv[3])))
+    elif sys.argv[1] == "dispatch-client":
+        dispatch_client(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     else:
-        vectors = json.loads(Path(sys.argv[2]).read_text())
-        expected = {row["op"]: row["revoked_errno_by_path"] for row in vectors["data"]}
-        expected["page_sweep_ms"] = vectors["page_sweep_ms"]
-        for mode in ("readonly", "writable"):
-            run(Path(sys.argv[1]), expected, mode)
-        for busy in (False, True):
-            run_parallel(Path(sys.argv[1]), busy)
+        daemon = Path(sys.argv[1])
+        if sys.argv[2] != "--dispatch-only":
+            vectors = json.loads(Path(sys.argv[2]).read_text())
+            expected = {row["op"]: row["revoked_errno_by_path"] for row in vectors["data"]}
+            expected["page_sweep_ms"] = vectors["page_sweep_ms"]
+            for mode in ("readonly", "writable"):
+                run(daemon, expected, mode)
+            for busy in (False, True):
+                run_parallel(daemon, busy)
+        for dispatchers in (16, 32):
+            for loss in ("grant", "fence"):
+                run_dispatch(daemon, dispatchers, loss)

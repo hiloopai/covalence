@@ -1,5 +1,6 @@
 //! Run both control transports against a single mount-bound backend.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -11,10 +12,14 @@ use std::time::{Duration, Instant};
 use fuser::{Config, MountOption, SessionACL};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
-use crate::backend::{Backend, KernelCache};
+use crate::backend::{Backend, KernelCache, MAX_MOUNT_THREADS, SessionConfig};
 use crate::control::{CAP_FORK, Engine, FRAME_SIZE};
 use crate::fs::MountFs;
 use crate::socket::Server;
+
+const MOUNT_THREADS_ENV: &str = "COVALENCE_CAS_MOUNT_THREADS";
+const DEFAULT_UNCACHED_THREADS: usize = 8;
+const OWNER_THREADS: usize = 4;
 
 /// Block termination signals on the calling thread and expose them as a pollable descriptor.
 ///
@@ -39,6 +44,7 @@ pub fn stop_fd() -> io::Result<nix::sys::signalfd::SignalFd> {
 /// a backend already bound to the current writer fence, including on replay.
 /// A backend with a revocable read grant must leave kernel caching off.
 /// Removing the grant need not change the writer fence.
+/// See [`Backend::session_config`] for dispatcher settings and their bounds.
 ///
 /// Ordinary writes skip the extra file sync only on a recognized native
 /// Linux FUSE connection: the mounted root must match a connection under
@@ -64,6 +70,7 @@ pub fn serve(
     stop: BorrowedFd<'_>,
 ) -> io::Result<()> {
     let policy = backend.kernel_cache();
+    let config = backend_dispatch_config(backend.as_ref(), policy)?;
     if matches!(policy, KernelCache::Immutable | KernelCache::Workspace(_))
         && backend.grant_can_be_revoked()
     {
@@ -74,7 +81,7 @@ pub fn serve(
     }
     serve_inner(
         backend,
-        policy,
+        (policy, config),
         mount,
         socket,
         (uid, gid, fence),
@@ -87,6 +94,7 @@ pub fn serve(
 ///
 /// A trusted launcher must verify the support record before supplying this expectation.
 /// Refusal happens before handling requests or publishing the control socket.
+/// The probe uses the dispatcher settings for [`KernelCache::Off`].
 pub fn serve_pinned_probe(
     backend: Arc<dyn Backend>,
     mount: &Path,
@@ -96,9 +104,11 @@ pub fn serve_pinned_probe(
     stop: BorrowedFd<'_>,
     expected_abi: (u32, u32),
 ) -> io::Result<()> {
+    let policy = KernelCache::Off;
+    let config = backend_dispatch_config(backend.as_ref(), policy)?;
     serve_inner(
         backend,
-        KernelCache::Off,
+        (policy, config),
         mount,
         socket,
         (uid, gid, fence),
@@ -124,6 +134,7 @@ impl ChildMount {
     /// Requires direct Linux mount and unmount authority (`CAP_SYS_ADMIN`).
     /// A child may lose its broker grant independently of its writer fence.
     /// Returns `Unsupported` before mounting if its backend requests kernel caching.
+    /// Invalid dispatcher settings return `InvalidInput` before mounting.
     pub fn start(
         backend: Arc<dyn Backend>,
         mount: &Path,
@@ -135,6 +146,7 @@ impl ChildMount {
         use std::{os::unix::net::UnixStream, sync::mpsc};
         let policy = backend.kernel_cache();
         policy.require_broker_off()?;
+        let config = backend_dispatch_config(backend.as_ref(), policy)?;
         let (stop, reader) = UnixStream::pair()?;
         let (tx, rx) = mpsc::sync_channel(1);
         let (mount, socket) = (mount.to_owned(), socket.to_owned());
@@ -144,7 +156,7 @@ impl ChildMount {
             .spawn(move || {
                 serve_inner(
                     serving,
-                    policy,
+                    (policy, config),
                     &mount,
                     &socket,
                     (uid, gid, fence),
@@ -216,9 +228,61 @@ impl Drop for ChildMount {
     }
 }
 
+fn dispatch_config(
+    policy: KernelCache,
+    requested: SessionConfig,
+    env: Option<&OsStr>,
+) -> io::Result<Config> {
+    let env_threads = env.map(parse_mount_threads).transpose()?;
+    let threads = requested.n_threads.or(env_threads);
+    let threads = match (policy, threads) {
+        (KernelCache::Off, None) => DEFAULT_UNCACHED_THREADS,
+        (KernelCache::Off, Some(threads)) if (1..=MAX_MOUNT_THREADS).contains(&threads) => threads,
+        (KernelCache::Off, Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("FUSE dispatcher threads must be in 1..={MAX_MOUNT_THREADS}"),
+            ));
+        }
+        (_, None | Some(OWNER_THREADS)) => OWNER_THREADS,
+        (_, Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("kernel caching requires {OWNER_THREADS} FUSE dispatcher threads"),
+            ));
+        }
+    };
+    let mut config = Config::default();
+    // Both session paths share the FUSE device and allocate a request buffer per worker.
+    config.n_threads = Some(threads);
+    Ok(config)
+}
+
+fn parse_mount_threads(value: &OsStr) -> io::Result<usize> {
+    value
+        .to_str()
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|threads| (1..=MAX_MOUNT_THREADS).contains(threads))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{MOUNT_THREADS_ENV} must be a decimal integer in 1..={MAX_MOUNT_THREADS}"),
+            )
+        })
+}
+
+fn backend_dispatch_config(backend: &dyn Backend, policy: KernelCache) -> io::Result<Config> {
+    dispatch_config(
+        policy,
+        backend.session_config(),
+        std::env::var_os(MOUNT_THREADS_ENV).as_deref(),
+    )
+}
+
 fn serve_inner(
     backend: Arc<dyn Backend>,
-    policy: KernelCache,
+    (policy, mut config): (KernelCache, Config),
     mount: &Path,
     socket: &Path,
     (uid, gid, fence): (u32, u32, u64),
@@ -262,11 +326,7 @@ fn serve_inner(
     }
     let engine = Arc::new(engine);
     let ioctl = Arc::downgrade(&engine);
-    let mut config = Config::default();
     config.acl = if policy == KernelCache::Off {
-        // Match the hosted read concurrency budget. Both Linux session paths
-        // share the device, with one request buffer per dispatcher.
-        config.n_threads = Some(8);
         SessionACL::All
     } else {
         if rustix::process::geteuid().as_raw() != uid || rustix::process::getegid().as_raw() != gid
@@ -275,7 +335,6 @@ fn serve_inner(
                 "kernel caching requires the mount owner's own UID/GID",
             ));
         }
-        config.n_threads = Some(4);
         SessionACL::Owner
     };
     config.mount_options = vec![
@@ -584,4 +643,82 @@ fn serve_control(
     drop(listener);
     let unlink = std::fs::remove_file(socket);
     result.and(unlink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER_POLICIES: [KernelCache; 3] = [
+        KernelCache::Workspace(Duration::from_millis(100)),
+        KernelCache::Delegated(Duration::from_millis(100)),
+        KernelCache::Immutable,
+    ];
+
+    #[test]
+    fn dispatcher_defaults_follow_kernel_cache_policy() {
+        let requested = crate::memory::Memory::new(false).session_config();
+        assert_eq!(
+            dispatch_config(KernelCache::Off, requested, None)
+                .unwrap()
+                .n_threads,
+            Some(8)
+        );
+        for policy in OWNER_POLICIES {
+            assert_eq!(
+                dispatch_config(policy, requested, None).unwrap().n_threads,
+                Some(4)
+            );
+        }
+    }
+
+    #[test]
+    fn uncached_dispatcher_overrides_reach_fuser_config() {
+        let defaults = SessionConfig::default();
+        for threads in [1, 8, 16, 32, 64] {
+            let env = threads.to_string();
+            for (requested, env) in [
+                (defaults.with_n_threads(threads), Some(OsStr::new("2"))),
+                (defaults, Some(OsStr::new(&env))),
+            ] {
+                assert_eq!(
+                    dispatch_config(KernelCache::Off, requested, env)
+                        .unwrap()
+                        .n_threads,
+                    Some(threads)
+                );
+            }
+        }
+        assert_eq!(
+            dispatch_config(
+                KernelCache::Off,
+                defaults.with_n_threads(8),
+                Some(OsStr::new("65"))
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn cached_policies_keep_their_dispatcher_budget() {
+        let defaults = SessionConfig::default();
+        for policy in OWNER_POLICIES {
+            for threads in [1, 4, 8, 16, 32, 64] {
+                let env = threads.to_string();
+                for (requested, env) in [
+                    (defaults.with_n_threads(threads), None),
+                    (defaults, Some(OsStr::new(&env))),
+                ] {
+                    let result = dispatch_config(policy, requested, env);
+                    if threads == 4 {
+                        assert_eq!(result.unwrap().n_threads, Some(4));
+                    } else {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+                    }
+                }
+            }
+        }
+    }
 }

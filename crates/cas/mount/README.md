@@ -33,6 +33,15 @@ one backend. Both accept the same [versioned control frames](docs/control-abi.md
 Use the [C client](clients/README.md) to send them. No control consumes a
 filename in the tree, and no operation writes a ref.
 
+With `KernelCache::Off`, the service defaults to eight FUSE dispatcher
+threads. Set `COVALENCE_CAS_MOUNT_THREADS` to a decimal integer from 1 through
+64, or return `SessionConfig::default().with_n_threads(count)` from
+`Backend::session_config`. An explicit count takes precedence over a valid
+environment value. Owner-only cached mounts use four workers because their
+control operations can wait on kernel invalidation. Each worker allocates its
+own request buffer. Invalid values or unsupported counts return `InvalidInput`
+before the service mounts or opens its control socket.
+
 To support root descriptor acquisition or fork-ticket redemption, implement
 `Backend::authorize_handoff` for the bound principal and mount. Check live
 authority even if a read lease is still valid. A failed check returns no

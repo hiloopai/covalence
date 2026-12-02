@@ -1,6 +1,10 @@
 //! Native FUSE fixtures for revocation during data preparation and after warm reads.
 
 #[cfg(target_os = "linux")]
+#[path = "revocation/dispatch.rs"]
+mod dispatch;
+
+#[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{fs, os::fd::AsFd as _, path::Path, sync::Arc, thread};
 
@@ -11,16 +15,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let stop = stop_fd()?;
-    let [base, uid, mode]: [String; 3] = std::env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| "usage: casfs-fixture-revocation DIR UID MODE")?;
+    let mut args = std::env::args().skip(1);
+    let [Some(base), Some(uid), Some(mode)] = [args.next(), args.next(), args.next()] else {
+        return Err("usage: casfs-fixture-revocation DIR UID MODE [THREADS LOSS]".into());
+    };
     let base = Path::new(&base);
     let uid = uid.parse()?;
     const MIB: usize = 1 << 20;
     let backend: Arc<dyn Backend> = match mode.as_str() {
         "readonly" => Arc::new(checked(base)?),
+        "dispatch" | "dispatch-env" => {
+            let threads = args.next().ok_or("missing dispatcher count")?.parse()?;
+            let fence_loss = match args.next().as_deref() {
+                Some("grant") => false,
+                Some("fence") => true,
+                _ => return Err("expected grant or fence loss".into()),
+            };
+            dispatch::fixture(base, threads, fence_loss, mode == "dispatch")?
+        }
         "writable" | "slow" | "parallel" => {
             let backend = Arc::new(Memory::new(true));
             if mode == "parallel" {
@@ -67,6 +79,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => return Err("unknown fixture mode".into()),
     };
+    if args.next().is_some() {
+        return Err("unexpected fixture argument".into());
+    }
     serve(
         backend,
         &base.join("mount"),

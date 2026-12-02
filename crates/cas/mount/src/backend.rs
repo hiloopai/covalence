@@ -36,6 +36,26 @@ pub const TIMESTAMP_32K_PROFILE: &str = "vc.cov.fs.x2.times.c15.f10";
 pub const WORKER_PROFILE: &str = "vc.cov.fs.x3.worker.c20.f10";
 /// Identifier reserved for volatile test fixtures, not a source-tree encoding.
 pub const MEMORY_PROFILE: &str = "mount.memory.v1";
+/// Maximum FUSE dispatcher threads for one mount.
+pub const MAX_MOUNT_THREADS: usize = 64;
+
+/// Dispatcher settings for one FUSE mount.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SessionConfig {
+    pub(crate) n_threads: Option<usize>,
+}
+
+impl SessionConfig {
+    /// Request a FUSE dispatcher thread count.
+    ///
+    /// Counts from 1 through [`MAX_MOUNT_THREADS`] are valid with
+    /// [`KernelCache::Off`]. Other cache policies accept only four. The Linux
+    /// service rejects unsupported counts with `InvalidInput` before mounting.
+    pub fn with_n_threads(mut self, n_threads: usize) -> Self {
+        self.n_threads = Some(n_threads);
+        self
+    }
+}
 
 /// Entries representable by the source-tree profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +331,15 @@ pub trait Backend: Send + Sync + 'static {
     /// exclusive writer lease with [`KernelCache::Delegated`].
     fn kernel_cache(&self) -> KernelCache {
         KernelCache::Off
+    }
+    /// Configure the FUSE session for this mount.
+    ///
+    /// The dispatcher count defaults to eight with [`KernelCache::Off`] and
+    /// four with other policies. The Linux service also reads
+    /// `COVALENCE_CAS_MOUNT_THREADS`. An explicit count takes precedence over
+    /// a valid environment value. Invalid environment values prevent startup.
+    fn session_config(&self) -> SessionConfig {
+        SessionConfig::default()
     }
     /// Remaining checked publication window for delegated kernel metadata.
     ///

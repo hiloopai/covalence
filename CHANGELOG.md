@@ -95,6 +95,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   ioctl and Unix socket interfaces support snapshots and fork handoffs with
   live authorization. Revocable native mounts guard data replies and
   invalidate filled pages after revocation. See the [mount documentation].
+- Linux FUSE mounts with kernel caching off can use 1–64 dispatcher threads
+  through the Rust session configuration or `COVALENCE_CAS_MOUNT_THREADS`.
+  The defaults are eight with caching off and four for owner-only cached mounts.
 - The Linux workspace fork broker can run under a dedicated non-root UID with
   `CAP_SYS_ADMIN`. A daemon-owned group socket admits the configured client,
   and the replay journal stays in daemon-private state.
