@@ -8,6 +8,13 @@ Covalence is pre-alpha: APIs may change without notice.
   tests for behaviour, not for re-exports.
 - **Docs**: every public item is documented; [AGENTS.md](AGENTS.md) lists the
   rules (one-line summaries, plain words, claims checked against the code).
+- **CI time**: `glu` prints `glu: <step> finished in <time>` for each step
+  of `glu ci`, `glu test` and `glu build`; search a job log for `glu: ` to
+  see where a run spent its time. For one Cargo step, run it with
+  `--timings` (for example `glu cargo test --workspace --no-run --timings`)
+  and open the report in `target/cargo-timings`. Pull requests reuse the
+  dependency builds that the last push to `main` cached, so the first run
+  after a `Cargo.lock`, `flake.lock` or toolchain change compiles cold.
 - **Security issues**: see [SECURITY.md](SECURITY.md); do not open a public
   issue.
 

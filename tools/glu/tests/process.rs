@@ -177,7 +177,57 @@ fn ci_stops_and_preserves_child_failure() {
         .unwrap();
     assert_eq!(output.status.code(), Some(17));
     assert_eq!(fixture.args(), ["fmt", "--all", "--", "--check"]);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Cargo failed"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Cargo failed"));
+    // Each step reports its wall time, failed or not.
+    assert!(stderr.contains("glu: check failed in "), "{stderr}");
+    assert!(stderr.contains("glu: ci failed in "), "{stderr}");
+}
+
+#[test]
+fn build_can_select_only_the_javascript_package() {
+    let fixture = Fixture::new("build-js");
+    let output = fixture.run(&["build", "--release", "js"]);
+    assert!(output.status.success(), "{output:?}");
+    let args = fixture.args();
+    assert_eq!(
+        &args[..7],
+        [
+            "build",
+            "--locked",
+            "-p",
+            "covalence-js",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release"
+        ]
+    );
+    assert_eq!(args[7], "install");
+    for other in [
+        "--workspace",
+        "crates/python/Cargo.toml",
+        "scripts/proofs/build.py",
+        "scripts/proofs/build_api.py",
+    ] {
+        assert!(!args.iter().any(|arg| arg == other), "{other}: {args:?}");
+    }
+    assert_eq!(
+        fs::read(fixture.dir.join("target/glu/js/package.json")).unwrap(),
+        fs::read(root().join("crates/js/package.json")).unwrap()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("glu: build JavaScript package finished in "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn build_rejects_an_unknown_artifact_family() {
+    let fixture = Fixture::new("build-unknown");
+    let output = fixture.run(&["build", "wheels"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!fixture.dir.join("args").exists());
 }
 
 #[test]

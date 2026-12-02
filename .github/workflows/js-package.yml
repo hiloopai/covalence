@@ -1,9 +1,12 @@
 name: JavaScript package
 
 # A v<version> tag attaches the npm package to that GitHub release, next to
-# the Python wheels (python-wheels.yml) and the crates (crates.yml).
+# the Python wheels (python-wheels.yml) and the crates (crates.yml). Pushes to
+# main build and test the package too, and save the dependency cache that
+# pull requests restore.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -25,11 +28,18 @@ jobs:
     runs-on: ubuntu-24.04
     # Glu builds the native release, wheel, and proof artifacts before npm packs.
     timeout-minutes: 75
+    env:
+      # Pull requests and pushes to main build only the package, which holds
+      # only the WebAssembly bindings; ci.yml builds and tests the rest of the
+      # workspace. Release tags and manual runs first build every release
+      # artifact (`glu build --release`), as before.
+      ARTIFACTS: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'js' || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Free disk for the Nix shell and release build
+        if: env.ARTIFACTS == ''
         run: |
           sudo rm --recursive --force -- /usr/local/lib/android
           df -h "$RUNNER_TEMP"
@@ -37,8 +47,28 @@ jobs:
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      # rust-cache keys on every toolchain rustup lists, and the toolchains
+      # preinstalled on the runner image change between image releases. A
+      # rustup home holding only the pinned toolchain keeps the key stable.
       - name: Install toolchain for proof WebAssembly artifacts
-        run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
+        run: |
+          echo "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
+          RUSTUP_HOME="$RUNNER_TEMP/rustup" rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
+      # Restore the glu launcher's and the package's dependency builds saved by
+      # the last push to main. Only pushes to main save, so pull requests,
+      # forks included, read main's cache and never write one. The cache holds
+      # compiled crates.io dependencies, not workspace crates or credentials,
+      # and a miss only means a cold build.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: env.ARTIFACTS == 'js'
+        with:
+          # The Nix shell's compiler builds these artifacts, so its pin is
+          # part of the key; rust-cache sees only the runner's rustc.
+          key: nix-${{ hashFiles('flake.lock') }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Releases and manual runs keep building wasm-bindgen from source.
+      - uses: ./.github/actions/wasm-bindgen
+        if: env.ARTIFACTS == 'js'
       # glu builds the package into target/glu/js and checks that
       # crates/js/package.json gives the workspace version.
       - name: Build and test the package
@@ -46,7 +76,7 @@ jobs:
         shell: bash
         run: |
           source .github/scripts/ci-step-timing.sh 'JavaScript build and tests' 20
-          nix develop --no-update-lock-file --command ./bin/glu build --release
+          nix develop --no-update-lock-file --command ./bin/glu build --release ${ARTIFACTS:+"$ARTIFACTS"}
           nix develop --no-update-lock-file --command \
             sh -c 'COVALENCE_JS=target/glu/js node --test crates/js/tests/*.test.mjs'
       - name: Pack the package

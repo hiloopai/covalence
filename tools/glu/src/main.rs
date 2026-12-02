@@ -3,6 +3,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, ExitCode, ExitStatus},
+    time::{Duration, Instant},
 };
 
 use covalence_lib_cli::clap::{self, Parser, Subcommand};
@@ -22,6 +23,9 @@ enum Task {
     Build {
         #[arg(long)]
         release: bool,
+        /// Build only these artifact families; with none, build them all.
+        #[arg(value_enum)]
+        only: Vec<Artifact>,
     },
     /// Run all project tests.
     Test,
@@ -41,6 +45,19 @@ enum Task {
         #[arg(required = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+}
+
+/// A family of artifacts that `glu build` makes.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Artifact {
+    /// Every package in the Rust workspace.
+    Rust,
+    /// The Python wheel in `target/glu/wheels`.
+    Python,
+    /// The JavaScript package in `target/glu/js`.
+    Js,
+    /// The proof components and their generator bindings.
+    Proofs,
 }
 
 #[derive(Debug, snafu::Snafu, miette::Diagnostic)]
@@ -420,21 +437,56 @@ fn build_proof_components(release: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn build(release: bool) -> Result<(), Error> {
-    let mut args = vec!["build", "--workspace", "--locked"];
-    if release {
-        args.push("--release");
+/// Builds the `only` artifact families, or all of them when `only` is empty.
+fn build(release: bool, only: &[Artifact]) -> Result<(), Error> {
+    let wanted = |artifact| only.is_empty() || only.contains(&artifact);
+    if wanted(Artifact::Rust) {
+        timed("build Rust workspace", || {
+            let mut args = vec!["build", "--workspace", "--locked"];
+            if release {
+                args.push("--release");
+            }
+            cargo(args)
+        })?;
     }
-    cargo(args)?;
-    build_python(release)?;
-    build_js(release)?;
-    build_proof_components(release)?;
-    subprocess(
-        "Proof generator bindings",
-        "python3",
-        ["scripts/proofs/build_api.py"],
-        &root(),
-    )
+    if wanted(Artifact::Python) {
+        timed("build Python wheel", || build_python(release))?;
+    }
+    if wanted(Artifact::Js) {
+        timed("build JavaScript package", || build_js(release))?;
+    }
+    if wanted(Artifact::Proofs) {
+        timed("build proof components", || {
+            build_proof_components(release)?;
+            subprocess(
+                "Proof generator bindings",
+                "python3",
+                ["scripts/proofs/build_api.py"],
+                &root(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Runs one step and reports its wall time on standard error, so CI logs
+/// show where a run spent its time.
+fn timed<T>(step: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let start = Instant::now();
+    let result = run();
+    let outcome = if result.is_ok() { "finished" } else { "failed" };
+    eprintln!("glu: {step} {outcome} in {}", duration(start.elapsed()));
+    result
+}
+
+/// A wall time as minutes and seconds, such as `3m 07s`, or seconds alone.
+fn duration(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    }
 }
 
 fn check() -> Result<(), Error> {
@@ -603,12 +655,12 @@ fn test_rust() -> Result<(), Error> {
     ])
 }
 fn test() -> Result<(), Error> {
-    build_proof_components(false)?;
-    test_rust()?;
-    build_python(false)?;
-    test_python()?;
-    build_js(false)?;
-    test_js()
+    timed("build proof components", || build_proof_components(false))?;
+    timed("test Rust", test_rust)?;
+    timed("build Python wheel", || build_python(false))?;
+    timed("test Python", test_python)?;
+    timed("build JavaScript package", || build_js(false))?;
+    timed("test JavaScript", test_js)
 }
 
 fn run(task: Task) -> Result<(), Error> {
@@ -620,21 +672,25 @@ fn run(task: Task) -> Result<(), Error> {
         None
     };
     match task {
-        Task::Build { release } => build(release),
+        Task::Build { release, only } => build(release, &only),
         Task::Test => test(),
         Task::Check => check(),
         Task::Fmt => cargo(["fmt", "--all"]),
         Task::Doc => doc(),
         Task::Package => package(),
-        Task::Ci => {
-            check()?;
-            doc()?;
-            package()?;
-            build(false)?;
-            test_rust()?;
-            test_python()?;
-            test_js()
-        }
+        Task::Ci => timed("ci", || {
+            // Step times depend on the parallelism the machine offers.
+            if let Ok(cpus) = std::thread::available_parallelism() {
+                eprintln!("glu: ci running with {cpus} CPUs available");
+            }
+            timed("check", check)?;
+            timed("doc", doc)?;
+            timed("package", package)?;
+            build(false, &[])?;
+            timed("test Rust", test_rust)?;
+            timed("test Python", test_python)?;
+            timed("test JavaScript", test_js)
+        }),
         Task::Cargo { args } => cargo(args),
     }
 }
@@ -703,6 +759,14 @@ mod tests {
             locked_version("no-such-package"),
             Err(Error::Locked { .. })
         ));
+    }
+
+    #[test]
+    fn durations_show_seconds_or_minutes_and_seconds() {
+        assert_eq!(duration(Duration::from_millis(4_250)), "4.2s");
+        assert_eq!(duration(Duration::from_secs(59)), "59.0s");
+        assert_eq!(duration(Duration::from_secs(60)), "1m 00s");
+        assert_eq!(duration(Duration::from_secs(3_727)), "62m 07s");
     }
 
     #[test]

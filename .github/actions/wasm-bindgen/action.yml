@@ -1,0 +1,39 @@
+name: Install the pinned wasm-bindgen command
+description: >-
+  Install the upstream wasm-bindgen release binary into target/glu/tools,
+  where glu looks for it, when Cargo.lock pins the version below. On any
+  other version or platform this does nothing, and glu builds the command
+  from source as before.
+
+runs:
+  using: composite
+  steps:
+    - name: Install the verified release binary
+      shell: bash
+      env:
+        # Update both with the wasm-bindgen version in Cargo.lock. The digest
+        # is the release's own .sha256sum for the x86-64 Linux (musl) archive.
+        VERSION: 0.2.130
+        SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+      run: |
+        set -euo pipefail
+        locked=$(python3 -I -c '
+        import sys, tomllib
+        lock = tomllib.load(open(sys.argv[1], "rb"))
+        (version,) = {p["version"] for p in lock["package"] if p["name"] == "wasm-bindgen"}
+        print(version)
+        ' Cargo.lock)
+        if [[ "$locked" != "$VERSION" || "$(uname -s)-$(uname -m)" != Linux-x86_64 ]]; then
+          echo "::notice::Cargo.lock pins wasm-bindgen $locked; glu will build it from source."
+          exit 0
+        fi
+        name="wasm-bindgen-$VERSION-x86_64-unknown-linux-musl"
+        archive="$RUNNER_TEMP/$name.tar.gz"
+        curl --fail --location --silent --show-error --proto '=https' --retry 3 \
+          --connect-timeout 10 --max-time 120 \
+          "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$VERSION/$name.tar.gz" \
+          --output "$archive"
+        echo "$SHA256  $archive" | sha256sum --check
+        tar -xzf "$archive" -C "$RUNNER_TEMP"
+        install -D -m 755 "$RUNNER_TEMP/$name/wasm-bindgen" target/glu/tools/bin/wasm-bindgen
+        test "$(target/glu/tools/bin/wasm-bindgen --version)" = "wasm-bindgen $VERSION"

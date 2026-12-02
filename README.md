@@ -47,7 +47,7 @@ in CI.
 
 | Command | Purpose |
 | --- | --- |
-| `glu build [--release]` | Build all project artifacts |
+| `glu build [--release] [rust\|python\|js\|proofs...]` | Build all project artifacts, or only the named families |
 | `glu test` | Run all project tests |
 | `glu check` | Check the changelog format, formatting and Clippy |
 | `glu fmt` | Format Rust sources |
@@ -61,7 +61,8 @@ dispatcher and its dependencies on launch. `glu build` builds the Rust workspace
 the Python wheel, the JavaScript package in `target/glu/js`, and the
 [proof components and bindings](crates/proof/wasm/README.md). It installs
 the `wasm-bindgen` command at the version `Cargo.lock` pins under
-`target/glu/tools` on first use.
+`target/glu/tools` on first use. `glu build --release js` builds only the
+JavaScript package, as its packaging workflow does for pull requests.
 
 `glu test` and `glu ci` also test `covalence-cas-kv` with its codec features
 disabled and with each codec family enabled separately, and
