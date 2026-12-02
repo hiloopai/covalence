@@ -14,6 +14,7 @@ use std::{
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Codec, Fact};
 use covalence_lib_data::Bytes;
+use covalence_tcb_kernel::ConstantCache;
 
 mod foundation;
 mod nat_evaluation;
@@ -39,6 +40,11 @@ pub struct Receipt {
 
 /// Convenient stateful replay driver. Its store and dense cache are untrusted
 /// bookkeeping; only the TCB can construct the cached theorem values.
+///
+/// A session also keeps a [`covalence_tcb_kernel::ConstantCache`] for the terms
+/// it decodes. Constants that a refused certificate loaded stay cached, up to
+/// the cache's bound on retained decoded nodes, and a cached constant is not
+/// read from the store again.
 pub struct KernelSession {
     cas: Arc<dyn Cas>,
     theorems: Vec<Thm>,
@@ -46,6 +52,7 @@ pub struct KernelSession {
     limits: KernelLimits,
     admission: AdmissionPolicy,
     admission_checked: RefCell<BTreeSet<Cid>>,
+    constants: RefCell<ConstantCache>,
 }
 
 /// Execution budgets for this untrusted replay driver. An exhausted budget is
@@ -93,6 +100,7 @@ impl KernelSession {
             limits,
             admission: AdmissionPolicy::Full,
             admission_checked: RefCell::new(BTreeSet::new()),
+            constants: RefCell::new(ConstantCache::new()),
         }
     }
     /// Current execution profile. It does not affect theorem meaning.
@@ -160,7 +168,12 @@ impl KernelSession {
     /// Decode immutable typed syntax through this session's injected store.
     pub fn term(&self, value: &Value) -> Result<Tm> {
         self.admit(value)?;
-        Tm::decode_with_limits(self.cas.as_ref(), value, self.limits.decode)
+        Tm::decode_with_cache(
+            self.cas.as_ref(),
+            value,
+            self.limits.decode,
+            &mut self.constants.borrow_mut(),
+        )
     }
     /// Import authenticated canonical DRISL data, without checking a proof.
     pub fn insert_block(&mut self, cid: Cid, bytes: impl Into<Bytes>) -> Result<()> {
@@ -201,8 +214,8 @@ impl KernelSession {
     /// Replay a certificate DAG and report the full inferred sequent.
     pub fn replay(&mut self, proof: &Cid) -> Result<Receipt> {
         let theorem = self.theorem(proof)?;
+        // Within these limits the judgment always encodes; see `check_limits`.
         let judgment = theorem.seq().value_with_limits(self.limits.judgment)?;
-        judgment.encode()?;
         Ok(Receipt {
             proof: *proof,
             judgment,
@@ -284,10 +297,9 @@ impl KernelSession {
         let result = self.check_step(cid, visiting, depth + 1, remaining);
         visiting.remove(&cid);
         if let Ok(theorem) = &result {
-            theorem
-                .seq()
-                .value_with_limits(self.limits.judgment)?
-                .encode()?;
+            // Equivalent to materializing and encoding the judgment, which
+            // only the reported root needs.
+            theorem.seq().check_limits(self.limits.judgment)?;
             self.checked.insert(cid, self.theorems.len());
             self.theorems.push(theorem.clone());
         }

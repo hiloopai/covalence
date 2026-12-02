@@ -45,14 +45,29 @@ impl Default for DecodeLimits {
     }
 }
 
-struct DecodeBudget {
+struct DecodeBudget<'a> {
     limits: DecodeLimits,
     nodes: usize,
+    /// Deepest visited depth, recorded so a cached load can be charged again.
+    deepest: usize,
+    /// Largest block or packed literal compared with `max_block_bytes`.
+    bytes: usize,
+    cache: Option<&'a mut ConstantCache>,
 }
 
-impl DecodeBudget {
+impl<'a> DecodeBudget<'a> {
     fn new(limits: DecodeLimits) -> Self {
-        Self { limits, nodes: 0 }
+        Self::with_cache(limits, None)
+    }
+
+    fn with_cache(limits: DecodeLimits, cache: Option<&'a mut ConstantCache>) -> Self {
+        Self {
+            limits,
+            nodes: 0,
+            deepest: 0,
+            bytes: 0,
+            cache,
+        }
     }
 
     fn visit(&mut self, depth: usize) -> Result<()> {
@@ -60,7 +75,208 @@ impl DecodeBudget {
             return Err(Error::Limit);
         }
         self.nodes += 1;
+        self.deepest = self.deepest.max(depth);
         Ok(())
+    }
+
+    /// Check a block or literal size against the per-block byte bound.
+    fn bytes(&mut self, size: usize) -> Result<()> {
+        if size > self.limits.max_block_bytes {
+            return Err(Error::Limit);
+        }
+        self.bytes = self.bytes.max(size);
+        Ok(())
+    }
+
+    /// Authenticate a dependency block within the per-block byte bound.
+    fn read(&mut self, cas: &dyn Cas, cid: Cid) -> Result<(usize, Value)> {
+        let (bytes, value) = read_with_limit(cas, cid, self.limits.max_block_bytes)?;
+        self.bytes(bytes.len())?;
+        Ok((bytes.len(), value))
+    }
+
+    /// Run the body of a constant loaded at `depth` and record what it charged.
+    fn measure<T>(
+        &mut self,
+        depth: usize,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Cost)> {
+        let nodes = self.nodes;
+        let deepest = std::mem::replace(&mut self.deepest, depth);
+        let bytes = std::mem::take(&mut self.bytes);
+        let result = load(self);
+        let cost = Cost {
+            nodes: self.nodes - nodes,
+            depth: self.deepest - depth,
+            bytes: self.bytes,
+        };
+        self.deepest = self.deepest.max(deepest);
+        self.bytes = self.bytes.max(bytes);
+        Ok((result?, cost))
+    }
+
+    /// Charge a recorded body cost exactly as decoding it again would.
+    ///
+    /// Each visit fails when its depth reaches `max_depth` or when `max_nodes`
+    /// nodes were already visited, and each block or literal fails above
+    /// `max_block_bytes`. Every such failure is [`Error::Limit`], so the
+    /// aggregate test below fails exactly when one of the original visits or
+    /// size checks would.
+    fn charge(&mut self, depth: usize, cost: Cost) -> Result<()> {
+        if depth.saturating_add(cost.depth) >= self.limits.max_depth
+            || self.nodes.saturating_add(cost.nodes) > self.limits.max_nodes
+            || cost.bytes > self.limits.max_block_bytes
+        {
+            return Err(Error::Limit);
+        }
+        self.nodes += cost.nodes;
+        self.deepest = self.deepest.max(depth + cost.depth);
+        self.bytes = self.bytes.max(cost.bytes);
+        Ok(())
+    }
+
+    fn cached(&self, cid: &Cid) -> Option<Arc<Loaded>> {
+        self.cache.as_ref()?.entries.get(cid).cloned()
+    }
+
+    fn remember(&mut self, cid: Cid, block: usize, body: Cost, kind: impl FnOnce() -> LoadedKind) {
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
+        let retained = cache.retained.saturating_add(body.nodes);
+        if retained > cache.max_retained || cache.entries.contains_key(&cid) {
+            return;
+        }
+        cache.retained = retained;
+        cache.entries.insert(
+            cid,
+            Arc::new(Loaded {
+                block,
+                body,
+                kind: kind(),
+            }),
+        );
+    }
+}
+
+/// The decoding work one constant body charged, relative to the constant.
+#[derive(Clone, Copy, Debug)]
+struct Cost {
+    /// Visited syntax and declaration nodes.
+    nodes: usize,
+    /// Deepest visit, counted from the constant's own depth.
+    depth: usize,
+    /// Largest nested block or packed literal.
+    bytes: usize,
+}
+
+/// An authenticated, fully checked constant or scheme declaration.
+#[derive(Debug)]
+struct Loaded {
+    /// Encoded size of the constant's own block.
+    block: usize,
+    /// Work charged while decoding its type or body.
+    body: Cost,
+    kind: LoadedKind,
+}
+
+#[derive(Debug)]
+enum LoadedKind {
+    /// A legacy declaration or closed definition; it takes no type arguments.
+    Constant(Tm),
+    /// An explicit scheme, instantiated again for each reference.
+    Scheme(Scheme),
+}
+
+#[derive(Clone, Debug)]
+struct Scheme {
+    /// Checked, distinct type parameter names in declaration order.
+    parameters: Vec<Symbol>,
+    shape: SchemeShape,
+}
+
+#[derive(Clone, Debug)]
+enum SchemeShape {
+    /// An opaque declaration and its declared type.
+    Declaration(Ty),
+    /// A closed definition and its uninstantiated body.
+    Definition(Tm),
+}
+
+/// Constants and schemes that cached decoding has already authenticated and
+/// checked, keyed by CID.
+///
+/// Only the kernel adds entries, and only after loading a constant's block and
+/// checking it completely. A later reference reuses that result instead of
+/// reading, hashing and decoding the block and its dependencies again:
+///
+/// - The result is the same term: a CID fixes its block's bytes, and the
+///   check depends only on those bytes and on the reference's type arguments,
+///   which are applied again on each use.
+/// - The [`DecodeLimits`] of each call still apply. The cache records how many
+///   nodes, how much depth and how many bytes the first load charged, and
+///   charges the same amounts again, so a decode fails with [`Error::Limit`]
+///   exactly when an uncached decode would.
+/// - A cached constant is not read again, so removing its block from the store
+///   later does not make it missing.
+///
+/// - Entries are not tied to a store. A cache filled through one store answers
+///   for another, even one that lacks the blocks; the content is the same
+///   because the store's checked read matched each block to its exact CID.
+///
+/// Entries hold checked terms, not authority: a theorem still needs inference.
+/// Constants are cached even when the term or certificate that loaded them is
+/// later refused. To bound memory, a cache retains at most a fixed total of
+/// decoded nodes ([`ConstantCache::DEFAULT_MAX_RETAINED_NODES`] by default),
+/// counted as each body was charged when first loaded. Constants past that
+/// total are decoded again on every reference; the bound never changes a result.
+pub struct ConstantCache {
+    entries: BTreeMap<Cid, Arc<Loaded>>,
+    retained: usize,
+    max_retained: usize,
+}
+
+impl Default for ConstantCache {
+    fn default() -> Self {
+        Self::with_max_retained_nodes(Self::DEFAULT_MAX_RETAINED_NODES)
+    }
+}
+
+impl ConstantCache {
+    /// The default bound on retained decoded nodes, equal to the default
+    /// [`DecodeLimits::max_nodes`] of a single decode.
+    pub const DEFAULT_MAX_RETAINED_NODES: usize = 1_000_000;
+
+    /// An empty cache with the default retention bound.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// An empty cache that retains at most `max_nodes` decoded nodes in total.
+    pub fn with_max_retained_nodes(max_nodes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            retained: 0,
+            max_retained: max_nodes,
+        }
+    }
+    /// The number of cached constants and schemes.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    /// Whether no constant has been cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl std::fmt::Debug for ConstantCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConstantCache")
+            .field("len", &self.entries.len())
+            .field("retained_nodes", &self.retained)
+            .field("max_retained_nodes", &self.max_retained)
+            .finish()
     }
 }
 
@@ -773,7 +989,10 @@ impl Tm {
         depth: usize,
         budget: &mut DecodeBudget,
     ) -> Result<Self> {
-        let value = read_with_limit(cas, cid, budget.limits.max_block_bytes)?.1;
+        if let Some(loaded) = budget.cached(&cid) {
+            return Self::cached_in(cid, &loaded, arguments, depth, budget);
+        }
+        let value = budget.read(cas, cid)?.1;
         if matches!(
             tag(&value)?,
             "vc.cov.def#schemeDecl" | "vc.cov.def#schemeTerm"
@@ -787,6 +1006,35 @@ impl Tm {
             Self::constant_in(cas, cid, depth, budget)
         }
     }
+    /// Reuse a checked constant, repeating the uncached path's checks in order:
+    /// the block size, the argument count, the constant's own visit and then
+    /// its body's recorded cost.
+    fn cached_in(
+        cid: Cid,
+        loaded: &Loaded,
+        arguments: Vec<Ty>,
+        depth: usize,
+        budget: &mut DecodeBudget,
+    ) -> Result<Self> {
+        budget.bytes(loaded.block)?;
+        match &loaded.kind {
+            LoadedKind::Constant(term) => {
+                require(
+                    arguments.is_empty(),
+                    "legacy constant does not accept type arguments",
+                )?;
+                budget.visit(depth)?;
+                budget.charge(depth, loaded.body)?;
+                Ok(term.clone())
+            }
+            LoadedKind::Scheme(scheme) => {
+                budget.visit(depth)?;
+                let substitution = scheme_substitution(&scheme.parameters, &arguments)?;
+                budget.charge(depth, loaded.body)?;
+                Self::scheme_instance(cid, arguments, scheme, &substitution)
+            }
+        }
+    }
     fn scheme_in(
         cas: &dyn Cas,
         cid: Cid,
@@ -795,66 +1043,77 @@ impl Tm {
         budget: &mut DecodeBudget,
     ) -> Result<Self> {
         budget.visit(depth)?;
-        let value = read_with_limit(cas, cid, budget.limits.max_block_bytes)?.1;
+        let (block, value) = budget.read(cas, cid)?;
         let t = tag(&value)?;
         let fields = match t {
             "vc.cov.def#schemeDecl" => record(&value, t, &["name", "params", "ty"])?,
             "vc.cov.def#schemeTerm" => record(&value, t, &["params", "body"])?,
             _ => return Err(invalid("constant reference is not an explicit scheme")),
         };
-        let params = list(field(fields, "params")?)?
+        let parameters = list(field(fields, "params")?)?
             .iter()
             .map(|value| text(value).map(Symbol::from))
             .collect::<Result<Vec<_>>>()?;
-        require(
-            params.len() == arguments.len(),
-            "constant scheme argument arity mismatch",
-        )?;
-        let substitution = params
-            .iter()
-            .zip(&arguments)
-            .map(|(name, ty)| (name.to_string(), ty.clone()))
-            .collect::<BTreeMap<_, _>>();
-        if t == "vc.cov.def#schemeDecl" {
-            require(
-                !text(field(fields, "name")?)?.is_empty(),
-                "scheme declaration name must not be empty",
-            )?;
-            let ty = Ty::decode_in(cas, field(fields, "ty")?, depth + 1, budget)?;
-            validate_parameters(&params, &ty.type_variables())?;
-            Ok(Self::from_kind(
+        let substitution = scheme_substitution(&parameters, &arguments)?;
+        let (shape, cost) = budget.measure(depth, |budget| {
+            if t == "vc.cov.def#schemeDecl" {
+                require(
+                    !text(field(fields, "name")?)?.is_empty(),
+                    "scheme declaration name must not be empty",
+                )?;
+                let ty = Ty::decode_in(cas, field(fields, "ty")?, depth + 1, budget)?;
+                validate_parameters(&parameters, &ty.type_variables())?;
+                Ok(SchemeShape::Declaration(ty))
+            } else {
+                let body = Self::decode_in(cas, field(fields, "body")?, depth + 1, budget)?;
+                validate_parameters(&parameters, &body.type_variables())?;
+                require(
+                    body.free_vars().is_empty(),
+                    "scheme definition must be closed",
+                )?;
+                Ok(SchemeShape::Definition(body))
+            }
+        })?;
+        let scheme = Scheme { parameters, shape };
+        budget.remember(cid, block, cost, || LoadedKind::Scheme(scheme.clone()));
+        Self::scheme_instance(cid, arguments, &scheme, &substitution)
+    }
+    /// Instantiate a checked scheme with already counted type arguments.
+    fn scheme_instance(
+        cid: Cid,
+        arguments: Vec<Ty>,
+        scheme: &Scheme,
+        substitution: &BTreeMap<String, Ty>,
+    ) -> Result<Self> {
+        let parameters = &scheme.parameters;
+        match &scheme.shape {
+            SchemeShape::Declaration(ty) => Ok(Self::from_kind(
                 TmKind::Scheme {
                     cid,
                     arguments,
                     body: None,
-                    parameters: params,
+                    parameters: parameters.clone(),
                     template: None,
                     declared_ty: ty.clone(),
                 },
-                ty.instantiate(&substitution),
-            ))
-        } else {
-            let body = Self::decode_in(cas, field(fields, "body")?, depth + 1, budget)?;
-            validate_parameters(&params, &body.type_variables())?;
-            require(
-                body.free_vars().is_empty(),
-                "scheme definition must be closed",
-            )?;
-            let template = body;
-            let declared_ty = template.ty().clone();
-            let body = template.instantiate_types(&substitution)?;
-            let ty = body.ty().clone();
-            Ok(Self::from_kind(
-                TmKind::Scheme {
-                    cid,
-                    arguments,
-                    body: Some(body),
-                    parameters: params,
-                    template: Some(template),
-                    declared_ty,
-                },
-                ty,
-            ))
+                ty.instantiate(substitution),
+            )),
+            SchemeShape::Definition(template) => {
+                let declared_ty = template.ty().clone();
+                let body = template.instantiate_types(substitution)?;
+                let ty = body.ty().clone();
+                Ok(Self::from_kind(
+                    TmKind::Scheme {
+                        cid,
+                        arguments,
+                        body: Some(body),
+                        parameters: parameters.clone(),
+                        template: Some(template.clone()),
+                        declared_ty,
+                    },
+                    ty,
+                ))
+            }
         }
     }
     /// Authenticate a declaration or a closed term definition.
@@ -873,8 +1132,8 @@ impl Tm {
         budget: &mut DecodeBudget,
     ) -> Result<Self> {
         budget.visit(depth)?;
-        let value = read_with_limit(cas, cid, budget.limits.max_block_bytes)?.1;
-        match tag(&value)? {
+        let (block, value) = budget.read(cas, cid)?;
+        let (term, cost) = budget.measure(depth, |budget| match tag(&value)? {
             "vc.cov.def#decl" => {
                 let fields = record(&value, "vc.cov.def#decl", &["name", "params", "ty"])?;
                 text(field(fields, "name")?)?;
@@ -901,7 +1160,9 @@ impl Tm {
             _ => Err(invalid(
                 "constant reference is not a declaration or term definition",
             )),
-        }
+        })?;
+        budget.remember(cid, block, cost, || LoadedKind::Constant(term.clone()));
+        Ok(term)
     }
     /// Free typed variables. Defined constants are closed and never traversed.
     pub fn free_vars(&self) -> BTreeSet<Var> {
@@ -1611,6 +1872,25 @@ impl Tm {
     pub fn decode_with_limits(cas: &dyn Cas, value: &Value, limits: DecodeLimits) -> Result<Self> {
         Self::decode_in(cas, value, 0, &mut DecodeBudget::new(limits))
     }
+    /// Decode like [`Tm::decode_with_limits`], reusing constants that `cache`
+    /// has already checked.
+    ///
+    /// The result, including every [`Error::Limit`] failure, is the same as
+    /// decoding without the cache while the store still holds each cached
+    /// constant's blocks. See [`ConstantCache`] for the conditions.
+    pub fn decode_with_cache(
+        cas: &dyn Cas,
+        value: &Value,
+        limits: DecodeLimits,
+        cache: &mut ConstantCache,
+    ) -> Result<Self> {
+        Self::decode_in(
+            cas,
+            value,
+            0,
+            &mut DecodeBudget::with_cache(limits, Some(cache)),
+        )
+    }
     fn decode_in(
         cas: &dyn Cas,
         value: &Value,
@@ -1672,9 +1952,7 @@ impl Tm {
                 let Value::Bytes(value) = field(fields, "value")? else {
                     return Err(invalid("packed bytes literal must contain bytes"));
                 };
-                if value.len() > budget.limits.max_block_bytes {
-                    return Err(Error::Limit);
-                }
+                budget.bytes(value.len())?;
                 let abs = Self::decode_in(cas, field(fields, "abs")?, depth + 1, budget)?;
                 Self::packed_bytes(abs, value.clone())?
             }
@@ -1945,6 +2223,19 @@ fn alpha_eq(lhs: &Tm, rhs: &Tm, bound: &mut BoundPairs) -> bool {
         }
         _ => false,
     }
+}
+
+/// Pair scheme parameters with exactly as many ordered type arguments.
+fn scheme_substitution(parameters: &[Symbol], arguments: &[Ty]) -> Result<BTreeMap<String, Ty>> {
+    require(
+        parameters.len() == arguments.len(),
+        "constant scheme argument arity mismatch",
+    )?;
+    Ok(parameters
+        .iter()
+        .zip(arguments)
+        .map(|(name, ty)| (name.to_string(), ty.clone()))
+        .collect())
 }
 
 fn validate_parameters(parameters: &[Symbol], expected: &BTreeSet<Symbol>) -> Result<()> {

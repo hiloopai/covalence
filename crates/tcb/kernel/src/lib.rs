@@ -18,7 +18,8 @@ pub use covalence_lib_num::Nat;
 pub use judgment::JudgmentLimits;
 pub use subtype::{SubtypeDefinition, define_subtype};
 pub use syntax::{
-    BOOL, DecodeLimits, FALSE, ListOp, NAT, TRUE, Tm, TmKind, Ty, TyKind, TypeOp, Var,
+    BOOL, ConstantCache, DecodeLimits, FALSE, ListOp, NAT, TRUE, Tm, TmKind, Ty, TyKind, TypeOp,
+    Var,
 };
 pub use theorem::{Definition, ReductionLimits, Sequent, Thm, define};
 pub use typedef::{TypeDefinition, new_basic_type_definition};

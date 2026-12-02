@@ -119,6 +119,14 @@ sides before building the canonical value. By default it allows 100,000 term,
 type, and binder-variable occurrences and 16 MiB of variable-length payload.
 Shared syntax counts at each occurrence. Exceeding either bound or the DRISL
 container depth returns `Error::Limit` before the proof enters the cache.
+Only the replayed root's judgment is built; intermediate steps check the same
+bounds with `Sequent::check_limits`. Terms that a session decodes from
+certificates and from `term` share one `ConstantCache`: a constant they
+reference is authenticated and decoded once, and later references are charged
+the same decoding budget without reading the store again. The cache keeps
+constants loaded by refused certificates too, up to a bounded total of decoded
+nodes. Definitions the session creates, and the scheme a `defIntro` step
+introduces, are still decoded directly.
 These are execution budgets, and cached opaque
 theorems retain their authority independently of the profile. New HOL certificate
 tags replay every premise before invoking the corresponding checked rule.
@@ -155,3 +163,18 @@ uses an `index` eigenvariable. Both replay the exact base and nested
 `listReduce` and `packedExpand` compute their own equalities under the configured
 profile; returned or asserted RHS data cannot replace these checks. The default
 list output limit is one million elements. Literal len/index avoid cons expansion.
+
+## Benchmark
+
+`examples/replay_bench.rs` checks the certificate streams of the
+`covalence-math-hol` libraries, replays their theorems in fresh sessions, and
+submits mutated certificates, tighter limits, a missing block and tampered
+bytes. It prints timings and a digest of every acceptance and rejection; two
+builds that print the same digest accept and reject the same inputs.
+
+```sh
+cargo run --release -p covalence-kernel --example replay_bench -- --differential
+```
+
+`--differential` also compares each certificate with uncached decoding and
+with materialized judgments, and `--outcomes FILE` writes the lines for a diff.

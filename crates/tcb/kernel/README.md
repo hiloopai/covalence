@@ -126,4 +126,13 @@ and `reduce_with_limits` accept caller profiles. DRISL separately enforces its
 format nesting limit 126. A limit error is computational failure, never proof
 of a proposition. Raising budgets does not change inference side conditions.
 
+`Tm::decode_with_cache` reuses constants and schemes that a `ConstantCache`
+has already authenticated and checked, so the cache reads, hashes and decodes
+each definition once. Only the kernel adds entries. Each call still charges its
+`DecodeLimits` for the cached content, so it succeeds or fails exactly as
+uncached decoding would, except that a cached constant is not read from a store
+again. A cache is not tied to one store, and it retains a bounded total of
+decoded nodes. `Sequent::check_limits` applies the judgment limits without
+building the canonical value; a judgment within them always encodes.
+
 Follow-up design: [identifier spelling](https://github.com/hiloopai/covalence/issues/351), [HOL foundation](https://github.com/hiloopai/covalence/issues/352), and [subtype/bundled definitions](https://github.com/hiloopai/covalence/issues/353).

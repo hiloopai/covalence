@@ -180,6 +180,19 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- The experimental HOL kernel checks certificates faster: replaying the Nat
+  library takes about a tenth of the time, and the HOL library tests run five
+  to nine times faster. A kernel session authenticates and decodes each
+  referenced constant once, and checks the limits of intermediate judgments
+  without building them. It accepts and refuses the same certificates, under
+  the same limits, with the same judgments. A session no longer reads a
+  constant's block again after decoding it, so removing the block from the
+  store mid-session does not make the constant missing; it keeps a bounded
+  amount of decoded constants, including those loaded by refused
+  certificates. Rust callers can reuse checked constants with `ConstantCache`
+  and `Tm::decode_with_cache`, and check judgment limits with
+  `Sequent::check_limits`.
+
 - **Breaking:** Rust CAS storage lifetime APIs now use `Scope*` names, such as
   `ScopeId` and `store.scope(options)`. Migrate `ArenaScope` handles to
   `ScopedCas`. Object-index callers use `DomainId` and `DomainServer` for

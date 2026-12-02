@@ -6,7 +6,7 @@
 
 #![deny(missing_docs)]
 
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use covalence_lib_dasl::Value;
 
@@ -31,18 +31,39 @@ use covalence_lib_dasl::Value;
 /// from the canonical wire value.
 #[must_use]
 pub fn canonicalize(value: &Value) -> Value {
-    let value = without_metadata(value);
+    // Kernel-built terms carry no metadata; avoid copying them to erase none.
+    let value = if has_metadata(value) {
+        Cow::Owned(without_metadata(value))
+    } else {
+        Cow::Borrowed(value)
+    };
     let mut free_names = BTreeSet::new();
     collect_free_names(&value, &mut Vec::new(), &mut free_names);
     rewrite(&value, &mut Vec::new(), &free_names)
+}
+
+/// Whether [`without_metadata`] would remove any field.
+fn has_metadata(value: &Value) -> bool {
+    match value {
+        Value::List(items) => items.iter().any(has_metadata),
+        Value::Map(fields) => {
+            (erases_metadata(value) && fields.contains_key("meta"))
+                || fields.values().any(has_metadata)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a record is term or type syntax, whose `meta` field is erased.
+fn erases_metadata(value: &Value) -> bool {
+    tag(value).is_some_and(|tag| tag.starts_with("vc.cov.tm#") || tag.starts_with("vc.cov.ty#"))
 }
 
 fn without_metadata(value: &Value) -> Value {
     match value {
         Value::List(items) => Value::List(items.iter().map(without_metadata).collect()),
         Value::Map(fields) => {
-            let mathematical = tag(value)
-                .is_some_and(|tag| tag.starts_with("vc.cov.tm#") || tag.starts_with("vc.cov.ty#"));
+            let mathematical = erases_metadata(value);
             Value::Map(
                 fields
                     .iter()
@@ -154,14 +175,26 @@ fn rewrite(value: &Value, bound: &mut Vec<(Value, Value)>, free: &BTreeSet<Strin
         };
         fields.insert("name".into(), Value::String(name));
         bound.push((var.clone(), canonical.clone()));
-        let body = rewrite(body, bound, free);
+        let mut body = Some(rewrite(body, bound, free));
         bound.pop();
-        let Value::Map(mut fields) = value.clone() else {
+        let Value::Map(fields) = value else {
             unreachable!("binder() checked the binder record")
         };
-        fields.insert("var".into(), canonical);
-        fields.insert("body".into(), body);
-        return Value::Map(fields);
+        // Copy the tag but not the old variable and body, which are replaced.
+        let mut canonical = Some(canonical);
+        return Value::Map(
+            fields
+                .iter()
+                .map(|(key, field)| {
+                    let replaced = match key.as_str() {
+                        "var" => canonical.take(),
+                        "body" => body.take(),
+                        _ => None,
+                    };
+                    (key.clone(), replaced.unwrap_or_else(|| field.clone()))
+                })
+                .collect(),
+        );
     }
     match value {
         Value::List(items) => Value::List(

@@ -56,6 +56,18 @@ impl Sequent {
         Ok(self.value())
     }
 
+    /// Check the limits [`Sequent::value_with_limits`] applies, without
+    /// building the value.
+    ///
+    /// This succeeds exactly when `value_with_limits(limits)` succeeds, and the
+    /// value then always encodes as DRISL. The check counts the depth of every
+    /// map and list in the canonical value, and container depth is the only
+    /// encoding failure for kernel syntax: its links are BDASL CIDs and
+    /// canonical names keep each container's position.
+    pub fn check_limits(&self, limits: crate::JudgmentLimits) -> Result<()> {
+        crate::judgment::preflight(self, limits)
+    }
+
     /// Canonical debugging value with capture-safe alpha-normalized term fields.
     pub fn value(&self) -> Value {
         object(
