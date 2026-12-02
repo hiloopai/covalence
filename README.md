@@ -54,6 +54,7 @@ in CI.
 | `glu doc` | Build the Rust documentation, denying rustdoc warnings |
 | `glu package` | Verify crates.io tarballs against workspace dependencies, without uploading |
 | `glu ci` | Check, document, package, build, and test |
+| `glu ci --plan <file> --job <job> [--shard <name>]` | Run one job of a CI plan |
 | `glu cargo <arguments...>` | Run Cargo from the checkout root |
 
 Cargo owns Rust compilation and caching. `bin/glu` compiles only the Rust
@@ -78,6 +79,20 @@ release headings, dates, order, change categories and release/comparison links.
 For a quick check, run `python3 -I -B tools/glu/check_changelog.py`.
 The check runs offline; human review still needs to verify release coverage,
 accuracy and the significance of each entry.
+
+On a pull request to `main`, CI runs `glu ci` as parallel jobs, and only the
+jobs and tests the change can affect. To see the plan for your branch, run
+`python3 -I -B tools/glu/plan.py plan --base origin/main`. A change to a
+package's files tests that package and every package that depends on it.
+A change to a manifest, `Cargo.lock`, the toolchain or Nix pins, CI, `glu`,
+`vendor/`, or to any path the planner does not know, runs everything, as do
+deletions, renames and mode changes. Pushes and other runs always run
+everything. Lint, documentation, packaging and the build always cover the
+whole workspace. Each Rust test shard builds with `glu ci`'s workspace
+package selection and features, so it compiles the same test binaries, and
+runs only its own. The `check` job passes only when every planned job passed.
+The comments in [`tools/glu/plan.py`](tools/glu/plan.py) list the rules and
+the Rust test shards.
 
 ## Tree API
 

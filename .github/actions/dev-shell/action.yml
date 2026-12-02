@@ -1,0 +1,22 @@
+name: Install the development shell
+description: >-
+  Free disk, install the pinned Nix, and add the Rust targets that the proof
+  components and the JavaScript package build for, for `nix develop` steps.
+
+runs:
+  using: composite
+  steps:
+    # Removing the Android SDK takes about half a minute; it frees disk for
+    # the build while Nix installs.
+    - name: Free disk for the Nix shell and workspace build
+      shell: bash
+      run: |
+        sudo nohup rm --recursive --force -- /usr/local/lib/android > /dev/null 2>&1 &
+        df -h "$RUNNER_TEMP"
+    - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      with:
+        install_url: https://releases.nixos.org/nix/nix-2.34.8/install
+        github_access_token: ${{ github.token }}
+    - name: Install toolchain for proof WebAssembly artifacts
+      shell: bash
+      run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown

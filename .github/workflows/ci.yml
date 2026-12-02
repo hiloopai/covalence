@@ -26,38 +26,247 @@ jobs:
         with:
           persist-credentials: false
       - run: bash crates/cas/mount/clients/independent/check.sh
-  check:
+  # Pull requests to main run the jobs and Rust test shards that
+  # tools/glu/plan.py selects for the change; other runs plan every job. The check
+  # job fails unless each planned job passed and every other job was skipped.
+  plan:
     runs-on: ubuntu-24.04
-    # Leave room after Glu for the standalone checks on cold runners.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 110 || 120 }}
+    timeout-minutes: 5
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      shards: ${{ steps.plan.outputs.shards }}
+      lint: ${{ steps.plan.outputs.lint }}
+      doc: ${{ steps.plan.outputs.doc }}
+      build: ${{ steps.plan.outputs.build }}
+      rust: ${{ steps.plan.outputs.rust }}
+      python: ${{ steps.plan.outputs.python }}
+      js: ${{ steps.plan.outputs.js }}
+      milawa: ${{ steps.plan.outputs.milawa }}
+      replay: ${{ steps.plan.outputs.replay }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          # A pull request checks out its merge commit; the first parent is
+          # the base it is tested against.
+          fetch-depth: 2
+      # The planner's tests check, on every change, that each read across
+      # package directories is planned.
+      - name: Test the planner
+        run: python3 -I -B -m unittest discover -s tools/glu -p test_plan.py
+      - name: Plan the jobs this change needs
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          # A change to CI, glu or the planner itself runs everything, before
+          # the changed planner gets a say.
+          if [ "$EVENT" != pull_request ]; then
+            args=(--full "a $EVENT runs every job")
+          elif [ "$BASE" != main ]; then
+            args=(--full "a pull request to $BASE runs every job")
+          elif ! git rev-parse --quiet --verify 'HEAD^2' > /dev/null; then
+            args=(--full "the checkout is not a merge commit")
+          elif ! git diff --quiet 'HEAD^1' HEAD -- .github tools/glu bin; then
+            args=(--full "the change edits CI, glu or the planner")
+          else
+            args=(--base 'HEAD^1')
+          fi
+          python3 -I -B tools/glu/plan.py plan "${args[@]}" --github-output "$GITHUB_OUTPUT"
+  lint:
+    needs: plan
+    if: needs.plan.outputs.lint == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 40 }}
     env:
-      # Limit disk use across the workspace build and codec test matrix.
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Free disk for the Nix shell and workspace build
-        run: |
-          sudo rm --recursive --force -- /usr/local/lib/android
-          df -h "$RUNNER_TEMP"
-      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
         with:
-          install_url: https://releases.nixos.org/nix/nix-2.34.8/install
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install toolchain for proof WebAssembly artifacts
-        run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
-      - name: Check, build, and test
-        timeout-minutes: ${{ github.event_name == 'pull_request' && 100 || 120 }}
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
+      - name: Check formatting, Clippy and the changelog
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          JOB: lint
         shell: bash
         run: |
-          source .github/scripts/ci-step-timing.sh 'Glu CI' 30
-          nix develop --no-update-lock-file --command ./bin/glu ci
+          source .github/scripts/ci-step-timing.sh "Glu CI $JOB" 8
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          nix develop --no-update-lock-file --command ./bin/glu ci --plan "$RUNNER_TEMP/plan.json" --job "$JOB"
+  doc:
+    needs: plan
+    if: needs.plan.outputs.doc == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 40 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
+      - name: Document and package the crates
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          JOB: doc
+        shell: bash
+        run: |
+          source .github/scripts/ci-step-timing.sh "Glu CI $JOB" 8
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          nix develop --no-update-lock-file --command ./bin/glu ci --plan "$RUNNER_TEMP/plan.json" --job "$JOB"
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 60 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
+      - name: Build the Rust workspace and proof components
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          JOB: build
+        shell: bash
+        run: |
+          source .github/scripts/ci-step-timing.sh "Glu CI $JOB" 8
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          nix develop --no-update-lock-file --command ./bin/glu ci --plan "$RUNNER_TEMP/plan.json" --job "$JOB"
+  python:
+    needs: plan
+    if: needs.plan.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 40 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
+      - name: Build and test the Python wheel
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          JOB: python
+        shell: bash
+        run: |
+          source .github/scripts/ci-step-timing.sh "Glu CI $JOB" 8
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          nix develop --no-update-lock-file --command ./bin/glu ci --plan "$RUNNER_TEMP/plan.json" --job "$JOB"
+  js:
+    needs: plan
+    if: needs.plan.outputs.js == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 60 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
+      # As in js-package.yml: pull requests install the verified release
+      # binary; other runs build wasm-bindgen from source.
+      - uses: ./.github/actions/wasm-bindgen
+        if: github.event_name == 'pull_request'
+      - name: Build and test the JavaScript package
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          JOB: js
+        shell: bash
+        run: |
+          source .github/scripts/ci-step-timing.sh "Glu CI $JOB" 8
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          nix develop --no-update-lock-file --command ./bin/glu ci --plan "$RUNNER_TEMP/plan.json" --job "$JOB"
+  rust:
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    name: rust (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
+      - name: Run the planned Rust tests
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          source .github/scripts/ci-step-timing.sh "Glu CI rust $SHARD" 8
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          nix develop --no-update-lock-file --command ./bin/glu ci --plan "$RUNNER_TEMP/plan.json" --job rust --shard "$SHARD"
+  milawa:
+    needs: plan
+    if: needs.plan.outputs.milawa == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 30 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
       - name: Test and lint the Milawa corpus prototype
         run: |
           nix develop --no-update-lock-file --command cargo test --locked --manifest-path prototypes/milawa-corpus/Cargo.toml
           nix develop --no-update-lock-file --command cargo clippy --locked --manifest-path prototypes/milawa-corpus/Cargo.toml --all-targets -- -D warnings
+  replay:
+    needs: plan
+    if: needs.plan.outputs.replay == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 30 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-shell
       - name: Replay dual-cursor workspace snapshots
         run: nix develop --no-update-lock-file --command prototypes/cas-provider-laws/replay/workspace_vectors/run.sh
+  # The stable verdict for the jobs above: it fails on a missing or invalid
+  # plan, on a planned job that did not pass, and on a job the plan skipped
+  # that ran anyway.
+  check:
+    needs: [plan, lint, doc, build, rust, python, js, milawa, replay]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/glu/plan.py
+          sparse-checkout-cone-mode: false
+      - name: Require every planned job to pass
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: python3 -I -B tools/glu/plan.py verdict --plan "$PLAN" --needs "$NEEDS" --event "$EVENT"
   mounted-replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

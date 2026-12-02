@@ -10,6 +10,10 @@ use covalence_lib_cli::clap::{self, Parser, Subcommand};
 use covalence_lib_error::{miette, snafu};
 use snafu::ResultExt;
 
+mod plan;
+
+use plan::{Job, Plan, Shard};
+
 #[derive(Parser)]
 #[command(version, about = "Covalence development commands")]
 struct Cli {
@@ -38,7 +42,17 @@ enum Task {
     /// Package and verify the crates published to crates.io, without uploading.
     Package,
     /// Run the same checks, build, and tests as CI.
-    Ci,
+    Ci {
+        /// Run one job of this plan from `tools/glu/plan.py` instead.
+        #[arg(long, requires = "job")]
+        plan: Option<PathBuf>,
+        /// The planned job to run.
+        #[arg(long, requires = "plan", value_enum)]
+        job: Option<Job>,
+        /// The planned Rust test shard to run, with `--job rust`.
+        #[arg(long, requires = "plan")]
+        shard: Option<String>,
+    },
     /// Forward arguments directly to Cargo.
     #[command(trailing_var_arg = true)]
     Cargo {
@@ -77,6 +91,12 @@ enum Error {
     Locked { package: &'static str },
     #[snafu(display("crates/js/package.json does not give the workspace version {version}"))]
     PackageVersion { version: &'static str },
+    #[snafu(display("could not read the CI plan: {source}"))]
+    PlanText { source: serde_json::Error },
+    #[snafu(display("invalid CI plan: {message}"))]
+    Plan { message: String },
+    #[snafu(display("planned test binaries did not run: {missing}"))]
+    NotRun { missing: String },
     #[snafu(display("{program} failed with {status}"))]
     Failed {
         program: &'static str,
@@ -456,17 +476,20 @@ fn build(release: bool, only: &[Artifact]) -> Result<(), Error> {
         timed("build JavaScript package", || build_js(release))?;
     }
     if wanted(Artifact::Proofs) {
-        timed("build proof components", || {
-            build_proof_components(release)?;
-            subprocess(
-                "Proof generator bindings",
-                "python3",
-                ["scripts/proofs/build_api.py"],
-                &root(),
-            )
-        })?;
+        timed("build proof components", || build_proofs(release))?;
     }
     Ok(())
+}
+
+/// Builds the proof components and their generator bindings.
+fn build_proofs(release: bool) -> Result<(), Error> {
+    build_proof_components(release)?;
+    subprocess(
+        "Proof generator bindings",
+        "python3",
+        ["scripts/proofs/build_api.py"],
+        &root(),
+    )
 }
 
 /// Runs one step and reports its wall time on standard error, so CI logs
@@ -616,44 +639,138 @@ fn package() -> Result<(), Error> {
     run_command("Cargo", &mut command)
 }
 
+/// The package selection and features of every workspace test run, so that
+/// each shard builds the same test binaries as one `cargo test --workspace`.
+const WORKSPACE_TESTS: [&str; 4] = [
+    "--workspace",
+    "--locked",
+    "--features",
+    "covalence-cas-vfs/sqlite-copy",
+];
+
 fn test_rust() -> Result<(), Error> {
-    cargo([
-        "test",
-        "--workspace",
-        "--locked",
-        "--features",
-        "covalence-cas-vfs/sqlite-copy",
-    ])?;
-    cargo([
-        "test",
-        "--locked",
-        "-p",
-        "covalence-cas-object-index",
-        "--features",
-        "retention",
-    ])?;
-    let minimal = [
-        "test",
-        "-p",
-        "covalence-cas-kv",
-        "--locked",
-        "--no-default-features",
-    ];
-    eprintln!("Testing KvCas with identity storage only");
-    cargo(minimal)?;
-    for codec in ["zstd", "deflate", "brotli"] {
-        eprintln!("Testing KvCas with only the {codec} codec feature");
-        cargo(minimal.into_iter().chain(["--features", codec]))?;
-    }
-    eprintln!("Testing covalence-blob-verify without Tokio");
-    cargo([
-        "test",
-        "-p",
-        "covalence-blob-verify",
-        "--locked",
-        "--no-default-features",
-    ])
+    cargo(["test"].into_iter().chain(WORKSPACE_TESTS))?;
+    test_variants(|_| true)
 }
+
+/// The packages `test_variants` also tests with other features.
+const VARIANTS: [&str; 3] = [
+    "covalence-blob-verify",
+    "covalence-cas-kv",
+    "covalence-cas-object-index",
+];
+
+/// Tests the feature variants of the packages `selected` accepts.
+fn test_variants(selected: impl Fn(&str) -> bool) -> Result<(), Error> {
+    if selected("covalence-cas-object-index") {
+        cargo([
+            "test",
+            "--locked",
+            "-p",
+            "covalence-cas-object-index",
+            "--features",
+            "retention",
+        ])?;
+    }
+    if selected("covalence-cas-kv") {
+        let minimal = [
+            "test",
+            "-p",
+            "covalence-cas-kv",
+            "--locked",
+            "--no-default-features",
+        ];
+        eprintln!("Testing KvCas with identity storage only");
+        cargo(minimal)?;
+        for codec in ["zstd", "deflate", "brotli"] {
+            eprintln!("Testing KvCas with only the {codec} codec feature");
+            cargo(minimal.into_iter().chain(["--features", codec]))?;
+        }
+    }
+    if selected("covalence-blob-verify") {
+        eprintln!("Testing covalence-blob-verify without Tokio");
+        cargo([
+            "test",
+            "-p",
+            "covalence-blob-verify",
+            "--locked",
+            "--no-default-features",
+        ])?;
+    }
+    Ok(())
+}
+
+/// Runs one Rust test shard. Cargo builds what the shard's targets need with
+/// the workspace's features, and a generated runner lets only the shard's
+/// test binaries run; every one of them must run.
+fn test_shard(shard: &Shard, known: &[plan::Test]) -> Result<(), Error> {
+    if let Some(unknown) = shard
+        .variants
+        .iter()
+        .find(|package| !VARIANTS.contains(&package.as_str()))
+    {
+        return PlanSnafu {
+            message: format!("{unknown} has no feature variants"),
+        }
+        .fail();
+    }
+    if shard.proofs {
+        build_proof_components(false)?;
+    }
+    if !shard.tests.is_empty() {
+        let runner = plan::Runner::write(&artifacts(), &shard.tests, known)?;
+        let mut command = cargo_command();
+        command
+            .arg("test")
+            .args(WORKSPACE_TESTS)
+            .args(plan::target_filters(&shard.tests)?)
+            .arg("--config")
+            .arg(runner.config())
+            .env("GLU_SHARD_LOG", runner.log());
+        run_command("Cargo", &mut command)?;
+        runner.check()?;
+    }
+    if shard.doc {
+        cargo(["test"].into_iter().chain(WORKSPACE_TESTS).chain(["--doc"]))?;
+    }
+    if shard.examples {
+        cargo(["build"].into_iter().chain(WORKSPACE_TESTS).chain([
+            "--profile",
+            "test",
+            "--examples",
+        ]))?;
+    }
+    test_variants(|package| shard.variants.iter().any(|name| name == package))
+}
+
+/// Runs one job of a CI plan.
+fn ci_job(plan: &Plan, job: Job, shard: Option<&str>) -> Result<(), Error> {
+    let shard = plan.select(job, shard)?;
+    match job {
+        Job::Lint => check(),
+        Job::Doc => {
+            doc()?;
+            package()
+        }
+        Job::Build => {
+            cargo(["build", "--workspace", "--locked"])?;
+            if plan.proofs() {
+                build_proofs(false)?;
+            }
+            Ok(())
+        }
+        Job::Python => {
+            build_python(false)?;
+            test_python()
+        }
+        Job::Js => {
+            build_js(false)?;
+            test_js()
+        }
+        Job::Rust => test_shard(shard.expect("the Rust job selects a shard"), plan.known()),
+    }
+}
+
 fn test() -> Result<(), Error> {
     timed("build proof components", || build_proof_components(false))?;
     timed("test Rust", test_rust)?;
@@ -666,7 +783,7 @@ fn test() -> Result<(), Error> {
 fn run(task: Task) -> Result<(), Error> {
     // Coordinate the wheel, the JavaScript package, the installed tools and
     // the test environment across simultaneous glu tasks.
-    let _lock = if matches!(&task, Task::Build { .. } | Task::Test | Task::Ci) {
+    let _lock = if matches!(&task, Task::Build { .. } | Task::Test | Task::Ci { .. }) {
         Some(artifact_lock()?)
     } else {
         None
@@ -678,7 +795,14 @@ fn run(task: Task) -> Result<(), Error> {
         Task::Fmt => cargo(["fmt", "--all"]),
         Task::Doc => doc(),
         Task::Package => package(),
-        Task::Ci => timed("ci", || {
+        Task::Ci {
+            plan: Some(plan),
+            job: Some(job),
+            shard,
+        } => timed("ci job", || {
+            ci_job(&Plan::read(&plan)?, job, shard.as_deref())
+        }),
+        Task::Ci { .. } => timed("ci", || {
             // Step times depend on the parallelism the machine offers.
             if let Ok(cpus) = std::thread::available_parallelism() {
                 eprintln!("glu: ci running with {cpus} CPUs available");

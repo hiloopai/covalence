@@ -22,6 +22,7 @@ impl Fixture {
             &cargo,
             r#"#!/bin/sh
 printf '%s\0' "$@" >> "$GLU_TEST_LOG"
+printf '%s %s\n' "${0##*/}" "$*" >> "$GLU_TEST_COMMANDS"
 printf '%s\n' "${0##*/}" >> "$GLU_TEST_CALLS"
 pwd >> "$GLU_TEST_CWD"
 printf '%s\n' "${RUSTDOCFLAGS:-}" >> "$GLU_TEST_RUSTDOCFLAGS"
@@ -35,6 +36,26 @@ if [ "${3:-}" = pytest ]; then
 fi
 case "${0##*/}" in
   cargo)
+    runner="$CARGO_TARGET_DIR/glu/shard-runner"
+    case "$*" in *shard-runner*) uses_runner=1 ;; *) uses_runner=0 ;; esac
+    if [ "$uses_runner" = 1 ] && [ -n "${GLU_TEST_BINARIES:-}" ]; then
+      # Each entry is package=name[@hash][!]; a trailing ! makes the binary fail.
+      mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+      failed=0
+      for binary in $GLU_TEST_BINARIES; do
+        name=${binary#*=}
+        status=0
+        case "$name" in *!) status=1; name=${name%!} ;; esac
+        hash=0123456789abcdef
+        case "$name" in *@*) hash=${name#*@}; name=${name%@*} ;; esac
+        exe="$CARGO_TARGET_DIR/debug/deps/$name-$hash"
+        printf '#!/bin/sh\nprintf "%%s\\n" "${0##*/}" >> "%s"\nexit %s\n' "$GLU_TEST_RAN" "$status" > "$exe"
+        chmod +x "$exe"
+        CARGO_PKG_NAME="${binary%%=*}" "$runner" "$exe" 2>> "$GLU_TEST_SKIPPED" || failed=1
+      done
+      # Cargo stops on a failed test binary and exits 101.
+      [ "$failed" = 0 ] || exit 101
+    fi
     if [ "${1:-}" = metadata ]; then
       printf '%s\n' '{"packages":[{"name":"public-crate","manifest_path":"/some path/public/Cargo.toml","publish":null},{"name":"private-crate","manifest_path":"/some path/private/Cargo.toml","publish":[]}]}'
     fi
@@ -108,6 +129,9 @@ esac
             .env("GLU_TEST_LOG", self.dir.join("args"))
             .env("GLU_TEST_CWD", self.dir.join("cwd"))
             .env("GLU_TEST_CALLS", self.dir.join("calls"))
+            .env("GLU_TEST_COMMANDS", self.dir.join("commands"))
+            .env("GLU_TEST_RAN", self.dir.join("ran"))
+            .env("GLU_TEST_SKIPPED", self.dir.join("skipped"))
             .env("GLU_TEST_RUSTDOCFLAGS", self.dir.join("rustdocflags"))
             .env("GLU_TEST_PEER_PATH", self.dir.join("peer-path"))
             .env_remove("RUSTDOCFLAGS");
@@ -128,6 +152,37 @@ esac
             .lines()
             .map(PathBuf::from)
             .collect()
+    }
+
+    /// Each call as its program and space-separated arguments, in order.
+    fn commands(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("commands"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Writes a CI plan and runs `glu ci --plan` with `args`, with Cargo
+    /// running `binaries` (`package=binary` pairs) through the shard runner.
+    fn run_plan_with(&self, plan: &str, args: &[&str], binaries: &str) -> Output {
+        let path = self.dir.join("plan.json");
+        fs::write(&path, plan).unwrap();
+        self.command(env!("CARGO_BIN_EXE_glu"))
+            .args(["ci", "--plan"])
+            .arg(&path)
+            .args(args)
+            .env("GLU_TEST_BINARIES", binaries)
+            .output()
+            .unwrap()
+    }
+
+    fn run_plan(&self, plan: &str, args: &[&str]) -> Output {
+        self.run_plan_with(plan, args, "")
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name)).unwrap_or_default()
     }
 
     fn args(&self) -> Vec<String> {
@@ -630,4 +685,283 @@ fn python_ci_uses_preinstalled_test_tools_without_fetching_dependencies() {
     );
     assert!(args.iter().any(|arg| arg == "--no-index"));
     assert!(args.iter().any(|arg| arg == "unittest"));
+}
+
+/// A targeted plan: the jobs that check the whole workspace, and two shards.
+const PARTIAL: &str = r#"{
+  "version": 2, "full": false, "reasons": [],
+  "packages": ["covalence-cas-kv", "covalence-math-hol"], "proofs": false,
+  "jobs": ["build", "doc", "lint", "rust"],
+  "shards": [
+    {"name": "units", "proofs": true, "doc": false, "examples": false,
+     "variants": ["covalence-cas-kv"], "tests": [
+      {"package": "covalence-cas-kv", "target": "lib:covalence_cas_kv"},
+      {"package": "covalence-app-algebra", "target": "bin:covalence-app-algebra"},
+      {"package": "covalence-app-algebra", "target": "lib:covalence_app_algebra"}
+    ]},
+    {"name": "hol", "proofs": false, "doc": true, "examples": true, "variants": [], "tests": [
+      {"package": "covalence-math-hol", "target": "test:nat_iter"},
+      {"package": "covalence-math-hol", "target": "example-test:pin"}
+    ]}
+  ],
+  "known": [
+    {"package": "covalence-cas-kv", "target": "lib:covalence_cas_kv"},
+    {"package": "covalence-cas-kv", "target": "test:kv"},
+    {"package": "covalence-app-algebra", "target": "bin:covalence-app-algebra"},
+    {"package": "covalence-app-algebra", "target": "lib:covalence_app_algebra"},
+    {"package": "covalence-lib-dasl", "target": "lib:covalence_lib_dasl"},
+    {"package": "covalence-math-hol", "target": "test:nat_iter"},
+    {"package": "covalence-math-hol", "target": "example-test:pin"}
+  ]
+}"#;
+
+#[test]
+fn planned_workspace_jobs_match_their_glu_commands() {
+    for (job, command) in [("lint", "check"), ("doc", "doc")] {
+        let planned = Fixture::new(&format!("plan-{job}"));
+        let output = planned.run_plan(PARTIAL, &["--job", job]);
+        assert!(output.status.success(), "{output:?}");
+        let unplanned = Fixture::new(&format!("plan-{job}-glu"));
+        assert!(unplanned.run(&[command]).status.success());
+        let expected = if job == "doc" {
+            assert!(unplanned.run(&["package"]).status.success());
+            unplanned.commands()
+        } else {
+            unplanned.commands()
+        };
+        assert_eq!(planned.commands(), expected, "{job}");
+    }
+    let fixture = Fixture::new("plan-build");
+    let output = fixture.run_plan(PARTIAL, &["--job", "build"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.commands(), ["cargo build --workspace --locked"]);
+}
+
+#[test]
+fn shards_build_the_workspace_tests_and_run_only_their_binaries() {
+    let fixture = Fixture::new("plan-units");
+    let output = fixture.run_plan_with(
+        PARTIAL,
+        &["--job", "rust", "--shard", "units"],
+        "covalence-cas-kv=covalence_cas_kv covalence-app-algebra=covalence_app_algebra@1111111111111111 \
+         covalence-app-algebra=covalence_app_algebra@2222222222222222 \
+         covalence-lib-dasl=covalence_lib_dasl covalence-cas-kv=kv",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let commands = fixture.commands();
+    assert!(commands[0].contains("scripts/proofs/build.py --output target/glu/methane/swap.wasm"));
+    assert!(commands[1].contains("scripts/proofs/build.py --output target/glu/hol/hol.wasm --hol"));
+    let runner = fixture.dir.join("target/glu/shard-runner");
+    assert_eq!(
+        commands[2],
+        format!(
+            "cargo test --workspace --locked --features covalence-cas-vfs/sqlite-copy \
+             --bin covalence-app-algebra --lib --config target.'cfg(all())'.runner = [\"{}\"]",
+            runner.display()
+        )
+    );
+    // The shard's feature variants.
+    assert_eq!(
+        commands[3..],
+        [
+            "cargo test -p covalence-cas-kv --locked --no-default-features",
+            "cargo test -p covalence-cas-kv --locked --no-default-features --features zstd",
+            "cargo test -p covalence-cas-kv --locked --no-default-features --features deflate",
+            "cargo test -p covalence-cas-kv --locked --no-default-features --features brotli",
+        ]
+    );
+    assert_eq!(
+        fixture.read("ran"),
+        "covalence_cas_kv-0123456789abcdef\ncovalence_app_algebra-1111111111111111\n\
+         covalence_app_algebra-2222222222222222\n"
+    );
+    let skipped = fixture.read("skipped");
+    assert!(
+        skipped.contains("another shard runs covalence-lib-dasl/covalence_lib_dasl"),
+        "{skipped}"
+    );
+    assert!(
+        skipped.contains("another shard runs covalence-cas-kv/kv"),
+        "{skipped}"
+    );
+
+    let fixture = Fixture::new("plan-hol");
+    let output = fixture.run_plan_with(
+        PARTIAL,
+        &["--job", "rust", "--shard", "hol"],
+        "covalence-math-hol=nat_iter covalence-math-hol=pin",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let commands = fixture.commands();
+    assert!(commands[0].starts_with(
+        "cargo test --workspace --locked --features covalence-cas-vfs/sqlite-copy --example pin --test nat_iter --config "
+    ));
+    assert_eq!(
+        commands[1..],
+        [
+            "cargo test --workspace --locked --features covalence-cas-vfs/sqlite-copy --doc",
+            "cargo build --workspace --locked --features covalence-cas-vfs/sqlite-copy --profile test --examples",
+        ]
+    );
+}
+
+#[test]
+fn a_planned_binary_that_does_not_run_fails_the_shard() {
+    // The library's and the binary's unit tests share a file name stem, so
+    // one run of that stem does not stand for both.
+    for (name, binaries) in [
+        ("plan-missing", "covalence-cas-kv=covalence_cas_kv"),
+        (
+            "plan-one-of-two",
+            "covalence-cas-kv=covalence_cas_kv covalence-app-algebra=covalence_app_algebra",
+        ),
+    ] {
+        let fixture = Fixture::new(name);
+        let output =
+            fixture.run_plan_with(PARTIAL, &["--job", "rust", "--shard", "units"], binaries);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("planned test binaries did not run"),
+            "{name}: {stderr}"
+        );
+        assert!(stderr.contains("covalence_app_algebra"), "{name}: {stderr}");
+        assert!(!stderr.contains("covalence_cas_kv"), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_binary_no_shard_runs_fails_the_shard() {
+    let fixture = Fixture::new("plan-stranger");
+    let output = fixture.run_plan_with(
+        PARTIAL,
+        &["--job", "rust", "--shard", "hol"],
+        "covalence-math-hol=nat_iter covalence-math-hol=pin covalence-lib-cid=new_test",
+    );
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    let skipped = fixture.read("skipped");
+    assert!(
+        skipped.contains("no shard runs covalence-lib-cid/new_test"),
+        "{skipped}"
+    );
+    // The shard stops at Cargo's failure, before doctests and examples.
+    assert_eq!(fixture.commands().len(), 1);
+}
+
+#[test]
+fn a_failing_test_binary_fails_the_shard_with_its_status() {
+    let fixture = Fixture::new("plan-failing");
+    let output = fixture.run_plan_with(
+        PARTIAL,
+        &["--job", "rust", "--shard", "hol"],
+        "covalence-math-hol=nat_iter! covalence-math-hol=pin",
+    );
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Cargo failed"));
+    assert_eq!(
+        fixture.read("ran"),
+        "nat_iter-0123456789abcdef\npin-0123456789abcdef\n"
+    );
+}
+
+#[test]
+fn plans_refuse_jobs_and_shards_they_do_not_select() {
+    for (name, plan, args, message) in [
+        (
+            "plan-unplanned",
+            PARTIAL,
+            &["--job", "python"][..],
+            "does not run the python job",
+        ),
+        (
+            "plan-no-shard",
+            PARTIAL,
+            &["--job", "rust"],
+            "needs --shard",
+        ),
+        (
+            "plan-bad-shard",
+            PARTIAL,
+            &["--job", "rust", "--shard", "x"],
+            "no Rust shard x",
+        ),
+        (
+            "plan-lint-shard",
+            PARTIAL,
+            &["--job", "lint", "--shard", "hol"],
+            "only the Rust job",
+        ),
+        (
+            "plan-version",
+            &PARTIAL.replace(r#""version": 2"#, r#""version": 1"#),
+            &["--job", "lint"],
+            "expected version 2",
+        ),
+        (
+            "plan-text",
+            "{",
+            &["--job", "lint"],
+            "could not read the CI plan",
+        ),
+        (
+            "plan-target",
+            &PARTIAL.replace("test:nat_iter", "widget:nat_iter"),
+            &["--job", "rust", "--shard", "hol"],
+            "unknown target widget:nat_iter",
+        ),
+        (
+            "plan-quote",
+            &PARTIAL.replace("test:nat_iter", "test:a'b"),
+            &["--job", "rust", "--shard", "hol"],
+            "unknown target test:a'b",
+        ),
+        (
+            "plan-unknown-shard-test",
+            &PARTIAL.replace(
+                r#"{"package": "covalence-math-hol", "target": "test:nat_iter"},
+      {"package": "covalence-math-hol", "target": "example-test:pin"}
+    ]}"#,
+                r#"{"package": "covalence-math-hol", "target": "test:other"}
+    ]}"#,
+            ),
+            &["--job", "rust", "--shard", "hol"],
+            "the shard runs covalence-math-hol/other",
+        ),
+        (
+            "plan-variant",
+            &PARTIAL.replace(r#""variants": []"#, r#""variants": ["covalence-lib-cid"]"#),
+            &["--job", "rust", "--shard", "hol"],
+            "covalence-lib-cid has no feature variants",
+        ),
+    ] {
+        let fixture = Fixture::new(name);
+        let output = fixture.run_plan(plan, args);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{name}: {stderr}");
+        assert!(fixture.commands().is_empty(), "{name}");
+    }
+    let fixture = Fixture::new("plan-without-job");
+    let output = fixture.run(&["ci", "--job", "lint"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn planner_regression_cases() {
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tools/glu",
+            "-p",
+            "test_plan.py",
+        ])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
