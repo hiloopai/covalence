@@ -6,7 +6,7 @@ use covalence_cas_trait::map;
 use covalence_lib_dasl::Value;
 use covalence_proto_milawa_corpus::{Arena, Node, NodeId, Reader, ingest, verify_corpus};
 
-const FIXTURE: &str = include_str!("../../fixtures/eleven.events");
+const FIXTURE: &str = include_str!("../../fixtures/eleven.sexp");
 const PARSE_RUNS: usize = 250;
 const BUILD_RUNS: usize = 25;
 const DIFF_SWEEPS: usize = 250;

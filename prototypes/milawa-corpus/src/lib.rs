@@ -7,10 +7,15 @@ mod corpus;
 /// Records and reader contracts for a reflective proof checker.
 pub mod e4_iface;
 mod reader;
+mod stages;
 
 pub use arena::{Arena, Node, NodeId};
 pub use corpus::{CorpusManifest, ingest, ingest_with_switches, verify_corpus};
 pub use reader::{Event, EventFields, EventKind, Reader};
+pub use stages::{
+    EVENT_STAGES, EventStage, canonical_event_slice_order, classify_event_filename, classify_stage,
+    ingest_stage_dir, ingest_stages, level_for_source_path,
+};
 
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_lib_cid::{Bdasl, Cid, Format};
@@ -70,6 +75,22 @@ pub enum Error {
     Set {
         /// Underlying set error.
         source: covalence_cas_set::Error,
+    },
+    /// A file could not be read.
+    #[snafu(display("{}: {source}", path.display()))]
+    Io {
+        /// Path of the file.
+        path: std::path::PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+    /// A canonical stage file is unreadable, malformed or out of place.
+    #[snafu(display("stage {file}: {source}"))]
+    Stage {
+        /// Stage file name, such as `level2.events`.
+        file: &'static str,
+        /// The failure within that stage.
+        source: Box<Error>,
     },
 }
 

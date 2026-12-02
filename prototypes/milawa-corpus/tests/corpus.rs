@@ -15,7 +15,7 @@ use covalence_proto_milawa_corpus::{
     Arena, Error, Reader, ingest, ingest_with_switches, verify_corpus,
 };
 
-const FIXTURE: &str = include_str!("../fixtures/eleven.events");
+const FIXTURE: &str = include_str!("../fixtures/eleven.sexp");
 
 #[derive(Default)]
 struct Recorded(RwLock<BTreeMap<Blake3, Bytes>>);

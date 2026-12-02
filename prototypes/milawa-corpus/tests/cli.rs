@@ -7,7 +7,7 @@ fn ingest_verify_and_diff_use_the_same_disk_store() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.events");
     let store = directory.path().join("blocks");
-    fs::write(&input, include_str!("../fixtures/eleven.events")).unwrap();
+    fs::write(&input, include_str!("../fixtures/eleven.sexp")).unwrap();
 
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_milawa-corpus"))
@@ -67,4 +67,45 @@ fn ingest_verify_and_diff_use_the_same_disk_store() {
     let missing = run(&["verify", root]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Missing"));
+}
+
+#[test]
+fn ingest_dir_matches_ingest_of_the_concatenated_stages() {
+    use covalence_proto_milawa_corpus::EVENT_STAGES;
+
+    let directory = tempfile::tempdir().unwrap();
+    let stages = directory.path().join("Proofs");
+    fs::create_dir(&stages).unwrap();
+    let mut joined = String::new();
+    for stage in EVENT_STAGES {
+        let n = stage.name.to_ascii_uppercase();
+        let mut text = format!("(DEFINE {n}.F (X) X)\n(VERIFY {n}.T (EQUAL X X) (P))\n");
+        if stage.opens_level() {
+            text += &format!("(SWITCH {n}.PROOFP)\n");
+        }
+        fs::write(stages.join(stage.file), &text).unwrap();
+        joined += &text;
+    }
+    let full = directory.path().join("full.sexp");
+    fs::write(&full, joined).unwrap();
+
+    let run = |args: &[&std::ffi::OsStr], store: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_milawa-corpus"))
+            .args(args)
+            .arg("--store")
+            .arg(directory.path().join(store))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let split = run(&["ingest-dir".as_ref(), stages.as_os_str()], "a");
+    let single = run(&["ingest".as_ref(), full.as_os_str()], "b");
+    assert_eq!(split, single);
+    let verify = run(&["verify".as_ref(), split.trim().as_ref()], "a");
+    assert!(verify.contains("11 levels, 36 events"), "{verify}");
 }

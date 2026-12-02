@@ -21,6 +21,16 @@ epoch. The record fields and byte encodings are specified in
   scheduling from the external export or a separately pinned schedule.
   The slice's event-key order provides deterministic membership.
 
+## Stage files and epochs
+
+Upstream stage files do not align with corpus levels. Each `levelN.events`
+ends with the SWITCH into level N. The earlier events in that file are checked
+by the level N−1 checker, including the proof that the level N checker is
+sound. `user.events` is checked by the level 11 checker. A schedule built
+from the stage files must follow these rules. See
+[README.md](README.md#stage-files-and-levels) for the mapping and the
+`ingest-dir` layout checks.
+
 ## Checking and promotion
 
 The E4 request pins the checker, corpus, closed world and action. Record every

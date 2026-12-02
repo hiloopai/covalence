@@ -15,6 +15,8 @@ use covalence_lib_cid::{Bdasl, Cid, Format};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 
+use covalence_proto_milawa_corpus::level_for_source_path;
+
 use crate::{
     Result,
     directory::{DirectoryCas, backend},
@@ -46,34 +48,6 @@ fn validate_revision(revision: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn level_name(name: &str) -> Option<usize> {
-    let number = name.strip_prefix("level")?;
-    let level = number.parse::<usize>().ok()?;
-    (level <= 11 && level > 0 && number == level.to_string()).then_some(level)
-}
-
-fn source_level(path: &str) -> usize {
-    let mut parts = path.split('/');
-    match (parts.next(), parts.next()) {
-        (Some("bootstrap"), Some(dir)) => level_name(dir).unwrap_or(1),
-        (Some("levels"), Some(file)) => {
-            let file = if file == ".sys" {
-                parts.next().unwrap_or("")
-            } else {
-                file
-            };
-            let prefix = file.split(['.', '@', '-']).next().unwrap_or("");
-            level_name(prefix).unwrap_or(1)
-        }
-        (Some(top), Some(_)) => level_name(top).unwrap_or(1),
-        (Some(file), None) => file
-            .strip_suffix(".events")
-            .and_then(level_name)
-            .unwrap_or(1),
-        _ => 1,
-    }
-}
-
 fn inventory(root: &Path) -> Result<Levels> {
     fn walk(root: &Path, dir: &Path, levels: &mut Levels) -> Result<()> {
         for entry in fs::read_dir(dir)? {
@@ -96,7 +70,7 @@ fn inventory(root: &Path) -> Result<Levels> {
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| invalid(format!("unsupported source path {}", path.display())))?
                     .join("/");
-                levels[source_level(&name) - 1].push(name);
+                levels[level_for_source_path(&name) as usize - 1].push(name);
             } else {
                 return Err(invalid(format!("unsupported source entry {}", path.display())).into());
             }
@@ -449,17 +423,315 @@ pub(super) fn publish_dry_run(source: &Path, output: &Path, revision: &str) -> R
             .to_str()
             .filter(|p| !p.contains(['\t', '\n', '\r']))
             .ok_or_else(|| invalid("output path cannot be represented in TSV"))?;
-        let digest = data_encoding::BASE32_NOPAD
-            .encode(cid.digest())
-            .to_ascii_lowercase();
-        let key = format!("blake3/{digest}/bytes");
+        let key = r2_key(cid.digest());
         rows.push(format!(
-            "{path}\t{key}\thttps://cas.autoresearch.inc/{key}\t{size}\t{cid}"
+            "{path}\t{key}\t{PUBLIC_ENDPOINT}/{key}\t{size}\t{cid}"
         ));
     }
     println!("path\tr2_key\turl\tbytes\traw_cid");
     for row in rows {
         println!("{row}");
+    }
+    Ok(())
+}
+
+/// Public read endpoint of the C3 Worker.
+pub(super) const PUBLIC_ENDPOINT: &str = "https://cas.autoresearch.inc";
+const TSV_HEADER: &str = "path\tr2_key\turl\tbytes\traw_cid";
+const REPORT: &str = "vc.cov.milawa.publish-verify.v1";
+
+/// Return the C3 R2 key of a raw BLAKE3 object.
+fn r2_key(digest: &[u8]) -> String {
+    let digest = data_encoding::BASE32_NOPAD
+        .encode(digest)
+        .to_ascii_lowercase();
+    format!("blake3/{digest}/bytes")
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Read the root, upstream SHA and every pack linked from `manifest.car`.
+fn manifest_packs(output: &Path) -> Result<(Cid, String, BTreeSet<Cid>)> {
+    let archive = CarV2Reader::open(File::open(output.join(MANIFEST))?, &CarLimits::default())?;
+    let Some(index_len) = archive
+        .index()
+        .filter(|_| {
+            archive
+                .header()
+                .is_some_and(|header| header.characteristics == FULLY_INDEXED)
+        })
+        .map(|index| index.len())
+    else {
+        return Err(invalid("expected a fully indexed CARv2 archive").into());
+    };
+    let &[root] = archive.roots() else {
+        return Err(invalid("expected one CAR root").into());
+    };
+    let store = ArchiveCas {
+        archive: Mutex::new(archive),
+        packs: None,
+    };
+    let fields = record(&store, root.try_into()?)?;
+    let [
+        Value::String(tag),
+        Value::String(revision),
+        Value::List(levels),
+    ] = fields.as_slice()
+    else {
+        return Err(invalid("invalid corpus manifest").into());
+    };
+    validate_revision(revision)?;
+    if tag != ROOT || levels.len() != 11 {
+        return Err(invalid("manifest type or level count differs").into());
+    }
+    let mut metadata = BTreeSet::from([root]);
+    let mut packs = BTreeSet::new();
+    for (i, level) in levels.iter().enumerate() {
+        let Value::Link(level) = level else {
+            return Err(invalid("expected a level link").into());
+        };
+        metadata.insert((*level).into());
+        let fields = record(&store, *level)?;
+        let [
+            Value::String(tag),
+            Value::Integer(number),
+            Value::List(rows),
+        ] = fields.as_slice()
+        else {
+            return Err(invalid("invalid level manifest").into());
+        };
+        if tag != LEVEL || *number != i as i64 + 1 {
+            return Err(invalid(format!("invalid level {} record", i + 1)).into());
+        }
+        for row in rows {
+            let Value::List(fields) = row else {
+                return Err(invalid("invalid file record").into());
+            };
+            let [Value::String(_), Value::Link(cid)] = fields.as_slice() else {
+                return Err(invalid("invalid file record").into());
+            };
+            metadata.insert((*cid).into());
+            let blob = XorbStore::open(&store, &(*cid).into())?;
+            packs.extend(blob.manifest().slices().iter().map(|slice| slice.xorb_cid));
+        }
+    }
+    if index_len != metadata.len() {
+        return Err(invalid("CAR contains unexpected or duplicate blocks").into());
+    }
+    Ok((root, revision.clone(), packs))
+}
+
+/// Options for `publish-verify`.
+pub(super) struct PublishVerify<'a> {
+    /// Pack output directory.
+    pub output: &'a Path,
+    /// TSV written by `publish-dry-run`.
+    pub tsv: &'a Path,
+    /// Base URL to read objects from, when checking remote availability.
+    pub endpoint: Option<&'a str>,
+    /// Per-request timeout in seconds.
+    pub timeout: u64,
+    /// Fail unless every object is published.
+    pub require_published: bool,
+}
+
+struct Row {
+    key: String,
+    cid: covalence_lib_cid::Blake3,
+    manifest: bool,
+    bytes: u64,
+    remote: Option<String>,
+}
+
+fn fetch(endpoint: &str, key: &str, timeout: u64, row: &Row, scratch: &Path) -> Result<String> {
+    let body = scratch.join("body");
+    let _ = fs::remove_file(&body);
+    let out = std::process::Command::new("curl")
+        .args(["--silent", "--show-error", "--proto", "=http,https"])
+        .args(["--max-time", &timeout.to_string()])
+        .args(["--max-filesize", &C3_LIMIT.to_string()])
+        .args(["--write-out", "%{http_code}", "--output"])
+        .arg(&body)
+        .arg(format!("{endpoint}/{key}"))
+        .output()
+        .map_err(|err| invalid(format!("cannot run curl: {err}")))?;
+    match out.status.code() {
+        Some(0) => {}
+        // curl stops at --max-filesize, so the object cannot match.
+        Some(63) => return Ok("mismatch".into()),
+        _ => return Ok("unreachable".into()),
+    }
+    Ok(match String::from_utf8_lossy(&out.stdout).trim() {
+        "200" => {
+            let bytes = fs::read(&body)?;
+            if bytes.len() as u64 == row.bytes && covalence_lib_cid::Blake3::of(&bytes) == row.cid {
+                "published".into()
+            } else {
+                "mismatch".into()
+            }
+        }
+        "404" => "missing".into(),
+        code => format!("http-{code}"),
+    })
+}
+
+pub(super) fn publish_verify(options: &PublishVerify) -> Result<()> {
+    let output = options.output;
+    let (root, revision, packs) = manifest_packs(output)?;
+    let text = fs::read_to_string(options.tsv)?;
+    let mut lines = text.lines();
+    if lines.next() != Some(TSV_HEADER) {
+        return Err(invalid("expected the publish-dry-run TSV header").into());
+    }
+    let mut rows = Vec::new();
+    let mut keys = BTreeSet::new();
+    let mut listed = BTreeSet::new();
+    let mut manifests = 0;
+    for (line, row) in lines.enumerate() {
+        let line = line + 2;
+        let fail = |what: &str| invalid(format!("r2.tsv line {line}: {what}"));
+        let [path, key, url, bytes, cid] = row.split('\t').collect::<Vec<_>>()[..] else {
+            return Err(fail("expected 5 tab-separated fields").into());
+        };
+        let cid: covalence_lib_cid::Blake3 = cid
+            .parse()
+            .map_err(|_| fail("raw_cid is not a raw BLAKE3 CID"))?;
+        if key != r2_key(cid.digest()) {
+            return Err(fail("r2_key does not match raw_cid").into());
+        }
+        if url != format!("{PUBLIC_ENDPOINT}/{key}") {
+            return Err(fail("url does not match r2_key").into());
+        }
+        let bytes: u64 = bytes.parse().map_err(|_| fail("invalid byte count"))?;
+        if bytes > C3_LIMIT {
+            return Err(fail("object exceeds the C3 32 MiB limit").into());
+        }
+        if !keys.insert(key.to_owned()) {
+            return Err(fail("duplicate r2_key").into());
+        }
+        let path = Path::new(path);
+        let manifest = path.file_name() == Some(MANIFEST.as_ref());
+        let local = if manifest {
+            manifests += 1;
+            output.join(MANIFEST)
+        } else {
+            let name = cid.to_string();
+            if path.file_name() != Some(name.as_ref())
+                || path.parent().and_then(Path::file_name) != Some(PACKS.as_ref())
+            {
+                return Err(fail("path is neither manifest.car nor packs/<raw_cid>").into());
+            }
+            listed.insert(Cid::from(cid));
+            output.join(PACKS).join(name)
+        };
+        let size = fs::metadata(&local)?.len();
+        if size != bytes || size > C3_LIMIT {
+            return Err(fail("local object size differs or exceeds 32 MiB").into());
+        }
+        if covalence_lib_cid::Blake3::of(&fs::read(&local)?) != cid {
+            return Err(fail("local object does not hash to raw_cid").into());
+        }
+        rows.push(Row {
+            key: key.to_owned(),
+            cid,
+            manifest,
+            bytes,
+            remote: None,
+        });
+    }
+    if manifests != 1 {
+        return Err(invalid("r2.tsv must list manifest.car exactly once").into());
+    }
+    if listed != packs {
+        return Err(invalid("r2.tsv packs differ from those linked by manifest.car").into());
+    }
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let endpoint = options.endpoint.map(|e| e.trim_end_matches('/'));
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    if let Some(endpoint) = endpoint {
+        let scratch = tempfile::tempdir()?;
+        for row in &mut rows {
+            let status = fetch(endpoint, &row.key, options.timeout, row, scratch.path())?;
+            *counts.entry(status.clone()).or_default() += 1;
+            row.remote = Some(status);
+        }
+    }
+
+    let manifest = rows.iter().find(|row| row.manifest).expect("one manifest");
+    let mut json = String::from("{\n");
+    json += &format!("  \"schema\": {},\n", json_string(REPORT));
+    json += &format!("  \"root\": \"{root}\",\n");
+    json += &format!("  \"upstream_sha\": \"{revision}\",\n");
+    json += &format!(
+        "  \"manifest\": {{\"raw_cid\": \"{}\", \"r2_key\": \"{}\", \"bytes\": {}}},\n",
+        manifest.cid, manifest.key, manifest.bytes
+    );
+    json += &format!("  \"limit_bytes\": {C3_LIMIT},\n");
+    json += &format!("  \"objects\": {},\n", rows.len());
+    json += &format!("  \"packs\": {},\n", packs.len());
+    json += &format!(
+        "  \"total_bytes\": {},\n",
+        rows.iter().map(|row| row.bytes).sum::<u64>()
+    );
+    json += &format!(
+        "  \"max_object_bytes\": {},\n",
+        rows.iter().map(|row| row.bytes).max().unwrap_or(0)
+    );
+    json += "  \"local\": \"verified\",\n";
+    match endpoint {
+        None => json += "  \"online\": null,\n",
+        Some(endpoint) => {
+            let status = counts
+                .iter()
+                .map(|(status, n)| format!("{}: {n}", json_string(status)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            json += &format!(
+                "  \"online\": {{\"endpoint\": {}, \"status\": {{{status}}}}},\n",
+                json_string(endpoint)
+            );
+        }
+    }
+    json += "  \"objects_by_key\": [";
+    for (i, row) in rows.iter().enumerate() {
+        json += if i == 0 { "\n" } else { ",\n" };
+        json += &format!(
+            "    {{\"r2_key\": \"{}\", \"raw_cid\": \"{}\", \"kind\": \"{}\", \"bytes\": {}, \"remote\": {}}}",
+            row.key,
+            row.cid,
+            if row.manifest { "manifest" } else { "pack" },
+            row.bytes,
+            row.remote.as_deref().map_or("null".into(), json_string)
+        );
+    }
+    json += "\n  ]\n}\n";
+    print!("{json}");
+
+    let bad = |status: &str| match status {
+        "published" => false,
+        "missing" => options.require_published,
+        _ => true,
+    };
+    let failed: usize = counts
+        .iter()
+        .filter(|(status, _)| bad(status))
+        .map(|(_, n)| n)
+        .sum();
+    if failed != 0 {
+        return Err(invalid(format!("{failed} objects failed online verification")).into());
     }
     Ok(())
 }

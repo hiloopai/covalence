@@ -175,35 +175,76 @@ pub fn ingest_with_switches(
     input: &str,
     switches: &[usize],
 ) -> Result<CorpusManifest, Error> {
-    if switches.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(invalid("switch ordinals must strictly increase"));
+    let mut ingest = Ingest::new(cas, switches)?;
+    ingest.input(input)?;
+    ingest.finish()
+}
+
+/// Incremental ingestion over one or more consecutive inputs.
+///
+/// Feeding inputs in order is equivalent to ingesting their concatenation.
+pub(crate) struct Ingest<'a> {
+    cas: Arc<dyn Cas>,
+    switches: &'a [usize],
+    next: usize,
+    ordinal: usize,
+    slices: Vec<Slice>,
+}
+
+impl<'a> Ingest<'a> {
+    pub(crate) fn new(cas: Arc<dyn Cas>, switches: &'a [usize]) -> Result<Self, Error> {
+        if switches.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(invalid("switch ordinals must strictly increase"));
+        }
+        Ok(Self {
+            cas,
+            switches,
+            next: 0,
+            ordinal: 0,
+            slices: vec![Slice::default()],
+        })
     }
-    let mut slices = vec![Slice::default()];
-    let mut remaining = switches.iter().copied().peekable();
-    let mut ordinal = 0;
-    Reader::new(input).events(|event| {
+
+    /// Return the number of levels opened so far.
+    pub(crate) fn levels(&self) -> usize {
+        self.slices.len()
+    }
+
+    /// Read every event of one input.
+    pub(crate) fn input(&mut self, input: &str) -> Result<(), Error> {
+        Reader::new(input).events(|event| self.event(event))
+    }
+
+    fn event(&mut self, event: Event) -> Result<(), Error> {
         let info = EventInfo::new(&event);
-        let marked = remaining.next_if_eq(&ordinal).is_some();
-        ordinal += 1;
+        let marked = self.switches.get(self.next) == Some(&self.ordinal);
+        if marked {
+            self.next += 1;
+        }
+        self.ordinal += 1;
         if marked && info.kind != EventKind::Switch {
             return Err(invalid("epoch ordinal must name a SWITCH"));
         }
-        let cid = store_event(cas.as_ref(), &event)?;
+        let cid = store_event(self.cas.as_ref(), &event)?;
         let native = info.kind == EventKind::Switch
             && event.arguments().len() == 1
             && event.arena().symbol(event.arguments()[0]).is_some();
-        if marked || info.target.is_some() || (switches.is_empty() && native) {
-            slices.push(Slice {
+        if marked || info.target.is_some() || (self.switches.is_empty() && native) {
+            self.slices.push(Slice {
                 promotion: Some(cid),
                 ..Slice::default()
             });
         }
-        slices.last_mut().unwrap().add(cid, info, 1)
-    })?;
-    if remaining.peek().is_some() {
-        return Err(invalid("epoch ordinal is outside the export"));
+        self.slices.last_mut().unwrap().add(cid, info, 1)
     }
-    build(cas, slices)
+
+    /// Check that every ordinal was used and build the corpus.
+    pub(crate) fn finish(self) -> Result<CorpusManifest, Error> {
+        if self.next != self.switches.len() {
+            return Err(invalid("epoch ordinal is outside the export"));
+        }
+        build(self.cas, self.slices)
+    }
 }
 
 fn event_value(event: &Event, arena: Id) -> Value {
