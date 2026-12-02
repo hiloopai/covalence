@@ -140,6 +140,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-shell
+      # The proof generator bindings need wasm-bindgen. Other events build it
+      # from source.
+      - uses: ./.github/actions/wasm-bindgen
+        if: github.event_name == 'pull_request'
       - name: Build the Rust workspace and proof components
         env:
           PLAN: ${{ needs.plan.outputs.plan }}
