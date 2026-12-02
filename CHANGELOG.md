@@ -31,6 +31,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - `covalence-kv-object-store` has an `integration` feature that enables the
   upstream `object_store::integration` conformance tests.
 
+- Run fuel-bounded WebAssembly analyzers with verified content-addressed witnesses.
+- Formalize ELF functions into SQLite and inspect database ranges against a chunk manifest.
 - The experimental HOL kernel checks content-addressed proof certificates.
   The proof runner executes WebAssembly components and checks their returned
   certificates in the host kernel.

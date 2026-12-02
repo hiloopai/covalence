@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import {
   BLAKE3, RAW, SHA2_256, cidOf, coded, concat, digestOf, js, MemoryHost, putRecord, readOnly, text,
@@ -326,4 +328,36 @@ test("record inspection distinguishes raw and generic DRISL and rejects corrupt 
   const invalidNode = await putRecord(writer, { $type: "vc.cov.prolly.leaf", entries: 1 });
   await assert.rejects(inspectCasRecord(reader, invalidNode), coded("invalid"));
   assert.equal(digestOf(cid).length, 32);
+});
+
+test("reads the Rust formalizer's emitted graph records, index and claim", {
+  skip: !process.env.COVALENCE_FORMALIZE_FIXTURE,
+}, async () => {
+  const directory = process.env.COVALENCE_FORMALIZE_FIXTURE;
+  const [call, task, index, claim] = (await readFile(join(directory, "roots"), "utf8")).split("\n");
+  const host = readOnly(new MemoryHost());
+  host.get = async (key) => {
+    const match = /^blake3\/([a-z2-7]{52})\/bytes$/.exec(key);
+    assert.ok(match, key);
+    return new Uint8Array(await readFile(join(directory, match[1])));
+  };
+  const reader = new Cas(host);
+  const callgraph = await readSqliteGraph(reader, call);
+  const taskgraph = await readSqliteGraph(reader, task);
+  const assembly = await inspectCasRecord(reader, claim);
+  assert.equal(assembly.kind, "assembly-claim");
+  assert.equal(callgraph.kind, "sqlite-callgraph");
+  assert.equal(callgraph.treeCid, assembly.claim.contextCut);
+  assert.equal(callgraph.assemblyCid, assembly.claim.assemblyRoot);
+  assert.ok(js.parseCid(callgraph.sqliteCid));
+  assert.ok(js.parseCid(callgraph.functionsCid));
+  assert.equal(callgraph.entryCount, 260);
+  assert.equal(taskgraph.kind, "sqlite-taskgraph");
+  assert.equal(taskgraph.treeCid, callgraph.treeCid);
+  assert.equal(taskgraph.assemblyCid, callgraph.assemblyCid);
+  assert.equal(taskgraph.callgraphCid, call);
+  assert.ok(js.parseCid(taskgraph.tasksCid));
+  assert.equal(taskgraph.entryCount, 260);
+  assert.ok(await ObjectIndex.open(reader, index));
+  assert.deepEqual(assembly.claim.evidence.slice(0, 2), [call, task]);
 });

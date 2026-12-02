@@ -1,0 +1,23 @@
+package covalence:cas@0.1.0;
+
+interface blobs {
+    enum blob-error {
+        missing,
+        corrupt,
+        backend,
+        invalid-range,
+    }
+
+    resource blob {
+        cid: func() -> list<u8>;
+        len: func() -> u64;
+        read: func(offset: u64, len: u32) -> result<list<u8>, blob-error>;
+    }
+
+    open: func(cid: list<u8>) -> result<blob, blob-error>;
+}
+
+world analyzer {
+    import blobs;
+    export run: func();
+}
