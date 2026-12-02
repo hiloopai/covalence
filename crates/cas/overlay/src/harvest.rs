@@ -1,15 +1,17 @@
 use std::collections::HashMap;
-use std::fs::{self, File, Metadata};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path as HostPath;
 
 use covalence_cas_vfs::{
     Content, Entry, InodeMetadata, InodeTimes, MAX_TARGET, Path, Profile, Timestamp, Tree, diff,
     file,
 };
-use rustix::fs::{Dir, Mode, OFlags, lgetxattr, major, minor, open};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fgetxattr, fstat, major, minor, openat,
+    readlinkat, statat,
+};
 use rustix::io::Errno;
 
 use crate::{Error, FsDeltaV1};
@@ -36,10 +38,18 @@ pub struct Cut {
 
 /// Harvest a private, quiescent OverlayFS upper directory against its exact basis.
 ///
-/// Both OverlayFS xattr namespaces are recognized. The caller must prevent
-/// all mutations of the mount and backing directories throughout the scan.
-pub fn harvest(basis: &Tree, upper: &HostPath, special: SpecialFiles) -> Result<Cut, Error> {
-    harvest_with_root(basis, upper, special, None, None)
+/// Pass `user_xattr: true` when the OverlayFS mount uses the `userxattr`
+/// option (`user.overlay.*`), or `false` for the privileged `trusted.overlay.*`
+/// namespace. In `userxattr` mode, only `opaque` and `whiteout` extended
+/// attributes are honored. The caller must prevent all mutations of the mount
+/// and backing directories throughout the scan.
+pub fn harvest(
+    basis: &Tree,
+    upper: &HostPath,
+    special: SpecialFiles,
+    user_xattr: bool,
+) -> Result<Cut, Error> {
+    harvest_with_root(basis, upper, special, None, user_xattr)
 }
 
 pub(crate) fn harvest_with_root(
@@ -47,7 +57,7 @@ pub(crate) fn harvest_with_root(
     upper: &HostPath,
     special: SpecialFiles,
     initial_root: Option<InodeMetadata>,
-    user_xattr: Option<bool>,
+    user_xattr: bool,
 ) -> Result<Cut, Error> {
     let mut scan = Scan {
         basis,
@@ -55,19 +65,16 @@ pub(crate) fn harvest_with_root(
         files: HashMap::new(),
         special,
         skipped: Vec::new(),
-        namespaces: match user_xattr {
-            Some(true) => &["user"],
-            Some(false) => &["trusted"],
-            None => &["trusted", "user"],
-        },
+        user_xattr,
     };
-    let root = fs::symlink_metadata(upper)?;
-    if !root.is_dir() {
+    let root = statat(CWD, upper, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(root.st_mode) != FileType::Directory {
         return Err(Error::Invalid {
             reason: "upper path must be a directory",
         });
     }
-    let mut result = scan.directory(upper, &Path::root(), Some(Path::root()), None, &root)?;
+    let root_fd = open_dir_verified(CWD, upper, &root)?;
+    let mut result = scan.directory(root_fd, &Path::root(), Some(Path::root()), None, &root)?;
     if let Some(initial) = initial_root.filter(|_| basis.profile().has_timestamps()) {
         let found = result.directory_metadata()?;
         let basis = basis.directory_metadata()?;
@@ -106,23 +113,23 @@ struct Scan<'a> {
     files: HashMap<(u64, u64), Content>,
     special: SpecialFiles,
     skipped: Vec<Path>,
-    namespaces: &'static [&'static str],
+    user_xattr: bool,
 }
 
 impl Scan<'_> {
     fn directory(
         &mut self,
-        upper: &HostPath,
+        dir_fd: OwnedFd,
         path: &Path,
         inherited: Option<Path>,
         parent: Option<&Path>,
-        stat: &Metadata,
+        stat: &Stat,
     ) -> Result<Tree, Error> {
-        let lower = if let Some(value) = self.overlay_attr(upper, "redirect")? {
+        let lower = if let Some(value) = self.overlay_attr(&dir_fd, "redirect")? {
             let target = redirect(parent.or(path.parent().as_ref()), &value)?;
             self.basis.subtree(&target)?;
             Some(target)
-        } else if self.overlay_attr(upper, "opaque")?.as_deref() == Some(b"y") {
+        } else if self.overlay_attr(&dir_fd, "opaque")?.as_deref() == Some(b"y") {
             None
         } else {
             inherited
@@ -132,30 +139,23 @@ impl Scan<'_> {
             None => self.empty.clone(),
         };
         let mut edits = Vec::new();
-        let fd = open(
-            upper,
-            OFlags::RDONLY
-                | OFlags::DIRECTORY
-                | OFlags::NOFOLLOW
-                | OFlags::NOATIME
-                | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        let mut dir = Dir::new(fd).map_err(io::Error::from)?;
+        let mut dir = Dir::new(dir_fd).map_err(io::Error::from)?;
         while let Some(child) = dir.read() {
             let child = child.map_err(io::Error::from)?;
-            let name = child.file_name().to_bytes();
+            let name_cstr = child.file_name();
+            let name = name_cstr.to_bytes();
             if matches!(name, b"." | b"..") {
                 continue;
             }
             let relative = Path::root().join(name)?;
             let destination = path.join(name)?;
-            let physical = upper.join(std::ffi::OsStr::from_bytes(name));
-            let stat = fs::symlink_metadata(&physical)?;
+            let dir_borrowed = dir.fd().map_err(io::Error::from)?;
+            let stat = statat(dir_borrowed, name_cstr, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
             let existing = tree.lookup(&relative)?;
             let inode = self.inode(
-                &physical,
+                dir_borrowed,
+                name_cstr,
                 &destination,
                 lower.as_ref(),
                 existing.as_ref(),
@@ -167,7 +167,7 @@ impl Scan<'_> {
         }
         let tree = tree.edit_with_metadata(edits)?;
         if tree.profile().has_timestamps() {
-            Ok(tree.with_directory_metadata(metadata(tree.profile(), stat))?)
+            Ok(tree.with_directory_metadata(metadata(tree.profile(), stat)?)?)
         } else {
             Ok(tree)
         }
@@ -175,86 +175,92 @@ impl Scan<'_> {
 
     fn inode(
         &mut self,
-        physical: &HostPath,
+        parent_fd: impl AsFd,
+        name: &std::ffi::CStr,
         path: &Path,
         parent: Option<&Path>,
         existing: Option<&Entry>,
-        stat: &Metadata,
+        stat: &Stat,
     ) -> Result<Option<(Entry, InodeMetadata)>, Error> {
-        let kind = stat.file_type();
-        let mut meta = metadata(self.basis.profile(), stat);
-        let entry = if kind.is_dir() {
-            let lower = match (parent, existing) {
-                (Some(parent), Some(Entry::Directory { .. })) => {
-                    Some(parent.join(path.name().expect("child name"))?)
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        let mut meta = metadata(self.basis.profile(), stat)?;
+        let entry = match kind {
+            FileType::Directory => {
+                let lower = match (parent, existing) {
+                    (Some(parent), Some(Entry::Directory { .. })) => {
+                        Some(parent.join(path.name().expect("child name"))?)
+                    }
+                    _ => None,
+                };
+                let child_fd = open_dir_verified(parent_fd, name, stat)?;
+                let directory = self.directory(child_fd, path, lower, parent, stat)?;
+                meta = InodeMetadata::default();
+                Entry::Directory {
+                    root: directory.root(),
                 }
-                _ => None,
-            };
-            let directory = self.directory(physical, path, lower, parent, stat)?;
-            meta = InodeMetadata::default();
-            Entry::Directory {
-                root: directory.root(),
             }
-        } else if kind.is_symlink() {
-            let target = fs::read_link(physical)?;
-            let target = target.as_os_str().as_encoded_bytes();
-            if target.len() > MAX_TARGET {
-                return Err(Error::Invalid {
-                    reason: "symlink target exceeds the VFS limit",
-                });
+            FileType::Symlink => {
+                let target = readlinkat(parent_fd, name, Vec::new()).map_err(io::Error::from)?;
+                let target = target.as_bytes();
+                if target.len() > MAX_TARGET {
+                    return Err(Error::Invalid {
+                        reason: "symlink target exceeds the VFS limit",
+                    });
+                }
+                Entry::Symlink {
+                    target: target.to_vec().into(),
+                }
             }
-            Entry::Symlink {
-                target: target.to_vec().into(),
-            }
-        } else if kind.is_char_device() && major(stat.rdev()) == 0 && minor(stat.rdev()) == 0 {
-            return Ok(None);
-        } else if kind.is_file() {
-            if stat.len() == 0 && self.overlay_attr(physical, "whiteout")?.is_some() {
+            FileType::CharacterDevice if major(stat.st_rdev) == 0 && minor(stat.st_rdev) == 0 => {
                 return Ok(None);
             }
-            let link = if self.overlay_attr(physical, "metacopy")?.is_some() {
-                let source = if let Some(value) = self.overlay_attr(physical, "redirect")? {
-                    self.basis
-                        .lookup(&redirect(parent.or(path.parent().as_ref()), &value)?)?
-                } else {
-                    existing.cloned()
-                };
-                match source {
-                    Some(Entry::File { content, .. }) => content,
-                    _ => {
-                        return Err(Error::Invalid {
-                            reason: "metacopy has no basis file",
-                        });
+            FileType::RegularFile => {
+                let file_fd = open_regular_verified(parent_fd, name, stat)?;
+                if stat.st_size == 0 && self.overlay_attr(&file_fd, "whiteout")?.is_some() {
+                    return Ok(None);
+                }
+                let link = if self.overlay_attr(&file_fd, "metacopy")?.is_some() {
+                    let source = if let Some(value) = self.overlay_attr(&file_fd, "redirect")? {
+                        self.basis
+                            .lookup(&redirect(parent.or(path.parent().as_ref()), &value)?)?
+                    } else {
+                        existing.cloned()
+                    };
+                    match source {
+                        Some(Entry::File { content, .. }) => content,
+                        _ => {
+                            return Err(Error::Invalid {
+                                reason: "metacopy has no basis file",
+                            });
+                        }
                     }
+                } else {
+                    self.content(file_fd, stat)?
+                };
+                Entry::File {
+                    content: link,
+                    executable: stat.st_mode & 0o100 != 0,
                 }
-            } else {
-                self.content(physical, stat)?
-            };
-            Entry::File {
-                content: link,
-                executable: stat.mode() & 0o100 != 0,
             }
-        } else {
-            return match self.special {
-                SpecialFiles::Error => Err(Error::SpecialFile { path: path.clone() }),
-                SpecialFiles::Skip => {
-                    self.skipped.push(path.clone());
-                    Ok(None)
-                }
-            };
+            _ => {
+                return match self.special {
+                    SpecialFiles::Error => Err(Error::SpecialFile { path: path.clone() }),
+                    SpecialFiles::Skip => {
+                        self.skipped.push(path.clone());
+                        Ok(None)
+                    }
+                };
+            }
         };
         Ok(Some((entry, meta)))
     }
 
-    fn content(&mut self, path: &HostPath, stat: &Metadata) -> Result<Content, Error> {
-        let key = (stat.dev(), stat.ino());
+    fn content(&mut self, fd: OwnedFd, stat: &Stat) -> Result<Content, Error> {
+        let key = (stat.st_dev, stat.st_ino);
         if let Some(link) = self.files.get(&key) {
             return Ok(*link);
         }
-        let mut input = File::options()
-            .read(true)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NOATIME).bits() as i32)
-            .open(path)?;
+        let mut input = File::from(fd);
         let mut writer = file::Writer::new(self.basis.cas().as_ref(), self.basis.profile());
         let mut buf = [0; 64 * 1024];
         loop {
@@ -265,11 +271,90 @@ impl Scan<'_> {
             writer.write(&buf[..n])?;
         }
         let link = writer.finish()?;
-        if stat.nlink() > 1 {
+        if stat.st_nlink > 1 {
             self.files.insert(key, link);
         }
         Ok(link)
     }
+
+    fn overlay_attr(&self, fd: impl AsFd, attr: &str) -> Result<Option<Vec<u8>>, Error> {
+        if self.user_xattr && matches!(attr, "redirect" | "metacopy") {
+            return Ok(None);
+        }
+        let namespace = if self.user_xattr { "user" } else { "trusted" };
+        let name = format!("{namespace}.overlay.{attr}");
+        let fd = fd.as_fd();
+        match fgetxattr(fd, name.as_str(), &mut [0_u8; 0]) {
+            Ok(0) => Ok(Some(Vec::new())),
+            Ok(len) => {
+                let mut value = vec![0; len];
+                let read =
+                    fgetxattr(fd, name.as_str(), value.as_mut_slice()).map_err(io::Error::from)?;
+                value.truncate(read);
+                Ok(Some(value))
+            }
+            Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
+            Err(error @ (Errno::PERM | Errno::ACCESS)) => Err(io::Error::from(error).into()),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
+    }
+}
+
+fn open_with_noatime<P: rustix::path::Arg + Copy, Fd: AsFd>(
+    dirfd: Fd,
+    path: P,
+    base_flags: OFlags,
+) -> Result<OwnedFd, Errno> {
+    let dirfd = dirfd.as_fd();
+    match openat(dirfd, path, base_flags | OFlags::NOATIME, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(Errno::PERM) => openat(dirfd, path, base_flags, Mode::empty()),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_dir_verified<P: rustix::path::Arg + Copy, Fd: AsFd>(
+    dirfd: Fd,
+    path: P,
+    expected: &Stat,
+) -> Result<OwnedFd, Error> {
+    let fd = open_with_noatime(
+        dirfd,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    )
+    .map_err(io::Error::from)?;
+    let opened = fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::Directory
+        || (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino)
+    {
+        return Err(Error::Invalid {
+            reason: "upper directory entry changed during harvest",
+        });
+    }
+    Ok(fd)
+}
+
+fn open_regular_verified<P: rustix::path::Arg + Copy, Fd: AsFd>(
+    dirfd: Fd,
+    path: P,
+    expected: &Stat,
+) -> Result<OwnedFd, Error> {
+    let fd = open_with_noatime(
+        dirfd,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+    )
+    .map_err(io::Error::from)?;
+    let opened = fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino)
+    {
+        return Err(Error::Invalid {
+            reason: "upper file entry changed or is not a regular file",
+        });
+    }
+    Ok(fd)
 }
 
 fn redirect(parent: Option<&Path>, value: &[u8]) -> Result<Path, Error> {
@@ -289,40 +374,80 @@ fn redirect(parent: Option<&Path>, value: &[u8]) -> Result<Path, Error> {
     )?)
 }
 
-impl Scan<'_> {
-    fn overlay_attr(&self, path: &HostPath, attr: &str) -> Result<Option<Vec<u8>>, Error> {
-        for namespace in self.namespaces {
-            let name = format!("{namespace}.overlay.{attr}");
-            match lgetxattr(path, name.as_str(), &mut [0_u8; 0]) {
-                Ok(0) => return Ok(Some(Vec::new())),
-                Ok(len) => {
-                    let mut value = vec![0; len];
-                    let read = lgetxattr(path, name.as_str(), value.as_mut_slice())
-                        .map_err(io::Error::from)?;
-                    value.truncate(read);
-                    return Ok(Some(value));
-                }
-                Err(Errno::NODATA | Errno::NOTSUP) => {}
-                Err(error) => return Err(io::Error::from(error).into()),
-            }
-        }
-        Ok(None)
-    }
-}
-
-pub(crate) fn metadata(profile: Profile, stat: &Metadata) -> InodeMetadata {
-    let time =
-        |seconds, nanos| Timestamp::new(seconds, nanos as u32).expect("normalized stat time");
-    InodeMetadata {
+pub(crate) fn metadata(profile: Profile, stat: &Stat) -> Result<InodeMetadata, Error> {
+    let time = |seconds: i64, nanos| -> Result<Timestamp, Error> {
+        u32::try_from(nanos)
+            .ok()
+            .and_then(|nanos| Timestamp::new(seconds, nanos))
+            .ok_or(Error::Invalid {
+                reason: "inode timestamp is out of range",
+            })
+    };
+    Ok(InodeMetadata {
         times: if profile.has_timestamps() {
             InodeTimes {
-                atime: time(stat.atime(), stat.atime_nsec()),
-                mtime: time(stat.mtime(), stat.mtime_nsec()),
-                ctime: time(stat.ctime(), stat.ctime_nsec()),
+                atime: time(stat.st_atime, stat.st_atime_nsec)?,
+                mtime: time(stat.st_mtime, stat.st_mtime_nsec)?,
+                ctime: time(stat.st_ctime, stat.st_ctime_nsec)?,
             }
         } else {
             InodeTimes::default()
         },
-        mode: profile.has_modes().then_some((stat.mode() & 0o777) as u16),
+        mode: profile.has_modes().then_some((stat.st_mode & 0o777) as u16),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::mkfifoat;
+
+    #[test]
+    fn metadata_rejects_out_of_range_timestamp_nanos() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut stat = statat(CWD, temp.path(), AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        stat.st_mtime_nsec = 1_000_000_000;
+        assert!(matches!(
+            metadata(Profile::TIMESTAMPS, &stat),
+            Err(Error::Invalid {
+                reason: "inode timestamp is out of range"
+            })
+        ));
+    }
+
+    #[test]
+    fn open_regular_verified_rejects_nonblocking_fifo_and_inode_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir_stat = statat(CWD, temp.path(), AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let dir_fd = open_dir_verified(CWD, temp.path(), &dir_stat).unwrap();
+
+        let file_name = c"victim";
+        std::fs::write(temp.path().join("victim"), b"hello").unwrap();
+        let expected = statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+
+        // Swap the regular file for a FIFO before opening; O_NONBLOCK prevents
+        // blocking, and fstat rejects the non-regular file and mismatched inode.
+        std::fs::remove_file(temp.path().join("victim")).unwrap();
+        mkfifoat(&dir_fd, file_name, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(matches!(
+            open_regular_verified(&dir_fd, file_name, &expected),
+            Err(Error::Invalid {
+                reason: "upper file entry changed or is not a regular file"
+            })
+        ));
+
+        // Swap for a different regular file (different inode).
+        std::fs::remove_file(temp.path().join("victim")).unwrap();
+        std::fs::write(temp.path().join("other"), b"other").unwrap();
+        std::fs::write(temp.path().join("victim"), b"replacement").unwrap();
+        let replacement = statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        if (replacement.st_dev, replacement.st_ino) != (expected.st_dev, expected.st_ino) {
+            assert!(matches!(
+                open_regular_verified(&dir_fd, file_name, &expected),
+                Err(Error::Invalid {
+                    reason: "upper file entry changed or is not a regular file"
+                })
+            ));
+        }
     }
 }

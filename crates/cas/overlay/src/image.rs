@@ -169,7 +169,9 @@ mod tests {
                 Entry::symlink(target.clone()),
             )
             .unwrap();
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
         let config = RepositoryConfig::new(Algorithm::for_hash::<Object>()).set_insecure();
         let (repository, _) =
             Repository::init_path(CWD, scratch.path().join("repo"), config).unwrap();

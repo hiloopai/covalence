@@ -41,6 +41,10 @@ fn fixture(profile: Profile) -> Tree {
 }
 
 fn attr(path: &HostPath, key: &str, value: &[u8]) {
+    user_attr(path, key, value);
+}
+
+fn user_attr(path: &HostPath, key: &str, value: &[u8]) {
     setxattr(
         path,
         format!("user.overlay.{key}").as_str(),
@@ -48,6 +52,38 @@ fn attr(path: &HostPath, key: &str, value: &[u8]) {
         XattrFlags::empty(),
     )
     .unwrap();
+}
+
+fn trusted_attr(path: &HostPath, key: &str, value: &[u8]) {
+    setxattr(
+        path,
+        format!("trusted.overlay.{key}").as_str(),
+        value,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+}
+
+fn try_trusted_tempdir() -> Option<tempfile::TempDir> {
+    let candidates = [
+        std::env::var_os("CAS_OVERLAY_SCRATCH").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("/dev/shm")),
+    ];
+    for base in candidates.into_iter().flatten() {
+        let Ok(temp) = tempfile::tempdir_in(base) else {
+            continue;
+        };
+        let probe = temp.path().join(".trusted-probe");
+        if fs::create_dir(&probe).is_ok() {
+            let supported =
+                setxattr(&probe, "trusted.overlay.opaque", b"y", XattrFlags::empty()).is_ok();
+            let _ = fs::remove_dir(&probe);
+            if supported {
+                return Some(temp);
+            }
+        }
+    }
+    None
 }
 
 #[test]
@@ -61,51 +97,33 @@ fn synthetic_upper() {
         let basis = fixture(profile);
         let temp = tempdir().unwrap();
         let upper = temp.path();
-        for name in ["new", "absolute", "opaque", "replace"] {
+        for name in ["opaque", "replace"] {
             fs::create_dir(upper.join(name)).unwrap();
         }
-        attr(&upper.join("new"), "redirect", b"old");
-        attr(&upper.join("absolute"), "redirect", b"/old");
         attr(&upper.join("opaque"), "opaque", b"y");
-        for name in ["gone", "absent", "old", "new/meta", "absolute/meta"] {
+        for name in ["gone", "absent", "old"] {
             fs::write(upper.join(name), b"").unwrap();
-        }
-        for name in ["gone", "old", "absent"] {
             attr(&upper.join(name), "whiteout", b"");
-        }
-        for name in ["new/meta", "absolute/meta"] {
-            attr(&upper.join(name), "metacopy", b"");
-            fs::set_permissions(upper.join(name), fs::Permissions::from_mode(0o711)).unwrap();
         }
         fs::write(upper.join("unchanged"), b"same").unwrap();
         fs::write(upper.join("opaque/current"), b"new").unwrap();
         fs::hard_link(upper.join("opaque/current"), upper.join("hardlink")).unwrap();
-        symlink("new/meta", upper.join("replace/alias")).unwrap();
+        symlink("opaque/current", upper.join("replace/alias")).unwrap();
         let stamp = UNIX_EPOCH + Duration::new(12345, 6789);
-        fs::File::open(upper.join("new"))
+        fs::File::open(upper.join("opaque"))
             .unwrap()
             .set_modified(stamp)
             .unwrap();
-        fs::set_permissions(upper.join("new"), fs::Permissions::from_mode(0o710)).unwrap();
+        fs::set_permissions(upper.join("opaque"), fs::Permissions::from_mode(0o710)).unwrap();
         mkfifoat(CWD, upper.join("fifo"), Mode::RUSR).unwrap();
         assert!(matches!(
-            harvest(&basis, upper, SpecialFiles::Error),
+            harvest(&basis, upper, SpecialFiles::Error, true),
             Err(Error::SpecialFile { .. })
         ));
-        let cut = harvest(&basis, upper, SpecialFiles::Skip).unwrap();
+        let cut = harvest(&basis, upper, SpecialFiles::Skip, true).unwrap();
         assert_eq!(cut.skipped, [path("fifo")]);
         for name in ["gone", "absent", "old", "opaque/hidden", "fifo"] {
             assert!(cut.result.lookup(&path(name)).unwrap().is_none(), "{name}");
-        }
-        for name in ["new", "absolute"] {
-            assert_eq!(
-                &cut.result.read(&path(&format!("{name}/kept"))).unwrap()[..],
-                b"kept"
-            );
-            assert_eq!(
-                &cut.result.read(&path(&format!("{name}/meta"))).unwrap()[..],
-                b"metadata"
-            );
         }
         assert_eq!(
             cut.result.content(&path("hardlink")).unwrap(),
@@ -113,7 +131,7 @@ fn synthetic_upper() {
         );
         let meta = cut
             .result
-            .subtree(&path("new"))
+            .subtree(&path("opaque"))
             .unwrap()
             .directory_metadata()
             .unwrap();
@@ -129,7 +147,9 @@ fn synthetic_upper() {
         if !profile.has_timestamps() {
             assert_eq!(
                 cut.delta,
-                harvest(&basis, upper, SpecialFiles::Skip).unwrap().delta
+                harvest(&basis, upper, SpecialFiles::Skip, true)
+                    .unwrap()
+                    .delta
             );
         }
         assert_eq!(
@@ -141,6 +161,131 @@ fn synthetic_upper() {
             cut.result.root()
         );
     }
+}
+
+#[test]
+fn synthetic_trusted_redirect_and_metacopy() {
+    let Some(_probe) = try_trusted_tempdir() else {
+        return;
+    };
+    for profile in [
+        Profile::CANDIDATE,
+        Profile::TIMESTAMPS,
+        Profile::TIMESTAMPS_32K,
+        Profile::WORKER,
+    ] {
+        let basis = fixture(profile);
+        let temp = try_trusted_tempdir().unwrap();
+        let upper = temp.path();
+        for name in ["new", "absolute", "opaque", "replace"] {
+            fs::create_dir(upper.join(name)).unwrap();
+        }
+        trusted_attr(&upper.join("new"), "redirect", b"old");
+        trusted_attr(&upper.join("absolute"), "redirect", b"/old");
+        trusted_attr(&upper.join("opaque"), "opaque", b"y");
+        for name in ["gone", "absent", "old", "new/meta", "absolute/meta"] {
+            fs::write(upper.join(name), b"").unwrap();
+        }
+        for name in ["gone", "old", "absent"] {
+            trusted_attr(&upper.join(name), "whiteout", b"");
+        }
+        for name in ["new/meta", "absolute/meta"] {
+            trusted_attr(&upper.join(name), "metacopy", b"");
+            fs::set_permissions(upper.join(name), fs::Permissions::from_mode(0o711)).unwrap();
+        }
+        fs::write(upper.join("unchanged"), b"same").unwrap();
+        fs::write(upper.join("opaque/current"), b"new").unwrap();
+        fs::hard_link(upper.join("opaque/current"), upper.join("hardlink")).unwrap();
+        symlink("new/meta", upper.join("replace/alias")).unwrap();
+        let stamp = UNIX_EPOCH + Duration::new(12345, 6789);
+        fs::File::open(upper.join("new"))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        fs::set_permissions(upper.join("new"), fs::Permissions::from_mode(0o710)).unwrap();
+        let cut = harvest(&basis, upper, SpecialFiles::Skip, false).unwrap();
+        for name in ["new", "absolute"] {
+            assert_eq!(
+                &cut.result.read(&path(&format!("{name}/kept"))).unwrap()[..],
+                b"kept"
+            );
+            assert_eq!(
+                &cut.result.read(&path(&format!("{name}/meta"))).unwrap()[..],
+                b"metadata"
+            );
+        }
+    }
+}
+
+#[test]
+fn userxattr_ignores_forged_redirect_and_metacopy() {
+    let basis = fixture(Profile::CANDIDATE);
+    let temp = tempdir().unwrap();
+    let upper = temp.path();
+
+    // Forged directory redirect in user.overlay.redirect must not expose lower `old/kept`.
+    fs::create_dir(upper.join("forged_dir")).unwrap();
+    user_attr(&upper.join("forged_dir"), "redirect", b"/old");
+
+    // Forged file metacopy + redirect in user.overlay.* must not splice lower content
+    // or blank out the actual upper file bytes.
+    fs::write(upper.join("forged_meta"), b"actual upper payload").unwrap();
+    user_attr(&upper.join("forged_meta"), "metacopy", b"");
+    user_attr(&upper.join("forged_meta"), "redirect", b"/old/kept");
+
+    // Forged empty file with user.overlay.metacopy overwriting `unchanged` must be
+    // harvested as an empty upper file, not keeping `unchanged`'s lower content.
+    fs::write(upper.join("unchanged"), b"").unwrap();
+    user_attr(&upper.join("unchanged"), "metacopy", b"");
+
+    let cut = harvest(&basis, upper, SpecialFiles::Error, true).unwrap();
+    assert!(
+        cut.result
+            .lookup(&path("forged_dir/kept"))
+            .unwrap()
+            .is_none(),
+        "forged user.overlay.redirect must not pull lower subtree"
+    );
+    assert_eq!(
+        &cut.result.read(&path("forged_meta")).unwrap()[..],
+        b"actual upper payload",
+        "forged user.overlay.metacopy must not override upper file content"
+    );
+    assert_eq!(
+        &cut.result.read(&path("unchanged")).unwrap()[..],
+        b"",
+        "forged user.overlay.metacopy on empty upper file must not retain basis bytes"
+    );
+}
+
+#[test]
+fn trusted_mode_does_not_fallback_to_user_xattrs() {
+    let basis = fixture(Profile::CANDIDATE);
+    let temp = tempdir().unwrap();
+    let upper = temp.path();
+
+    // Set only user.overlay.* xattrs (opaque, whiteout, redirect, metacopy).
+    fs::create_dir(upper.join("opaque")).unwrap();
+    user_attr(&upper.join("opaque"), "opaque", b"y");
+
+    fs::write(upper.join("gone"), b"").unwrap();
+    user_attr(&upper.join("gone"), "whiteout", b"");
+
+    fs::create_dir(upper.join("new")).unwrap();
+    user_attr(&upper.join("new"), "redirect", b"old");
+
+    let cut = harvest(&basis, upper, SpecialFiles::Error, false).unwrap();
+    // In trusted mode (`user_xattr: false`), `user.overlay.opaque` on `opaque` is ignored,
+    // so `opaque/hidden` from basis remains visible.
+    assert_eq!(
+        &cut.result.read(&path("opaque/hidden")).unwrap()[..],
+        b"hidden"
+    );
+    // `user.overlay.whiteout` on `gone` is ignored, so `gone` becomes a 0-byte regular file
+    // rather than being deleted.
+    assert_eq!(&cut.result.read(&path("gone")).unwrap()[..], b"");
+    // `user.overlay.redirect` on `new` is ignored.
+    assert!(cut.result.lookup(&path("new/kept")).unwrap().is_none());
 }
 
 fn fuse_base(tree: &Tree) -> Base {
@@ -210,7 +355,7 @@ fn candidate_harvest_uses_the_owner_execute_bit() {
         fs::write(&file, b"payload").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
     }
-    let cut = harvest(&basis, upper.path(), SpecialFiles::Error).unwrap();
+    let cut = harvest(&basis, upper.path(), SpecialFiles::Error, true).unwrap();
     for (name, expected) in [
         ("other", false),
         ("group", false),
@@ -437,7 +582,7 @@ fn kernel_upper_whiteout() {
     fs::write(merged.join("opaque/current"), b"new data").unwrap();
     fs::hard_link(merged.join("opaque/current"), merged.join("hardlink")).unwrap();
     symlink("hardlink", merged.join("alias")).unwrap();
-    let cut = harvest(&basis, &upper, SpecialFiles::Error).unwrap();
+    let cut = harvest(&basis, &upper, SpecialFiles::Error, true).unwrap();
     unmount(&merged, UnmountFlags::empty()).unwrap();
     unmount(stage.path(), UnmountFlags::empty()).unwrap();
 

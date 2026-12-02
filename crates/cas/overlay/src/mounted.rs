@@ -9,7 +9,7 @@ use composefs::mount::mount_at;
 use covalence_cas_checked::View;
 use covalence_cas_mount::{readonly::ReadOnly, service::ChildMount};
 use covalence_cas_vfs::{InodeMetadata, Profile, Tree};
-use rustix::fs::CWD;
+use rustix::fs::{AtFlags, CWD, statat};
 use rustix::io::Errno;
 use rustix::mount::{
     FsMountFlags, FsOpenFlags, MountAttrFlags, UnmountFlags, fsconfig_create, fsconfig_set_flag,
@@ -85,26 +85,36 @@ impl Workspace {
     /// The old epoch stays available when preparation fails. If both attachment
     /// and rollback fail, retrying the cut uses the retained old upper directory.
     pub fn cut(&mut self, base: Base, special: SpecialFiles) -> Result<Cut, Error> {
-        let cut = harvest_with_root(
-            &self.epoch.basis,
-            &self.epoch.upper,
-            special,
-            self.epoch.initial_root,
-            Some(self.user_xattr),
-        )?;
-        let (next, mount) =
-            Epoch::prepare(cut.result.clone(), base, &self.scratch, self.user_xattr)?;
-        if self.attached {
-            unmount(&self.target, UnmountFlags::empty()).map_err(io::Error::from)?;
-            self.attached = false;
+        let was_attached = self.attached;
+        if was_attached {
+            self.unmount()?;
         }
-        if let Err(error) = mount_at(mount, CWD, &self.target) {
-            self.attached = self.epoch.attach(&self.target, self.user_xattr).is_ok();
-            return Err(io::Error::from(error).into());
+        let step = (|| -> Result<(Cut, Epoch), Error> {
+            let cut = harvest_with_root(
+                &self.epoch.basis,
+                &self.epoch.upper,
+                special,
+                self.epoch.initial_root,
+                self.user_xattr,
+            )?;
+            let (next, mount) =
+                Epoch::prepare(cut.result.clone(), base, &self.scratch, self.user_xattr)?;
+            mount_at(mount, CWD, &self.target).map_err(io::Error::from)?;
+            Ok((cut, next))
+        })();
+        match step {
+            Ok((cut, next)) => {
+                self.attached = true;
+                self.epoch = next;
+                Ok(cut)
+            }
+            Err(error) => {
+                if was_attached {
+                    self.attached = self.epoch.attach(&self.target, self.user_xattr).is_ok();
+                }
+                Err(error)
+            }
         }
-        self.attached = true;
-        self.epoch = next;
-        Ok(cut)
     }
 
     /// Unmount the workspace, leaving it owned by this handle if it is busy.
@@ -246,14 +256,16 @@ impl Epoch {
         Ok((epoch, mount))
     }
 
-    fn start_overlay(&mut self, user_xattr: bool) -> io::Result<OwnedFd> {
-        let mount = self.detached_overlay(user_xattr)?;
+    fn start_overlay(&mut self, user_xattr: bool) -> Result<OwnedFd, Error> {
+        let mount = self.detached_overlay(user_xattr).map_err(io::Error::from)?;
         let profile = self.basis.profile();
         if profile.has_timestamps() {
             // OverlayFS can set its UUID xattr on the upper root at mount
             // creation. Capture the baseline after that ctime change and
             // before attaching the mount where clients can mutate it.
-            self.initial_root = Some(metadata(profile, &fs::metadata(&self.upper)?));
+            let root =
+                statat(CWD, &self.upper, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+            self.initial_root = Some(metadata(profile, &root)?);
         }
         Ok(mount)
     }
@@ -290,8 +302,12 @@ impl Epoch {
         fsmount(
             &options,
             FsMountFlags::FSMOUNT_CLOEXEC,
-            MountAttrFlags::empty(),
+            Self::mount_attr_flags(),
         )
+    }
+
+    const fn mount_attr_flags() -> MountAttrFlags {
+        MountAttrFlags::MOUNT_ATTR_NOSUID.union(MountAttrFlags::MOUNT_ATTR_NODEV)
     }
 
     fn attach(&self, target: &Path, user_xattr: bool) -> io::Result<()> {
@@ -316,6 +332,64 @@ mod tests {
     use covalence_cas_trait::Cas;
     use covalence_cas_vfs::{Delta, InodeTimes, Timestamp};
     use rustix::mount::{MountFlags, mount};
+
+    #[test]
+    fn fsmount_uses_nosuid_and_nodev_flags() {
+        let flags = Epoch::mount_attr_flags();
+        assert!(flags.contains(MountAttrFlags::MOUNT_ATTR_NOSUID));
+        assert!(flags.contains(MountAttrFlags::MOUNT_ATTR_NODEV));
+    }
+
+    #[test]
+    fn cut_unmounts_before_harvest() {
+        let scratch = tempfile::tempdir().unwrap();
+        let [lower, upper, work, target] =
+            ["lower", "upper", "work", "target"].map(|name| scratch.path().join(name));
+        for path in [&lower, &upper, &work, &target] {
+            fs::create_dir(path).unwrap();
+        }
+        // Place a FIFO in `upper` that would cause `harvest_with_root` to return
+        // `Err(Error::SpecialFile)`. Because `target` is not an active mountpoint,
+        // `unmount(&self.target)` fails with `EINVAL` (an `Error::Io`) BEFORE
+        // `harvest_with_root` is ever reached.
+        rustix::fs::mkfifoat(CWD, upper.join("fifo"), rustix::fs::Mode::RUSR).unwrap();
+
+        let basis = Tree::empty(MemoryCas::default().into_dyn(), Profile::CANDIDATE).unwrap();
+        let mut workspace = Workspace {
+            target,
+            scratch: scratch.path().to_owned(),
+            user_xattr: true,
+            epoch: Epoch {
+                basis,
+                lower,
+                upper,
+                work,
+                initial_root: None,
+                mounted: None,
+                staging: None,
+            },
+            attached: true,
+        };
+
+        let result = workspace.cut(Base::Composefs, SpecialFiles::Error);
+        assert!(
+            matches!(result, Err(Error::Io { .. })),
+            "expected unmount Io error before harvest SpecialFile error"
+        );
+        assert!(
+            workspace.attached,
+            "failed unmount must leave workspace marked attached"
+        );
+
+        // When already detached (`attached == false`), `cut()` proceeds to harvest
+        // and hits the SpecialFile error on the FIFO.
+        workspace.attached = false;
+        let result = workspace.cut(Base::Composefs, SpecialFiles::Error);
+        assert!(
+            matches!(result, Err(Error::SpecialFile { .. })),
+            "expected harvest SpecialFile error when already detached"
+        );
+    }
 
     #[test]
     #[ignore = "requires a private mount namespace with tmpfs and OverlayFS authority"]
@@ -358,7 +432,7 @@ mod tests {
                 &epoch.upper,
                 SpecialFiles::Error,
                 epoch.initial_root,
-                Some(true),
+                true,
             )
             .unwrap()
         };
