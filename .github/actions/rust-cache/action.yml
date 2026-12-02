@@ -35,10 +35,8 @@ runs:
   using: composite
   steps:
     # rust-cache hashes every toolchain rustup lists into its key, and runner
-    # images differ in their preinstalled toolchains (20261122.23 ships rustc
-    # 1.100.0, 20261129.29 ships 1.100.1). A rustup home holding only the
-    # pinned toolchain gives the same key on every image, while keeping
-    # rust-cache's Cargo.lock and manifest hash and its fallback restore.
+    # images preinstall different ones. A rustup home holding only the pinned
+    # toolchain gives the same key on every image.
     - name: Install the pinned toolchain
       shell: bash
       env:

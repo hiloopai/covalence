@@ -129,13 +129,12 @@ JOBS: dict[str, tuple[str, ...] | str | None] = {
     "milawa": "prototypes/milawa-corpus/Cargo.toml",
     # prototypes/cas-provider-laws/replay/workspace_vectors/run.sh
     "replay": ("covalence-cas-workspace",),
-    # ci.yml's side jobs, which build outside the Nix shell, and the packages
-    # each one builds, tests or copies test files from. test_plan.py checks
-    # each against the paths and packages its steps name.
+    # ci.yml's side jobs: the packages each builds, tests or copies test files
+    # from. test_plan.py checks these against the paths its steps name.
     "independent-client": ("covalence-cas-mount",),
     "kernel-checker": (
         "covalence-lean-kernel-checker",
-        # The license policy, crates/python/about.toml.
+        # Its license step reads the policy in crates/python/about.toml.
         "covalence-python",
     ),
     "mounted-lookup-scale": ("covalence-cas-mount", "covalence-cas-mount-workspace"),

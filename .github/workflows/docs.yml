@@ -3,10 +3,9 @@ name: Docs
 on:
   push:
     branches: [main, develop]
-  # ci.yml already runs `glu doc` (in `glu ci`) on pull requests, with the same
-  # Nix shell and commit, but with more installed than this job has. Pull
-  # requests build the site here only when they change this workflow or what
-  # it builds with: the launcher, glu, the Nix shell or the toolchain pin.
+  # ci.yml already runs `glu doc` on pull requests in the same Nix shell, but
+  # with more installed than this job has, so build the site here only when
+  # this workflow or its build environment changes.
   pull_request:
     paths:
       - '.github/workflows/docs.yml'

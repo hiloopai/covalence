@@ -566,9 +566,8 @@ class ThisWorkspace(unittest.TestCase):
         return packages, files
 
     def test_side_jobs_follow_what_their_steps_read(self) -> None:
-        # A change to any package a job builds, to its dependencies or to a
-        # file its steps name must plan the job. The jobs that run `glu ci`
-        # build the whole workspace and are planned for any package.
+        # The jobs that run `glu ci` build the whole workspace and are planned
+        # for any package.
         jobs = workflow_jobs(".github/workflows/ci.yml")
         side: list[str] = [job for job in plan.JOBS if "glu ci" not in jobs[job]]
         self.assertLessEqual(

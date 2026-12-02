@@ -42,8 +42,6 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # Cache keys name the runner OS, architecture and image, and the exact
-      # rustc that rust-toolchain.toml selects.
       - name: Name the caches
         id: keys
         if: inputs.cache
@@ -52,11 +50,8 @@ jobs:
           echo "$rustc"
           hash=$(printf '%s' "$rustc" | sha256sum | cut -c1-16)
           echo "prefix=$RUNNER_OS-$RUNNER_ARCH-${ImageOS:-unknown-image}-rustc-$hash" >> "$GITHUB_OUTPUT"
-      # The dependency builds of the last push to main whose Cargo.lock matches
-      # exactly. A pull request whose lockfile differs restores the newest
-      # build for the same prefix instead, and Cargo rebuilds what changed;
-      # the writer never does. Workspace crates always rebuild, because the
-      # checkout is newer.
+      # A pull request whose Cargo.lock differs falls back to the newest build
+      # for the same prefix, and Cargo rebuilds what changed.
       - name: Restore dependency builds
         id: deps
         if: inputs.cache

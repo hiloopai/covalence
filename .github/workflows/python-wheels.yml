@@ -119,11 +119,8 @@ jobs:
         env:
           CONTAINER: ${{ matrix.container }}
         run: echo "key=$(printf %s "$CONTAINER" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      # Restore the dependency builds of the last push to main with the same
-      # build image, pinned toolchain and Cargo.lock. A pull request whose
-      # lockfile differs restores the newest build for the same image and
-      # toolchain instead; the writer never does. Workspace crates always
-      # rebuild, because the checkout is newer.
+      # A pull request whose Cargo.lock differs falls back to the newest build
+      # for the same image and toolchain, and Cargo rebuilds what changed.
       - name: Restore dependency builds
         id: deps
         if: matrix.container && !startsWith(github.ref, 'refs/tags/')
@@ -154,7 +151,6 @@ jobs:
           enable-cache: false
       # Install into clean venvs at the abi3 floor and a current Python, and run
       # the acceptance tests from outside the source tree.
-      # The limit the separate test job had.
       - name: Smoke-test the wheel
         timeout-minutes: 15
         working-directory: ${{ runner.temp }}
@@ -240,12 +236,9 @@ jobs:
         id: image
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         run: echo "key=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
-      # The sdist builds outside the checkout, into target/sdist. Restore the
-      # crates.io dependency builds of the last push to main with the same
-      # runner, toolchain and Cargo.lock; a pull request whose lockfile
-      # differs restores the newest build for the same runner and toolchain.
-      # The sdist's own crates always build from the archive. Release tags
-      # build without the cache.
+      # The sdist builds outside the checkout, into target/sdist. A pull
+      # request whose Cargo.lock differs falls back to the newest build for
+      # the same runner and toolchain.
       - name: Restore dependency builds
         id: deps
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}

@@ -30,9 +30,8 @@ jobs:
     timeout-minutes: 75
     env:
       # Pull requests and pushes to main build only the package, which holds
-      # only the WebAssembly bindings; ci.yml builds and tests the rest of the
-      # workspace. Release tags and manual runs first build every release
-      # artifact (`glu build --release`), as before.
+      # only the WebAssembly bindings; ci.yml tests the rest of the workspace.
+      # Release tags and manual runs build every release artifact first.
       ARTIFACTS: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'js' || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -47,16 +46,14 @@ jobs:
         with:
           install_url: https://releases.nixos.org/nix/nix-2.34.8/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      # Install the pinned toolchain (with the proof WebAssembly targets) and,
-      # in the package-only lane, restore the dependency builds that the last
-      # push to main saved. Pull requests, forks included, only read them. The
-      # cache holds compiled crates.io dependencies, not workspace crates or
-      # credentials, and a miss only means a cold build.
+      # Pull requests, forks included, only read main's dependency cache. It
+      # holds compiled crates.io dependencies, not workspace crates or
+      # credentials.
       - uses: ./.github/actions/rust-cache
         with:
           targets: wasm32-wasip2,wasm32-unknown-unknown
           cache: ${{ env.ARTIFACTS == 'js' }}
-      # Releases and manual runs keep building wasm-bindgen from source.
+      # Releases and manual runs build wasm-bindgen from source.
       - uses: ./.github/actions/wasm-bindgen
         if: env.ARTIFACTS == 'js'
       # glu builds the package into target/glu/js and checks that

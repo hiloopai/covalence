@@ -14,9 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The Lake lane runs on every change. The plan below routes every other job,
-  # including the kernel checker, the independent client and the mounted
-  # filesystem jobs, which build outside the Nix shell.
+  # The Lake lane runs on every change; the plan job routes every other job.
   lake:
     uses: ./.github/workflows/ci-lake.yml
   kernel-checker:
@@ -34,8 +32,7 @@ jobs:
           persist-credentials: false
       - run: bash crates/cas/mount/clients/independent/check.sh
   # Pull requests to main run the jobs and Rust test shards that
-  # tools/glu/plan.py selects for the change; other runs plan every job. The check
-  # job fails unless each planned job passed and every other job was skipped.
+  # tools/glu/plan.py selects for the change; other runs plan every job.
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -187,8 +184,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-shell
-      # As in js-package.yml: pull requests install the verified release
-      # binary; other runs build wasm-bindgen from source.
+      # Other events build wasm-bindgen from source.
       - uses: ./.github/actions/wasm-bindgen
         if: github.event_name == 'pull_request'
       - name: Build and test the JavaScript package

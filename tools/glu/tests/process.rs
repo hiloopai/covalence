@@ -234,7 +234,6 @@ fn ci_stops_and_preserves_child_failure() {
     assert_eq!(fixture.args(), ["fmt", "--all", "--", "--check"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Cargo failed"));
-    // Each step reports its wall time, failed or not.
     assert!(stderr.contains("glu: check failed in "), "{stderr}");
     assert!(stderr.contains("glu: ci failed in "), "{stderr}");
 }
@@ -760,7 +759,6 @@ fn shards_build_the_workspace_tests_and_run_only_their_binaries() {
             runner.display()
         )
     );
-    // The shard's feature variants.
     assert_eq!(
         commands[3..],
         [
