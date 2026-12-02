@@ -37,6 +37,7 @@ members = [
     "crates/app/cli",
     "crates/app/wiki",
     "crates/app/lit",
+    "crates/app/lit-cli",
     "crates/app/prover",
     "crates/cas/object-index", "crates/cas/qr",
     "crates/cas/vfs",
@@ -125,6 +126,7 @@ rustc-hash = "2.1"
 rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tempfile = "3.27.0"
 thiserror = "2.0.20"
 tiny_http = "0.12"
 toml = "1.1"
@@ -160,6 +162,7 @@ covalence-lib-sqlite = { path = "crates/lib/sqlite", version = "=0.1.0-dev.12" }
 covalence-sqlite-cas = { path = "crates/sqlite/cas", version = "=0.1.0-dev.12" }
 
 # Unpublished crates.
+covalence-app-lit = { path = "crates/app/lit" }
 covalence-cas-car = { path = "crates/cas/car" }
 covalence-cas-redb = { path = "crates/cas/redb" }
 covalence-cas-profile = { path = "crates/cas/profile" }

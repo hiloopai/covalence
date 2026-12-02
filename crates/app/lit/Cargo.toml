@@ -13,6 +13,8 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
+tempfile.workspace = true
+unicode-normalization = "0.1"
 covalence-cas-car.workspace = true
 covalence-cas-memory.workspace = true
 covalence-cas-fs = { path = "../../cas/fs" }

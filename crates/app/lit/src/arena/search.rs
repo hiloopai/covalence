@@ -180,6 +180,63 @@ mod tests {
     use covalence_cas_object_index::{Commit, Limits};
     use covalence_sqlite_search::Entry;
 
+    #[test]
+    fn car_rejects_an_inline_selector_ambiguous_at_the_cited_cut() {
+        let cas: Arc<dyn Cas> = Arc::new(MemoryCas::default());
+        let root = Arena::create(cas.clone(), default_domain_id()).unwrap();
+        let manifest = crate::IngestManifest::parse(r#"
+schema: vc.cov.lit.ingest-manifest.v1
+works:
+  - {slug: shared, title: Shared work, work_kind: paper}
+notes:
+  - {slug: shared, title: Shared note, note_kind: reading_note, author: reader, body: Plain}
+  - {slug: reference, title: Reference, note_kind: reading_note, author: reader, body: '[[work:shared]]'}
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let valid = root
+            .apply_manifest(manifest, dir.path(), false)
+            .unwrap()
+            .arena;
+        valid.verify(LIMITS).unwrap();
+
+        let (id, _) = valid.resolve_selector("reference").unwrap();
+        let mut rows = super::super::read_rows(cas.clone(), &valid.state, valid.domain()).unwrap();
+        let row = rows.get_mut(&id).unwrap();
+        let Entity::Note(note) = &mut row.entity else {
+            panic!()
+        };
+        let (body_link, body_inline) = ingest_body(&*cas, "[[shared]]").unwrap();
+        note.body_link = body_link;
+        note.body_inline = body_inline;
+        note.outbound_refs[0].token = "shared".into();
+        let value = row.entity.to_value().unwrap();
+        row.cid = value.cid().unwrap();
+        let cut = Arena::write(
+            cas,
+            valid.domain(),
+            Some(valid.head()),
+            valid.state.put(id, &value).unwrap(),
+            &rows,
+            &valid.relations().unwrap(),
+            None,
+        )
+        .unwrap();
+        let archive = cut.export_car(&CarV2WriteOptions::default()).unwrap();
+        let error = Arena::import_car(
+            Arc::new(MemoryCas::default()),
+            &archive[..],
+            &CarLimits::default(),
+            LIMITS,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("inline reference differs from its cited selector")
+        );
+    }
+
     const LIMITS: Limits = Limits {
         blocks: 1000,
         bytes: 8 * 1024 * 1024,
@@ -197,6 +254,7 @@ mod tests {
                     title: "Note".into(),
                     note_kind: NoteKind::Evergreen,
                     targets: vec![],
+                    moria_work: None,
                     body_format: BodyFormat::Plain,
                     body_inline,
                     body_link,

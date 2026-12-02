@@ -1,0 +1,29 @@
+[package]
+name = "covalence-app-lit-cli"
+description = "Command-line access to the Covalence literature arena"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "covalence-lit"
+path = "src/main.rs"
+
+[dependencies]
+covalence-app-lit.workspace = true
+covalence-cas-car.workspace = true
+covalence-cas-memory.workspace = true
+covalence-cas-sqlite.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-cli.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-error.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

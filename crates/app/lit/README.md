@@ -64,3 +64,69 @@ shared number as eight big-endian bytes.
 Each commit rebuilds the projections and search snapshot from the full
 current state. Archive import stages blocks in memory before opening and
 verifying the imported cut. Plan memory and storage budgets accordingly.
+
+## Ingestion manifests
+
+Use an ingestion manifest to add bibliographic data and text without building
+canonical records by hand. Specify `schema: vc.cov.lit.ingest-manifest.v1` in
+YAML or JSON. File and directory paths resolve relative to the manifest's
+directory. Absolute paths, parent traversal, and symbolic links in an input
+path are rejected.
+
+```
+use std::{path::Path, sync::Arc};
+use covalence_app_lit::{Arena, IngestManifest, default_domain_id};
+use covalence_cas_memory::MemoryCas;
+
+let arena = Arena::create(Arc::new(MemoryCas::default()), default_domain_id())?;
+let manifest = IngestManifest::parse(r#"
+schema: vc.cov.lit.ingest-manifest.v1
+works:
+  - {slug: mechanics, work_kind: book, title: Mechanics}
+notes:
+  - slug: equations
+    title: Canonical equations
+    note_kind: reading_note
+    author: reader
+    targets: ['mechanics@ch7.sec40:p132']
+    body: Check the derivation.
+"#)?;
+let applied = arena.apply_manifest(manifest, Path::new("."), false)?;
+assert_eq!(applied.assigned.len(), 2);
+assert_eq!(applied.arena.resolve_selector("#1")?.0, applied.assigned[0].object_id);
+# Ok::<(), covalence_app_lit::Error>(())
+```
+
+Selectors accept a shared number, slug, hexadecimal object ID, or the
+`doi:`, `arxiv:`, and `isbn:` prefixes. Cite an existing entity at the input
+head. Cite a new entity at an auxiliary cut with the staged records before
+the compiler adds their references. Use `work:<slug>`, `note:<slug>`,
+`distillation:<slug>`, or `collection:<slug>` when different families share
+a slug. Ambiguous identifiers require a number or object ID.
+
+Use `body_file` for notes or distillations and `guide_file` for collection
+guides. `add_items` and `remove_items` update collection membership. Work
+memberships in `collections` add items and produce `collects` relations.
+Works default to private-reference rights. Notes, distillations, and
+collections default to staff-internal rights. Both defaults disallow
+redistribution. A dry run validates the candidate in temporary storage and
+returns proposed assignments with the input head.
+
+Distillation source checks report metadata drift when bibliographic or
+discovery fields change while the material fields stay fixed. Work material
+includes its title, kind, abstract, table of contents, and artifact digests.
+Refreshing cuts rejects changed material unless forced. Forcing a refresh
+clears an artifact digest pin if the corresponding artifact is gone.
+
+## Moria catalogue transfer
+
+`import_moria_dir` reads a Moria `papers/` directory. The import verifies the
+declared size, SHA-256 and BLAKE3 of every archived file. The explicit mismatch
+option uses the measured values for subsequent exports.
+
+`export_moria_dir` writes the imported work and collection records with their
+original JSON, reading notes, guides and file bytes. The output directory
+must be absent or empty. Catalogue-level generated indexes and import receipts
+are outside the transfer. Original JSON and archived files stay linked from the arena through work
+updates and CARv2 transfer. This preserves arbitrary CSL fields, BibTeX,
+and extra metadata.

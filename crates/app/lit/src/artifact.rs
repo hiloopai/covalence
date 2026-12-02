@@ -75,7 +75,7 @@ pub fn ingest_body(cas: &dyn Cas, text: &str) -> Result<(Cid<Bdasl>, Option<Stri
     ))
 }
 
-fn put_raw(cas: &dyn Cas, bytes: &[u8]) -> Result<Cid<Bdasl>, Error> {
+pub(crate) fn put_raw(cas: &dyn Cas, bytes: &[u8]) -> Result<Cid<Bdasl>, Error> {
     let digest = blake3::hash(bytes);
     let cid = cas.put(bytes.to_vec().into()).context("store raw block")?;
     let typed =

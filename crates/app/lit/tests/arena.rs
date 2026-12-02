@@ -90,6 +90,9 @@ fn work(slug: &str, title: &str, work_kind: WorkKind) -> Work {
         csl: BTreeMap::new(),
         extra: BTreeMap::new(),
         artifacts: vec![],
+        moria_record: None,
+        moria_notes: None,
+        moria_artifacts: None,
         rights_default: rights(),
         status: status(),
     }
@@ -102,6 +105,7 @@ fn note(store: &dyn Cas, slug: &str, text: &str, targets: Vec<AnchoredRef>) -> N
         title: slug.into(),
         note_kind: NoteKind::Evergreen,
         targets,
+        moria_work: None,
         body_format: BodyFormat::Markdown,
         body_inline,
         body_link,
@@ -174,6 +178,8 @@ fn artifact(id: &str, stored: StoredArtifact) -> Artifact {
         blake3: stored.blake3,
         sha256: stored.sha256,
         version_label: None,
+        source_url: None,
+        retrieved_at: None,
         provenance: generation(),
         rights: rights(),
     }
@@ -445,6 +451,8 @@ fn book_collection_search_staleness_and_car_round_trip() {
         })
         .collect(),
         curator: "reader".into(),
+        guide_link: None,
+        moria_record: None,
         tags: vec!["geometry".into()],
         rights: rights(),
         status: status(),

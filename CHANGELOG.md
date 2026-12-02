@@ -22,6 +22,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   pinned citations, source staleness checks, exact index replay, full-text
   search snapshots, and CARv2 transfer.
 
+- `covalence-lit` applies YAML or JSON literature manifests, imports and
+  exports Moria papers catalogues, and queries and reviews arena records.
+  Use a local SQLite store or exchange complete arena cuts as CARv2.
+
 - Rust can pack Prolly branches across checkpoints using a shared CID dictionary
   and runs of unchanged children. The decoded Prolly cache stores compressed
   branches while preserving existing map CIDs and node records.

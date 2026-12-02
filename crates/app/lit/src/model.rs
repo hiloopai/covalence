@@ -30,6 +30,12 @@ pub enum EntityKind {
 pub enum WorkKind {
     /// Research paper.
     Paper,
+    /// A preliminary publication.
+    Preprint,
+    /// A distinct edition of a work.
+    Edition,
+    /// Conference proceedings.
+    Proceedings,
     /// Book.
     Book,
     /// Edited volume.
@@ -69,7 +75,14 @@ pub enum NoteKind {
     /// Comparison of sources.
     ComparativeNote,
     /// Correction.
+    #[serde(alias = "erratum")]
     ErratumNote,
+    /// A question for further study.
+    Question,
+    /// A summary of one or more sources.
+    Summary,
+    /// A note outside the other kinds.
+    Other,
     /// Review.
     ReviewNote,
 }
@@ -92,6 +105,8 @@ pub enum DistillationKind {
     ProofStrategyExtract,
     /// Formalization plan.
     FormalizationBlueprint,
+    /// A synthesis outside the other kinds.
+    Other,
 }
 
 /// How a record was written.
@@ -113,10 +128,12 @@ pub enum ReviewState {
     /// Awaiting review.
     Unreviewed,
     /// Passed automated checks.
+    #[serde(alias = "agent_checked")]
     AutomatedChecksPassed,
     /// Verified by a reviewer.
     HumanVerified,
     /// Flagged for revision.
+    #[serde(alias = "disputed")]
     NeedsRevision,
 }
 
@@ -180,6 +197,8 @@ pub enum BodyFormat {
     Markdown,
     /// Typst source.
     Typst,
+    /// LaTeX source.
+    Latex,
     /// Plain text.
     Plain,
 }
@@ -189,13 +208,18 @@ pub enum BodyFormat {
 #[serde(rename_all = "snake_case")]
 pub enum SourceRole {
     /// Primary source.
+    #[serde(alias = "primary")]
     PrimarySource,
     /// Supporting source.
+    #[serde(alias = "supporting")]
     SupportingSource,
     /// Contrasting source.
+    #[serde(alias = "contrasting")]
     ContrastingSource,
     /// Earlier distillation.
     PriorDistillation,
+    /// Background reading.
+    Background,
 }
 
 /// The form of a key claim.
@@ -225,6 +249,7 @@ pub enum ClaimKind {
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
     /// Component to containing work.
+    #[serde(alias = "chapter_of")]
     PartOf,
     /// Edition to earlier or parent work.
     EditionOf,
@@ -373,6 +398,7 @@ pub struct Rights {
     pub redistributable: bool,
     /// SPDX license identifier.
     #[serde(default)]
+    #[serde(alias = "license")]
     pub license_spdx: Option<String>,
     /// Additional rights information.
     #[serde(default)]
@@ -447,15 +473,18 @@ pub struct ExternalIds {
     pub doi: Option<String>,
     /// arXiv identifier.
     #[serde(default)]
+    #[serde(alias = "arxiv")]
     pub arxiv_base: Option<String>,
     /// arXiv-version identifier.
     #[serde(default)]
     pub arxiv_version: Option<String>,
     /// ISBN-13 identifier.
     #[serde(default)]
+    #[serde(alias = "isbn13")]
     pub isbn_13: Option<String>,
     /// ISBN-10 identifier.
     #[serde(default)]
+    #[serde(alias = "isbn10")]
     pub isbn_10: Option<String>,
     /// ISSN identifier.
     #[serde(default)]
@@ -490,6 +519,9 @@ pub struct ExternalIds {
     /// Web identifier.
     #[serde(default)]
     pub url: Option<String>,
+    /// Identifier in a Moria papers catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moria_id: Option<String>,
 }
 
 /// Publication details for a book or chapter.
@@ -516,6 +548,7 @@ pub struct BookMeta {
     pub chapter_number: Option<String>,
     /// Bibliographic page range.
     #[serde(default)]
+    #[serde(alias = "pages")]
     pub page_range: Option<String>,
     /// Total page count.
     #[serde(default)]
@@ -597,6 +630,12 @@ pub struct Artifact {
     /// Source version label.
     #[serde(default)]
     pub version_label: Option<String>,
+    /// URL from which this representation was retrieved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    /// Reported retrieval date or timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_at: Option<String>,
     /// Origin of the artifact.
     pub provenance: GenerationProvenance,
     /// Artifact access and redistribution metadata.
@@ -660,8 +699,30 @@ pub struct Work {
     pub artifacts: Vec<Artifact>,
     /// Default access and redistribution metadata.
     pub rights_default: Rights,
+    /// Original Moria work record stored as a raw JSON block.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::opt_link"
+    )]
+    pub moria_record: Option<Cid<Bdasl>>,
+    /// Original Moria reading notes stored as a raw UTF-8 block.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::opt_link"
+    )]
+    pub moria_notes: Option<Cid<Bdasl>>,
+    /// Original Moria artifacts when the arena work has been updated since import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moria_artifacts: Option<Vec<Artifact>>,
     /// Lifecycle status.
     pub status: EntityStatus,
+}
+impl Work {
+    pub(crate) fn archived_artifacts(&self) -> &[Artifact] {
+        self.moria_artifacts.as_deref().unwrap_or(&self.artifacts)
+    }
 }
 wire::record!(Work, "vc.cov.lit.work.v1");
 
@@ -689,6 +750,13 @@ pub struct Note {
     /// Annotated entities.
     #[serde(default)]
     pub targets: Vec<AnchoredRef>,
+    /// Work associated with a reading note created by a Moria import.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::opt_object"
+    )]
+    pub moria_work: Option<ObjectId>,
     /// Body media format.
     pub body_format: BodyFormat,
     /// Inline body text.
@@ -899,6 +967,20 @@ pub struct Collection {
     pub items: Vec<CollectionItem>,
     /// Curator identifier.
     pub curator: String,
+    /// Optional UTF-8 guide stored as a raw block.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::opt_link"
+    )]
+    pub guide_link: Option<Cid<Bdasl>>,
+    /// Original Moria collection record stored as a raw JSON block.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::opt_link"
+    )]
+    pub moria_record: Option<Cid<Bdasl>>,
     /// Discovery tags.
     #[serde(default)]
     pub tags: Vec<String>,

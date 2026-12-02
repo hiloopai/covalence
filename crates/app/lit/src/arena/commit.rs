@@ -4,7 +4,7 @@ use std::{
 };
 
 use covalence_cas_object_index::{
-    Commit,
+    Commit, ObjectIndex,
     citation::{BindingOutcome, verify_binding_with_value},
 };
 use covalence_cas_trait::Cas;
@@ -19,7 +19,7 @@ use crate::{
     invalid,
     model::*,
     parse_inline_refs,
-    validation::{edge_key, split_selector},
+    validation::edge_key,
     wire,
 };
 
@@ -48,132 +48,67 @@ fn insert_keys(
     }
 }
 
+fn moria_id(entity: &Entity) -> Option<&str> {
+    match entity {
+        Entity::Work(work) if work.moria_record.is_some() => work.external_ids.moria_id.as_deref(),
+        _ => None,
+    }
+}
+
+pub(super) struct Staged {
+    pub(super) state: ObjectIndex,
+    pub(super) rows: Rows,
+    pub(super) changed: BTreeSet<ObjectId>,
+    previous_refs: BTreeMap<ObjectId, Vec<InlineRef>>,
+    texts: BTreeMap<ObjectId, String>,
+}
+
 impl Arena {
     /// Apply all manifest changes to this head as one immutable commit.
     ///
     /// A batch that leaves records and relations unchanged returns the original head.
     pub fn commit_batch(&self, batch: BatchManifest) -> Result<Self, Error> {
-        let mut state = self.state.clone();
-        let mut rows = read_rows(self.cas.clone(), &state, self.domain())?;
-        let mut dedup = Dedup::new();
-        for (id, row) in &rows {
-            insert_keys(&mut dedup, dedup_keys(&row.entity), *id);
-        }
+        self.commit_with_message(batch, None)
+    }
 
+    pub(crate) fn commit_with_message(
+        &self,
+        mut batch: BatchManifest,
+        message: Option<String>,
+    ) -> Result<Self, Error> {
         let mut remaining_xorb_bytes = u64::MAX;
-        let mut works = batch.works;
-        for work in &mut works {
-            work.external_ids.normalize()?;
-            for artifact in &work.artifacts {
+        for work in &batch.works {
+            for artifact in work
+                .artifacts
+                .iter()
+                .chain(work.moria_artifacts.iter().flatten())
+            {
                 verify_artifact_with_budget(self.cas.clone(), artifact, &mut remaining_xorb_bytes)?;
             }
         }
-        let entities = works
-            .into_iter()
-            .map(|w| Entity::Work(Box::new(w)))
-            .chain(batch.notes.into_iter().map(|n| Entity::Note(Box::new(n))))
-            .chain(
-                batch
-                    .distillations
-                    .into_iter()
-                    .map(|d| Entity::Distillation(Box::new(d))),
-            )
-            .chain(
-                batch
-                    .collections
-                    .into_iter()
-                    .map(|c| Entity::Collection(Box::new(c))),
-            );
-        let mut changed = BTreeSet::new();
-        let mut previous_refs = BTreeMap::new();
-        let mut texts = BTreeMap::new();
-        for mut entity in entities {
-            let keys = dedup_keys(&entity);
-            let candidates: BTreeSet<_> = keys
-                .iter()
-                .filter_map(|k| dedup.get(k))
-                .flatten()
-                .copied()
-                .collect();
-            if candidates.len() > 1 {
-                return Err(invalid("identifiers match different works"));
-            }
-            let id = if let Some(&id) = candidates.first() {
-                id
-            } else {
-                let id = object_id_for_slug(entity.kind(), entity.slug());
-                if rows.contains_key(&id) {
-                    return Err(invalid("derived object identity is already in use"));
-                }
-                id
-            };
-            let old = rows.get(&id);
-            if let Some(old) = old {
-                if old.entity.kind() != entity.kind() {
-                    return Err(invalid("object identity belongs to a different family"));
-                }
-                previous_refs
-                    .entry(id)
-                    .or_insert_with(|| old.entity.refs().to_vec());
-            }
-            // Keep earlier identity keys until the whole batch is resolved.
-            insert_keys(&mut dedup, keys, id);
-            if let Some((cid, encoding, inline)) = entity.body() {
-                let text = body_text(self.cas.clone(), cid, encoding, inline)?;
-                let retained = old
-                    .filter(|row| {
-                        row.entity
-                            .body()
-                            .is_some_and(|(old_cid, _, _)| old_cid == cid)
-                    })
-                    .map_or_else(Vec::new, |row| row.entity.refs().to_vec());
-                set_body(&mut entity, inline_body(encoding, &text), retained);
-                texts.insert(id, text);
-            }
-            let value = entity.to_value()?;
-            state = state.put(id, &value).context("write entity")?;
-            let (next, number) = state
-                .attach(self.domain(), id)
-                .context("allocate arena number")?;
-            state = next;
-            rows.insert(
-                id,
-                Row {
-                    entity,
-                    number,
-                    cid: value.cid().context("compute entity CID")?,
-                },
-            );
-            changed.insert(id);
+        let relations = std::mem::take(&mut batch.relations);
+        let Staged {
+            mut state,
+            mut rows,
+            changed,
+            previous_refs,
+            texts,
+        } = self.stage(batch)?;
+        if changed.iter().any(|id| match &rows[id].entity {
+            Entity::Work(work) => work.moria_record.is_some(),
+            Entity::Collection(collection) => collection.moria_record.is_some(),
+            _ => false,
+        }) {
+            super::moria::validate_catalogue(&*self.cas, &rows)?;
         }
-        let mut slugs = BTreeMap::<_, Vec<_>>::new();
-        let mut numbers = BTreeMap::new();
-        for (id, row) in &rows {
-            slugs
-                .entry(row.entity.slug().to_owned())
-                .or_default()
-                .push(*id);
-            numbers.insert(row.number, *id);
-        }
+        let selectors = super::ingest::Selectors::new(&rows);
         let mut resolved = BTreeMap::new();
         let mut staged_cut = None;
+        let mut base_selectors = None;
         for (id, text) in texts {
             let mut refs = parse_inline_refs(&text);
             for (position, reference) in refs.iter_mut().enumerate() {
-                let (selector, locator) =
-                    split_selector(&reference.token).ok_or_else(|| invalid("inline selector"))?;
-                let target = if let Some(number) = selector.strip_prefix('#') {
-                    let number = number.parse().context("parse arena number")?;
-                    numbers
-                        .get(&number)
-                        .copied()
-                        .ok_or_else(|| invalid("unknown inline number"))?
-                } else {
-                    let Some([target]) = slugs.get(selector).map(Vec::as_slice) else {
-                        return Err(invalid("unknown or ambiguous inline slug"));
-                    };
-                    *target
-                };
+                let (target, locator) = selectors.resolve(&reference.token)?;
                 let row = &rows[&target];
                 let base_cid = self
                     .state
@@ -191,7 +126,21 @@ impl Arena {
                 let at_cut = if let Some(old) = old {
                     old.clone()
                 } else {
-                    if base_cid == Some(row.cid) {
+                    let matches_base = if base_cid == Some(row.cid) {
+                        if base_selectors.is_none() {
+                            let base_rows =
+                                read_rows(self.cas.clone(), &self.state, self.domain())?;
+                            base_selectors = Some(super::ingest::Selectors::new(&base_rows));
+                        }
+                        base_selectors
+                            .as_ref()
+                            .expect("base selectors initialized")
+                            .resolve(&reference.token)
+                            .is_ok_and(|binding| binding == (target, locator.clone()))
+                    } else {
+                        false
+                    };
+                    if matches_base {
                         AtCutCitation {
                             commit: self.head,
                             object: target,
@@ -253,7 +202,7 @@ impl Arena {
         }
         let old_relations = self.relations()?;
         let mut explicit = old_relations.explicit.clone();
-        explicit.extend(batch.relations);
+        explicit.extend(relations);
         let relations = derive_relations(&rows, explicit)?;
         if state.root() == self.state.root() && relations == old_relations {
             return Self::open(self.cas.clone(), self.head);
@@ -265,7 +214,158 @@ impl Arena {
             state,
             &rows,
             &relations,
+            message,
         )
+    }
+
+    pub(in crate::arena) fn stage(&self, batch: BatchManifest) -> Result<Staged, Error> {
+        let mut state = self.state.clone();
+        let mut rows = read_rows(self.cas.clone(), &state, self.domain())?;
+        let mut dedup = Dedup::new();
+        let mut moria_ids = BTreeMap::<String, BTreeSet<ObjectId>>::new();
+        for (id, row) in &rows {
+            insert_keys(&mut dedup, dedup_keys(&row.entity), *id);
+            if let Some(moria_id) = moria_id(&row.entity) {
+                moria_ids.entry(moria_id.into()).or_default().insert(*id);
+            }
+        }
+
+        let mut works = batch.works;
+        for work in &mut works {
+            work.external_ids.normalize()?;
+        }
+        let entities = works
+            .into_iter()
+            .map(|w| Entity::Work(Box::new(w)))
+            .chain(batch.notes.into_iter().map(|n| Entity::Note(Box::new(n))))
+            .chain(
+                batch
+                    .distillations
+                    .into_iter()
+                    .map(|d| Entity::Distillation(Box::new(d))),
+            )
+            .chain(
+                batch
+                    .collections
+                    .into_iter()
+                    .map(|c| Entity::Collection(Box::new(c))),
+            );
+        let mut changed = BTreeSet::new();
+        let mut previous_refs = BTreeMap::new();
+        let mut texts = BTreeMap::new();
+        for mut entity in entities {
+            let keys = dedup_keys(&entity);
+            let imported_id = moria_id(&entity);
+            let candidates = match imported_id {
+                Some(id) => moria_ids
+                    .get(id)
+                    .or_else(|| dedup.get(&keys[0]))
+                    .cloned()
+                    .unwrap_or_default(),
+                None => keys
+                    .iter()
+                    .filter_map(|key| dedup.get(key))
+                    .flatten()
+                    .copied()
+                    .collect(),
+            };
+            if candidates.len() > 1 {
+                return Err(invalid("identifiers match different works"));
+            }
+            let id = if let Some(&id) = candidates.first() {
+                id
+            } else {
+                let id = object_id_for_slug(entity.kind(), entity.slug());
+                if rows.contains_key(&id) {
+                    return Err(invalid("derived object identity is already in use"));
+                }
+                id
+            };
+            let old = rows.get(&id);
+            if let Some(old) = old {
+                if old.entity.kind() != entity.kind() {
+                    return Err(invalid("object identity belongs to a different family"));
+                }
+                if let (Entity::Work(work), Entity::Work(previous)) = (&mut entity, &old.entity)
+                    && previous.moria_record.is_some()
+                {
+                    if work.moria_record.is_some() {
+                        if work.external_ids.moria_id != previous.external_ids.moria_id {
+                            return Err(invalid("slug belongs to a different Moria work"));
+                        }
+                        work.slug.clone_from(&previous.slug);
+                    } else {
+                        work.moria_record = previous.moria_record;
+                        work.moria_notes = previous.moria_notes;
+                        work.external_ids
+                            .moria_id
+                            .clone_from(&previous.external_ids.moria_id);
+                        work.moria_artifacts = Some(previous.archived_artifacts().to_vec());
+                    }
+                }
+                if let (Entity::Note(note), Entity::Note(previous)) = (&mut entity, &old.entity)
+                    && note.moria_work.is_none()
+                    && let Some(owner) = previous.moria_work
+                {
+                    note.moria_work = Some(owner);
+                    if !note
+                        .targets
+                        .iter()
+                        .any(|target| target.target.object == owner)
+                    {
+                        note.targets.extend(
+                            previous
+                                .targets
+                                .iter()
+                                .filter(|target| target.target.object == owner)
+                                .cloned(),
+                        );
+                    }
+                }
+                previous_refs
+                    .entry(id)
+                    .or_insert_with(|| old.entity.refs().to_vec());
+            }
+            // Keep earlier identity keys until the whole batch is resolved.
+            insert_keys(&mut dedup, dedup_keys(&entity), id);
+            if let Some(moria_id) = moria_id(&entity) {
+                moria_ids.entry(moria_id.into()).or_default().insert(id);
+            }
+            if let Some((cid, encoding, inline)) = entity.body() {
+                let text = body_text(self.cas.clone(), cid, encoding, inline)?;
+                let retained = old
+                    .filter(|row| {
+                        row.entity
+                            .body()
+                            .is_some_and(|(old_cid, _, _)| old_cid == cid)
+                    })
+                    .map_or_else(Vec::new, |row| row.entity.refs().to_vec());
+                set_body(&mut entity, inline_body(encoding, &text), retained);
+                texts.insert(id, text);
+            }
+            let value = entity.to_value()?;
+            state = state.put(id, &value).context("write entity")?;
+            let (next, number) = state
+                .attach(self.domain(), id)
+                .context("allocate arena number")?;
+            state = next;
+            rows.insert(
+                id,
+                Row {
+                    entity,
+                    number,
+                    cid: value.cid().context("compute entity CID")?,
+                },
+            );
+            changed.insert(id);
+        }
+        Ok(Staged {
+            state,
+            rows,
+            changed,
+            previous_refs,
+            texts,
+        })
     }
 }
 
@@ -327,6 +427,13 @@ pub(super) fn validate_links(
             for r in &n.targets {
                 verify(&r.target, r.at_cut.as_ref())?;
             }
+            if let Some(id) = n.moria_work
+                && (!matches!(rows.get(&id).map(|row| &row.entity),
+                    Some(Entity::Work(work)) if work.moria_record.is_some())
+                    || !n.targets.iter().any(|target| target.target.object == id))
+            {
+                return Err(invalid("invalid Moria note work association"));
+            }
         }
         Entity::Distillation(d) => {
             for r in &d.sources {
@@ -351,8 +458,21 @@ pub(super) fn validate_links(
             for r in &c.items {
                 verify(&r.target, r.at_cut.as_ref())?;
             }
+            if let Some(guide) = c.guide_link {
+                body_text(cas.clone(), guide, BodyEncoding::Raw, None)?;
+            }
+            if let Some(record) = c.moria_record {
+                crate::artifact::raw(&*cas, record)?;
+            }
         }
-        Entity::Work(_) => {}
+        Entity::Work(w) => {
+            if let Some(record) = w.moria_record {
+                crate::artifact::raw(&*cas, record)?;
+            }
+            if let Some(notes) = w.moria_notes {
+                body_text(cas.clone(), notes, BodyEncoding::Raw, None)?;
+            }
+        }
     }
     for reference in entity.refs() {
         let r = reference

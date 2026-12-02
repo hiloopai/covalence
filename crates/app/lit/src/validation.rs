@@ -114,9 +114,17 @@ impl ExternalIds {
     }
 }
 pub(crate) fn split_selector(token: &str) -> Option<(&str, Option<Locator>)> {
-    let (selector, location) = token
-        .split_once('@')
-        .map_or((token, None), |(a, b)| (a, Some(b)));
+    let (selector, location) = match token.rsplit_once('@') {
+        Some((doi, suffix)) if token.starts_with("doi:") => {
+            match parse_locator(suffix).filter(|_| normalize_doi(doi).is_some()) {
+                Some(locator) => (doi, Some(locator)),
+                None if normalize_doi(token).is_some() => (token, None),
+                None => return None,
+            }
+        }
+        Some((selector, suffix)) => (selector, Some(parse_locator(suffix)?)),
+        None => (token, None),
+    };
     if let Some(number) = selector.strip_prefix('#') {
         if number.starts_with('0')
             || !number.bytes().all(|b| b.is_ascii_digit())
@@ -124,16 +132,32 @@ pub(crate) fn split_selector(token: &str) -> Option<(&str, Option<Locator>)> {
         {
             return None;
         }
-    } else if !slug_valid(selector) {
+    } else if !slug_valid(selector)
+        && !(selector.len() == 64 && selector.bytes().all(|b| b.is_ascii_hexdigit()))
+        && ![
+            "doi:",
+            "arxiv:",
+            "isbn:",
+            "work:",
+            "note:",
+            "distillation:",
+            "collection:",
+        ]
+        .iter()
+        .any(|prefix| selector.starts_with(prefix))
+    {
         return None;
     }
-    let Some(text) = location else {
-        return Some((selector, None));
-    };
+    Some((selector, location))
+}
+
+fn parse_locator(text: &str) -> Option<Locator> {
     let mut loc = Locator::default();
-    let mut parts = text.split(':');
-    let first = parts.next()?;
-    if let Some(chapter) = first.strip_prefix("ch") {
+    let mut page = None;
+    if let Some(chapter) = text.strip_prefix("ch") {
+        let (chapter, tail) = chapter
+            .split_once(':')
+            .map_or((chapter, None), |(a, b)| (a, Some(b)));
         let (chapter, section) = chapter
             .split_once(".sec")
             .map_or((chapter, None), |(a, b)| (a, Some(b)));
@@ -142,14 +166,30 @@ pub(crate) fn split_selector(token: &str) -> Option<(&str, Option<Locator>)> {
         }
         loc.chapter = Some(chapter.into());
         loc.section = section.map(str::to_owned);
-        if let Some(page) = parts.next() {
-            loc.page_start = Some(page.strip_prefix('p')?.parse().ok()?);
+        if let Some(tail) = tail {
+            page = Some(tail.strip_prefix('p')?);
         }
+    } else if let Some(equation) = text.strip_prefix("eq") {
+        if !slug_valid(equation) {
+            return None;
+        }
+        loc.equation_label = Some(equation.into());
     } else {
-        loc.page_start = Some(first.strip_prefix('p')?.parse().ok()?);
+        page = Some(text.strip_prefix('p')?);
     }
-    parts.next().is_none().then_some((selector, Some(loc)))
+    if let Some(page) = page {
+        let (start, end) = page
+            .split_once('-')
+            .map_or((page, None), |(a, b)| (a, Some(b)));
+        loc.page_start = Some(start.parse().ok()?);
+        if let Some(end) = end {
+            loc.page_end = Some(end.parse().ok()?);
+        }
+        locator(Some(&loc)).ok()?;
+    }
+    Some(loc)
 }
+
 /// Extract bracketed number and slug selectors from a body.
 pub fn parse_inline_refs(mut text: &str) -> Vec<InlineRef> {
     let mut refs = Vec::new();
@@ -240,9 +280,21 @@ fn body(
     }
     Ok(())
 }
+fn raw_link(link: Option<covalence_lib_cid::Cid<covalence_lib_cid::Bdasl>>) -> bool {
+    link.is_none_or(|cid| matches!(cid.format(), Format::BLAKE3 | Format::SHA2_256))
+}
+
 impl Validate for Work {
     fn validate(&self) -> Result<(), Error> {
         identity(&self.slug, &self.title, &self.status, &self.rights_default)?;
+        require(
+            raw_link(self.moria_record)
+                && (self.moria_record.is_none() || self.external_ids.moria_id.is_some())
+                && raw_link(self.moria_notes)
+                && ((self.moria_artifacts.is_none() && self.moria_notes.is_none())
+                    || self.moria_record.is_some()),
+            "Moria work record link",
+        )?;
         let mut ids = self.external_ids.clone();
         ids.normalize()?;
         require(
@@ -351,6 +403,10 @@ impl Validate for Distillation {
 impl Validate for Collection {
     fn validate(&self) -> Result<(), Error> {
         identity(&self.slug, &self.title, &self.status, &self.rights)?;
+        require(
+            raw_link(self.guide_link) && raw_link(self.moria_record),
+            "collection guide or Moria record link",
+        )?;
         for r in &self.items {
             anchor(&r.target, r.at_cut.as_ref(), r.locator.as_ref())?;
         }
@@ -411,10 +467,20 @@ mod tests {
             "#1@ch",
             "#1@p",
             "#1@p1:p2",
+            "#1@p95-91",
+            "#1@eq",
+            "#1@ch7.sec40:p95-91",
         ] {
             assert!(split_selector(invalid).is_none(), "{invalid}");
         }
         assert_eq!(split_selector("my-slug"), Some(("my-slug", None)));
+        let (target, location) = split_selector("arxiv:2401.00001v2@p91-95").unwrap();
+        assert_eq!(target, "arxiv:2401.00001v2");
+        let location = location.unwrap();
+        assert_eq!(
+            (location.page_start, location.page_end),
+            (Some(91), Some(95))
+        );
     }
 
     #[test]

@@ -16,15 +16,21 @@ use crate::{
     indexes::{self, IndexKind},
     invalid,
     model::*,
-    parse_inline_refs,
-    validation::split_selector,
-    wire,
+    parse_inline_refs, wire,
 };
 
 const META_TAG: &str = "vc.cov.lit.commit-meta.v1";
 mod archive;
 mod commit;
+#[path = "ingest.rs"]
+mod ingest;
+#[path = "moria.rs"]
+mod moria;
 mod search;
+
+pub use covalence_cas_object_index::Limits as ArenaLimits;
+pub use ingest::*;
+pub use moria::*;
 
 use commit::{derive_relations, validate_links};
 use search::build_search;
@@ -178,10 +184,23 @@ pub(crate) struct Row {
 pub(crate) type Rows = BTreeMap<ObjectId, Row>;
 
 fn read_rows(cas: Arc<dyn Cas>, state: &ObjectIndex, domain: DomainId) -> Result<Rows, Error> {
+    let mut remaining_rows = u64::MAX;
+    read_rows_with_budget(cas, state, domain, &mut remaining_rows)
+}
+
+fn read_rows_with_budget(
+    cas: Arc<dyn Cas>,
+    state: &ObjectIndex,
+    domain: DomainId,
+    remaining_rows: &mut u64,
+) -> Result<Rows, Error> {
     let map = Map::open_read_through(cas.clone(), state.objects_root());
     let mut rows = Rows::new();
     let mut numbers = BTreeSet::new();
     for row in map.range(..).context("scan object map")? {
+        *remaining_rows = remaining_rows
+            .checked_sub(1)
+            .ok_or_else(|| invalid("cited selector row verification limit exceeded"))?;
         let (key, link) = row.context("read object entry")?;
         let id = ObjectId(O256::from_array(
             key.as_ref()
@@ -224,6 +243,7 @@ struct Metadata {
     relations: Cid<Bdasl>,
     indexes: BTreeMap<String, Cid<Bdasl>>,
     search: Cid<Bdasl>,
+    message: Option<String>,
 }
 
 fn take_link(fields: &mut BTreeMap<String, Value>, key: &'static str) -> Result<Cid<Bdasl>, Error> {
@@ -253,7 +273,14 @@ impl Metadata {
                     ),
                 ),
                 ("sqlite_index".into(), Value::Link(self.search)),
-            ]),
+            ])
+            .into_iter()
+            .chain(
+                self.message
+                    .iter()
+                    .map(|message| ("message".into(), Value::String(message.clone()))),
+            )
+            .collect(),
         )
     }
 
@@ -277,6 +304,11 @@ impl Metadata {
             .into_iter()
             .map(|kind| Ok((kind.name().into(), take_link(&mut indexes, kind.name())?)))
             .collect::<Result<_, Error>>()?;
+        let message = match fields.remove("message") {
+            Some(Value::String(message)) => Some(message),
+            None => None,
+            _ => return Err(invalid("commit message")),
+        };
         if !fields.is_empty() || !indexes.is_empty() {
             return Err(invalid("unexpected commit metadata fields"));
         }
@@ -285,6 +317,7 @@ impl Metadata {
             relations,
             indexes: links,
             search,
+            message,
         })
     }
 }
@@ -317,6 +350,7 @@ impl Arena {
                 explicit: vec![],
                 edges: vec![],
             },
+            None,
         )
     }
 
@@ -435,13 +469,25 @@ impl Arena {
     /// Verify reachable commit data, payloads, relations, and search and derived indexes.
     ///
     /// Decoded Xorb bytes from current artifacts and historical pins are bounded by
-    /// `limits.bytes` independently of the stored block bytes.
+    /// `limits.bytes` independently of the stored block bytes. Resolving cited
+    /// selectors is independently bounded by `limits.rows`.
     pub fn verify(&self, limits: Limits) -> Result<(), Error> {
+        self.verify_with_artifacts(limits, true)
+    }
+
+    /// Verify the cut and optionally check current artifact measurements and layouts.
+    ///
+    /// Historical artifact pins are always verified.
+    pub fn verify_with_artifacts(&self, limits: Limits, full_artifacts: bool) -> Result<(), Error> {
         ObjectIndex::admit_history(self.cas.clone(), self.head, limits)
             .context("admit arena history")?;
         self.verify_indexes()?;
         let rows = read_rows(self.cas.clone(), &self.state, self.domain())?;
+        moria::validate_catalogue(&*self.cas, &rows)?;
         let mut remaining_xorb_bytes = limits.bytes;
+        let mut remaining_cited_rows = limits.rows;
+        let mut cited_headers = BTreeMap::new();
+        let mut cited_selectors = BTreeMap::new();
         for row in rows.values() {
             validate_links(
                 self.cas.clone(),
@@ -449,8 +495,14 @@ impl Arena {
                 &row.entity,
                 &mut remaining_xorb_bytes,
             )?;
-            if let Entity::Work(work) = &row.entity {
-                for artifact in &work.artifacts {
+            if let Entity::Work(work) = &row.entity
+                && full_artifacts
+            {
+                for artifact in work
+                    .artifacts
+                    .iter()
+                    .chain(work.moria_artifacts.iter().flatten())
+                {
                     verify_artifact_with_budget(
                         self.cas.clone(),
                         artifact,
@@ -476,30 +528,37 @@ impl Arena {
                         .resolved
                         .as_ref()
                         .ok_or_else(|| invalid("unresolved inline reference"))?;
-                    let (selector, locator) = split_selector(&reference.token)
-                        .ok_or_else(|| invalid("inline reference selector"))?;
                     let cut = resolved
                         .at_cut
                         .as_ref()
                         .ok_or_else(|| invalid("inline reference lacks cut"))?;
-                    let bound = match selector.strip_prefix('#') {
-                        Some(number) => {
-                            let number = number.parse().context("parse arena number")?;
-                            let header = Commit::open(&*self.cas, cut.commit)
-                                .context("open inline reference cut")?;
-                            let state = ObjectIndex::open(self.cas.clone(), header.state)
-                                .context("open inline reference state")?;
-                            state
-                                .identify(self.domain(), number)
-                                .context("resolve inline number at cut")?
-                                == Some(resolved.target.object)
-                        }
-                        None => {
-                            Entity::from_value(&wire::load(&*self.cas, cut.value)?)?.slug()
-                                == selector
-                        }
-                    };
-                    if !bound || resolved.locator != locator {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        cited_headers.entry(cut.commit)
+                    {
+                        let header = Commit::open(&*self.cas, cut.commit)
+                            .context("open inline reference cut")?;
+                        entry.insert(header.state);
+                    }
+                    let cited_state = cited_headers[&cut.commit];
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        cited_selectors.entry(cited_state)
+                    {
+                        let state = ObjectIndex::open(self.cas.clone(), cited_state)
+                            .context("open inline reference state")?;
+                        let rows = read_rows_with_budget(
+                            self.cas.clone(),
+                            &state,
+                            self.domain(),
+                            &mut remaining_cited_rows,
+                        )?;
+                        entry.insert(ingest::Selectors::new(&rows));
+                    }
+                    let bound = cited_selectors[&cited_state]
+                        .resolve(&reference.token)
+                        .is_ok_and(|(object, locator)| {
+                            object == resolved.target.object && locator == resolved.locator
+                        });
+                    if !bound {
                         return Err(invalid("inline reference differs from its cited selector"));
                     }
                 }
@@ -522,7 +581,16 @@ impl Arena {
                 let status = match current {
                     None => Staleness::MissingSource,
                     Some(cid) if cid == source.at_cut.value => Staleness::Fresh,
-                    Some(cid) => Staleness::Stale { current: cid },
+                    Some(cid) => {
+                        let previous =
+                            Entity::from_value(&wire::load(&*self.cas, source.at_cut.value)?)?;
+                        let current = Entity::from_value(&wire::load(&*self.cas, cid)?)?;
+                        if same_material(&previous, &current) {
+                            Staleness::MetadataDrift { current: cid }
+                        } else {
+                            Staleness::Stale { current: cid }
+                        }
+                    }
                 };
                 Ok(SourceStaleness {
                     source: source.at_cut.clone(),
@@ -539,6 +607,7 @@ impl Arena {
         state: ObjectIndex,
         rows: &Rows,
         relations: &RelationSet,
+        message: Option<String>,
     ) -> Result<Self, Error> {
         let relation_cid = wire::store(&*cas, &relations.to_value()?)?;
         let source = state.objects_root();
@@ -549,6 +618,7 @@ impl Arena {
             relations: relation_cid,
             indexes,
             search,
+            message,
         };
         let head = Commit {
             state: state.root(),
@@ -566,12 +636,61 @@ impl Arena {
     }
 }
 
+// Compare the fields a reader can use as source material. Discovery,
+// provenance and review fields can change independently of the material.
+fn same_material(previous: &Entity, current: &Entity) -> bool {
+    match (previous, current) {
+        (Entity::Work(a), Entity::Work(b)) => {
+            let artifacts = |w: &Work| {
+                w.artifacts
+                    .iter()
+                    .map(|a| (a.artifact_id.clone(), a.blake3))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            a.work_kind == b.work_kind
+                && a.title == b.title
+                && a.abstract_text == b.abstract_text
+                && a.toc == b.toc
+                && artifacts(a) == artifacts(b)
+        }
+        (Entity::Note(a), Entity::Note(b)) => {
+            a.body_link == b.body_link
+                && a.body_format == b.body_format
+                && a.note_kind == b.note_kind
+                && a.targets == b.targets
+                && a.outbound_refs == b.outbound_refs
+        }
+        (Entity::Distillation(a), Entity::Distillation(b)) => {
+            a.body_link == b.body_link
+                && a.body_format == b.body_format
+                && a.body_encoding == b.body_encoding
+                && a.distillation_kind == b.distillation_kind
+                && a.sources == b.sources
+                && a.outbound_refs == b.outbound_refs
+                && a.key_claims == b.key_claims
+                && a.summary == b.summary
+                && a.assumptions == b.assumptions
+                && a.proof_or_method_sketch == b.proof_or_method_sketch
+                && a.open_questions == b.open_questions
+        }
+        (Entity::Collection(a), Entity::Collection(b)) => {
+            a.guide_link == b.guide_link && a.items == b.items
+        }
+        _ => false,
+    }
+}
+
 /// The current state of a previously pinned source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Staleness {
     /// The current source CID equals the pinned CID.
     Fresh,
-    /// The current source CID differs.
+    /// The source record changed while its material content stayed the same.
+    MetadataDrift {
+        /// The source CID at the arena head.
+        current: Cid<Bdasl>,
+    },
+    /// The source material changed.
     Stale {
         /// The source CID at the arena head.
         current: Cid<Bdasl>,
