@@ -1,6 +1,7 @@
 """Regression cases for the CI planner, on a small workspace and on this one."""
 
 import contextlib
+import fnmatch
 import io
 import json
 import os
@@ -371,9 +372,36 @@ class Verdicts(Small):
 
 
 LITERAL = re.compile(r"""["']([^"'\s]*/[^"'\s]*)["']""")
+# A Cargo package selection, or a manifest, on a job's command line.
+SELECTION: re.Pattern[str] = re.compile(r"(?:-p|--package|--manifest-path)[ =](\S+)")
+
+
+def braces(word: str) -> list[str]:
+    """`word` with its first `{a,b}` group expanded, recursively."""
+    match = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    if not match:
+        return [word]
+    head, tail = word[: match.start()], word[match.end():]
+    return [out for part in match.group(1).split(",") for out in braces(head + part + tail)]
+
+
+def workflow_jobs(path: str) -> dict[str, str]:
+    """Each job of the workflow at `path`, by id, as the text of its block."""
+    text = (ROOT / path).read_text()
+    body = text[text.index("\njobs:\n"):]
+    starts = list(re.finditer(r"^  ([a-z][a-z0-9-]*):\n", body, re.M))
+    return {
+        match.group(1): body[match.start(): starts[i + 1].start() if i + 1 < len(starts) else len(body)]
+        for i, match in enumerate(starts)
+    }
 
 
 class ThisWorkspace(unittest.TestCase):
+    workspace: plan.Workspace
+    files: list[str]
+    tracked: set[str]
+    dirs: set[str]
+
     @classmethod
     def setUpClass(cls):
         cls.workspace = plan.load_workspace()
@@ -493,6 +521,102 @@ class ThisWorkspace(unittest.TestCase):
         self.assertEqual(re.findall(r"-p (\S+)", script), list(plan.JOBS["replay"]))
         self.assertIn("covalence-cas-prolly", self.workspace.path_dependencies(plan.JOBS["milawa"]))
 
+    def job_text(self, job: str) -> str:
+        """A ci.yml job's steps, with the reusable workflow and the repository
+        scripts that they run. A script's `$here` reads as its directory."""
+        text: str = workflow_jobs(".github/workflows/ci.yml")[job]
+        for called in re.findall(r"uses: \./(\.github/workflows/\S+)", text):
+            text += "".join(workflow_jobs(called).values())
+        for script in re.findall(r"[\w./-]+\.sh\b", text):
+            if script in self.tracked:
+                here = str(Path(script).parent)
+                text += re.sub(r"\$\{?here\b\}?", here, (ROOT / script).read_text())
+        return text
+
+    def requirements(self, job: str) -> tuple[set[str], set[str]]:
+        """The packages a job builds or tests, with their dependencies, and
+        the tracked files its steps name."""
+        text = self.job_text(job)
+        packages: set[str] = set()
+        for selected in SELECTION.findall(text):
+            if selected.endswith("Cargo.toml"):
+                owner = self.workspace.owner(str(Path(selected).parent))
+                packages |= {owner} if owner else self.workspace.path_dependencies(selected)
+            else:
+                packages.add(selected)
+        self.assertLessEqual(packages, set(self.workspace.dirs), job)
+        forward: dict[str, set[str]] = {name: {self.workspace.by_dir[p] for p in paths if p in self.workspace.by_dir}
+                   for name, paths in self.workspace.deps.items()}
+        stack = list(packages)
+        while stack:
+            for dep in forward[stack.pop()] - packages:
+                packages.add(dep)
+                stack.append(dep)
+        files: set[str] = set()
+        for word in re.split(r"[\s\"'=]+", text):
+            for name in braces(word.strip("$(){}`;|&").removeprefix("./")):
+                if not name.strip("*/."):
+                    continue
+                name = os.path.normpath(name)
+                files |= {
+                    path for path in self.tracked
+                    if path == name or path.startswith(name.rstrip("/") + "/")
+                    or ("*" in name and fnmatch.fnmatchcase(path, name))
+                }
+        return packages, files
+
+    def test_side_jobs_follow_what_their_steps_read(self) -> None:
+        # A change to any package a job builds, to its dependencies or to a
+        # file its steps name must plan the job. The jobs that run `glu ci`
+        # build the whole workspace and are planned for any package.
+        jobs = workflow_jobs(".github/workflows/ci.yml")
+        side: list[str] = [job for job in plan.JOBS if "glu ci" not in jobs[job]]
+        self.assertLessEqual(
+            {"independent-client", "kernel-checker", "mounted-lookup-scale", "mounted-overlayfs",
+             "mounted-replay", "milawa", "replay"},
+            set(side),
+        )
+        for job in side:
+            packages, files = self.requirements(job)
+            with self.subTest(job=job):
+                self.assertTrue(packages)
+                self.assertTrue(files)
+                missed: list[str] = [
+                    name for name in sorted(packages)
+                    if job not in plan.plan(self.workspace, modified(f"{self.workspace.dirs[name]}/src/x.rs"))["jobs"]
+                ]
+                missed += [
+                    path for path in sorted(files)
+                    if job not in plan.plan(self.workspace, modified(path))["jobs"]
+                ]
+                self.assertEqual(missed, [])
+
+    def test_side_jobs_skip_changes_they_cannot_read(self) -> None:
+        side: list[str] = ["independent-client", "kernel-checker", "mounted-lookup-scale",
+                "mounted-overlayfs", "mounted-replay"]
+
+        def planned(path: str) -> list[str]:
+            value = plan.plan(self.workspace, modified(path))
+            plan.check_plan(value)
+            self.assertFalse(value["full"], path)
+            return [job for job in side if job in value["jobs"]]
+
+        self.assertEqual(planned("crates/math/hol/src/lib.rs"), [])
+        self.assertEqual(planned("crates/cas/overlay/src/lib.rs"), ["mounted-overlayfs"])
+        self.assertEqual(planned("crates/lean/kernel-checker/src/main.rs"), ["kernel-checker"])
+        self.assertEqual(planned("crates/python/about.toml"), ["kernel-checker"])
+        self.assertEqual(planned("crates/cas/mount-workspace/tests/mounted_compat.py"),
+                         ["mounted-lookup-scale", "mounted-replay"])
+        # Packages in the mounted jobs' dependencies mention this area, so
+        # every one of them runs.
+        self.assertEqual(planned("prototypes/cas-provider-laws/vectors/revocation-delivery.json"), side)
+        self.assertEqual(planned("crates/cas/mount/clients/casctl.c"),
+                         ["independent-client", "mounted-lookup-scale", "mounted-overlayfs",
+                          "mounted-replay"])
+        self.assertEqual(planned("crates/lib/dasl/src/lib.rs"), side)
+        for path in ("vendor/fuser/src/lib.rs", "rust-toolchain.toml", "Cargo.lock", "LICENSE-MIT"):
+            self.assertTrue(plan.plan(self.workspace, modified(path))["full"], path)
+
     def test_representative_changes(self):
         storage = plan.plan(self.workspace, modified("crates/kv/s3/src/lib.rs"))
         self.assertFalse(storage["full"])
@@ -503,14 +627,24 @@ class ThisWorkspace(unittest.TestCase):
         for value in (storage, kernel):
             plan.check_plan(value)
 
-    def test_the_workflow_waits_for_every_job(self):
+    def test_the_workflow_waits_for_every_job(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         verdict = workflow[workflow.index("\n  check:"):]
-        needs = re.search(r"needs: \[([^\]]*)\]", verdict).group(1)
+        listed = re.search(r"needs: \[([^\]]*)\]", verdict)
+        assert listed is not None, "the check job lists no needs"
+        needs = listed.group(1)
         self.assertEqual(
             {need.strip() for need in needs.split(",")}, set(plan.JOBS) | {"rust", "plan"}
         )
         self.assertIn('--event "$EVENT"', verdict)
+        # Every planned job waits for the plan and runs only when it says so,
+        # so a failed plan job skips them and fails the verdict.
+        jobs = workflow_jobs(".github/workflows/ci.yml")
+        for job in plan.JOBS:
+            with self.subTest(job=job):
+                self.assertRegex(jobs[job], r"\n    needs: plan\n")
+                self.assertIn(f"\n    if: needs.plan.outputs.{job} == 'true'\n", jobs[job])
+                self.assertIn(f"\n      {job}: ${{{{ steps.plan.outputs.{job} }}}}\n", jobs["plan"])
 
     def test_the_workflow_plans_from_trusted_inputs(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

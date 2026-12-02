@@ -14,11 +14,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The Lake lane runs on every change. The plan below routes every other job,
+  # including the kernel checker, the independent client and the mounted
+  # filesystem jobs, which build outside the Nix shell.
   lake:
     uses: ./.github/workflows/ci-lake.yml
   kernel-checker:
+    needs: plan
+    if: needs.plan.outputs.kernel-checker == 'true'
     uses: ./.github/workflows/ci-kernel-checker.yml
   independent-client:
+    needs: plan
+    if: needs.plan.outputs.independent-client == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -43,6 +50,11 @@ jobs:
       js: ${{ steps.plan.outputs.js }}
       milawa: ${{ steps.plan.outputs.milawa }}
       replay: ${{ steps.plan.outputs.replay }}
+      independent-client: ${{ steps.plan.outputs.independent-client }}
+      kernel-checker: ${{ steps.plan.outputs.kernel-checker }}
+      mounted-replay: ${{ steps.plan.outputs.mounted-replay }}
+      mounted-overlayfs: ${{ steps.plan.outputs.mounted-overlayfs }}
+      mounted-lookup-scale: ${{ steps.plan.outputs.mounted-lookup-scale }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -251,7 +263,8 @@ jobs:
   # plan, on a planned job that did not pass, and on a job the plan skipped
   # that ran anyway.
   check:
-    needs: [plan, lint, doc, build, rust, python, js, milawa, replay]
+    needs: [plan, lint, doc, build, rust, python, js, milawa, replay, independent-client,
+      kernel-checker, mounted-replay, mounted-overlayfs, mounted-lookup-scale]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -268,6 +281,8 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: python3 -I -B tools/glu/plan.py verdict --plan "$PLAN" --needs "$NEEDS" --event "$EVENT"
   mounted-replay:
+    needs: plan
+    if: needs.plan.outputs.mounted-replay == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -340,6 +355,8 @@ jobs:
       - name: Refuse an unsupported FUSE ABI before opening a control socket
         run: sudo unshare -m --propagation private python3 -B crates/cas/mount-workspace/tests/mounted_admission.py target/debug/casfs-workspace
   mounted-overlayfs:
+    needs: plan
+    if: needs.plan.outputs.mounted-overlayfs == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 30 }}
     strategy:
@@ -382,6 +399,8 @@ jobs:
             unshare -m --propagation private \
             bash crates/cas/overlay/tests/mounted.sh "$OVERLAY_TEST_BIN"
   mounted-lookup-scale:
+    needs: plan
+    if: needs.plan.outputs.mounted-lookup-scale == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

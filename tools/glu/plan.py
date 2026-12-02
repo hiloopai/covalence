@@ -97,12 +97,12 @@ DOCUMENTATION = (
 # Areas outside the workspace packages: (path prefix, text that a package
 # reading the area contains, jobs that read the area). A package whose
 # tracked files contain any of the texts counts as reading the area.
-AREAS = (
+AREAS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("experiments/git-file-query/", ("git-file-query",), ()),
     ("experiments/structure-query/", ("structure-query",), ()),
     ("formal/", ("formal/",), ()),
     ("proofs/", ("proofs/",), ()),
-    ("prototypes/cas-provider-laws/", ("cas-provider-laws",), ("replay",)),
+    ("prototypes/cas-provider-laws/", ("cas-provider-laws",), ("replay", "mounted-replay")),
     ("prototypes/micro-wasm-salsa/", ("micro-wasm-salsa",), ()),
     ("prototypes/milawa-corpus/", ("milawa-corpus",), ("milawa",)),
     ("scripts/proofs/", ("scripts/proofs",), ()),
@@ -119,7 +119,7 @@ READS = {
 
 # Jobs outside the Rust test shards, and the packages each one builds. A job
 # runs when any of its packages is affected.
-JOBS = {
+JOBS: dict[str, tuple[str, ...] | str | None] = {
     "lint": None,  # always
     "doc": "*",  # any affected package
     "build": "*",
@@ -129,6 +129,18 @@ JOBS = {
     "milawa": "prototypes/milawa-corpus/Cargo.toml",
     # prototypes/cas-provider-laws/replay/workspace_vectors/run.sh
     "replay": ("covalence-cas-workspace",),
+    # ci.yml's side jobs, which build outside the Nix shell, and the packages
+    # each one builds, tests or copies test files from. test_plan.py checks
+    # each against the paths and packages its steps name.
+    "independent-client": ("covalence-cas-mount",),
+    "kernel-checker": (
+        "covalence-lean-kernel-checker",
+        # The license policy, crates/python/about.toml.
+        "covalence-python",
+    ),
+    "mounted-lookup-scale": ("covalence-cas-mount", "covalence-cas-mount-workspace"),
+    "mounted-overlayfs": ("covalence-cas-overlay",),
+    "mounted-replay": ("covalence-cas-mount", "covalence-cas-mount-workspace"),
 }
 
 # Packages whose tests read the proof components `glu build` writes under
