@@ -1,7 +1,27 @@
 name: Install the development shell
 description: >-
-  Free disk, install the pinned Nix, and add the Rust targets that the proof
-  components and the JavaScript package build for, for `nix develop` steps.
+  Free disk, install the pinned Nix, install the pinned Rust toolchain with the
+  targets that the proof components and the JavaScript package build for, and
+  restore the dependency builds that the last push to main saved, for
+  `nix develop` steps.
+
+inputs:
+  shared-key:
+    description: >-
+      Dependency cache shared by jobs that build the same units. Empty keys
+      the cache by job.
+    required: false
+    default: ""
+  save:
+    description: >-
+      Whether this job may save its cache on a push to main. Set "false" on
+      all but one job that shares a key.
+    required: false
+    default: "true"
+  workspaces:
+    description: Cargo workspaces and target directories, as rust-cache takes them.
+    required: false
+    default: ". -> target"
 
 runs:
   using: composite
@@ -17,6 +37,11 @@ runs:
       with:
         install_url: https://releases.nixos.org/nix/nix-2.34.8/install
         github_access_token: ${{ github.token }}
-    - name: Install toolchain for proof WebAssembly artifacts
-      shell: bash
-      run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip2,wasm32-unknown-unknown
+    # The proof components build with this toolchain through rustup; the Nix
+    # shell's compiler builds the rest. Pull requests only read the cache.
+    - uses: ./.github/actions/rust-cache
+      with:
+        targets: wasm32-wasip2,wasm32-unknown-unknown
+        shared-key: ${{ inputs.shared-key }}
+        save: ${{ inputs.save }}
+        workspaces: ${{ inputs.workspaces }}
