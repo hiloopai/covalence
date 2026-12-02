@@ -36,6 +36,7 @@ members = [
     "crates/js",
     "crates/app/cli",
     "crates/app/wiki",
+    "crates/app/lit",
     "crates/app/prover",
     "crates/cas/object-index", "crates/cas/qr",
     "crates/cas/vfs",

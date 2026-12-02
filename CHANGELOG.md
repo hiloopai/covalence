@@ -17,6 +17,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- The experimental `covalence-app-lit` Rust crate stores works, notes,
+  distillations, and collections under shared entity numbers. It supports
+  pinned citations, source staleness checks, exact index replay, full-text
+  search snapshots, and CARv2 transfer.
+
 - Rust can pack Prolly branches across checkpoints using a shared CID dictionary
   and runs of unchanged children. The decoded Prolly cache stores compressed
   branches while preserving existing map CIDs and node records.
