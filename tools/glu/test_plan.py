@@ -17,8 +17,7 @@ from plan import Workspace
 ROOT = plan.ROOT
 
 
-def package(name, directory, deps=(), targets=None, features=None):
-    root = Path("/repo")
+def package(name, directory, deps=(), targets=None, features=None, *, root=Path("/repo")):
     targets = targets or [("lib", name.replace("-", "_"))]
     return {
         "name": name,
@@ -77,6 +76,7 @@ def small(mentions=None):
         "covalence-python": ("crates/python", [("covalence-cas-kv", "crates/cas/kv")], None),
         "covalence-js": ("crates/js", [], None),
         "covalence-git-object": ("crates/git/object", [], None),
+        "covalence-lean-cache": ("crates/lean/cache", [("covalence-cas-kv", "crates/cas/kv")], None),
     }
     packages = []
     for name, (directory, deps, targets) in named.items():
@@ -158,6 +158,12 @@ class Plans(Small):
         value = plan.plan(small(), modified("prototypes/milawa-corpus/src/main.rs"))
         self.assertEqual(value["jobs"], ["lint", "milawa"])
         self.assertEqual(value["packages"], [])
+
+    def test_lake_runs_when_cargo_metadata_cannot_map_its_dependencies(self):
+        workspace = small()
+        workspace.deps["covalence-cas-kv"].add("/repo/other/local-dependency")
+        value = plan.plan(workspace, modified("docs/guide.md"))
+        self.assertEqual(value["jobs"], ["lake", "lint"])
 
     def test_areas_select_the_packages_that_mention_them(self):
         seen = []
@@ -306,6 +312,50 @@ class Diffs(unittest.TestCase):
             git("commit", "-qam", "edit")
             self.assertEqual(plan.diff("HEAD^", "HEAD", directory), [("M", "crates/a/src/lib.rs")])
 
+            Path(directory, "link.md").symlink_to("crates/a/src/lib.rs")
+            git("add", "link.md")
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+            git("update-index", "--add", "--cacheinfo", f"160000,{commit},submodule")
+            git("commit", "-qm", "add special paths")
+            self.assertEqual(
+                plan.diff("HEAD^", "HEAD", directory),
+                [("link or submodule", "link.md"), ("link or submodule", "submodule")],
+            )
+            link = Path(directory, "link.md")
+            link.unlink()
+            link.symlink_to("submodule")
+            git("add", "link.md")
+            git("commit", "-qm", "change link target")
+            self.assertEqual(plan.diff("HEAD^", "HEAD", directory), [("link or submodule", "link.md")])
+
+
+class DepInfo(Small):
+    def test_only_fresh_checkout_reads_must_be_planned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = Workspace(
+                [package("covalence-lean-cache", "crates/lean/cache", root=root)],
+                root,
+            )
+            deps = root / "target/debug/deps"
+            deps.mkdir(parents=True)
+            old = deps / "restored.d"
+            old.write_text("old: docs/old.md\n")
+            os.utime(old, (1, 1))
+            start = root / "start"
+            start.touch()
+            fresh = deps / "current.d"
+            fresh.write_text(
+                "current: crates/lean/cache/src/lib.rs /tmp/registry/source.rs target/debug/generated.rs\n"
+                f"current: {root}/crates/lib/other/../../lean/cache/src/lib.rs\n"
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(plan.check_dep_info(workspace, "lake", start), 0)
+            fresh.write_text(r"current: crates/lean/cache/src/lib.rs docs/a\ file.md" + "\n")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(plan.check_dep_info(workspace, "lake", start), 1)
+            self.assertIn("lake read docs/a file.md", output.getvalue())
+
 
 class Verdicts(Small):
     def needs(self, value, **override):
@@ -326,6 +376,7 @@ class Verdicts(Small):
             ("rust", "skipped"),
             ("lint", "skipped"),
             ("python", "success"),
+            ("lake", "success"),
             ("plan", "failure"),
         ]:
             with self.subTest(job=job, result=result):
@@ -333,6 +384,12 @@ class Verdicts(Small):
         needs = self.needs(value)
         del needs["doc"]
         self.assertTrue(plan.verdict(text, needs, "pull_request"))
+
+        targeted = plan.plan(small(), modified("crates/lean/cache/src/lib.rs"))
+        for result in ("failure", "skipped", "cancelled"):
+            self.assertTrue(plan.verdict(
+                json.dumps(targeted), self.needs(targeted, lake=result), "pull_request"
+            ))
 
     def test_only_pull_requests_may_plan_partly(self):
         value = plan.plan(small(), modified("crates/git/object/src/lib.rs"))
@@ -372,6 +429,7 @@ class Verdicts(Small):
 
 
 LITERAL = re.compile(r"""["']([^"'\s]*/[^"'\s]*)["']""")
+RUST_PATH_READ = re.compile(r"CARGO_MANIFEST_DIR|include_(?:str|bytes)!")
 # A Cargo package selection, or a manifest, on a job's command line.
 SELECTION: re.Pattern[str] = re.compile(r"(?:-p|--package|--manifest-path)[ =](\S+)")
 
@@ -538,20 +596,21 @@ class ThisWorkspace(unittest.TestCase):
         the tracked files its steps name."""
         text = self.job_text(job)
         packages: set[str] = set()
-        for selected in SELECTION.findall(text):
-            if selected.endswith("Cargo.toml"):
-                owner = self.workspace.owner(str(Path(selected).parent))
-                packages |= {owner} if owner else self.workspace.path_dependencies(selected)
-            else:
-                packages.add(selected)
+        for command in re.findall(r"\bcargo [^\n]+", text.replace("\\\n", " ")):
+            for selected in SELECTION.findall(command):
+                selected = selected.strip("\"'")
+                if selected.startswith("$RUNNER_TEMP/"):
+                    continue  # built from outside the checkout
+                if selected.endswith("Cargo.toml"):
+                    owner = self.workspace.owner(str(Path(selected).parent))
+                    packages |= {owner} if owner else self.workspace.path_dependencies(selected)
+                else:
+                    packages.add(selected)
         self.assertLessEqual(packages, set(self.workspace.dirs), job)
-        forward: dict[str, set[str]] = {name: {self.workspace.by_dir[p] for p in paths if p in self.workspace.by_dir}
-                   for name, paths in self.workspace.deps.items()}
-        stack = list(packages)
-        while stack:
-            for dep in forward[stack.pop()] - packages:
-                packages.add(dep)
-                stack.append(dep)
+        packages = {
+            self.workspace.by_dir[path] for path in self.workspace.dependency_paths(packages)
+            if path in self.workspace.by_dir
+        }
         files: set[str] = set()
         for word in re.split(r"[\s\"'=]+", text):
             for name in braces(word.strip("$(){}`;|&").removeprefix("./")):
@@ -561,7 +620,7 @@ class ThisWorkspace(unittest.TestCase):
                 files |= {
                     path for path in self.tracked
                     if path == name or path.startswith(name.rstrip("/") + "/")
-                    or ("*" in name and fnmatch.fnmatchcase(path, name))
+                    or ("*" in name and ("/" in name or "/" not in path) and fnmatch.fnmatchcase(path, name))
                 }
         return packages, files
 
@@ -571,7 +630,7 @@ class ThisWorkspace(unittest.TestCase):
         jobs = workflow_jobs(".github/workflows/ci.yml")
         side: list[str] = [job for job in plan.JOBS if "glu ci" not in jobs[job]]
         self.assertLessEqual(
-            {"independent-client", "kernel-checker", "mounted-lookup-scale", "mounted-overlayfs",
+            {"lake", "independent-client", "kernel-checker", "mounted-lookup-scale", "mounted-overlayfs",
              "mounted-replay", "milawa", "replay"},
             set(side),
         )
@@ -616,6 +675,47 @@ class ThisWorkspace(unittest.TestCase):
         for path in ("vendor/fuser/src/lib.rs", "rust-toolchain.toml", "Cargo.lock", "LICENSE-MIT"):
             self.assertTrue(plan.plan(self.workspace, modified(path))["full"], path)
 
+    def test_lake_routes_its_packages_and_direct_inputs(self):
+        for path, expected in {
+            "docs/python/index.md": False,
+            "crates/math/hol/src/lib.rs": False,
+            "crates/python/tests/test_types.py": False,
+            "crates/cas/mount/clients/independent/lean/Check.lean": True,
+            "crates/python/about.toml": True,
+            "crates/lean/cache/lake-overlays": True,
+            "crates/lean/ltar/tests/fixtures/module.ltar": True,
+            "crates/lib/dasl/src/lib.rs": True,
+        }.items():
+            with self.subTest(path=path):
+                value = plan.plan(self.workspace, modified(path))
+                self.assertFalse(value["full"])
+                self.assertEqual("lake" in value["jobs"], expected)
+
+    def test_lake_rust_paths_do_not_read_ancestor_directories(self):
+        # A read of an ancestor can reach any package underneath it.
+        packages = self.workspace.dependency_paths(plan.JOBS["lake"])
+        unbounded = []
+        for path in self.files:
+            if not path.endswith(".rs"):
+                continue
+            owner = self.workspace.owner(path)
+            if owner is None:
+                continue
+            home = ROOT / self.workspace.dirs[owner]
+            if home.as_posix() not in packages:
+                continue
+            source = ROOT / path
+            text = source.read_text(encoding="utf-8")
+            for anchor in RUST_PATH_READ.finditer(text):
+                directory = home if anchor[0] == "CARGO_MANIFEST_DIR" else source.parent
+                statement = text[anchor.end():].split(";", 1)[0]
+                for literal in LITERAL.findall(statement):
+                    if literal.startswith("../"):
+                        target = Path(os.path.abspath(directory / literal))
+                        if target in home.parents:
+                            unbounded.append((path, literal))
+        self.assertEqual(unbounded, [])
+
     def test_representative_changes(self):
         storage = plan.plan(self.workspace, modified("crates/kv/s3/src/lib.rs"))
         self.assertFalse(storage["full"])
@@ -636,13 +736,18 @@ class ThisWorkspace(unittest.TestCase):
             {need.strip() for need in needs.split(",")}, set(plan.JOBS) | {"rust", "plan"}
         )
         self.assertIn('--event "$EVENT"', verdict)
-        # Every planned job waits for the plan and runs only when it says so,
-        # so a failed plan job skips them and fails the verdict.
+        # Lake runs after a planner failure, and the verdict still fails.
         jobs = workflow_jobs(".github/workflows/ci.yml")
         for job in plan.JOBS:
             with self.subTest(job=job):
                 self.assertRegex(jobs[job], r"\n    needs: plan\n")
-                self.assertIn(f"\n    if: needs.plan.outputs.{job} == 'true'\n", jobs[job])
+                if job == "lake":
+                    self.assertIn(
+                        "if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.lake != 'false') }}",
+                        jobs[job],
+                    )
+                else:
+                    self.assertIn(f"\n    if: needs.plan.outputs.{job} == 'true'\n", jobs[job])
                 self.assertIn(f"\n      {job}: ${{{{ steps.plan.outputs.{job} }}}}\n", jobs["plan"])
 
     def test_the_workflow_plans_from_trusted_inputs(self):

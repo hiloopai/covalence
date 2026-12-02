@@ -14,8 +14,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The Lake lane runs on every change; the plan job routes every other job.
   lake:
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.lake != 'false') }}
     uses: ./.github/workflows/ci-lake.yml
   kernel-checker:
     needs: plan
@@ -39,6 +40,7 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
       shards: ${{ steps.plan.outputs.shards }}
+      lake: ${{ steps.plan.outputs.lake }}
       lint: ${{ steps.plan.outputs.lint }}
       doc: ${{ steps.plan.outputs.doc }}
       build: ${{ steps.plan.outputs.build }}
@@ -271,7 +273,7 @@ jobs:
   # plan, on a planned job that did not pass, and on a job the plan skipped
   # that ran anyway.
   check:
-    needs: [plan, lint, doc, build, rust, python, js, milawa, replay, independent-client,
+    needs: [plan, lake, lint, doc, build, rust, python, js, milawa, replay, independent-client,
       kernel-checker, mounted-replay, mounted-overlayfs, mounted-lookup-scale]
     if: always()
     runs-on: ubuntu-24.04

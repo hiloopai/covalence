@@ -84,15 +84,14 @@ On a pull request to `main`, CI runs `glu ci` as parallel jobs, and only the
 jobs and tests the change can affect. To see the plan for your branch, run
 `python3 -I -B tools/glu/plan.py plan --base origin/main`. A change to a
 package's files tests that package and every package that depends on it.
-The kernel-checker, independent-client and mounted-filesystem jobs run when
-the change reaches a package they build or a file their steps read; the Lake
-lane runs on every change. A change to a manifest, `Cargo.lock`, the toolchain
-or Nix pins, CI, `glu`, `vendor/`, or to any path the planner does not know,
-runs everything, as do
-deletions, renames and mode changes. Pushes and other runs always run
-everything. Lint, documentation, packaging and the build always cover the
-whole workspace. Each Rust test shard builds with `glu ci`'s workspace
-package selection and features, so it compiles the same test binaries, and
+The Lake, kernel-checker, independent-client and mounted-filesystem jobs run
+when the change reaches a package they build or a file their steps read.
+A change to a manifest, `Cargo.lock`, the toolchain or Nix pins, CI, `glu`,
+`vendor/`, or to any path the planner does not know runs everything, as do
+deletions, renames, mode changes, and changes to symlinks or submodules.
+Pushes and other runs always run everything. Lint, documentation, packaging
+and the build always cover the whole workspace. Each Rust test shard builds
+with `glu ci`'s workspace package selection and features, so it compiles the same test binaries, and
 runs only its own. The `check` job passes only when every planned job passed.
 The comments in [`tools/glu/plan.py`](tools/glu/plan.py) list the rules and
 the Rust test shards.

@@ -144,8 +144,10 @@ jobs:
       - name: Check and test the native Lake protocol
         timeout-minutes: ${{ github.event_name == 'pull_request' && 24 || 30 }}
         run: |
+          touch "$RUNNER_TEMP/lake-build-start"
           cargo clippy --locked -p covalence-lean-cache --all-targets --features lake-tests -- -D warnings
           cargo test --locked --release -p covalence-lean-cache --features lake-tests --no-run
+          python3 -I -B tools/glu/plan.py check-dep-info lake --since "$RUNNER_TEMP/lake-build-start"
           while [ -e /usr/local/lib/android ]; do sleep 2; done
           df -h "$RUNNER_TEMP"
           cargo test --locked --release -p covalence-lean-cache --features lake-tests

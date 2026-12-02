@@ -11,7 +11,8 @@ packages that the change can affect:
 - A listed documentation file affects no package; the lint job still runs.
 - Anything else runs everything: manifests, `Cargo.lock`, the toolchain and
   Nix pins, CI and `glu` sources, vendored sources, deletions, renames, mode
-  changes, an empty or unreadable diff, and any path not listed here.
+  changes, symlinks and submodules, an empty or unreadable diff, and any
+  path not listed here.
 
 Lint, documentation, packaging and the Rust build always check the whole
 workspace, as `glu ci` does, so that each package builds with the features
@@ -54,6 +55,7 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -131,6 +133,7 @@ JOBS: dict[str, tuple[str, ...] | str | None] = {
     "replay": ("covalence-cas-workspace",),
     # ci.yml's side jobs: the packages each builds, tests or copies test files
     # from. test_plan.py checks these against the paths its steps name.
+    "lake": ("covalence-lean-cache",),
     "independent-client": ("covalence-cas-mount",),
     "kernel-checker": (
         "covalence-lean-kernel-checker",
@@ -140,6 +143,14 @@ JOBS: dict[str, tuple[str, ...] | str | None] = {
     "mounted-lookup-scale": ("covalence-cas-mount", "covalence-cas-mount-workspace"),
     "mounted-overlayfs": ("covalence-cas-overlay",),
     "mounted-replay": ("covalence-cas-mount", "covalence-cas-mount-workspace"),
+}
+
+# Files read directly by jobs outside their Cargo packages.
+JOB_INPUTS = {
+    "lake": (
+        "crates/cas/mount/clients/independent/lean/*",
+        "crates/python/about.toml",
+    ),
 }
 
 # Packages whose tests read the proof components `glu build` writes under
@@ -227,9 +238,10 @@ DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 class Workspace:
     """The workspace packages, their dependencies, targets and files."""
 
-    def __init__(self, packages, root=ROOT, mentions=None):
+    def __init__(self, packages, root=ROOT, mentions=None, *, cargo_overrides=False):
         """Index `cargo metadata --no-deps` packages relative to `root`."""
         self.root = Path(root)
+        self.cargo_overrides = cargo_overrides
         self.dirs = {}
         self.deps = {}
         self.targets = {}
@@ -280,6 +292,17 @@ class Workspace:
                     seen.add(dependent)
                     stack.append(dependent)
         return seen
+
+    def dependency_paths(self, names):
+        """The absolute paths of the named workspace packages and their path dependencies."""
+        paths = {(self.root / self.dirs[name]).as_posix() for name in names}
+        stack = list(paths)
+        while stack:
+            directory = stack.pop()
+            unseen = self.deps.get(self.by_dir.get(directory), set()) - paths
+            paths.update(unseen)
+            stack.extend(unseen)
+        return paths
 
     def path_dependencies(self, manifest):
         """Workspace packages that the Cargo manifest at `manifest` names by path."""
@@ -520,8 +543,8 @@ def binary_name(target):
     return target.split(":", 1)[1].replace("-", "_")
 
 
-def plan(workspace, changed, full_reason=None):
-    """The plan for `changed`: (status, path) pairs from `git diff --name-status`."""
+def affected(workspace, changed, full_reason=None):
+    """The packages and jobs that changed paths reach, with any reasons for a full plan."""
     reasons = []
     if full_reason:
         reasons.append(full_reason)
@@ -529,6 +552,7 @@ def plan(workspace, changed, full_reason=None):
         reasons.append("the diff is empty")
     direct, jobs = set(), {"lint"}
     for status, path in changed:
+        jobs.update(job for job, inputs in JOB_INPUTS.items() if matches(path, inputs))
         if status != "A" and status != "M":
             reasons.append(f"{path}: status {status}")
         elif matches(path, DOCUMENTATION):
@@ -551,6 +575,19 @@ def plan(workspace, changed, full_reason=None):
             jobs.add(job)
         elif readers != "*" and packages & set(readers):
             jobs.add(job)
+    # --no-deps cannot describe the source graph behind a Cargo override or
+    # a local package outside the workspace.
+    if "lake" not in jobs and (
+        workspace.cargo_overrides
+        or workspace.dependency_paths(JOBS["lake"]) - workspace.by_dir.keys()
+    ):
+        jobs.add("lake")
+    return packages, jobs, reasons
+
+
+def plan(workspace, changed, full_reason=None):
+    """The plan for `changed`: (status, path) pairs from the Git diff."""
+    packages, jobs, reasons = affected(workspace, changed, full_reason)
     shards = []
     runnable = workspace.runnable()
     layout = shard_layout(workspace)
@@ -592,7 +629,7 @@ def plan(workspace, changed, full_reason=None):
         jobs.add("rust")
     return {
         "version": VERSION,
-        "full": full,
+        "full": bool(reasons),
         "reasons": reasons,
         "packages": sorted(packages),
         "proofs": bool(packages & set(PROOF_READERS)),
@@ -615,7 +652,9 @@ def diff(base, head, root=ROOT):
     pairs = []
     for meta, path in zip(output[0::2], output[1::2]):
         old_mode, new_mode, _, _, status = meta.lstrip(":").split()
-        if status == "M" and old_mode != new_mode:
+        if {old_mode, new_mode} & {"120000", "160000"}:
+            status = "link or submodule"
+        elif status == "M" and old_mode != new_mode:
             status = "mode"
         pairs.append((status, path))
     return pairs
@@ -630,10 +669,55 @@ def load_workspace():
     ).stdout
     data = json.loads(metadata)
     members = set(data["workspace_members"])
+    root = Path(data["workspace_root"])
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     return Workspace(
         [package for package in data["packages"] if package["id"] in members],
-        Path(data["workspace_root"]),
+        root,
+        cargo_overrides=bool(
+            manifest.get("patch") or manifest.get("replace")
+            or (root / ".cargo/config").exists() or (root / ".cargo/config.toml").exists()
+        ),
     )
+
+
+def dep_info_sources(files, root):
+    """Checkout paths in rustc's Makefile-format dependency lists."""
+    sources = set()
+    for file in files:
+        for line in file.read_text(encoding="utf-8").splitlines():
+            if line.startswith("#") or ": " not in line:
+                continue
+            for word in re.findall(r"(?:\\ |[^ ])+", line.split(": ", 1)[1]):
+                source = Path(os.path.abspath(root / word.replace(r"\ ", " ")))
+                if source.is_relative_to(root) and not source.is_relative_to(root / "target"):
+                    sources.add(source.relative_to(root).as_posix())
+                    resolved = source.resolve()
+                    if resolved.is_relative_to(root) and not resolved.is_relative_to(root / "target"):
+                        sources.add(resolved.relative_to(root).as_posix())
+    return sources
+
+
+def check_dep_info(workspace, job, since):
+    """Report rustc inputs from this build that would skip the job."""
+    root = workspace.root
+    start = since.stat().st_mtime_ns
+    fresh = [
+        file
+        for profile in ("debug", "release")
+        for pattern in ("deps/*.d", "build/*/*.d")
+        for file in (root / "target" / profile).glob(pattern)
+        if file.stat().st_mtime_ns >= start
+    ]
+    if not fresh:
+        print("::error::no dep-info files from this build")
+        return 1
+    sources = dep_info_sources(fresh, root)
+    missed = [path for path in sorted(sources) if job not in affected(workspace, [("M", path)])[1]]
+    for path in missed:
+        print(f"::error::{job} read {path}, but a change to it would skip the job")
+    print(f"{job}: checked {len(sources)} checkout paths in {len(fresh)} dep-info files")
+    return bool(missed)
 
 
 def check_plan(value):
@@ -736,6 +820,9 @@ def main(argv):
     check.add_argument("--plan", required=True, help="the plan JSON text")
     check.add_argument("--needs", required=True, help="the `needs` context as JSON")
     check.add_argument("--event", required=True, help="the event that started the run")
+    dep_info = commands.add_parser("check-dep-info", help="check the inputs rustc read for a job")
+    dep_info.add_argument("job", choices=JOB_INPUTS)
+    dep_info.add_argument("--since", required=True, type=Path, help="file marking the start of the build")
     args = parser.parse_args(argv)
 
     if args.command == "verdict":
@@ -752,12 +839,16 @@ def main(argv):
         return 1 if problems else 0
 
     workspace = load_workspace()
+    if args.command == "check-dep-info":
+        return check_dep_info(workspace, args.job, args.since)
     changed, reason = [], args.full
     if args.base is not None:
         try:
             changed = diff(args.base, args.head)
         except subprocess.CalledProcessError as error:
             reason = f"no diff from {args.base} to {args.head}: {error.stderr.strip()}"
+        except UnicodeDecodeError:
+            reason = "the diff contains a filename that is not UTF-8"
     value = plan(workspace, changed, reason)
     check_plan(value)
     json.dump(value, sys.stdout, indent=2)
