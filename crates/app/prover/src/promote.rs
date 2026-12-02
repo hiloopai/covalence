@@ -93,6 +93,23 @@ pub struct Certified {
 }
 
 impl Certified {
+    /// An edit that a certifying function of this crate has checked.
+    pub(crate) fn new(
+        reference: String,
+        head: Head,
+        candidate: Cid<Bdasl>,
+        upgrade: Cid<Bdasl>,
+        record: Cid<Bdasl>,
+    ) -> Self {
+        Self {
+            reference,
+            head,
+            candidate,
+            upgrade,
+            record,
+        }
+    }
+
     /// Move the ref to the candidate if it still names exactly the observed head.
     ///
     /// Stores a receipt for the promotion record `{upgrade, certificate}`,
@@ -347,13 +364,13 @@ pub fn certify(
             ("certificate", covalence_lib_dasl::Value::Link(certificate)),
         ]),
     )?;
-    Ok(Ok(Certified {
-        reference: reference.into(),
+    Ok(Ok(Certified::new(
+        reference.into(),
         head,
         candidate,
-        upgrade: expected,
+        expected,
         record,
-    }))
+    )))
 }
 
 /// Replace the checker named by `reference`, observed at `head`, with `candidate`.

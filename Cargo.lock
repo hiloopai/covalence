@@ -1145,9 +1145,11 @@ name = "covalence-app-prover"
 version = "0.1.0-dev.12"
 dependencies = [
  "blake3",
+ "covalence-cas-car",
  "covalence-cas-checked",
  "covalence-cas-memory",
  "covalence-cas-object-index",
+ "covalence-cas-prolly",
  "covalence-cas-sqlite",
  "covalence-cas-trait",
  "covalence-cas-vfs",
@@ -1156,6 +1158,7 @@ dependencies = [
  "covalence-lib-data",
  "covalence-lib-error",
  "covalence-lib-sqlite",
+ "covalence-proof-milawa",
  "rustix",
  "serde_json",
  "tempfile",
@@ -2426,6 +2429,22 @@ name = "covalence-proof-ir"
 version = "0.1.0-dev.12"
 dependencies = [
  "covalence-lib-error",
+]
+
+[[package]]
+name = "covalence-proof-milawa"
+version = "0.1.0-dev.12"
+dependencies = [
+ "covalence-cas-car",
+ "covalence-cas-memory",
+ "covalence-cas-prolly",
+ "covalence-cas-set",
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-term",
 ]
 
 [[package]]

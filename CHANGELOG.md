@@ -33,6 +33,17 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - Run fuel-bounded WebAssembly analyzers with verified content-addressed witnesses.
 - Formalize ELF functions into SQLite and inspect database ranges against a chunk manifest.
+
+- The experimental Milawa crate checks Milawa-style proofs against
+  content-addressed worlds for eleven checker levels. It reads and writes the
+  Milawa corpus records byte for byte, and gives alpha-equivalent declarations
+  one CID. It replays each proof action offline from a CARv2 archive of the
+  blocks the action read.
+
+- The prover authority promotes a Milawa checker ref one level at a time.
+  The ref moves only when the current level's checker accepts the switch
+  certificate, and the move is retained with a durable receipt.
+
 - The experimental HOL kernel checks content-addressed proof certificates.
   The proof runner executes WebAssembly components and checks their returned
   certificates in the host kernel.

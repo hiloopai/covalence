@@ -169,6 +169,19 @@ The authority assumes that only cooperating openers rename or replace its direct
 
 So a promoted theory proves nothing the trusted one could not. A `Certified` edit can only come from `certify`; `apply` is the only public way to move a checker ref. Changes to the kernel code need a separate argument that this crate does not check.
 
+## Milawa epochs
+
+A Milawa checker ref moves one level at a time, from 1 to 11. Its manifest, `Checker::milawa`, has the [Milawa crate's](../../proof/milawa/README.md) code identity. Its `theory` is the level's checker epoch record and its `state` is the level's world checkpoint. `promote_milawa_epoch` runs `certify_milawa_epoch`, then `Certified::apply`. The certificate (`vc.cov.milawa.certificate.v1`) names the upgrade and the `SWITCH` event that opens the candidate's level. The answer is the first that applies of:
+
+0. `EpochRefusal::Stale`: no checker ref of that name names exactly the given head. Nothing is read.
+1. `Missing` or `Corrupt`: a manifest, the certificate, an epoch record or a world is unavailable, or fails its hash or schema.
+2. `Unbound`: the certificate's upgrade is not `{before: head, after: candidate}`, for example because it upgrades from another checker.
+3. `Unsupported`: a manifest is not a Milawa epoch, the candidate skips a level, its world does not succeed the current one, or the certificate pins another switch.
+4. The current level's checker, reading every block through a hashing recorder, checks that the candidate world is the corpus's next level, re-checks every theorem of the current level, and checks the switch's fidelity proof against the current world. A run that finds a block missing or corrupt, or runs out of gas, answers `Missing`, `Corrupt` or `GasExhausted` and stores nothing. A decided run stores its `vc.cov.prover.dependencies.v1` record, a request and a `vc.cov.prover.verdict.v1`. A rejection answers `Rejected` with that verdict.
+5. `Certified::apply` then moves the ref and claims `promotion/<upgrade CID>` for the record `{upgrade, certificate, verdict}`, in one transaction, and answers `Promotion::Promoted` with the claim's receipt, or `Promotion::Moved`.
+
+So every move of a Milawa checker ref was accepted by the checker it replaces, for exactly that transition.
+
 ## Formal model
 
 [`ProverArena`](../../../prototypes/cas-provider-laws/ProverArena.lean) proves that missing data is reported regardless of pins and kernel, that a verdict depends only on its witness, that collection preserves a retained witness, and that promotion requires the exact binding and a valid certificate, with the precedence above. Its `Refs` section proves that a checker ref moves only by a certified promotion from its exact head, so its target is always reached by certified upgrades. Its `Collection` section proves that, with the lock, no handle is left on a replaced store and every acknowledged claim stays in the store, while the old per-handle check loses a claim. It also proves that a collection refused before the swap changes nothing, that `failed` changes only its own handle, and that `committed` has swapped the store. Its [vectors](../../../prototypes/cas-provider-laws/vectors/prover-arena.json) run against this crate in `tests/vectors.rs`. Hashing, the map traversal, the kernel, SQLite and the OS lock are abstracted.

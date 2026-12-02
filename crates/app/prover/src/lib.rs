@@ -8,12 +8,17 @@ mod authority;
 mod bridge;
 mod check;
 pub mod kernel;
+mod milawa;
 mod promote;
 mod records;
 
 pub use authority::{Authority, Claim, Collected, Durability, Head, Receipt, closure};
 pub use bridge::ArchiveProver;
 pub use check::{Outcome, Replay, check, pin, replay};
+pub use milawa::{
+    EpochCertificate, EpochPromotion, EpochRefusal, MILAWA_ABI, MILAWA_KERNEL, MILAWA_SEMANTICS,
+    certify_milawa_epoch, promote_milawa_epoch,
+};
 pub use promote::{Certified, Promotion, certify, promote};
 pub use records::{
     ABI, Certificate, Checker, Dependencies, KERNEL, Proof, Request, Resolution, SCHEMA, SEMANTICS,

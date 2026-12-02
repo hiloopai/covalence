@@ -66,6 +66,7 @@ members = [
     "experiments/structure-query/wasm",
     "crates/proof/ir",
     "crates/proof/inspect",
+    "crates/proof/milawa",
     "crates/lean/emit",
     "crates/lean/project",
     "crates/lean/export",
