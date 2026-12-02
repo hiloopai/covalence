@@ -200,6 +200,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- Literature arena commits batch object and number updates and update derived
+  Prolly indexes from changed rows. `covalence-lit show` and filtered `find`
+  use index lookups to select records.
+
 - The experimental HOL kernel checks certificates faster: replaying the Nat
   library takes about a tenth of the time, and the HOL library tests run five
   to nine times faster. A kernel session authenticates and decodes each

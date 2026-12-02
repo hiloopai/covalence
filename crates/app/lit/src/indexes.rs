@@ -3,14 +3,14 @@ use std::{
     sync::Arc,
 };
 
-use covalence_cas_prolly::Map;
+use covalence_cas_prolly::{Edit, Map};
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_dasl::Value;
 
 use crate::{
     Arena, Error, ObjectId, Operation, RelationSet,
-    arena::{Entity, Rows, label},
+    arena::{Entity, Row, Rows, label},
     invalid, wire,
 };
 
@@ -113,119 +113,298 @@ pub(crate) fn work_keys(work: &crate::Work) -> Vec<(IndexKind, String)> {
 
 type NumberRows = BTreeMap<IndexKind, BTreeMap<String, BTreeSet<i64>>>;
 type Projection = BTreeMap<IndexKind, BTreeMap<String, Value>>;
+type Neighborhood = (Vec<Value>, Vec<Value>);
+
+fn keys(entity: &Entity) -> Result<BTreeSet<(IndexKind, String)>, Error> {
+    use IndexKind::*;
+    let family = entity.kind().label();
+    let mut keys = BTreeSet::from([(Kind, family.into()), (Slug, entity.slug().into())]);
+    keys.extend(entity.tags().iter().map(|tag| (Tag, tag.clone())));
+    let subtype = match entity {
+        Entity::Work(w) => {
+            keys.extend(work_keys(w));
+            if let Some(bibtex) = &w.bibtex {
+                keys.insert((Bibkey, bibtex.key.clone()));
+            }
+            keys.extend(
+                w.authors
+                    .iter()
+                    .chain(&w.contributors)
+                    .map(|a| (Author, a.name_key.clone())),
+            );
+            Some(label(w.work_kind)?)
+        }
+        Entity::Note(note) => {
+            keys.insert((Author, note.author.clone()));
+            Some(label(note.note_kind)?)
+        }
+        Entity::Distillation(d) => {
+            keys.insert((Author, d.authored_by.clone()));
+            Some(label(d.distillation_kind)?)
+        }
+        Entity::Collection(_) => None,
+    };
+    if let Some(subtype) = subtype {
+        keys.insert((Kind, format!("{family}:{subtype}")));
+    }
+    Ok(keys)
+}
+
+fn number(row: &Row) -> Result<i64, Error> {
+    i64::try_from(row.number.get()).context("represent number in DRISL")
+}
+
+fn number_for(rows: &Rows, id: ObjectId) -> Result<i64, Error> {
+    number(
+        rows.get(&id)
+            .ok_or_else(|| invalid("index refers to unknown entity"))?,
+    )
+}
+
+fn members(rows: &Rows, collection: &crate::Collection) -> Result<Value, Error> {
+    let members = collection
+        .items
+        .iter()
+        .map(|item| number_for(rows, item.target.object))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(number_list(members))
+}
+
+fn number_list(numbers: BTreeSet<i64>) -> Value {
+    Value::List(numbers.into_iter().map(Value::Integer).collect())
+}
+
+pub(crate) fn numbers(value: Value) -> Result<BTreeSet<i64>, Error> {
+    let Value::List(items) = value else {
+        return Err(invalid("derived index number list"));
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::Integer(n) if n > 0 => Ok(n),
+            _ => Err(invalid("derived index number")),
+        })
+        .collect()
+}
+
+fn neighborhood((inbound, outbound): Neighborhood) -> Value {
+    wire::tagged(
+        "vc.cov.lit.neighborhood.v1",
+        BTreeMap::from([
+            ("inbound".into(), Value::List(inbound)),
+            ("outbound".into(), Value::List(outbound)),
+        ]),
+    )
+}
+
+fn neighborhoods(
+    rows: &Rows,
+    relations: &RelationSet,
+    mut result: BTreeMap<ObjectId, Neighborhood>,
+) -> Result<BTreeMap<String, Value>, Error> {
+    for edge in &relations.edges {
+        let neighbor = |id| {
+            Ok(Value::List(vec![
+                Value::Integer(number_for(rows, id)?),
+                Value::String(label(edge.kind)?),
+            ]))
+        };
+        if let Some(from) = result.get_mut(&edge.from) {
+            from.1.push(neighbor(edge.to)?);
+        }
+        if let Some(to) = result.get_mut(&edge.to) {
+            to.0.push(neighbor(edge.from)?);
+        }
+    }
+    result
+        .into_iter()
+        .map(|(id, edges)| Ok((number_for(rows, id)?.to_string(), neighborhood(edges))))
+        .collect()
+}
 
 fn project(rows: &Rows, relations: &RelationSet) -> Result<Projection, Error> {
-    use IndexKind::*;
     let mut indexes = NumberRows::new();
-    let number = |id: &ObjectId| -> Result<i64, Error> {
-        let n = rows
-            .get(id)
-            .ok_or_else(|| invalid("index refers to unknown entity"))?
-            .number
-            .get();
-        i64::try_from(n).context("represent number in DRISL")
-    };
-    let mut backlinks = BTreeMap::<String, (Vec<Value>, Vec<Value>)>::new();
-    for (id, row) in rows {
-        let n = number(id)?;
-        backlinks.insert(n.to_string(), (vec![], vec![]));
-        let mut insert = |kind, key: String, number| {
+    let mut collections = BTreeMap::new();
+    for row in rows.values() {
+        let n = number(row)?;
+        for (kind, key) in keys(&row.entity)? {
             indexes
                 .entry(kind)
                 .or_default()
                 .entry(key)
                 .or_default()
-                .insert(number);
-        };
-        let family = row.entity.kind().label();
-        insert(Kind, family.into(), n);
-        insert(Slug, row.entity.slug().into(), n);
-        for tag in row.entity.tags() {
-            insert(Tag, tag.clone(), n);
+                .insert(n);
         }
-        match &row.entity {
-            Entity::Work(w) => {
-                insert(Kind, format!("{family}:{}", label(w.work_kind)?), n);
-                for (kind, key) in work_keys(w) {
-                    insert(kind, key, n);
-                }
-                if let Some(bibtex) = &w.bibtex {
-                    insert(Bibkey, bibtex.key.clone(), n);
-                }
-                for author in w.authors.iter().chain(&w.contributors) {
-                    insert(Author, author.name_key.clone(), n);
-                }
-            }
-            Entity::Note(note) => {
-                insert(Kind, format!("{family}:{}", label(note.note_kind)?), n);
-                insert(Author, note.author.clone(), n);
-            }
-            Entity::Distillation(d) => {
-                insert(Kind, format!("{family}:{}", label(d.distillation_kind)?), n);
-                insert(Author, d.authored_by.clone(), n);
-            }
-            Entity::Collection(c) => {
-                let members = indexes
-                    .entry(Collection)
-                    .or_default()
-                    .entry(n.to_string())
-                    .or_default();
-                for item in &c.items {
-                    members.insert(number(&item.target.object)?);
-                }
-            }
+        if let Entity::Collection(collection) = &row.entity {
+            collections.insert(n.to_string(), members(rows, collection)?);
         }
     }
-    for edge in &relations.edges {
-        let from = number(&edge.from)?;
-        let to = number(&edge.to)?;
-        let kind = Value::String(label(edge.kind)?);
-        let neighbor = |n| Value::List(vec![Value::Integer(n), kind.clone()]);
-        backlinks
-            .get_mut(&from.to_string())
-            .expect("known origin")
-            .1
-            .push(neighbor(to));
-        backlinks
-            .get_mut(&to.to_string())
-            .expect("known destination")
-            .0
-            .push(neighbor(from));
-    }
-    let mut projected = Projection::new();
-    for (kind, index) in indexes {
-        projected.insert(
-            kind,
-            index
-                .into_iter()
-                .map(|(key, nums)| {
-                    (
-                        key,
-                        Value::List(nums.into_iter().map(Value::Integer).collect()),
-                    )
-                })
-                .collect(),
-        );
-    }
+    let mut projected: Projection = indexes
+        .into_iter()
+        .map(|(kind, entries)| {
+            (
+                kind,
+                entries
+                    .into_iter()
+                    .map(|(key, nums)| (key, number_list(nums)))
+                    .collect(),
+            )
+        })
+        .collect();
+    projected.insert(IndexKind::Collection, collections);
     projected.insert(
-        Backlinks,
-        backlinks
-            .into_iter()
-            .map(|(key, (inbound, outbound))| {
-                (
-                    key,
-                    crate::wire::tagged(
-                        "vc.cov.lit.neighborhood.v1",
-                        BTreeMap::from([
-                            ("inbound".into(), Value::List(inbound)),
-                            ("outbound".into(), Value::List(outbound)),
-                        ]),
-                    ),
-                )
-            })
-            .collect(),
+        IndexKind::Backlinks,
+        neighborhoods(
+            rows,
+            relations,
+            rows.keys()
+                .map(|&id| (id, Neighborhood::default()))
+                .collect(),
+        )?,
     );
     Ok(projected)
+}
+
+pub(crate) struct IndexSource<'a> {
+    pub(crate) cas: Arc<dyn Cas>,
+    pub(crate) objects: Cid<Bdasl>,
+    pub(crate) relations: Cid<Bdasl>,
+    pub(crate) headers: &'a BTreeMap<String, Cid<Bdasl>>,
+}
+
+pub(crate) fn update(
+    base: IndexSource<'_>,
+    (objects, relation_cid): (Cid<Bdasl>, Cid<Bdasl>),
+    (rows, old_rows, changed): (&Rows, &Rows, &BTreeSet<ObjectId>),
+    (old_relations, relations): (&RelationSet, &RelationSet),
+) -> Result<BTreeMap<String, Cid<Bdasl>>, Error> {
+    use IndexKind::*;
+    let mut removals = NumberRows::new();
+    let mut additions = NumberRows::new();
+    let mut replacements = Projection::new();
+    let mut affected = BTreeSet::new();
+    for id in changed {
+        let row = &rows[id];
+        let n = number(row)?;
+        let old = old_rows.get(id);
+        let before = old
+            .map(|row| keys(&row.entity))
+            .transpose()?
+            .unwrap_or_default();
+        let after = keys(&row.entity)?;
+        for (delta, entries) in [
+            (&mut removals, before.difference(&after)),
+            (&mut additions, after.difference(&before)),
+        ] {
+            for (kind, key) in entries {
+                delta
+                    .entry(*kind)
+                    .or_default()
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(n);
+            }
+        }
+        if let Entity::Collection(collection) = &row.entity {
+            replacements
+                .entry(Collection)
+                .or_default()
+                .insert(n.to_string(), members(rows, collection)?);
+        }
+        if old.is_none() {
+            affected.insert(*id);
+        }
+    }
+    if base.relations != relation_cid {
+        // Edges are in canonical order. Only endpoints of changed edges
+        // need new neighborhood rows, even when edges come from other entities.
+        let old = old_relations
+            .edges
+            .iter()
+            .map(crate::validation::edge_key)
+            .collect::<BTreeSet<_>>();
+        let new = relations
+            .edges
+            .iter()
+            .map(crate::validation::edge_key)
+            .collect::<BTreeSet<_>>();
+        for (from, to, _) in old.symmetric_difference(&new) {
+            affected.extend([*from, *to]);
+        }
+    }
+    replacements.insert(
+        Backlinks,
+        neighborhoods(
+            rows,
+            relations,
+            affected
+                .into_iter()
+                .map(|id| (id, Neighborhood::default()))
+                .collect(),
+        )?,
+    );
+
+    let mut result = BTreeMap::new();
+    for kind in IndexKind::ALL {
+        let map = open_map(
+            base.cas.clone(),
+            base.headers[kind.name()],
+            kind,
+            base.objects,
+            base.relations,
+        )?;
+        let removed = removals.remove(&kind).unwrap_or_default();
+        let added = additions.remove(&kind).unwrap_or_default();
+        let keys = removed.keys().chain(added.keys()).collect::<BTreeSet<_>>();
+        let mut edits = BTreeMap::new();
+        for key in keys {
+            let mut nums = map
+                .get(key.as_bytes())
+                .context("read previous index row")?
+                .map(numbers)
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(removed) = removed.get(key) {
+                nums.retain(|n| !removed.contains(n));
+            }
+            if let Some(added) = added.get(key) {
+                nums.extend(added);
+            }
+            let value = (!nums.is_empty()).then(|| number_list(nums));
+            edits.insert(key.as_bytes().to_vec(), value);
+        }
+        for (key, value) in replacements.remove(&kind).unwrap_or_default() {
+            if map
+                .get(key.as_bytes())
+                .context("read previous index row")?
+                .as_ref()
+                != Some(&value)
+            {
+                edits.insert(key.into_bytes(), Some(value));
+            }
+        }
+        let map = map
+            .apply(edits.into_iter().map(|(key, value)| match value {
+                Some(value) => Edit::Insert(key.into(), value),
+                None => Edit::Remove(key.into()),
+            }))
+            .context("apply derived index edits")?;
+        let cid = wire::store(&*base.cas, &header(kind, objects, relation_cid, map.root()))?;
+        result.insert(kind.name().into(), cid);
+    }
+    Ok(result)
+}
+
+fn header(kind: IndexKind, objects: Cid<Bdasl>, relations: Cid<Bdasl>, rows: Cid<Bdasl>) -> Value {
+    wire::tagged(
+        TAG,
+        BTreeMap::from([
+            ("kind".into(), Value::String(kind.name().into())),
+            ("objects".into(), Value::Link(objects)),
+            ("relations".into(), Value::Link(relations)),
+            ("rows".into(), Value::Link(rows)),
+        ]),
+    )
 }
 
 pub(crate) fn replay(
@@ -252,15 +431,7 @@ pub(crate) fn replay(
             .into_iter()
             .map(|(key, value)| (key.into_bytes().into(), value));
         let map = Map::build(output, entries).context("build derived Prolly map")?;
-        let header = wire::tagged(
-            TAG,
-            BTreeMap::from([
-                ("kind".into(), Value::String(kind.name().into())),
-                ("objects".into(), Value::Link(source)),
-                ("relations".into(), Value::Link(relation_cid)),
-                ("rows".into(), Value::Link(map.root())),
-            ]),
-        );
+        let header = header(kind, source, relation_cid, map.root());
         let cid = match expected {
             Some(expected) => {
                 let cid = header.cid().context("compute derived index CID")?;
@@ -296,6 +467,18 @@ pub(crate) fn lookup(
     objects: Cid<Bdasl>,
     relations: Cid<Bdasl>,
 ) -> Result<Option<Value>, Error> {
+    open_map(cas, cid, kind, objects, relations)?
+        .get(key.as_bytes())
+        .context("read derived index")
+}
+
+fn open_map(
+    cas: Arc<dyn Cas>,
+    cid: Cid<Bdasl>,
+    kind: IndexKind,
+    objects: Cid<Bdasl>,
+    relations: Cid<Bdasl>,
+) -> Result<Map, Error> {
     let header = wire::untag(&wire::load(&*cas, cid)?, TAG)?;
     if header.len() != 4
         || header.get("objects") != Some(&Value::Link(objects))
@@ -305,9 +488,7 @@ pub(crate) fn lookup(
     }
     match (header.get("kind"), header.get("rows")) {
         (Some(Value::String(name)), Some(Value::Link(root))) if name == kind.name() => {
-            Map::open_read_through(cas, *root)
-                .get(key.as_bytes())
-                .context("read derived index")
+            Ok(Map::open_read_through(cas, *root))
         }
         _ => Err(invalid("derived index header")),
     }

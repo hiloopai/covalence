@@ -22,7 +22,6 @@ use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid, O256};
 use covalence_lib_cli::clap::{self, Parser, Subcommand};
-use covalence_lib_dasl::Value as Dasl;
 use covalence_lib_error::BoxError;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -231,20 +230,27 @@ fn selected<'a>(
         .ok_or_else(|| "selector resolved outside arena listing".into())
 }
 
-fn index_numbers(arena: &Arena, kind: IndexKind, key: &str) -> Result<BTreeSet<u64>> {
-    match arena.lookup(kind, key)? {
-        None => Ok(BTreeSet::new()),
-        Some(Dasl::List(items)) => items
-            .into_iter()
-            .map(|item| {
-                if let Dasl::Integer(number) = item {
-                    Ok(u64::try_from(number)?)
-                } else {
-                    Err("expected index number".into())
-                }
-            })
-            .collect(),
-        Some(_) => Err("expected index number list".into()),
+fn binding(arena: &Arena, object_id: ObjectId) -> Result<EntityBinding> {
+    let number = arena
+        .number(object_id)?
+        .ok_or("entity has no arena number")?;
+    let entity = arena.get(object_id)?.ok_or("entity is absent")?;
+    let citation = arena
+        .cite(object_id)?
+        .ok_or("entity has no value binding")?;
+    Ok(EntityBinding {
+        object_id,
+        number,
+        value_cid: citation.value,
+        entity,
+    })
+}
+
+fn intersect(ids: &mut Option<BTreeSet<ObjectId>>, matches: BTreeSet<ObjectId>) {
+    if let Some(ids) = ids {
+        ids.retain(|id| matches.contains(id));
+    } else {
+        *ids = Some(matches);
     }
 }
 
@@ -256,60 +262,64 @@ fn find(
     collection: Option<&str>,
     search: Option<&str>,
 ) -> Result<Value> {
-    let entities = arena.entities()?;
-    let mut numbers: BTreeSet<_> = entities.iter().map(|entry| entry.number.get()).collect();
+    let mut ids = None;
+    let lookup = |kind, key| -> Result<BTreeSet<_>> {
+        Ok(arena.lookup_ids(kind, key)?.into_iter().collect())
+    };
     if let Some(kind) = kind {
-        let mut matches = index_numbers(arena, IndexKind::Kind, kind)?;
+        let mut matches = lookup(IndexKind::Kind, kind)?;
         if !kind.contains(':') {
             for family in ["work", "note", "distillation"] {
-                matches.extend(index_numbers(
-                    arena,
-                    IndexKind::Kind,
-                    &format!("{family}:{kind}"),
-                )?);
+                matches.extend(arena.lookup_ids(IndexKind::Kind, &format!("{family}:{kind}"))?);
             }
         }
-        numbers.retain(|n| matches.contains(n));
+        intersect(&mut ids, matches);
     }
     if let Some(author) = author {
-        let mut matches = index_numbers(arena, IndexKind::Author, author)?;
+        let mut matches = lookup(IndexKind::Author, author)?;
         let normalized = author
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
         if normalized != author {
-            matches.extend(index_numbers(arena, IndexKind::Author, &normalized)?);
+            matches.extend(arena.lookup_ids(IndexKind::Author, &normalized)?);
         }
-        numbers.retain(|n| matches.contains(n));
+        intersect(&mut ids, matches);
     }
     if let Some(tag) = tag {
-        let matches = index_numbers(arena, IndexKind::Tag, tag)?;
-        numbers.retain(|n| matches.contains(n));
+        intersect(&mut ids, lookup(IndexKind::Tag, tag)?);
     }
     if let Some(selector) = collection {
-        let binding = selected(arena, &entities, selector)?;
-        if binding.entity.kind() != EntityKind::Collection {
+        let (id, _) = arena.resolve_selector(selector)?;
+        let entry = binding(arena, id)?;
+        if entry.entity.kind() != EntityKind::Collection {
             return Err("collection filter requires a collection selector".into());
         }
-        let matches = index_numbers(arena, IndexKind::Collection, &binding.number.to_string())?;
-        numbers.retain(|n| matches.contains(n));
+        intersect(
+            &mut ids,
+            lookup(IndexKind::Collection, &entry.number.to_string())?,
+        );
     }
     if let Some(query) = search
-        && !entities.is_empty()
+        && ids.as_ref().is_none_or(|ids| !ids.is_empty())
+        && arena.identify(std::num::NonZeroU64::MIN)?.is_some()
     {
-        let matches = arena
-            .search(query, entities.len())?
-            .into_iter()
-            .filter_map(|hit| hit.id.as_bytes().try_into().ok().map(u64::from_be_bytes))
-            .collect::<BTreeSet<_>>();
-        numbers.retain(|n| matches.contains(n));
+        intersect(
+            &mut ids,
+            arena.search_ids(query, usize::MAX)?.into_iter().collect(),
+        );
     }
-    let results: Vec<_> = entities
-        .iter()
-        .filter(|entry| numbers.contains(&entry.number.get()))
-        .map(summary)
-        .collect();
+    let mut entries = match ids {
+        Some(ids) => ids
+            .into_iter()
+            .map(|id| binding(arena, id))
+            .collect::<Result<Vec<_>>>()?,
+        None if search.is_some() => Vec::new(),
+        None => arena.entities()?,
+    };
+    entries.sort_unstable_by_key(|entry| entry.number);
+    let results: Vec<_> = entries.iter().map(summary).collect();
     Ok(json!({ "head": arena.head().to_string(), "results": results }))
 }
 
@@ -576,9 +586,9 @@ fn mutation(arena: Arena, previous: Cid<Bdasl>) -> (Arena, Value, bool) {
 fn read_only(arena: &Arena, command: Command) -> Result<Value> {
     match command {
         Command::Show { selector } => {
-            let entities = arena.entities()?;
-            let entry = selected(arena, &entities, &selector)?;
-            let mut value = summary(entry);
+            let (id, _) = arena.resolve_selector(&selector)?;
+            let entry = binding(arena, id)?;
+            let mut value = summary(&entry);
             value["record"] = record(&entry.entity)?;
             Ok(value)
         }

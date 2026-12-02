@@ -61,8 +61,13 @@ requires its CID to match. A different SQLite version or build configuration
 can produce different bytes for the same data. Search hit IDs encode the
 shared number as eight big-endian bytes.
 
-Each commit rebuilds the projections and search snapshot from the full
-current state. Archive import stages blocks in memory before opening and
+The first commit builds the Prolly indexes from the full cut. Subsequent
+commits edit the affected rows and rebuild the SQLite search snapshot
+from the full cut. Use `identify_selector` for a point lookup, `lookup_ids`
+for an exact index query, or `search_ids` for a word search, then call
+`get` to read the matching entities.
+
+Archive import stages blocks in memory before opening and
 verifying the imported cut. Plan memory and storage budgets accordingly.
 
 ## Ingestion manifests

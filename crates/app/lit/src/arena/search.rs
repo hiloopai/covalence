@@ -9,7 +9,7 @@ use covalence_sqlite_search::{
 };
 
 use super::{Arena, Entity, Rows, take_link};
-use crate::{Error, Operation, artifact::body_text, invalid, wire};
+use crate::{Error, ObjectId, Operation, artifact::body_text, invalid, wire};
 
 const SEARCH_TAG: &str = "vc.cov.lit.sqlite-index.v1";
 
@@ -19,6 +19,26 @@ impl Arena {
         self.search_snapshot()?
             .search(&Query::words(words), limit)
             .context("search arena")
+    }
+
+    /// Search for words and return matching object IDs in search order.
+    ///
+    /// Use [`Self::get`] to fetch the matching entities.
+    pub fn search_ids(&self, words: &str, limit: usize) -> Result<Vec<ObjectId>, Error> {
+        self.search(words, limit)?
+            .into_iter()
+            .map(|hit| {
+                let bytes = hit
+                    .id
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| invalid("search hit number"))?;
+                let number = NonZeroU64::new(u64::from_be_bytes(bytes))
+                    .ok_or_else(|| invalid("search hit number"))?;
+                self.identify(number)?
+                    .ok_or_else(|| invalid("search hit refers to unknown number"))
+            })
+            .collect()
     }
 
     fn search_snapshot_cid(&self) -> Result<Cid<Bdasl>, Error> {
@@ -200,7 +220,11 @@ notes:
         valid.verify(LIMITS).unwrap();
 
         let (id, _) = valid.resolve_selector("reference").unwrap();
-        let mut rows = super::super::read_rows(cas.clone(), &valid.state, valid.domain()).unwrap();
+        let mut rows = super::super::read_rows(
+            &valid,
+            &super::super::bindings::Bindings::new(&valid).unwrap(),
+        )
+        .unwrap();
         let row = rows.get_mut(&id).unwrap();
         let Entity::Note(note) = &mut row.entity else {
             panic!()
@@ -214,7 +238,7 @@ notes:
         let cut = Arena::write(
             cas,
             valid.domain(),
-            Some(valid.head()),
+            None,
             valid.state.put(id, &value).unwrap(),
             &rows,
             &valid.relations().unwrap(),

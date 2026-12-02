@@ -579,7 +579,7 @@ pub fn import_moria_dir(
     if !memberships.is_empty() {
         return Err(invalid("Moria work references a missing collection"));
     }
-    let pins = Pins::new(&arena, &staged.rows, &staged.state);
+    let pins = Pins::new(&arena, &staged);
     for (work, mut note) in notes {
         let id = work_ids[work.as_str()];
         let note_id = object_id_for_slug(EntityKind::Note, &note.slug);
@@ -600,6 +600,7 @@ pub fn import_moria_dir(
     }
     arena.finish_ingest(
         batch,
+        None,
         Some("Import Moria papers".into()),
         options.dry_run.then_some(original),
     )
@@ -1074,8 +1075,8 @@ mod tests {
             let cut = Arena::write(
                 store.clone(),
                 arena.domain(),
-                Some(arena.head()),
-                staged.state,
+                None,
+                staged.store_cut_state(&arena).unwrap(),
                 &staged.rows,
                 &RelationSet {
                     explicit: vec![],

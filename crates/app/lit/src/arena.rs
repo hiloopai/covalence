@@ -21,12 +21,15 @@ use crate::{
 
 const META_TAG: &str = "vc.cov.lit.commit-meta.v1";
 mod archive;
+mod bindings;
 mod commit;
 #[path = "ingest.rs"]
 mod ingest;
 #[path = "moria.rs"]
 mod moria;
 mod search;
+#[cfg(test)]
+mod tests;
 
 pub use covalence_cas_object_index::Limits as ArenaLimits;
 pub use ingest::*;
@@ -183,9 +186,37 @@ pub(crate) struct Row {
 
 pub(crate) type Rows = BTreeMap<ObjectId, Row>;
 
-fn read_rows(cas: Arc<dyn Cas>, state: &ObjectIndex, domain: DomainId) -> Result<Rows, Error> {
-    let mut remaining_rows = u64::MAX;
-    read_rows_with_budget(cas, state, domain, &mut remaining_rows)
+fn read_rows(arena: &Arena, bindings: &bindings::Bindings<'_>) -> Result<Rows, Error> {
+    let map = Map::open_read_through(arena.cas.clone(), arena.state.objects_root());
+    let mut rows = Rows::new();
+    let mut numbers = bindings.read_numbers()?;
+    for row in map.range(..).context("scan object map")? {
+        let (key, link) = row.context("read object entry")?;
+        let id = ObjectId(O256::from_array(
+            key.as_ref()
+                .try_into()
+                .map_err(|_| invalid("object ID length"))?,
+        ));
+        let Value::Link(cid) = link else {
+            return Err(invalid("object entry link"));
+        };
+        let number = numbers
+            .remove(&id)
+            .ok_or_else(|| invalid("object has no arena number"))?;
+        let entity = Entity::from_value(&wire::load(&*arena.cas, cid)?)?;
+        rows.insert(
+            id,
+            Row {
+                entity,
+                number,
+                cid,
+            },
+        );
+    }
+    if !numbers.is_empty() {
+        return Err(invalid("arena number has no object"));
+    }
+    Ok(rows)
 }
 
 fn read_rows_with_budget(
@@ -236,6 +267,14 @@ fn read_rows_with_budget(
         return Err(invalid("arena numbers are not dense"));
     }
     Ok(rows)
+}
+
+struct CommitBase<'a> {
+    arena: &'a Arena,
+    old_rows: &'a Rows,
+    changed: &'a BTreeSet<ObjectId>,
+    relations: &'a RelationSet,
+    cold: bool,
 }
 
 struct Metadata {
@@ -409,6 +448,73 @@ impl Arena {
             .transpose()
     }
 
+    /// Resolve a number, object ID, slug, DOI, arXiv ID, or ISBN at this cut.
+    ///
+    /// Numbers use the `#123` form and object IDs use 64 hexadecimal digits.
+    /// An input that matches more than one object is ambiguous.
+    pub fn identify_selector(&self, selector: &str) -> Result<Option<ObjectId>, Error> {
+        let selector = selector.trim();
+        if let Some(number) = selector.strip_prefix('#') {
+            return self.identify(number.parse().context("parse arena number")?);
+        }
+        let mut ids = BTreeSet::new();
+        if selector.len() == 64 && selector.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut bytes = [0; 32];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&selector[i * 2..i * 2 + 2], 16)
+                    .context("parse object ID")?;
+            }
+            let id = ObjectId(O256::from_array(bytes));
+            if self.number(id)?.is_some() {
+                ids.insert(id);
+            }
+        }
+        for (kind, key) in [
+            (IndexKind::Slug, Some(selector.to_owned())),
+            (IndexKind::Doi, crate::normalize_doi(selector)),
+            (
+                IndexKind::Arxiv,
+                crate::normalize_arxiv(selector).map(|(base, _)| base),
+            ),
+            (
+                IndexKind::Isbn,
+                crate::normalize_isbn(selector.strip_prefix("isbn:").unwrap_or(selector)),
+            ),
+        ] {
+            if let Some(key) = key {
+                ids.extend(self.lookup_ids(kind, &key)?);
+            }
+        }
+        if ids.len() > 1 {
+            return Err(invalid("ambiguous entity selector"));
+        }
+        Ok(ids.first().copied())
+    }
+
+    /// Read the object IDs in an exact number-list index row.
+    ///
+    /// Supports every index except backlinks. Use [`Self::get`] to fetch
+    /// the matching entities and [`Self::lookup`] to read a backlinks row.
+    pub fn lookup_ids(&self, kind: IndexKind, key: &str) -> Result<Vec<ObjectId>, Error> {
+        if kind == IndexKind::Backlinks {
+            return Err(invalid("backlinks are not a number list"));
+        }
+        let Some(value) = self.lookup(kind, key)? else {
+            return Ok(vec![]);
+        };
+        indexes::numbers(value)?
+            .into_iter()
+            .map(|n| {
+                let number = u64::try_from(n)
+                    .ok()
+                    .and_then(NonZeroU64::new)
+                    .ok_or_else(|| invalid("derived index number"))?;
+                self.identify(number)?
+                    .ok_or_else(|| invalid("index refers to unknown number"))
+            })
+            .collect()
+    }
+
     /// Create a checked binding to an existing entity at this cut.
     pub fn cite(&self, id: ObjectId) -> Result<Option<AtCutCitation>, Error> {
         let Some(value) = self.state.content_cid(id).context("read entity binding")? else {
@@ -449,9 +555,13 @@ impl Arena {
 
     /// Replay the twelve derived indexes and verify their exact CIDs.
     pub fn verify_indexes(&self) -> Result<(), Error> {
-        let rows = read_rows(self.cas.clone(), &self.state, self.domain())?;
+        let rows = read_rows(self, &bindings::Bindings::new(self)?)?;
+        self.verify_index_rows(&rows)
+    }
+
+    fn verify_index_rows(&self, rows: &Rows) -> Result<(), Error> {
         let relations = self.relations()?;
-        let replayed = derive_relations(&rows, relations.explicit.clone())?;
+        let replayed = derive_relations(rows, relations.explicit.clone())?;
         if replayed != relations {
             return Err(invalid("relation set differs from replay"));
         }
@@ -459,7 +569,7 @@ impl Arena {
             self.cas.clone(),
             self.state.objects_root(),
             self.meta.relations,
-            &rows,
+            rows,
             &relations,
             Some(&self.meta.indexes),
         )?;
@@ -481,8 +591,8 @@ impl Arena {
     pub fn verify_with_artifacts(&self, limits: Limits, full_artifacts: bool) -> Result<(), Error> {
         ObjectIndex::admit_history(self.cas.clone(), self.head, limits)
             .context("admit arena history")?;
-        self.verify_indexes()?;
-        let rows = read_rows(self.cas.clone(), &self.state, self.domain())?;
+        let rows = read_rows(self, &bindings::Bindings::new(self)?)?;
+        self.verify_index_rows(&rows)?;
         moria::validate_catalogue(&*self.cas, &rows)?;
         let mut remaining_xorb_bytes = limits.bytes;
         let mut remaining_cited_rows = limits.rows;
@@ -603,7 +713,7 @@ impl Arena {
     fn write(
         cas: Arc<dyn Cas>,
         domain: DomainId,
-        parent: Option<Cid<Bdasl>>,
+        parent: Option<CommitBase<'_>>,
         state: ObjectIndex,
         rows: &Rows,
         relations: &RelationSet,
@@ -611,7 +721,20 @@ impl Arena {
     ) -> Result<Self, Error> {
         let relation_cid = wire::store(&*cas, &relations.to_value()?)?;
         let source = state.objects_root();
-        let indexes = indexes::replay(cas.clone(), source, relation_cid, rows, relations, None)?;
+        let indexes = match &parent {
+            Some(base) if !base.cold => indexes::update(
+                indexes::IndexSource {
+                    cas: cas.clone(),
+                    objects: base.arena.state.objects_root(),
+                    relations: base.arena.meta.relations,
+                    headers: &base.arena.meta.indexes,
+                },
+                (source, relation_cid),
+                (rows, base.old_rows, base.changed),
+                (base.relations, relations),
+            )?,
+            _ => indexes::replay(cas.clone(), source, relation_cid, rows, relations, None)?,
+        };
         let search = build_search(cas.clone(), source, rows)?;
         let meta = Metadata {
             domain,
@@ -622,7 +745,7 @@ impl Arena {
         };
         let head = Commit {
             state: state.root(),
-            parents: parent.into_iter().collect(),
+            parents: parent.into_iter().map(|base| base.arena.head).collect(),
             metadata: meta.to_value(),
         }
         .store(&*cas)

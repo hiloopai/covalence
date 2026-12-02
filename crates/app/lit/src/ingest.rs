@@ -563,7 +563,7 @@ pub(super) struct Selectors {
 }
 
 impl Selectors {
-    pub(super) fn new(rows: &Rows) -> Self {
+    pub(super) fn new<'a>(rows: impl IntoIterator<Item = (&'a ObjectId, &'a Row)>) -> Self {
         let mut selectors = Self {
             numbers: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -573,7 +573,7 @@ impl Selectors {
         selectors
     }
 
-    fn extend(&mut self, rows: &Rows) {
+    fn extend<'a>(&mut self, rows: impl IntoIterator<Item = (&'a ObjectId, &'a Row)>) {
         for (&id, row) in rows {
             self.numbers.insert(row.number, id);
             self.objects.insert(id);
@@ -662,19 +662,17 @@ pub(super) fn target(id: ObjectId, entity: &Entity) -> EntityRef {
 
 pub(super) struct Pins<'a> {
     arena: &'a Arena,
-    rows: &'a Rows,
+    staged: &'a commit::Staged<'a>,
     selectors: Selectors,
-    state: Cid<Bdasl>,
     cut: Cell<Option<Cid<Bdasl>>>,
 }
 
 impl<'a> Pins<'a> {
-    pub(super) fn new(arena: &'a Arena, rows: &'a Rows, state: &ObjectIndex) -> Self {
+    pub(super) fn new(arena: &'a Arena, staged: &'a commit::Staged<'a>) -> Self {
         Self {
             arena,
-            rows,
-            selectors: Selectors::new(rows),
-            state: state.root(),
+            staged,
+            selectors: Selectors::new(&staged.rows),
             cut: Cell::new(None),
         }
     }
@@ -684,7 +682,7 @@ impl<'a> Pins<'a> {
             return Ok(cut);
         }
         let cut = Commit {
-            state: self.state,
+            state: self.staged.store_cut_state(self.arena)?.root(),
             parents: vec![self.arena.head],
             metadata: Value::Null,
         }
@@ -699,7 +697,7 @@ impl<'a> Pins<'a> {
         selector: &str,
     ) -> Result<(EntityRef, AtCutCitation, Option<Locator>), Error> {
         let (id, locator) = self.selectors.resolve(selector)?;
-        let row = &self.rows[&id];
+        let row = &self.staged.rows[&id];
         let target = target(id, &row.entity);
         let cut = match self.arena.cite(id)? {
             Some(cut) if cut.value == row.cid => cut,
@@ -717,7 +715,7 @@ impl<'a> Pins<'a> {
 impl Arena {
     /// List the current bindings in arena number order.
     pub fn entities(&self) -> Result<Vec<EntityBinding>, Error> {
-        let mut entities: Vec<_> = read_rows(self.cas.clone(), &self.state, self.domain())?
+        let mut entities: Vec<_> = read_rows(self, &bindings::Bindings::new(self)?)?
             .into_iter()
             .map(|(object_id, row)| EntityBinding {
                 object_id,
@@ -732,8 +730,63 @@ impl Arena {
 
     /// Resolve an arena number, slug, external ID, or hexadecimal object ID.
     pub fn resolve_selector(&self, selector: &str) -> Result<(ObjectId, Option<Locator>), Error> {
-        let rows = read_rows(self.cas.clone(), &self.state, self.domain())?;
-        Selectors::new(&rows).resolve(selector)
+        if selector.contains('@')
+            && let Some(doi) = selector.strip_prefix("doi:").and_then(normalize_doi)
+        {
+            let ids = self.lookup_ids(IndexKind::Doi, &doi)?;
+            match ids.as_slice() {
+                [id] => return Ok((*id, None)),
+                [] => {}
+                _ => return Err(invalid("ambiguous entity selector")),
+            }
+        }
+        let (name, locator) =
+            split_selector(selector).ok_or_else(|| invalid("selector or locator syntax"))?;
+        let id = if name.starts_with('#') || digest(name).is_ok() {
+            self.identify_selector(name)?
+        } else {
+            let ids = if let Some(doi) = name.strip_prefix("doi:") {
+                let doi = normalize_doi(doi).ok_or_else(|| invalid("DOI selector"))?;
+                self.lookup_ids(IndexKind::Doi, &doi)?
+            } else if let Some(isbn) = name.strip_prefix("isbn:") {
+                let isbn = normalize_isbn(isbn).ok_or_else(|| invalid("ISBN selector"))?;
+                self.lookup_ids(IndexKind::Isbn, &isbn)?
+            } else if let Some(arxiv) = name.strip_prefix("arxiv:") {
+                let (base, version) =
+                    normalize_arxiv(arxiv).ok_or_else(|| invalid("arXiv selector"))?;
+                let mut ids = Vec::new();
+                for id in self.lookup_ids(IndexKind::Arxiv, &base)? {
+                    if version.is_none()
+                        || matches!(self.get(id)?, Some(Entity::Work(work)) if work.external_ids.arxiv_version == version)
+                    {
+                        ids.push(id);
+                    }
+                }
+                ids
+            } else if let Some((family, slug)) = name.split_once(':') {
+                let mut ids = Vec::new();
+                for id in self.lookup_ids(IndexKind::Slug, slug)? {
+                    if self
+                        .get(id)?
+                        .is_some_and(|entity| entity.kind().label() == family)
+                    {
+                        ids.push(id);
+                    }
+                }
+                ids
+            } else {
+                self.lookup_ids(IndexKind::Slug, name)?
+            };
+            match ids.as_slice() {
+                [id] => Some(*id),
+                [] => None,
+                _ => return Err(invalid("ambiguous entity selector")),
+            }
+        };
+        id.map(|id| (id, locator)).ok_or_else(|| Error::Operation {
+            operation: "resolve entity selector",
+            source: format!("unknown entity selector {selector:?}").into(),
+        })
     }
 
     /// Apply a YAML or JSON manifest using paths relative to the manifest's directory.
@@ -745,8 +798,8 @@ impl Arena {
     ) -> Result<IngestResult, Error> {
         let arena = self.ingest_base(dry_run)?;
         let message = manifest.commit_message.take();
-        let batch = arena.compile_manifest(manifest, base)?;
-        arena.finish_ingest(batch, message, dry_run.then_some(self))
+        let (batch, staged) = arena.compile_staged(manifest, base)?;
+        arena.finish_ingest(batch, Some(staged), message, dry_run.then_some(self))
     }
 
     pub(super) fn ingest_base(&self, dry_run: bool) -> Result<Self, Error> {
@@ -771,6 +824,14 @@ impl Arena {
         manifest: IngestManifest,
         base: &Path,
     ) -> Result<BatchManifest, Error> {
+        self.compile_staged(manifest, base).map(|(batch, _)| batch)
+    }
+
+    fn compile_staged(
+        &self,
+        manifest: IngestManifest,
+        base: &Path,
+    ) -> Result<(BatchManifest, commit::Staged<'_>), Error> {
         let mut batch = BatchManifest::default();
         let mut work_edges = Vec::new();
         for input in manifest.works {
@@ -919,11 +980,10 @@ impl Arena {
             batch.collections.push(collection);
         }
         check_unique(&batch)?;
-        let staged = self.stage(batch.clone())?;
+        let mut staged = self.stage(batch.clone())?;
         check_distinct(&batch, &staged.changed)?;
-        let mut pins = Pins::new(self, &staged.rows, &staged.state);
-        pins.selectors
-            .extend(&read_rows(self.cas.clone(), &self.state, self.domain())?);
+        let mut pins = Pins::new(self, &staged);
+        pins.selectors.extend(&staged.old_rows);
         let resolve = |s: &str| pins.selectors.resolve(s);
         for (note, targets) in batch.notes.iter_mut().zip(note_targets) {
             note.targets = targets
@@ -1008,12 +1068,48 @@ impl Arena {
                 to: resolve(&edge.to)?.0,
             });
         }
-        Ok(batch)
+        let final_selectors = Selectors::new(&staged.rows);
+        for note in &batch.notes {
+            let (id, _) = final_selectors.resolve(&format!("note:{}", note.slug))?;
+            staged.update(id, |entity| {
+                if let Entity::Note(record) = entity {
+                    let inherited = std::mem::take(&mut record.targets);
+                    record.targets.clone_from(&note.targets);
+                    if let Some(owner) = record.moria_work
+                        && !record
+                            .targets
+                            .iter()
+                            .any(|target| target.target.object == owner)
+                    {
+                        record.targets.extend(inherited);
+                    }
+                }
+            })?;
+        }
+        for distillation in &batch.distillations {
+            let (id, _) =
+                final_selectors.resolve(&format!("distillation:{}", distillation.slug))?;
+            staged.update(id, |entity| {
+                if let Entity::Distillation(record) = entity {
+                    record.sources.clone_from(&distillation.sources);
+                }
+            })?;
+        }
+        for collection in &batch.collections {
+            let (id, _) = final_selectors.resolve(&format!("collection:{}", collection.slug))?;
+            staged.update(id, |entity| {
+                if let Entity::Collection(record) = entity {
+                    record.items.clone_from(&collection.items);
+                }
+            })?;
+        }
+        Ok((batch, staged))
     }
 
     pub(super) fn finish_ingest(
         &self,
         batch: BatchManifest,
+        staged: Option<commit::Staged<'_>>,
         message: Option<String>,
         preview_base: Option<&Arena>,
     ) -> Result<IngestResult, Error> {
@@ -1047,7 +1143,10 @@ impl Arena {
                     .map(|c| (EntityKind::Collection, c.slug.clone())),
             )
             .collect();
-        let candidate = self.commit_with_message(batch, message)?;
+        let candidate = match staged {
+            Some(staged) => self.commit_staged(staged, batch.relations, message)?,
+            None => self.commit_with_message(batch, message)?,
+        };
         let assigned = candidate
             .entities()?
             .into_iter()
@@ -1220,6 +1319,49 @@ impl Cas for PreviewCas {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_apply_stores_only_reachable_bindings() {
+        use covalence_cas_car::{CarLimits, CarV2WriteOptions};
+
+        let store = Arc::new(MemoryCas::default());
+        let arena = Arena::create(store.clone(), crate::default_domain_id()).unwrap();
+        let manifest = IngestManifest::parse(
+            r#"
+schema: vc.cov.lit.ingest-manifest.v1
+works:
+  - {slug: source, title: Source, work_kind: paper}
+notes:
+  - {slug: note, title: Note, note_kind: reading_note, targets: ['source@p2'], body: Plain, author: staff}
+collections:
+  - {slug: selection, title: Selection, add_items: [source]}
+"#,
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let result = arena.apply_manifest(manifest, dir.path(), false).unwrap();
+        assert_eq!(result.assigned.len(), 3);
+        let archive = result
+            .arena
+            .export_car(&CarV2WriteOptions::default())
+            .unwrap();
+        let imported = Arc::new(MemoryCas::default());
+        Arena::import_car(
+            imported.clone(),
+            &archive[..],
+            &CarLimits::default(),
+            Limits {
+                blocks: 1_000,
+                bytes: 10_000_000,
+                rows: 1_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            store.len(),
+            imported.len(),
+            "manifest left unreachable blocks"
+        );
+    }
 
     #[test]
     fn manifest_paths_reject_absolute_paths_and_parent_components() {

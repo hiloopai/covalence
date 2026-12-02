@@ -11,7 +11,9 @@ use covalence_cas_trait::Cas;
 use covalence_lib_cid::Codec;
 use covalence_lib_dasl::Value;
 
-use super::{Arena, Entity, Row, Rows, object_id_for_slug, read_rows};
+use super::{
+    Arena, CommitBase, Entity, Row, Rows, bindings::Bindings, object_id_for_slug, read_rows,
+};
 use crate::{
     AtCutCitation, EntityRef, Error, ObjectId, Operation,
     artifact::{body_text, inline_body, verify_artifact_with_budget},
@@ -55,8 +57,11 @@ fn moria_id(entity: &Entity) -> Option<&str> {
     }
 }
 
-pub(super) struct Staged {
-    pub(super) state: ObjectIndex,
+pub(super) struct Staged<'a> {
+    bindings: Bindings<'a>,
+    pub(super) old_rows: Rows,
+    cold: bool,
+    remaining_xorb_bytes: u64,
     pub(super) rows: Rows,
     pub(super) changed: BTreeSet<ObjectId>,
     previous_refs: BTreeMap<ObjectId, Vec<InlineRef>>,
@@ -76,24 +81,27 @@ impl Arena {
         mut batch: BatchManifest,
         message: Option<String>,
     ) -> Result<Self, Error> {
-        let mut remaining_xorb_bytes = u64::MAX;
-        for work in &batch.works {
-            for artifact in work
-                .artifacts
-                .iter()
-                .chain(work.moria_artifacts.iter().flatten())
-            {
-                verify_artifact_with_budget(self.cas.clone(), artifact, &mut remaining_xorb_bytes)?;
-            }
-        }
         let relations = std::mem::take(&mut batch.relations);
+        let staged = self.stage(batch)?;
+        self.commit_staged(staged, relations, message)
+    }
+
+    pub(super) fn commit_staged(
+        &self,
+        staged: Staged<'_>,
+        relations: Vec<Relation>,
+        message: Option<String>,
+    ) -> Result<Self, Error> {
         let Staged {
-            mut state,
+            bindings,
             mut rows,
-            changed,
+            mut changed,
+            old_rows,
+            cold,
+            mut remaining_xorb_bytes,
             previous_refs,
             texts,
-        } = self.stage(batch)?;
+        } = staged;
         if changed.iter().any(|id| match &rows[id].entity {
             Entity::Work(work) => work.moria_record.is_some(),
             Entity::Collection(collection) => collection.moria_record.is_some(),
@@ -105,6 +113,7 @@ impl Arena {
         let mut resolved = BTreeMap::new();
         let mut staged_cut = None;
         let mut base_selectors = None;
+        let mut staged_state = None;
         for (id, text) in texts {
             let mut refs = parse_inline_refs(&text);
             for (position, reference) in refs.iter_mut().enumerate() {
@@ -128,9 +137,15 @@ impl Arena {
                 } else {
                     let matches_base = if base_cid == Some(row.cid) {
                         if base_selectors.is_none() {
-                            let base_rows =
-                                read_rows(self.cas.clone(), &self.state, self.domain())?;
-                            base_selectors = Some(super::ingest::Selectors::new(&base_rows));
+                            base_selectors = Some(super::ingest::Selectors::new(
+                                rows.iter().filter_map(|(id, row)| {
+                                    if changed.contains(id) {
+                                        old_rows.get(id).map(|old| (id, old))
+                                    } else {
+                                        Some((id, row))
+                                    }
+                                }),
+                            ));
                         }
                         base_selectors
                             .as_ref()
@@ -151,6 +166,14 @@ impl Arena {
                         let cut = match staged_cut {
                             Some(cut) => cut,
                             None => {
+                                store_entities(&*self.cas, &rows, &changed)?;
+                                let names = bindings.apply_names()?;
+                                let state = bindings.apply_objects(
+                                    &rows,
+                                    changed.iter().copied(),
+                                    names,
+                                    &self.state,
+                                )?;
                                 let cut = Commit {
                                     state: state.root(),
                                     parents: vec![self.head],
@@ -158,6 +181,7 @@ impl Arena {
                                 }
                                 .store(&*self.cas)
                                 .context("write same-batch citation cut")?;
+                                staged_state = Some((state, names));
                                 staged_cut = Some(cut);
                                 cut
                             }
@@ -181,6 +205,7 @@ impl Arena {
             }
             resolved.insert(id, refs);
         }
+        let mut resolved_changed = BTreeSet::new();
         for (id, refs) in resolved {
             let row = rows.get_mut(&id).expect("staged entity");
             let inline = row
@@ -189,14 +214,17 @@ impl Arena {
                 .and_then(|(_, _, inline)| inline.map(str::to_owned));
             set_body(&mut row.entity, inline, refs);
             let value = row.entity.to_value()?;
-            state = state.put(id, &value).context("write resolved entity")?;
-            row.cid = value.cid().context("compute resolved entity CID")?;
+            let cid = value.cid().context("compute resolved entity CID")?;
+            if row.cid != cid {
+                row.cid = cid;
+                resolved_changed.insert(id);
+            }
         }
-        for id in changed {
+        for id in &changed {
             validate_links(
                 self.cas.clone(),
                 &rows,
-                &rows[&id].entity,
+                &rows[id].entity,
                 &mut remaining_xorb_bytes,
             )?;
         }
@@ -204,13 +232,26 @@ impl Arena {
         let mut explicit = old_relations.explicit.clone();
         explicit.extend(relations);
         let relations = derive_relations(&rows, explicit)?;
-        if state.root() == self.state.root() && relations == old_relations {
+        changed.retain(|id| old_rows.get(id).is_none_or(|old| old.cid != rows[id].cid));
+        if changed.is_empty() && relations == old_relations {
             return Self::open(self.cas.clone(), self.head);
         }
+        let (base, names, edits) = match &staged_state {
+            Some((state, names)) => (state, *names, &resolved_changed),
+            None => (&self.state, bindings.apply_names()?, &changed),
+        };
+        store_entities(&*self.cas, &rows, edits)?;
+        let state = bindings.apply_objects(&rows, edits.iter().copied(), names, base)?;
         Self::write(
             self.cas.clone(),
             self.domain(),
-            Some(self.head),
+            Some(CommitBase {
+                arena: self,
+                old_rows: &old_rows,
+                changed: &changed,
+                relations: &old_relations,
+                cold,
+            }),
             state,
             &rows,
             &relations,
@@ -218,9 +259,11 @@ impl Arena {
         )
     }
 
-    pub(in crate::arena) fn stage(&self, batch: BatchManifest) -> Result<Staged, Error> {
-        let mut state = self.state.clone();
-        let mut rows = read_rows(self.cas.clone(), &state, self.domain())?;
+    pub(super) fn stage(&self, batch: BatchManifest) -> Result<Staged<'_>, Error> {
+        let mut bindings = Bindings::new(self)?;
+        let mut rows = read_rows(self, &bindings)?;
+        let cold = rows.is_empty();
+        let mut old_rows = Rows::new();
         let mut dedup = Dedup::new();
         let mut moria_ids = BTreeMap::<String, BTreeSet<ObjectId>>::new();
         for (id, row) in &rows {
@@ -233,6 +276,16 @@ impl Arena {
         let mut works = batch.works;
         for work in &mut works {
             work.external_ids.normalize()?;
+        }
+        let mut remaining_xorb_bytes = u64::MAX;
+        for work in &works {
+            for artifact in work
+                .artifacts
+                .iter()
+                .chain(work.moria_artifacts.iter().flatten())
+            {
+                verify_artifact_with_budget(self.cas.clone(), artifact, &mut remaining_xorb_bytes)?;
+            }
         }
         let entities = works
             .into_iter()
@@ -344,12 +397,11 @@ impl Arena {
                 texts.insert(id, text);
             }
             let value = entity.to_value()?;
-            state = state.put(id, &value).context("write entity")?;
-            let (next, number) = state
-                .attach(self.domain(), id)
-                .context("allocate arena number")?;
-            state = next;
-            rows.insert(
+            let number = match old {
+                Some(row) => row.number,
+                None => bindings.allocate(id)?,
+            };
+            let replaced = rows.insert(
                 id,
                 Row {
                     entity,
@@ -357,16 +409,67 @@ impl Arena {
                     cid: value.cid().context("compute entity CID")?,
                 },
             );
-            changed.insert(id);
+            if changed.insert(id)
+                && let Some(old) = replaced
+            {
+                old_rows.insert(id, old);
+            }
         }
         Ok(Staged {
-            state,
+            bindings,
+            old_rows,
+            cold,
+            remaining_xorb_bytes,
             rows,
             changed,
             previous_refs,
             texts,
         })
     }
+}
+
+impl Staged<'_> {
+    pub(super) fn store_cut_state(&self, arena: &Arena) -> Result<ObjectIndex, Error> {
+        store_entities(&*arena.cas, &self.rows, &self.changed)?;
+        self.bindings.apply_objects(
+            &self.rows,
+            self.changed.iter().copied(),
+            self.bindings.apply_names()?,
+            &arena.state,
+        )
+    }
+
+    pub(super) fn update(
+        &mut self,
+        id: ObjectId,
+        update: impl FnOnce(&mut Entity),
+    ) -> Result<(), Error> {
+        let row = self.rows.get_mut(&id).expect("existing staged row");
+        if self.changed.insert(id) {
+            self.old_rows.insert(
+                id,
+                Row {
+                    entity: row.entity.clone(),
+                    number: row.number,
+                    cid: row.cid,
+                },
+            );
+        }
+        update(&mut row.entity);
+        row.cid = row
+            .entity
+            .to_value()?
+            .cid()
+            .context("compute final entity CID")?;
+        Ok(())
+    }
+}
+
+fn store_entities(cas: &dyn Cas, rows: &Rows, ids: &BTreeSet<ObjectId>) -> Result<(), Error> {
+    for id in ids {
+        wire::store(cas, &rows[id].entity.to_value()?)?;
+    }
+    Ok(())
 }
 
 fn set_body(entity: &mut Entity, inline: Option<String>, refs: Vec<InlineRef>) {

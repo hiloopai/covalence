@@ -112,6 +112,23 @@ fn sqlite_lifecycle_and_all_query_commands() {
         ],
     );
     assert_eq!(found["results"].as_array().unwrap().len(), 1);
+    assert_eq!(found["results"][0]["object_id"], work["object_id"]);
+    assert_eq!(
+        success(path, &["--store", "local.db", "show", "work:document"]),
+        work
+    );
+    assert_eq!(
+        success(
+            path,
+            &["--store", "local.db", "find", "--search", "Concurrency"]
+        )["results"],
+        found["results"]
+    );
+    assert_eq!(
+        success(path, &["--store", "local.db", "find", "--tag", "missing"])["results"],
+        serde_json::json!([])
+    );
+
     let backlinks = success(path, &["--store", "local.db", "backlinks", "#1"]);
     assert_eq!(backlinks["notes"][0]["slug"], "annotation");
     assert_eq!(backlinks["distillations"][0]["slug"], "summary");
