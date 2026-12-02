@@ -498,10 +498,24 @@ fn fresh(expiry: &Option<SystemTime>, validity: Duration) -> bool {
 }
 
 /// An AWS credential provider and its last answer.
+///
+/// Callers whose cached credentials suffice never wait on a fetch, and
+/// callers that need new credentials at once share one fetch.
 struct Cached {
     runtime: Runtime,
     provider: SharedCredentialsProvider,
-    last: tokio::sync::Mutex<Option<(Credentials, Option<SystemTime>)>>,
+    /// The last answer. Locked only to read or replace it, never during a
+    /// fetch.
+    last: Mutex<Answer>,
+    /// Held while the provider is asked.
+    fetching: tokio::sync::Mutex<()>,
+}
+
+/// A provider's last credentials and their expiry, and how many fetches have
+/// replaced them.
+struct Answer {
+    lease: Option<(Credentials, Option<SystemTime>)>,
+    fetches: u64,
 }
 
 impl Cached {
@@ -513,7 +527,11 @@ impl Cached {
         Self {
             runtime,
             provider,
-            last: tokio::sync::Mutex::new(seed),
+            last: Mutex::new(Answer {
+                lease: seed,
+                fetches: 0,
+            }),
+            fetching: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -528,27 +546,48 @@ impl Cached {
         block_on(self.runtime.get(), self.lease_async(validity))?
     }
 
+    fn last(&self) -> std::sync::MutexGuard<'_, Answer> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The last credentials, if they stay usable for `validity` (and at
-    /// least [`REFRESH`]) and no fetch holds the cache. Never waits.
+    /// least [`REFRESH`]). Never waits for a fetch.
     fn fresh(&self, validity: Duration) -> Option<(Credentials, Option<SystemTime>)> {
-        let last = self.last.try_lock().ok()?;
-        let (credentials, expiry) = last.as_ref()?;
+        let last = self.last();
+        let (credentials, expiry) = last.lease.as_ref()?;
         fresh(expiry, validity).then(|| (credentials.clone(), *expiry))
     }
 
     /// The last credentials, or the provider's next answer if there are none
     /// or they expire within `validity` or [`REFRESH`], whichever is longer.
     ///
-    /// The provider's answer is kept and returned even if it expires sooner.
+    /// - The provider's answer is kept and returned even if it expires
+    ///   sooner.
+    /// - One fetch runs at a time. An answer that arrives while a caller
+    ///   waits for its turn is that caller's answer too, so callers that
+    ///   arrive together share one fetch whatever `validity` each asked for.
+    /// - A failed fetch replaces nothing: the next waiting caller asks again.
     async fn lease_async(
         &self,
         validity: Duration,
     ) -> Result<(Credentials, Option<SystemTime>), Error> {
-        let mut last = self.last.lock().await;
-        if let Some((credentials, expiry)) = &*last
-            && fresh(expiry, validity)
+        let seen = {
+            let last = self.last();
+            if let Some((credentials, expiry)) = &last.lease
+                && fresh(expiry, validity)
+            {
+                return Ok((credentials.clone(), *expiry));
+            }
+            last.fetches
+        };
+        let _fetching = self.fetching.lock().await;
         {
-            return Ok((credentials.clone(), *expiry));
+            let last = self.last();
+            if last.fetches != seen
+                && let Some(lease) = &last.lease
+            {
+                return Ok(lease.clone());
+            }
         }
         let aws = self
             .provider
@@ -561,7 +600,9 @@ impl Cached {
             }
             None => Credentials::new(aws.access_key_id(), aws.secret_access_key()),
         };
-        *last = Some((credentials.clone(), aws.expiry()));
+        let mut last = self.last();
+        last.lease = Some((credentials.clone(), aws.expiry()));
+        last.fetches += 1;
         Ok((credentials, aws.expiry()))
     }
 }

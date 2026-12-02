@@ -454,8 +454,11 @@ impl VersionedS3 {
     ///   minutes) are fetched again; later requests then sign with the new
     ///   ones.
     /// - The provider may still answer with credentials that expire sooner,
-    ///   such as instance credentials near rotation. They are returned:
-    ///   compare [`Lease::expiry`] before signing for a longer lifetime.
+    ///   such as one-hour credentials asked to cover more than an hour. They
+    ///   are returned: compare [`Lease::expiry`] before signing for a longer
+    ///   lifetime.
+    /// - Callers that need new credentials at once share one fetch, and
+    ///   requests whose cached credentials still suffice do not wait for it.
     /// - Static credentials never expire, so they always qualify.
     ///
     /// ```

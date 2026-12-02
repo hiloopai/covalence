@@ -1040,3 +1040,125 @@ fn leases_fetch_again_for_a_minimum_validity() {
         assert!(query(&url, "X-Amz-Credential").is_some_and(|c| c.starts_with("SYNTHETICKEY1/")));
     });
 }
+
+/// A provider whose credentials expire `lifetime` after each answer, which
+/// counts the times it is asked and answers once `gate` has a permit for it.
+#[derive(Debug)]
+struct Gated {
+    lifetime: Duration,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Gated {
+    fn new(lifetime: Duration, permits: usize) -> Self {
+        Self {
+            lifetime,
+            gate: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+            calls: std::sync::Arc::default(),
+        }
+    }
+}
+
+impl aws_credential_types::provider::ProvideCredentials for Gated {
+    fn provide_credentials<'a>(
+        &'a self,
+    ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        aws_credential_types::provider::future::ProvideCredentials::new(async move {
+            self.gate.acquire().await.unwrap().forget();
+            let expiry = SystemTime::now() + self.lifetime;
+            let key = format!("SYNTHETICKEY{call}");
+            Ok(aws_credential_types::Credentials::new(
+                key,
+                SECRET,
+                None,
+                Some(expiry),
+                "test",
+            ))
+        })
+    }
+}
+
+/// The access key `lease` signs with.
+fn lease_key(s3: &VersionedS3, lease: &Lease) -> String {
+    let url = s3
+        .presign(lease, &put("k"), SystemTime::now(), Duration::from_secs(1))
+        .unwrap();
+    let credential = query(&url, "X-Amz-Credential").unwrap();
+    credential.split('/').next().unwrap().to_owned()
+}
+
+#[test]
+fn leases_wanted_at_once_share_one_fetch_even_when_it_falls_short() {
+    // One-hour credentials can never cover a one-hour URL and its margin.
+    let provider = Gated::new(Duration::from_secs(3600), 0);
+    let (gate, calls) = (provider.gate.clone(), provider.calls.clone());
+    let identity = Identity::Provider(
+        aws_credential_types::provider::SharedCredentialsProvider::new(provider),
+    );
+    let endpoint = "http://127.0.0.1:9".parse().unwrap();
+    let s3 = VersionedS3::at("bucket", "us-east-1", &endpoint, identity).unwrap();
+    let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
+    let validity = Duration::from_secs(3660);
+    run(async {
+        let leases = futures_util::future::join_all((0..10).map(|_| s3.lease_valid_for(validity)));
+        // Every lease has been asked for, and one fetch is waiting for the
+        // provider; enough permits for one fetch each would not be needed.
+        let release = async {
+            assert_eq!(count(), 1);
+            gate.add_permits(10);
+        };
+        let (leases, ()) = futures_util::future::join(leases, release).await;
+        assert_eq!(count(), 1);
+        for lease in leases {
+            let lease = lease.unwrap();
+            assert_eq!(lease_key(&s3, &lease), "SYNTHETICKEY0");
+            let left = lease.expiry().unwrap().duration_since(SystemTime::now());
+            assert!(left.unwrap() > Duration::from_secs(3590));
+        }
+        // A later caller still asks again: the cached answer falls short.
+        let later = s3.lease_valid_for(validity).await.unwrap();
+        assert_eq!(
+            (count(), lease_key(&s3, &later)),
+            (2, "SYNTHETICKEY1".into())
+        );
+    });
+}
+
+#[test]
+fn requests_with_usable_credentials_do_not_wait_for_a_fetch() {
+    let (endpoint, server) = fake(vec![response("404 Not Found", &[], "")]);
+    // The first answer is immediate; the second waits for the test.
+    let provider = Gated::new(Duration::from_secs(3600), 1);
+    let (gate, calls) = (provider.gate.clone(), provider.calls.clone());
+    let identity = Identity::Provider(
+        aws_credential_types::provider::SharedCredentialsProvider::new(provider),
+    );
+    let s3 = VersionedS3::at("bucket", "us-east-1", &endpoint.parse().unwrap(), identity).unwrap();
+    let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
+    run(async {
+        let first = s3.lease().await.unwrap();
+        assert_eq!(lease_key(&s3, &first), "SYNTHETICKEY0");
+        let longer = s3.lease_valid_for(Duration::from_secs(3660));
+        let request = async {
+            // The fetch for the longer lease is waiting for the provider.
+            assert_eq!(count(), 2);
+            let head = tokio::time::timeout(Duration::from_secs(5), s3.head("k")).await;
+            gate.add_permits(1);
+            head
+        };
+        let (longer, head) = futures_util::future::join(longer, request).await;
+        assert_eq!(
+            head.expect("the request waited for the fetch").unwrap(),
+            None
+        );
+        assert_eq!(lease_key(&s3, &longer.unwrap()), "SYNTHETICKEY1");
+    });
+    let requests = server.join().unwrap();
+    let authorization = header(&requests[0], "authorization").unwrap();
+    assert!(authorization.contains("Credential=SYNTHETICKEY0/"));
+}
