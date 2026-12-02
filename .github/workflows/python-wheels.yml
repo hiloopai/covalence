@@ -76,7 +76,12 @@ jobs:
     name: wheel (${{ matrix.platform }})
     needs: third-party-licenses
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || 50 }}
+    env:
+      # The only cache writer: a push to main, after the wheel passed its
+      # tests. It restores only an exact key, so each saved cache is one clean
+      # build for one key. Pull requests read; release tags use no cache.
+      SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +96,8 @@ jobs:
             runner: macos-15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licenses
@@ -104,6 +111,27 @@ jobs:
           (pin,) = tomllib.load(open(sys.argv[1], "rb"))["build-system"]["requires"];
           print("version=v" + pin.removeprefix("maturin=="))'
           crates/python/pyproject.toml >> "$GITHUB_OUTPUT"
+      # The container's compilers build the C dependencies, so its digest is
+      # part of the dependency cache key.
+      - name: Name the build image
+        id: image
+        if: matrix.container
+        env:
+          CONTAINER: ${{ matrix.container }}
+        run: echo "key=$(printf %s "$CONTAINER" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      # Restore the dependency builds of the last push to main with the same
+      # build image, pinned toolchain and Cargo.lock. A pull request whose
+      # lockfile differs restores the newest build for the same image and
+      # toolchain instead; the writer never does. Workspace crates always
+      # rebuild, because the checkout is newer.
+      - name: Restore dependency builds
+        id: deps
+        if: matrix.container && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: python-wheel-${{ matrix.platform }}-${{ steps.image.outputs.key }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ env.SAVE_CACHE != 'true' && format('python-wheel-{0}-{1}-{2}-', matrix.platform, steps.image.outputs.key, hashFiles('rust-toolchain.toml')) || '' }}
       # The Rust toolchain comes from rust-toolchain.toml.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 30 }}
@@ -117,37 +145,18 @@ jobs:
           name: wheel-${{ matrix.platform }}
           path: dist/*.whl
           if-no-files-found: error
-
-  test-wheels:
-    name: test wheel (${{ matrix.platform }})
-    needs: wheel
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-24.04
-          - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - platform: macos-arm64
-            runner: macos-15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: wheel-${{ matrix.platform }}
-          path: dist
+      # Test on the runner that built the wheel, so that each platform's tests
+      # start as soon as its own wheel is ready. Linux wheels are built in a
+      # manylinux container and tested on the runner's host system.
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.0"
           enable-cache: false
       # Install into clean venvs at the abi3 floor and a current Python, and run
       # the acceptance tests from outside the source tree.
+      # The limit the separate test job had.
       - name: Smoke-test the wheel
+        timeout-minutes: 15
         working-directory: ${{ runner.temp }}
         env:
           DIST: ${{ github.workspace }}/dist
@@ -164,6 +173,18 @@ jobs:
             "venv-$python/bin/python" -I -m unittest discover -s "$TESTS" -t "$(dirname "$TESTS")"
             PY="venv-$python/bin/python"; "$PY" -I -c 'import importlib.resources as r; assert r.files("covalence").joinpath("THIRD-PARTY-LICENSES.md").is_file(), "THIRD-PARTY-LICENSES.md missing"'
           done
+      - name: Keep only the dependency builds
+        if: env.SAVE_CACHE == 'true' && steps.deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          # Workspace crates, including the extension module (lib name _native).
+          find target \( -name '*covalence[-_]*' -o -name '_native[-.]*' -o -name 'lib_native[-.]*' \) -prune -exec rm -rf {} +
+          du -sh target
+      - name: Save dependency builds
+        if: env.SAVE_CACHE == 'true' && steps.deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ steps.deps.outputs.cache-primary-key }}
 
   sdist:
     needs: third-party-licenses
@@ -199,6 +220,9 @@ jobs:
     needs: sdist
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # The only cache writer, as in the wheel jobs.
+      SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -210,6 +234,29 @@ jobs:
           channel=$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["toolchain"]["channel"])' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal
           echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+      # The host compilers build the C dependencies, so the runner image is
+      # part of the cache key.
+      - name: Name the runner image
+        id: image
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: echo "key=${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+      # The sdist builds outside the checkout, into target/sdist. Restore the
+      # crates.io dependency builds of the last push to main with the same
+      # runner, toolchain and Cargo.lock; a pull request whose lockfile
+      # differs restores the newest build for the same runner and toolchain.
+      # The sdist's own crates always build from the archive. Release tags
+      # build without the cache.
+      - name: Restore dependency builds
+        id: deps
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/sdist/
+          key: python-sdist-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.key }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ env.SAVE_CACHE != 'true' && format('python-sdist-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.image.outputs.key, hashFiles('rust-toolchain.toml')) || '' }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.0"
@@ -228,6 +275,7 @@ jobs:
           TEST_REQUIREMENTS: ${{ github.workspace }}/crates/python/requirements-test.txt
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
           RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/sdist
         run: |
           uv venv --python 3.11 --managed-python venv
           uv pip install --python venv --no-binary covalence "$DIST"/*.tar.gz
@@ -235,10 +283,24 @@ jobs:
           venv/bin/python -I -m pytest -c "$TEST_CONFIG" -v "$TESTS"
           venv/bin/python -I -m unittest discover -s "$TESTS" -t "$(dirname "$TESTS")"
           PY=venv/bin/python; "$PY" -I -c 'import importlib.resources as r; assert r.files("covalence").joinpath("THIRD-PARTY-LICENSES.md").is_file(), "THIRD-PARTY-LICENSES.md missing"'
+      - name: Keep only the dependency builds
+        if: env.SAVE_CACHE == 'true' && steps.deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          find target/sdist \( -name '*covalence[-_]*' -o -name '_native[-.]*' -o -name 'lib_native[-.]*' \) -prune -exec rm -rf {} +
+          du -sh target/sdist
+      - name: Save dependency builds
+        if: env.SAVE_CACHE == 'true' && steps.deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/sdist/
+          key: ${{ steps.deps.outputs.cache-primary-key }}
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/python-v')
-    needs: [wheel, test-wheels, sdist, sdist-install]
+    needs: [wheel, sdist, sdist-install]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -306,7 +368,7 @@ jobs:
   # PyPI authenticates the upload by trusted publishing.
   pypi:
     if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'hiloopai/covalence'
-    needs: [wheel, test-wheels, sdist, sdist-install, release]
+    needs: [wheel, sdist, sdist-install, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
