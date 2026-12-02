@@ -7,7 +7,9 @@ use data_encoding::{BASE32_NOPAD_NOCASE, HEXLOWER};
 use url::Url;
 
 /// The default public CAS origin.
-pub const DEFAULT_ORIGIN: &str = "https://cas.autoresearch.inc";
+pub const DEFAULT_ORIGIN: &str = "https://public-cas.autoresearch.inc";
+// An omitted authority in the cq1 wire format always implies this origin.
+const CQ1_IMPLIED_ORIGIN: &str = "https://cas.autoresearch.inc";
 const MAX_TAG_BYTES: usize = 2953;
 
 type Block = Cid<Bdasl>;
@@ -155,7 +157,7 @@ impl Tag {
     /// Encode the unique canonical text for this tag.
     pub fn encode(&self) -> Result<String, TagError> {
         let mut out = format!("cq1:{}", compact_cid(self.root)?);
-        if self.origin != Origin::default() {
+        if self.origin.0 != CQ1_IMPLIED_ORIGIN {
             // Omit the implied scheme to keep custom origins compact.
             out.push_str(&format!(";h={}", &self.origin.0[8..]));
         }
@@ -215,6 +217,7 @@ impl Tag {
             .ok_or(TagError::InvalidTag)?
             .split(';');
         let mut tag = Self::block(parse_cid(fields.next().ok_or(TagError::InvalidTag)?)?);
+        tag.origin = Origin(CQ1_IMPLIED_ORIGIN.into());
         for field in fields {
             let (key, val) = field.split_once('=').ok_or(TagError::InvalidTag)?;
             match key {

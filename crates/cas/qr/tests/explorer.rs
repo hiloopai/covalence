@@ -113,13 +113,13 @@ fn round_trip_all_tag_variants_and_render() {
             Tag::decode(&canonical).unwrap().encode().unwrap(),
             canonical
         );
-        let symbol = Symbol::new(&tag, Ecc::M, 12).unwrap();
+        let symbol = Symbol::new(&tag, Ecc::M, 13).unwrap();
         let budget = symbol.budget();
         assert_eq!(budget.payload_bytes, canonical.len());
         assert_eq!(budget.modules, 17 + i32::from(budget.version) * 4);
         assert_eq!(
             (budget.byte_capacity, budget.alphanumeric_capacity),
-            (287, 419)
+            (331, 483)
         );
         assert!(symbol.dark(0, 0));
         assert!(!symbol.dark(1, 1));
@@ -143,7 +143,8 @@ fn round_trip_all_tag_variants_and_render() {
 #[test]
 fn strict_tag_rejections() {
     let tags = variants();
-    let raw = tags[0].encode().unwrap();
+    let encoded = tags[0].encode().unwrap();
+    let (raw, _) = encoded.split_once(';').unwrap();
     let assembly = tags[2].encode().unwrap();
     let combined = tags[4].encode().unwrap();
     let (prefix, parameters) = combined.split_once(';').unwrap();
@@ -223,7 +224,7 @@ fn exact_qr_capacity_and_ecc_budget() {
     let budget = Symbol::new(&tag, Ecc::M, 12).unwrap().budget();
     assert_eq!(
         (budget.payload_bytes, budget.version, budget.modules),
-        (57, 4, 33)
+        (87, 6, 41)
     );
     assert!(matches!(
         Symbol::new(&tag, Ecc::L, 41),
@@ -373,7 +374,7 @@ fn path(cid: Block) -> String {
     Tag::block(cid)
         .root_url()
         .unwrap()
-        .strip_prefix("https://cas.autoresearch.inc")
+        .strip_prefix("https://public-cas.autoresearch.inc")
         .unwrap()
         .into()
 }
@@ -738,17 +739,34 @@ fn cli_process_interfaces() {
         .unwrap();
     assert!(encode.status.success());
     let tag = str::from_utf8(&encode.stdout).unwrap().trim();
-    assert_eq!(tag, format!("cq1:r{LIVE_DIGEST}"));
+    assert_eq!(
+        tag,
+        format!("cq1:r{LIVE_DIGEST};h=public-cas.autoresearch.inc")
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&encode.stderr).unwrap()["version"],
-        4
+        6
     );
     let decode = Command::new(binary).args(["decode", tag]).output().unwrap();
     assert!(decode.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&decode.stdout).unwrap()["root"],
-        LIVE_CID
-    );
+    let metadata: serde_json::Value = serde_json::from_slice(&decode.stdout).unwrap();
+    assert_eq!(metadata["root"], LIVE_CID);
+    assert_eq!(metadata["origin"], "https://public-cas.autoresearch.inc");
+
+    let legacy = Command::new(binary)
+        .args([
+            "encode",
+            LIVE_CID,
+            "--origin",
+            "https://cas.autoresearch.inc",
+        ])
+        .output()
+        .unwrap();
+    assert!(legacy.status.success());
+    let legacy = str::from_utf8(&legacy.stdout).unwrap().trim();
+    assert_eq!(legacy, format!("cq1:r{LIVE_DIGEST}"));
+    let legacy = Tag::decode(legacy).unwrap();
+    assert_eq!(legacy.origin.to_string(), "https://cas.autoresearch.inc");
     let render = Command::new(binary)
         .args(["render", tag, "--format", "svg"])
         .output()
@@ -766,7 +784,7 @@ fn cli_process_interfaces() {
 #[test]
 #[ignore = "requires the public CAS HTTPS endpoint"]
 fn public_http_smoke() {
-    let tag = Tag::decode(&format!("cq1:r{LIVE_DIGEST}")).unwrap();
+    let tag = Tag::block(LIVE_CID.parse().unwrap());
     let cas = HttpCas::default();
     assert_eq!(cas.size(&tag.root.into()).unwrap(), Some(32));
     let report = resolve(&tag, &cas, &Registry::default(), None).unwrap();

@@ -45,6 +45,8 @@ struct Counters {
 
 /// A read-only C3 client with identity verification for whole-block reads.
 ///
+/// The default client reads from `https://public-cas.autoresearch.inc`.
+///
 /// Raw ranges are transport-checked. Use a trusted SQLite manifest to
 /// authenticate them before SQLite consumes them.
 #[derive(Clone)]
@@ -57,7 +59,7 @@ pub struct C3HttpRangeCas {
 
 impl Default for C3HttpRangeCas {
     fn default() -> Self {
-        Self::new("https://cas.autoresearch.inc")
+        Self::new("https://public-cas.autoresearch.inc")
     }
 }
 

@@ -104,7 +104,7 @@ fn verifies_external_packs_and_standalone_bundle() {
         assert_eq!(fields[1], format!("blake3/{encoded}/bytes"));
         assert_eq!(
             fields[2],
-            format!("https://cas.autoresearch.inc/{}", fields[1])
+            format!("https://public-cas.autoresearch.inc/{}", fields[1])
         );
         assert_eq!(fields[3], bytes.len().to_string());
         assert_eq!(fields[4], cid.to_string());
@@ -243,6 +243,16 @@ fn publish_verify_checks_keys_local_digests_and_remote_readback() {
 
     let report = success(publish_verify(&output, &tsv, &[]));
     assert_eq!(report, success(publish_verify(&output, &tsv, &[])));
+    let legacy_tsv = temp.path().join("legacy.tsv");
+    fs::write(
+        &legacy_tsv,
+        tsv_text.replace(
+            "https://public-cas.autoresearch.inc/",
+            "https://cas.autoresearch.inc/",
+        ),
+    )
+    .unwrap();
+    assert_eq!(report, success(publish_verify(&output, &legacy_tsv, &[])));
     assert!(report.contains("\"local\": \"verified\""), "{report}");
     assert!(report.contains("\"online\": null"), "{report}");
     assert!(report.contains(&format!("\"objects\": {}", rows.len())));
@@ -288,7 +298,7 @@ fn publish_verify_checks_keys_local_digests_and_remote_readback() {
             .insert(row[1].clone(), fs::read(local).unwrap());
     }
     let online = ["--online", "--endpoint", &endpoint, "--timeout", "10"];
-    let report = success(publish_verify(&output, &tsv, &online));
+    let report = success(publish_verify(&output, &legacy_tsv, &online));
     let published = rows.len() - 1;
     assert!(
         report.contains(&format!(

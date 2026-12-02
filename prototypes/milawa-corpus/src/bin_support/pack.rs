@@ -436,7 +436,8 @@ pub(super) fn publish_dry_run(source: &Path, output: &Path, revision: &str) -> R
 }
 
 /// Public read endpoint of the C3 Worker.
-pub(super) const PUBLIC_ENDPOINT: &str = "https://cas.autoresearch.inc";
+pub(super) const PUBLIC_ENDPOINT: &str = "https://public-cas.autoresearch.inc";
+const LEGACY_PUBLIC_ENDPOINT: &str = "https://cas.autoresearch.inc";
 const TSV_HEADER: &str = "path\tr2_key\turl\tbytes\traw_cid";
 const REPORT: &str = "vc.cov.milawa.publish-verify.v1";
 
@@ -611,7 +612,9 @@ pub(super) fn publish_verify(options: &PublishVerify) -> Result<()> {
         if key != r2_key(cid.digest()) {
             return Err(fail("r2_key does not match raw_cid").into());
         }
-        if url != format!("{PUBLIC_ENDPOINT}/{key}") {
+        if url != format!("{PUBLIC_ENDPOINT}/{key}")
+            && url != format!("{LEGACY_PUBLIC_ENDPOINT}/{key}")
+        {
             return Err(fail("url does not match r2_key").into());
         }
         let bytes: u64 = bytes.parse().map_err(|_| fail("invalid byte count"))?;

@@ -224,14 +224,15 @@ fails if any of these is false:
 
 - The header and every row match the `publish-dry-run` format.
 - Each `r2_key` is `blake3/<lowercase-base32-digest>/bytes` for its
-  `raw_cid`, and each `url` is the public endpoint followed by the key.
+  `raw_cid`, and each `url` is the public endpoint or the legacy
+  `https://cas.autoresearch.inc` endpoint followed by the key.
 - Each object is at most 32 MiB, has its listed size and hashes to its
   `raw_cid` in `OUTPUT`.
 - The rows list `manifest.car` once and exactly the packs that its blob
   manifests link, with no duplicate keys.
 
 With `--online`, it also fetches every key from `--endpoint` (default
-`https://cas.autoresearch.inc`) using `curl`. It reports each object as
+`https://public-cas.autoresearch.inc`) using `curl`. It reports each object as
 `published` (200 with matching size and BLAKE3 digest), `missing` (404),
 `mismatch`, `unreachable` or `http-<status>`. Any outcome other than
 `published` or `missing` fails the check. Add `--require-published` to also

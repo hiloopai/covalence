@@ -16,10 +16,12 @@ target/debug/cas-qr render "$tag" --format svg > block.svg
 target/debug/cas-qr resolve "$tag" --json
 ```
 
-`encode` writes the tag to stdout and the QR budget to stderr. `decode` shows
-the URL of the encoded root. For an object, `resolve` reports the URL and CID
-of the bound payload. Use `--ecc l|m|q|h` and `--max-version 1..40` with
-`encode` and `render`. They default to ECC M with a version 12 ceiling. The
+`encode` uses `https://public-cas.autoresearch.inc` by default. Use `--origin`
+to choose another origin. `encode` writes the tag to stdout and the QR budget
+to stderr. `decode` shows the URL of the encoded root. For an object,
+`resolve` reports the URL and CID of the bound payload. Use `--ecc l|m|q|h`
+and `--max-version 1..40` with `encode` and `render`. They default to ECC M
+with a version 12 ceiling. The
 wire text uses QR byte mode. The budget reports the capacity of byte mode and
 alphanumeric mode at the ceiling, plus the actual version and matrix size.
 SVG and terminal output add a four-module quiet zone. Use a light terminal
@@ -51,6 +53,11 @@ as the root. Decimal numbers have no leading zeros except the position
 and the default port. Tags include no whitespace or escaping and have a
 2,953-byte wire limit. The selected error correction level and maximum
 version usually impose a smaller limit.
+
+Existing `cq1` tags without `;h=` still identify `https://cas.autoresearch.inc`.
+To use the public read origin for those tags, re-encode them with the current
+default origin. The explicit authority uses 30 more bytes, so a tag near the
+QR capacity may need a higher `--max-version`.
 
 ## Verification
 
