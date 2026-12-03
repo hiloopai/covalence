@@ -152,6 +152,7 @@ jobs:
       # Install into clean venvs at the abi3 floor and a current Python, and run
       # the acceptance tests from outside the source tree.
       - name: Smoke-test the wheel
+        shell: bash
         timeout-minutes: 15
         working-directory: ${{ runner.temp }}
         env:
@@ -161,14 +162,76 @@ jobs:
           TEST_REQUIREMENTS: ${{ github.workspace }}/crates/python/requirements-test.txt
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
-          for python in 3.11 3.14; do
+          test_wheel() {
+            local python=$1
+            shift
             uv venv --python "$python" --managed-python "venv-$python"
             uv pip install --python "venv-$python" --no-index --no-deps "$DIST"/*.whl
             uv pip install --python "venv-$python" --require-hashes --only-binary :all: -r "$TEST_REQUIREMENTS"
-            "venv-$python/bin/python" -I -m pytest -c "$TEST_CONFIG" -v "$TESTS"
+            "venv-$python/bin/python" -I -m pytest -c "$TEST_CONFIG" -v "$@" "$TESTS"
             "venv-$python/bin/python" -I -m unittest discover -s "$TESTS" -t "$(dirname "$TESTS")"
             PY="venv-$python/bin/python"; "$PY" -I -c 'import importlib.resources as r; assert r.files("covalence").joinpath("THIRD-PARTY-LICENSES.md").is_file(), "THIRD-PARTY-LICENSES.md missing"'
+          }
+
+          # Release tags still run the suites in order and stream their output.
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test_wheel 3.11
+            test_wheel 3.14
+            exit 0
+          fi
+
+          finish() {
+            local status=$1 pid python log
+            trap 'status=130' INT
+            trap 'status=143' TERM
+            if (( $1 == 130 || $1 == 143 )); then
+              for pid in "${pids[@]}"; do
+                kill -TERM -- "-$pid" 2>/dev/null || true
+              done
+              sleep 1
+              for pid in "${pids[@]}"; do
+                kill -KILL -- "-$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              done
+            fi
+            for python in 3.11 3.14; do
+              log="test-$python/output.log"
+              [[ -f "$log" ]] || continue
+              echo "::group::Python $python"
+              cat "$log" || true
+              echo "::endgroup::"
+            done
+            exit "$status"
+          }
+
+          # Each suite gets its own working directory and pytest cache.
+          mkdir test-3.11 test-3.14
+          # Job control gives each suite a process group for cancellation.
+          set -m
+          pids=()
+          # Defer cancellation until both background PIDs are recorded.
+          cancelled=0
+          trap 'cancelled=130' INT
+          trap 'cancelled=143' TERM
+          for python in 3.11 3.14; do
+            (
+              # Keep pytest and its children in the suite's process group.
+              set +m
+              cd "test-$python"
+              test_wheel "$python" -o "cache_dir=$PWD/.pytest_cache"
+            ) > "test-$python/output.log" 2>&1 &
+            pids+=("$!")
           done
+          trap 'finish 130' INT
+          trap 'finish 143' TERM
+          if (( cancelled )); then
+            finish "$cancelled"
+          fi
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          finish "$status"
       - name: Keep only the dependency builds
         if: env.SAVE_CACHE == 'true' && steps.deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true'
         run: |
