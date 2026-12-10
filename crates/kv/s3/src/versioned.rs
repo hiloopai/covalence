@@ -67,7 +67,7 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC
 /// Characters escaped in an object path: as [`QUERY`], keeping `/`.
 const PATH: &AsciiSet = &QUERY.remove(b'/');
 /// The largest listing response read, in bytes.
-const MAX_LISTING: u64 = 8 << 20;
+pub(crate) const MAX_LISTING: u64 = 8 << 20;
 /// The longest lifetime of a SigV4 presigned URL: 7 days.
 const MAX_PRESIGN: u64 = 7 * 24 * 60 * 60;
 
@@ -1196,13 +1196,13 @@ async fn failure(response: Response) -> (u16, Option<String>) {
     (status, code.as_deref().and_then(plain_code))
 }
 
-async fn status_error(response: Response) -> Error {
+pub(crate) async fn status_error(response: Response) -> Error {
     let (status, code) = failure(response).await;
     Error::Status { status, code }
 }
 
 /// Read a whole body of at most `limit` bytes.
-async fn read(
+pub(crate) async fn read(
     mut response: Response,
     limit: u64,
     operation: &'static str,
@@ -1249,7 +1249,7 @@ fn exact(
 }
 
 /// A transport failure, without its URL or message text.
-fn transport(operation: &'static str, error: &reqwest::Error) -> Error {
+pub(crate) fn transport(operation: &'static str, error: &reqwest::Error) -> Error {
     use std::error::Error as _;
     let kind = if error.is_timeout() {
         TransportKind::Timeout

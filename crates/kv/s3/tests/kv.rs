@@ -9,10 +9,10 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use covalence_kv_s3::{Credentials, Error, FailureKind, S3Kv, S3Location};
+use covalence_kv_s3::{Credentials, Error, FailureKind, ListOptions, ListPage, S3Kv, S3Location};
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
 use hyper_util::{
@@ -489,6 +489,160 @@ fn incomplete_or_wrong_namespace_listings_fail() {
         );
         assert_eq!(server.join().unwrap().len(), 1);
     }
+}
+
+/// Run `future` on a Tokio runtime, as async listings need.
+fn tokio_block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+/// Pages that resume after a key and hold at most `max_keys`, sync and async.
+#[test]
+fn listing_resumes_after_a_key_in_bounded_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let server = serve(root.path());
+    let store = kv(&server.endpoint, "s3://test/p", SECRET);
+    let started = SystemTime::now() - Duration::from_secs(60);
+    for i in 0..8 {
+        store
+            .put(format!("a/{i}").as_bytes(), Bytes::from(vec![0; i]))
+            .unwrap();
+    }
+    store
+        .put("a/snow ☃%+".as_bytes(), Bytes::from_static(b"unicode"))
+        .unwrap();
+    store.put(b"b/0", Bytes::from_static(b"outside")).unwrap();
+
+    // Each page sends the same options with the previous page's token.
+    fn options(continuation: Option<&str>) -> ListOptions<'_> {
+        ListOptions {
+            continuation,
+            start_after: Some("a/2"),
+            max_keys: Some(2),
+        }
+    }
+    let mut sync = Vec::<ListPage>::new();
+    loop {
+        let token = sync.last().and_then(|page| page.next.as_deref());
+        let page = store.list_with("a/", &options(token)).unwrap();
+        assert!(page.objects.len() <= 2);
+        let end = page.next.is_none();
+        sync.push(page);
+        if end {
+            break;
+        }
+    }
+    let keys = sync
+        .iter()
+        .flat_map(|page| &page.objects)
+        .map(|object| object.key.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["a/3", "a/4", "a/5", "a/6", "a/7", "a/snow ☃%+"]);
+    for object in sync.iter().flat_map(|page| &page.objects) {
+        let expected = object.key.strip_prefix("a/").unwrap().parse().unwrap_or(7);
+        assert_eq!(object.size, expected);
+        let modified = object.last_modified.unwrap();
+        assert!(modified > started && modified < SystemTime::now() + Duration::from_secs(60));
+    }
+
+    // The async listing sees the same pages.
+    let asynchronous = tokio_block_on(async {
+        let mut pages = Vec::<ListPage>::new();
+        loop {
+            let token = pages.last().and_then(|page| page.next.as_deref());
+            let page = store.alist_with("a/", &options(token)).await.unwrap();
+            let end = page.next.is_none();
+            pages.push(page);
+            if end {
+                break pages;
+            }
+        }
+    });
+    let objects = |pages: &[ListPage]| {
+        pages
+            .iter()
+            .flat_map(|page| page.objects.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(objects(&asynchronous), objects(&sync));
+
+    // `list` still lists the whole prefix in one page, with times.
+    let all = store.list("a/", None).unwrap();
+    assert_eq!(all.objects.len(), 9);
+    assert!(all.next.is_none());
+    assert!(all.objects.iter().all(|o| o.last_modified.is_some()));
+    assert_eq!(
+        tokio_block_on(store.alist_with("a/", &ListOptions::default())).unwrap(),
+        all
+    );
+}
+
+/// Async listings send the options, retry 5xx and keep S3 error codes.
+#[test]
+fn async_listing_retries_and_classifies_failures() {
+    let page = r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Prefix>p%2Fa%2F</Prefix><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>p%2Fa%2Fx%20y</Key><LastModified>2026-12-01T12:34:56.000Z</LastModified><Size>3</Size></Contents></ListBucketResult>"#;
+    let (endpoint, server) = fake(vec![
+        response("503 Service Unavailable", ""),
+        response("200 OK", page),
+    ]);
+    let options = ListOptions {
+        start_after: Some("a/w"),
+        max_keys: Some(10),
+        ..ListOptions::default()
+    };
+    let store = kv(&endpoint, "s3://test/p", SECRET);
+    let listed = tokio_block_on(store.alist_with("a/", &options)).unwrap();
+    assert_eq!(listed.objects.len(), 1);
+    assert_eq!(listed.objects[0].key, "a/x y");
+    assert_eq!(listed.objects[0].size, 3);
+    assert_eq!(
+        listed.objects[0].last_modified,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_128_496))
+    );
+    let heads = server.join().unwrap();
+    assert_eq!(heads.len(), 2);
+    for head in heads {
+        let line = head.lines().next().unwrap();
+        assert!(line.starts_with("GET /test/?"), "{line}");
+        for parameter in [
+            "list-type=2",
+            "encoding-type=url",
+            "prefix=p%2Fa%2F",
+            "start-after=p%2Fa%2Fw",
+            "max-keys=10",
+        ] {
+            assert!(line.contains(parameter), "{line}");
+        }
+    }
+
+    let denied = response("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>");
+    let (endpoint, server) = fake(vec![denied]);
+    let store = kv(&endpoint, "s3://test/p", SECRET);
+    let error = tokio_block_on(store.alist_with("a/", &ListOptions::default())).unwrap_err();
+    assert!(
+        matches!(&error, Error::Status { status: 403, code: Some(code) } if code == "AccessDenied"),
+        "{error}"
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+
+    let (endpoint, server) = fake(vec![String::new(); 4]);
+    let store = kv(&endpoint, "s3://test/p", SECRET);
+    let error = tokio_block_on(store.alist_with("a/", &ListOptions::default())).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Transport {
+                operation: "ListObjectsV2",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(server.join().unwrap().len(), 4);
 }
 
 #[test]
