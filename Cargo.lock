@@ -1917,6 +1917,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sigv4",
  "aws-smithy-http-client",
+ "aws-smithy-types",
  "aws-types",
  "covalence-kv-object-store",
  "covalence-kv-trait",

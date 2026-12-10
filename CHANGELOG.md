@@ -39,6 +39,14 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   errors hold no URL, query or response body, and it ignores proxy variables.
 - `covalence-kv-object-store` has an `integration` feature that enables the
   upstream `object_store::integration` conformance tests.
+- `S3Kv::list_with` lists a page of keys after a given key
+  (`ListOptions::start_after`) and caps the page size
+  (`ListOptions::max_keys`, 1 to 1,000). `S3Kv::alist_with` does the same
+  without blocking, inside a Tokio runtime. Listed objects carry their
+  modification time in `ObjectInfo::last_modified`. **Breaking:**
+  `ObjectInfo` gains that field and is `#[non_exhaustive]`, so code outside
+  the crate can no longer build it with a struct literal; read its fields
+  instead. `S3Kv::list` is unchanged.
 
 - Run fuel-bounded WebAssembly analyzers with verified content-addressed witnesses.
 - Formalize ELF functions into SQLite and inspect database ranges against a chunk manifest.

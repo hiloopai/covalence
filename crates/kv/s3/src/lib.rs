@@ -12,7 +12,7 @@ mod write;
 
 pub use error::FailureKind;
 use error::status_error;
-pub use list::{ListPage, ObjectInfo};
+pub use list::{ListOptions, ListPage, ObjectInfo};
 pub use versioned::VersionedS3;
 pub use write::UploadPlan;
 use write::Write;
@@ -25,7 +25,7 @@ use std::{
     path::Path,
     str::FromStr,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -774,6 +774,9 @@ fn default_endpoint(region: &str, accelerate: bool) -> (String, UrlStyle) {
 pub struct S3Kv {
     bucket: Bucket,
     async_store: async_http::Store,
+    /// The client for async listings, built on first use. It is apart from
+    /// `async_store`, whose connections live on another runtime.
+    list_http: OnceLock<reqwest::Client>,
     prefix: String,
     credentials: Source,
     agent: ureq::Agent,
@@ -865,6 +868,7 @@ impl S3Kv {
         Ok(Self {
             bucket,
             async_store,
+            list_http: OnceLock::new(),
             prefix: location.prefix,
             credentials,
             agent: agent(IDLE_CONNECTIONS, ADDRESS_REUSE, tls),
@@ -1055,6 +1059,14 @@ impl S3Kv {
         match &self.credentials {
             Source::Static(credentials) => Ok(credentials.clone()),
             Source::Provider(cached) => cached.get(),
+        }
+    }
+
+    /// As [`S3Kv::credentials`], without blocking the thread.
+    async fn credentials_async(&self) -> Result<Credentials, Error> {
+        match &self.credentials {
+            Source::Static(credentials) => Ok(credentials.clone()),
+            Source::Provider(cached) => Ok(cached.lease_async(Duration::ZERO).await?.0),
         }
     }
 

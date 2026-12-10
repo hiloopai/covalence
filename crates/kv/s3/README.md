@@ -35,14 +35,18 @@ assert!(matches!(source.downcast_ref(), Some(Error::Key { .. })));
 - Keys must be nonempty UTF-8, with nonempty `/`-separated segments other than
   `.` and `..`, without backslashes or ASCII controls. Leading or trailing `/`
   is rejected. Accepted keys are passed unchanged.
-- Async operations use the Apache Arrow client with bounded multipart writes.
-  Create-only writes use an S3 precondition on the PUT or multipart completion.
-  The adapter validates the stream length before publishing it.
+- Async reads and writes use the Apache Arrow client with bounded multipart
+  writes. Create-only writes use an S3 precondition on the PUT or multipart
+  completion. The adapter validates the stream length before publishing it.
 - Async GET reports a miss only on an unambiguous 404 `NoSuchKey` response.
   HEAD allows a bare 404 as an existence hint. Access failures and outages
   remain backend errors and can be classified with `FailureKind::of`.
 - Synchronous requests retain the existing S3 transport for versioned reads,
   signed range downloads and caller-owned readers and writers.
+- `S3Kv::list_with` lists a page of keys under a prefix, optionally after a
+  key and up to a page size, with each object's size and modification time.
+  `S3Kv::alist_with` does the same inside a Tokio runtime without blocking.
+  Pages that break the prefix, encoding or pagination contract fail.
 - Configure S3 lifecycle cleanup for multipart uploads interrupted by
   cancellation or process termination.
 
