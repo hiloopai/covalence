@@ -31,6 +31,7 @@ covalence-cas-vfs.workspace = true
 covalence-cas-kv.workspace = true
 covalence-cas-memory.workspace = true
 covalence-cas-prolly = { path = "../cas/prolly" }
+covalence-cas-qr = { path = "../cas/qr" }
 covalence-cas-sqlite.workspace = true
 covalence-cas-trait.workspace = true
 covalence-kv-memory.workspace = true

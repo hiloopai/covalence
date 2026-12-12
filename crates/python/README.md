@@ -223,6 +223,8 @@ True
     Fossil's encoding in a Covalence database;
   - `Cas.fossil_repository(path)`, for reading an existing Fossil repository
     without changing it;
+  - `Cas.http(url, bearer=token)` for a bearer-authenticated block endpoint
+    (see [Composing clients](#composing-clients)).
   - `Cas.kv(kv, prefix)`, keeping blocks in a `Kv` under
     `prefix/blake3/<digest>/bytes`.
 - `Cas.kv(kv, compression="zstd", level=3)` keeps Zstandard frames under
@@ -288,11 +290,79 @@ True
 - `info` and `stats` return native values.
 - `size(cid)` and `get_range(cid, start, length)` return a byte count, or up
   to `length` bytes from `start`, as the store vouches for them.
-  `size_unchecked` and `get_range_unchecked` skip any checking. No store
-  checks sizes or ranges yet.
+  `size_unchecked` and `get_range_unchecked` require no checks. `Cas.http`
+  verifies the full block before slicing a range.
   - Missing values return `None`, even for a zero `length`.
   - Ranges are clipped at the end.
   - Stores without native ranges fetch the whole value and slice it.
+
+### Composing clients
+
+`covalence.cas.CasClient` is a synchronous protocol with two methods,
+`put(bytes) -> Cid` and `get(Cid) -> bytes | None`. Pass a `Cas` directly.
+For other implementations, `VerifiedCas(client)` checks the raw BLAKE3 CID
+returned by each write and hashes each read against its requested CID.
+
+```pycon
+>>> from covalence.cas import CachedCas
+>>> cache, upstream = Cas.memory(), Cas.sqlite()
+>>> client = CachedCas(cache, upstream)
+>>> key = upstream.put(b"block")
+>>> client.get(key), cache.get(key)
+(b'block', b'block')
+>>> upstream.get(client.put(b"next"))
+b'next'
+
+```
+
+`CachedCas` verifies both stores. Only a cache miss falls through to the
+upstream. Writes succeed upstream before the cache is filled. Cache errors
+propagate even if the upstream write succeeded. Keep a separate cache per
+authority because hits bypass upstream access checks.
+
+`Cas.http(url, bearer=token, max_bytes=32 << 20)` takes the base URL of a
+block endpoint. Use HTTPS, except for loopback tests on `127.0.0.1`.
+It appends the raw BLAKE3 CID for both raw and DRISL blocks, uses HEAD for
+metadata, and verifies each GET. Each PUT requires a 201 response followed
+by a verified GET. The limit applies to both uploads and downloads.
+Redirects are disabled. A missing read returns `None`. Access failures
+(401 or 403) raise `DeniedError`, and throttling or outages raise
+`UnavailableError`.
+
+### Typed DRISL records
+
+`put_typed` and `get_typed` accept models following the `DrislModel` protocol.
+They use Pydantic v2's `model_dump(mode="python")` and
+`model_validate(fields, strict=True)` conventions. Covalence does not import
+Pydantic. With Pydantic installed, a model can accept a CID or canonical
+text using `link` and retain the native link in DRISL.
+
+```python
+from typing import Annotated
+
+from covalence import Cas, Cid
+from covalence.cas import get_typed, link, put_typed
+from pydantic import BaseModel, BeforeValidator, ConfigDict
+
+class Entry(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+    parent: Annotated[Cid, BeforeValidator(link)]
+    body: bytes
+
+store = Cas.memory()
+entry = Entry(parent=store.put(b"parent"), body=b"message")
+cid = put_typed(store, entry)
+assert get_typed(store, cid, Entry) == entry
+```
+
+- `link` accepts raw and DRISL BLAKE3 CIDs.
+- `put_typed` checks the schema before writing, verifies the raw block CID
+  returned by the client and returns the DRISL BLAKE3 CID.
+- `get_typed` requires that DRISL CID, verifies the block before decoding,
+  and returns the requested model or `None` on a miss.
+- Both helpers require the validated model to encode to exactly the same
+  bytes. A mismatch raises `IntegrityError`, including when a model would
+  drop fields or turn a text string into a CID.
 
 ### Files and streams
 

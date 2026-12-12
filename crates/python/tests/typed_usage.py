@@ -9,6 +9,7 @@ from covalence import (
     Fact, Hash, IntegrityError, Kv, Value, digest_fileobj,
 )
 from covalence import config
+from covalence.cas import CasClient, CachedCas, DrislModel, VerifiedCas, get_typed, link, put_typed
 from covalence import ChunkManifest, SqliteConnection, SqliteCursor, SqliteDatabase, SqliteError
 
 
@@ -142,3 +143,14 @@ def use_sqlite(cas: Cas, cid: Cid, path: Path, ids: list[int], names: dict[str, 
             checked: Error = error
             assert_type(checked, Error)
         cursor.close()
+
+
+def use_cas_client(record: DrislModel, url: str, bearer: str) -> None:
+    upstream = Cas.http(url, bearer=bearer, max_bytes=1024)
+    assert_type(upstream, Cas)
+    client: CasClient = CachedCas(Cas.memory(), VerifiedCas(upstream))
+    assert_type(client.get(link(str(Cid.of(b"data")))), bytes | None)
+    assert_type(client.put(b"data"), Cid)
+    cid = put_typed(client, record)
+    assert_type(cid, Cid)
+    assert_type(get_typed(client, cid, type(record)), DrislModel | None)

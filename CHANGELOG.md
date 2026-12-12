@@ -17,6 +17,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Python clients can compose verified reads and writes, cache blocks after
+  upstream success, and store typed DRISL records with `covalence.cas`.
+  `Cas.http` in Python and `HttpCas::bearer` in Rust support bounded,
+  bearer-authenticated block reads and writes.
+
 - The experimental `covalence-app-lit` Rust crate stores works, notes,
   distillations, and collections under shared entity numbers. It supports
   pinned citations, source staleness checks, exact index replay, full-text

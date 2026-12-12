@@ -4,13 +4,13 @@ use std::{
 };
 
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, ready};
-use covalence_lib_cid::{Blake3, Cid, Fact, HashFn};
+use covalence_lib_cid::{Blake3, Cid, Codec, Fact, HashFn};
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
 use ureq::{
     Agent, Body,
     config::AutoHeaderValue,
-    http::{Method, Response, StatusCode, header},
+    http::{HeaderValue, Method, Response, StatusCode, header},
 };
 
 use crate::{Origin, tag::b32};
@@ -18,7 +18,7 @@ use crate::{Origin, tag::b32};
 /// The default per-response body limit in bytes (32 MiB).
 pub const DEFAULT_BODY_LIMIT: u64 = 32 * 1024 * 1024;
 
-/// A read-only client for the public BLAKE3 byte routes.
+/// A bounded BLAKE3 client for public reads or bearer-authenticated blocks.
 ///
 /// HEAD returns unverified metadata. Every GET checks its full body against
 /// the requested digest. Async trait methods perform blocking I/O.
@@ -27,6 +27,7 @@ pub struct HttpCas {
     origin: String,
     max_bytes: u64,
     agent: Agent,
+    authorization: Option<HeaderValue>,
 }
 
 /// A failure from the HTTP CAS backend.
@@ -34,6 +35,18 @@ pub struct HttpCas {
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
 pub enum HttpError {
+    /// The block endpoint or bearer credential is invalid.
+    #[snafu(display("invalid CAS endpoint or bearer credential"))]
+    InvalidConfig,
+    /// The bearer route accepts only raw and DRISL blocks.
+    #[snafu(display("expected a raw or DRISL CID"))]
+    UnsupportedCodec,
+    /// A successful write was missing on read-back.
+    #[snafu(display("HTTP CAS block missing after PUT"))]
+    MissingAfterPut,
+    /// The server applied a content coding to a block.
+    #[snafu(display("expected an identity-encoded HTTP CAS block"))]
+    Encoding,
     /// The requested CID did not use BLAKE3.
     #[snafu(display("the HTTP CAS only serves BLAKE3 blocks"))]
     UnsupportedHash,
@@ -107,6 +120,35 @@ impl HttpCas {
         Self::client(format!("http://127.0.0.1:{port}"), max_bytes, false)
     }
 
+    /// Open a read-write block endpoint with a bearer credential.
+    ///
+    /// Use an HTTPS base URL without credentials, query or fragment. HTTP is
+    /// allowed only on 127.0.0.1 for local fixtures. Requests append the raw
+    /// CID, including for DRISL blocks. Writes read back and verify the block.
+    pub fn bearer(endpoint: &str, token: &str, max_bytes: u64) -> Result<Self, HttpError> {
+        let url = url::Url::parse(endpoint).map_err(|_| HttpError::InvalidConfig)?;
+        let https = url.scheme() == "https";
+        if !(https || url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+            || endpoint.trim_end_matches('/') != url.as_str().trim_end_matches('/')
+            || token.is_empty()
+            || !token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(HttpError::InvalidConfig);
+        }
+        let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| HttpError::InvalidConfig)?;
+        auth.set_sensitive(true);
+        let mut client = Self::client(endpoint.trim_end_matches('/').into(), max_bytes, https);
+        client.authorization = Some(auth);
+        Ok(client)
+    }
+
     fn client(origin: String, max_bytes: u64, https_only: bool) -> Self {
         let agent = Agent::config_builder()
             .https_only(https_only)
@@ -122,21 +164,38 @@ impl HttpCas {
             origin,
             max_bytes,
             agent,
+            authorization: None,
         }
     }
 
-    fn request(&self, method: Method, key: &Cid) -> Result<Option<Response<Body>>, HttpError> {
+    fn request(
+        &self,
+        method: Method,
+        key: &Cid,
+        body: impl ureq::AsSendBody,
+    ) -> Result<Option<Response<Body>>, HttpError> {
         if key.hash() != HashFn::Blake3.code() {
             return Err(HttpError::UnsupportedHash);
         }
         if key.digest().len() != 32 {
             return Err(HttpError::InvalidDigest);
         }
-        let url = format!("{}/blake3/{}/bytes", self.origin, b32(key.digest()));
-        let request = ureq::http::Request::builder()
-            .method(method)
+        let mut request = ureq::http::Request::builder().method(method.clone());
+        let url = if let Some(auth) = &self.authorization {
+            if Codec::from_code(key.codec()).is_none() {
+                return Err(HttpError::UnsupportedCodec);
+            }
+            request = request
+                .header(header::AUTHORIZATION, auth)
+                .header(header::ACCEPT_ENCODING, "identity");
+            let raw = key.raw_blake3().ok_or(HttpError::InvalidDigest)?;
+            format!("{}/{raw}", self.origin)
+        } else {
+            format!("{}/blake3/{}/bytes", self.origin, b32(key.digest()))
+        };
+        let request = request
             .uri(url)
-            .body(())
+            .body(body)
             .map_err(|source| HttpError::Request {
                 source: Box::new(source.into()),
             })?;
@@ -146,35 +205,70 @@ impl HttpCas {
             .map_err(|source| HttpError::Request {
                 source: Box::new(source),
             })?;
-        match reply.status() {
-            StatusCode::OK => Ok(Some(reply)),
-            StatusCode::NOT_FOUND => Ok(None),
-            status => Err(HttpError::Status { status }),
+        match (method, reply.status()) {
+            (Method::PUT, StatusCode::CREATED) => Ok(Some(reply)),
+            (Method::PUT, status) => Err(HttpError::Status { status }),
+            (_, StatusCode::OK) => Ok(Some(reply)),
+            (_, StatusCode::NOT_FOUND) => Ok(None),
+            (_, status) => Err(HttpError::Status { status }),
         }
     }
 
     fn length(&self, reply: &Response<Body>) -> Result<Option<u64>, HttpError> {
-        let length = reply
+        if reply
             .headers()
-            .get(header::CONTENT_LENGTH)
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Err(HttpError::Encoding);
+        }
+        let mut lengths = reply.headers().get_all(header::CONTENT_LENGTH).iter();
+        let length = lengths
+            .next()
             .map(|header| {
                 header
                     .to_str()
                     .ok()
+                    .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
                     .and_then(|value| value.parse::<u64>().ok())
                     .ok_or(HttpError::Length)
             })
             .transpose()?;
-        if length.is_some_and(|length| length > self.max_bytes) {
-            return Err(HttpError::TooLarge {
-                limit: self.max_bytes,
-            });
+        if let Some(size) = length {
+            if lengths.next().is_some() || reply.headers().contains_key(header::TRANSFER_ENCODING) {
+                return Err(HttpError::Length);
+            }
+            self.check_size(size)?;
         }
         Ok(length)
     }
 
+    fn check_size(&self, size: u64) -> Result<(), HttpError> {
+        if size > self.max_bytes {
+            return Err(HttpError::TooLarge {
+                limit: self.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_upload(&self, size: u64) -> Result<(), HttpError> {
+        if self.authorization.is_none() {
+            return Err(HttpError::ReadOnly);
+        }
+        self.check_size(size)
+    }
+
+    fn upload(&self, fact: Fact<Blake3>) -> Result<Cid, Error> {
+        let cid = (*fact.claim()).into();
+        self.request(Method::PUT, &cid, fact.bytes().as_ref())?;
+        self.fetch(&cid)?.ok_or(HttpError::MissingAfterPut)?;
+        Ok(cid)
+    }
+
     fn fetch(&self, key: &Cid) -> Result<Option<Fact>, HttpError> {
-        let Some(mut reply) = self.request(Method::GET, key)? else {
+        let Some(mut reply) = self.request(Method::GET, key, ())? else {
             return Ok(None);
         };
         let length = self.length(&reply)?;
@@ -185,11 +279,7 @@ impl HttpCas {
             .take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|source| HttpError::Body { source })?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(HttpError::TooLarge {
-                limit: self.max_bytes,
-            });
-        }
+        self.check_size(bytes.len() as u64)?;
         if length.is_some_and(|len| len != bytes.len() as u64) {
             return Err(HttpError::Length);
         }
@@ -209,7 +299,7 @@ impl Get for HttpCas {
     }
 
     fn size_unchecked(&self, key: &Cid) -> Result<Option<u64>, Error> {
-        let Some(reply) = self.request(Method::HEAD, key)? else {
+        let Some(reply) = self.request(Method::HEAD, key, ())? else {
             return Ok(None);
         };
         Ok(Some(self.length(&reply)?.ok_or(HttpError::Length)?))
@@ -231,8 +321,9 @@ impl AsyncGet for HttpCas {
 }
 
 impl Put for HttpCas {
-    fn put(&self, _: Bytes) -> Result<Cid, Error> {
-        Err(HttpError::ReadOnly.into())
+    fn put(&self, bytes: Bytes) -> Result<Cid, Error> {
+        self.check_upload(bytes.len() as u64)?;
+        self.upload(Fact::of(bytes))
     }
 }
 
@@ -244,14 +335,28 @@ impl AsyncPut for HttpCas {
 
 impl Cas for HttpCas {
     fn has(&self, key: &Cid) -> Result<bool, Error> {
-        Ok(self.request(Method::HEAD, key)?.is_some())
+        Ok(self.request(Method::HEAD, key, ())?.is_some())
     }
 
-    fn put_from(&self, _: Blake3, _: &mut dyn Read, _: u64) -> Result<Cid, Error> {
-        Err(HttpError::ReadOnly.into())
+    fn put_from(&self, cid: Blake3, reader: &mut dyn Read, len: u64) -> Result<Cid, Error> {
+        self.check_upload(len)?;
+        let fact =
+            Fact::read_from(reader.take(len), |_| {}).map_err(|source| Error::Io { source })?;
+        if fact.bytes().len() as u64 != len {
+            return Err(Error::Io {
+                source: io::ErrorKind::UnexpectedEof.into(),
+            });
+        }
+        if *fact.claim() != cid {
+            return Err(covalence_lib_cid::Error::Mismatch.into());
+        }
+        self.upload(fact)
     }
 
     fn aput_from<'a>(&'a self, _: Blake3, _: ByteStream<'static>, _: u64) -> CasFuture<'a, Cid> {
+        if self.authorization.is_some() {
+            return ready(Err(covalence_cas_trait::Op::Put.unsupported()));
+        }
         ready(Err(HttpError::ReadOnly.into()))
     }
 }
