@@ -244,13 +244,33 @@ impl Raise for covalence_blob_trait::Error {
     }
 }
 
+impl Raise for covalence_cas_qr::HttpError {
+    fn class(&self) -> Class {
+        use covalence_cas_qr::HttpError::*;
+        match self {
+            InvalidConfig | InvalidDigest => Class::Value,
+            UnsupportedHash | UnsupportedCodec | ReadOnly => Class::Unsupported,
+            DigestMismatch { .. } | Length | Encoding => Class::Integrity,
+            Request { .. } | Body { .. } | MissingAfterPut => Class::Unavailable,
+            Status { status } => match status.as_u16() {
+                401 | 403 => Class::Denied,
+                408 | 429 | 500..=599 => Class::Unavailable,
+                _ => Class::Store,
+            },
+            _ => Class::Store,
+        }
+    }
+}
+
 impl Raise for covalence_cas_trait::Error {
     fn class(&self) -> Class {
         use covalence_cas_trait::Error::*;
         match self {
             Mismatch | Check { .. } => Class::Integrity,
             Unsupported { .. } => Class::Unsupported,
-            Backend { .. } => store_class(self),
+            Backend { source } => source
+                .downcast_ref::<covalence_cas_qr::HttpError>()
+                .map_or_else(|| store_class(self), Raise::class),
             Io { .. } => Class::Os,
             _ => Class::Value,
         }

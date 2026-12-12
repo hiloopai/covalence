@@ -538,8 +538,8 @@ class BlobFact(Blob, Fact):
 class Cas:
     """A content-addressed store, which finds bytes by their CIDs.
 
-    Build one with `memory`, `sqlite_simple`, `fossil`, `fossil_repository`
-    or `kv`. `sqlite` is an alias for `sqlite_simple`. Writable stores'
+    Build one with `memory`, `sqlite_simple`, `fossil`, `fossil_repository`,
+    `http` or `kv`. `sqlite` is an alias for `sqlite_simple`. Writable stores'
     `put` returns the raw BLAKE3 CID of the bytes, and a BLAKE3 CID with
     another codec finds the same bytes.
 
@@ -555,6 +555,16 @@ class Cas:
     >>> cas.missing([cid, Cid.of(b'other')]) == [Cid.of(b'other')]
     True
     """
+    @staticmethod
+    def http(url: str, *, bearer: str, max_bytes: int = ...) -> Cas:
+        """Open a bearer-authenticated HTTP block store.
+
+        Use an HTTPS base URL without credentials, query or fragment. HTTP
+        is allowed only on 127.0.0.1 for local tests. Redirects are disabled.
+        Raw and DRISL BLAKE3 CIDs use the same raw CID path under the base.
+        Each PUT requires a 201 response and a verified GET of the block.
+        Blocks larger than `max_bytes` (default 32 MiB) raise StoreError.
+        """
     @staticmethod
     def memory() -> Cas:
         """A new, empty store in memory."""
@@ -753,7 +763,7 @@ class Cas:
     def get_range(self, cid: Cid, start: int, length: int) -> bytes | None:
         """Up to `length` bytes from `start`, as the store vouches for them.
 
-        None if missing. No store checks ranges yet.
+        None if missing. `Cas.http` verifies the whole block before slicing.
 
         >>> from covalence import Cas
         >>> cas = Cas.memory()

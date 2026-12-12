@@ -966,8 +966,8 @@ impl PyBlobFact {
 
 /// A content-addressed store, which finds bytes by their CIDs.
 ///
-/// Build one with `memory`, `sqlite_simple`, `fossil`, `fossil_repository`
-/// or `kv`. `sqlite` is an alias for `sqlite_simple`. Writable stores'
+/// Build one with `memory`, `sqlite_simple`, `fossil`, `fossil_repository`,
+/// `http` or `kv`. `sqlite` is an alias for `sqlite_simple`. Writable stores'
 /// `put` returns the raw BLAKE3 CID of the bytes, and a BLAKE3 CID with
 /// another codec finds the same bytes.
 ///
@@ -1037,6 +1037,24 @@ impl PyCas {
         key: &[u8],
     ) -> PyResult<(Option<PyValue>, u64, u64)> {
         self.history_lookup(py, root, key)
+    }
+
+    /// Open a bearer-authenticated HTTP block store.
+    ///
+    /// Use an HTTPS base URL without credentials, query or fragment. HTTP
+    /// is allowed only on 127.0.0.1 for local tests. Redirects are disabled.
+    /// Raw and DRISL BLAKE3 CIDs use the same raw CID path under the base.
+    /// Each PUT requires a 201 response and a verified GET of the block.
+    /// Blocks larger than `max_bytes` (default 32 MiB) raise StoreError.
+    #[staticmethod]
+    #[pyo3(signature = (url, *, bearer, max_bytes = covalence_cas_qr::DEFAULT_BODY_LIMIT))]
+    fn http(url: &str, bearer: &str, max_bytes: u64) -> PyResult<Self> {
+        let store = covalence_cas_qr::HttpCas::bearer(url, bearer, max_bytes).map_err(raise)?;
+        Ok(Self {
+            inner: store.into_dyn(),
+            #[cfg(unix)]
+            sqlite_path: None,
+        })
     }
 
     /// A new, empty store in memory.
@@ -1490,7 +1508,7 @@ impl PyCas {
 
     /// Up to `length` bytes from `start`, as the store vouches for them.
     ///
-    /// None if missing. No store checks ranges yet.
+    /// None if missing. `Cas.http` verifies the whole block before slicing.
     ///
     /// >>> from covalence import Cas
     /// >>> cas = Cas.memory()

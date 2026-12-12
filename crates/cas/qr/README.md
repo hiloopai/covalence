@@ -61,11 +61,16 @@ QR capacity may need a higher `--max-version`.
 
 ## Verification
 
-The HTTP adapter uses HEAD for metadata and GET for bodies at
+The public HTTP adapter uses HEAD for metadata and GET for bodies at
 `/blake3/<digest>/bytes`. It verifies every GET against the requested
 digest, uses a configurable 32 MiB per-body limit by default, and rejects
 redirects. The CLI compares the payload's HEAD length to its checked GET
 length. A custom HTTPS origin in a tag controls where the CLI sends requests.
+
+Rust callers can also open a separate block endpoint with
+`HttpCas::bearer(endpoint, token, max_bytes)`. It appends the raw BLAKE3 CID
+to the configured base URL. Each PUT requires a 201 response and a verified
+GET. The CLI never derives an authenticated endpoint from a tag.
 
 The library accepts a borrowed store, including an in-memory store. It checks
 BLAKE3 facts and validates DRISL with the BDASL decoding profile, the
