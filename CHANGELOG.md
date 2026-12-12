@@ -15,6 +15,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.13] - 2026-12-12
+
 ### Added
 
 - Python clients can compose verified reads and writes, cache blocks after
@@ -808,7 +810,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.12...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.13...HEAD
+[0.1.0-dev.13]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.12...v0.1.0-dev.13
 [0.1.0-dev.12]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.11...v0.1.0-dev.12
 [0.1.0-dev.11]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.10...v0.1.0-dev.11
 [0.1.0-dev.10]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.9...v0.1.0-dev.10
