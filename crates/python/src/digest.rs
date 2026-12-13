@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use covalence_blob_verify::{DigestAccumulator, DigestAlgorithms, DigestResult};
+use covalence_lib_cid::{Bdasl, Cid, Codec, HashFn};
 use covalence_lib_python::pyo3::{
     prelude::*, pybacked::PyBackedBytes, types::PyBytes, wrap_pyfunction,
 };
@@ -64,6 +65,14 @@ impl PyDigestResult {
     #[getter]
     fn blake3<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         self.0.blake3().map(|digest| PyBytes::new(py, digest))
+    }
+
+    /// The raw SHA-256 CID, or None if SHA-256 was not requested.
+    #[getter]
+    fn raw_sha256(&self) -> Option<PyCid> {
+        self.0
+            .sha256()
+            .map(|digest| Cid::<Bdasl>::from_digest(Codec::Raw, HashFn::Sha256, *digest).into())
     }
 
     /// The raw BLAKE3 CID, or None if BLAKE3 was not requested.

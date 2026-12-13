@@ -2,7 +2,7 @@
 
 import typing
 
-from . import Cid, IntegrityError, Value
+from . import Cid, IntegrityError, SchemaError, Value
 
 __all__ = [
     "CachedCas",
@@ -78,12 +78,24 @@ class CachedCas:
         return data
 
 
-def link(value: object) -> Cid:
-    """Parse a canonical raw or DRISL BLAKE3 link from a CID or its text."""
+def _check_profile(profile: str) -> None:
+    if profile not in ("bdasl", "strict"):
+        raise ValueError("expected bdasl or strict")
+
+
+def link(value: object, *, profile: typing.Literal["bdasl", "strict"] = "bdasl") -> Cid:
+    """Accept a raw or DRISL CID or its canonical text.
+
+    "strict" requires SHA-256. "bdasl" also allows BLAKE3. Invalid links
+    or profiles raise ValueError.
+    """
+    _check_profile(profile)
     cid = Cid.from_text(value) if isinstance(value, str) else value
-    if not isinstance(cid, Cid) or cid.hash.name != "blake3":
-        raise ValueError("expected a raw or DRISL BLAKE3 CID")
+    if not isinstance(cid, Cid):
+        raise ValueError("expected a CID or its text")
     Value(cid)  # Enforce the native DASL codec and digest constraints.
+    if profile == "strict" and cid.hash.name != "sha256":
+        raise ValueError("strict links require SHA-256")
     return cid
 
 
@@ -103,37 +115,66 @@ class DrislModel(typing.Protocol):
 _T = typing.TypeVar("_T", bound=DrislModel)
 
 
-def _validate(data: bytes, schema: type[_T]) -> _T:
+def put_typed(
+    client: CasClient,
+    value: DrislModel,
+    *,
+    profile: typing.Literal["bdasl", "strict"] = "bdasl",
+) -> Cid:
+    """Check a schema round trip, store the record and return its DRISL BLAKE3 CID.
+
+    "strict" requires SHA-256 links inside the record. "bdasl" also allows
+    BLAKE3 links. Both profiles require a raw BLAKE3 write receipt.
+    Invalid records raise SchemaError before the write. An incorrect receipt
+    raises IntegrityError.
+    """
+    _check_profile(profile)
     try:
-        fields = Value.decode(data, profile="bdasl").to_native()
-        model = schema.model_validate(fields, strict=True)
+        data = Value(value.model_dump(mode="python")).encode()
+        fields = Value.decode(data, profile=profile).to_native()
+        model = type(value).model_validate(fields, strict=True)
         encoded = Value(model.model_dump(mode="python")).encode()
     except (TypeError, ValueError) as exc:
-        raise IntegrityError("invalid DRISL record for this schema") from exc
+        raise SchemaError("invalid DRISL record for this schema or profile") from exc
     if encoded != data:
-        raise IntegrityError(
-            "record does not round-trip canonically through the schema"
-        )
-    return model
-
-
-def put_typed(client: CasClient, value: DrislModel) -> Cid:
-    """Validate a canonical schema round trip, store the bytes and return their DRISL CID."""
-    block = Value(value.model_dump(mode="python"))
-    data = block.encode()
-    _validate(data, type(value))
-    cid = block.cid()
+        raise SchemaError("record does not round-trip canonically through the schema")
+    cid = Cid.of(data, codec="drisl")
     _put(client, data, cid.to_raw())
     return cid
 
 
-def get_typed(client: CasClient, cid: Cid, schema: type[_T]) -> _T | None:
-    """Verify a DRISL BLAKE3 CID and its canonical schema round trip, or return None."""
-    if (
-        cid.codec.name != "dag-cbor"
-        or cid.hash.name != "blake3"
-        or len(cid.digest) != 32
-    ):
-        raise IntegrityError("expected a DRISL BLAKE3 CID")
+def get_typed(
+    client: CasClient,
+    cid: Cid,
+    schema: type[_T],
+    *,
+    profile: typing.Literal["bdasl", "strict"] = "bdasl",
+) -> _T | None:
+    """Verify a DRISL block and validate it with the current schema, or return None.
+
+    The client must be able to read the corresponding raw BLAKE3 or SHA-256
+    CID. The profile governs links inside the block. "strict" requires
+    SHA-256 links and "bdasl" also allows BLAKE3.
+
+    Invalid CIDs or wire data raise IntegrityError. The schema can apply
+    defaults and decides how to handle extra fields. Validation failures
+    raise SchemaError.
+    """
+    _check_profile(profile)
+    if not isinstance(cid, Cid) or cid.codec.name != "dag-cbor":
+        raise IntegrityError("expected a DRISL CID")
+    try:
+        link(cid)
+    except ValueError as exc:
+        raise IntegrityError("expected a DRISL BLAKE3 or SHA-256 CID") from exc
     data = VerifiedCas(client).get(cid.to_raw())
-    return None if data is None else _validate(data, schema)
+    if data is None:
+        return None
+    try:
+        fields = Value.decode(data, profile=profile).to_native()
+    except ValueError as exc:
+        raise IntegrityError("invalid DRISL block for this profile") from exc
+    try:
+        return schema.model_validate(fields, strict=True)
+    except (TypeError, ValueError) as exc:
+        raise SchemaError("invalid DRISL record for this schema") from exc

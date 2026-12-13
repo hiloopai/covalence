@@ -31,6 +31,7 @@ from covalence import (
     Hash,
     IntegrityError,
     Kv,
+    SchemaError,
     StoreError,
     UnavailableError,
     UnsupportedError,
@@ -79,6 +80,7 @@ class TestError:
         "error, base",
         (
             (IntegrityError, ValueError),
+            (SchemaError, ValueError),
             (StoreError, OSError),
             (UnsupportedError, NotImplementedError),
         ),
@@ -96,6 +98,20 @@ class TestError:
 
 
 class TestValue:
+    def test_cid_hashes_the_same_encoding_with_either_dasl_hash(self) -> None:
+        value = Value({"parent": Cid.of(b"parent")})
+        data = value.encode()
+        assert value.cid() == value.cid(None) == value.cid("blake3")
+        assert value.cid() == Cid.of(data, codec="drisl")
+        sha = Cid.from_parts("drisl", "sha256", hashlib.sha256(data).digest())
+        assert value.cid("sha256") == value.cid(hash=Hash("sha2-256")) == sha
+        assert value.cid("sha2-256") == sha
+
+    @pytest.mark.parametrize("hash", ("sha1", "sha512", "sha3_256", "unknown", Hash.from_code(99)))
+    def test_cid_rejects_non_dasl_hashes(self, hash) -> None:
+        with pytest.raises(ValueError):
+            Value(None).cid(hash)
+
     def test_all_value_kinds_and_known_wire_encodings(self) -> None:
         vectors = [
             (None, "null", "f6"),

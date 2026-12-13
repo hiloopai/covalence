@@ -15,6 +15,28 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Python `Value.cid("sha256")` hashes the DRISL encoding with SHA-256.
+  `DigestResult.raw_sha256` returns a raw CID when SHA-256 was computed.
+- Python `covalence.cas.link`, `put_typed` and `get_typed` accept SHA-256
+  and BLAKE3 links by default. Use `profile="strict"` to require SHA-256
+  links. Typed writes still return BLAKE3 CIDs. Typed reads can use SHA-256
+  CIDs when the store can read the corresponding raw keys.
+
+### Changed
+
+- **Breaking:** Python typed records now raise `covalence.SchemaError` for
+  schema validation and write round-trip failures. Catch it separately from
+  `IntegrityError`, which still covers invalid record CIDs, bad write receipts,
+  digest mismatches and invalid DRISL blocks.
+
+### Fixed
+
+- Python `get_typed` can read older records after a schema adds fields with
+  defaults. The schema decides how to handle unknown fields. Use Pydantic's
+  `extra="forbid"` to reject them. Writes still require a canonical round trip.
+
 ## [0.1.0-dev.13] - 2026-12-12
 
 ### Added

@@ -24,6 +24,7 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(result.len, len(payload))
         self.assertEqual(result.sha256, hashlib.sha256(payload).digest())
         self.assertEqual(result.blake3, Cid.of(payload, "blake3").digest)
+        self.assertEqual(result.raw_sha256, Cid.from_bytes(b"\x01\x55\x12\x20" + result.sha256))
         self.assertEqual(result.raw_blake3, Cid.from_bytes(b"\x01\x55\x1e\x20" + result.blake3))
 
     def test_incremental_modes_and_finish(self):
@@ -41,10 +42,12 @@ class DigestTests(unittest.TestCase):
 
         sha = digest_fileobj(io.BytesIO(payload), algorithms="sha256")
         self.assertEqual(sha.sha256, hashlib.sha256(payload).digest())
+        self.assertEqual(sha.raw_sha256, result.raw_sha256)
         self.assertIsNone(sha.blake3)
         self.assertIsNone(sha.raw_blake3)
         blake = digest_fileobj(io.BytesIO(payload), algorithms="blake3")
         self.assertIsNone(blake.sha256)
+        self.assertIsNone(blake.raw_sha256)
         self.assertEqual(blake.blake3, result.blake3)
         self.assertEqual(blake.raw_blake3, result.raw_blake3)
 

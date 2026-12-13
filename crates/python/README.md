@@ -20,6 +20,8 @@ True
 True
 >>> value.links() == [cid]
 True
+>>> value.cid("sha256") == Cid.of(value.encode(), "sha256", "drisl")
+True
 
 ```
 
@@ -47,6 +49,7 @@ pip install covalence==0.1.0.dev13
 - [**DASL**](https://dasl.ing) is a small set of specifications for CIDs and
   data. [**DRISL**](https://dasl.ing/drisl.html) is its deterministic CBOR
   encoding, which CIDs label with the `dag-cbor` codec.
+  [**BDASL**](https://dasl.ing/bdasl.html) allows BLAKE3 alongside SHA-256.
 - A **CAS** (content-addressed store) keeps bytes and finds them by their
   CIDs.
 
@@ -64,6 +67,8 @@ default). A result describes the bytes read; it does not verify a claim.
 >>> result = digest_fileobj(BytesIO(b"hello"), max_len=5)
 >>> result.len, result.raw_blake3 == Cid.of(b"hello", "blake3")
 (5, True)
+>>> result.raw_sha256 == Cid.of(b"hello", "sha256")
+True
 >>> result.sha256.hex()
 '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
 
@@ -142,6 +147,8 @@ same Rust implementation as `covalence-lib-config`.
 - `Value.to_json` and `Value.from_json` use the ATProto JSON form of
   `covalence-lib-dasl`.
 - `Value.cid()` is the DRISL BLAKE3 CID of the value's encoding.
+  Pass `"sha256"` or `Hash("sha256")` to hash the same bytes with SHA-256.
+  This leaves the links inside the value unchanged.
 
 ## Key-value stores
 
@@ -353,16 +360,32 @@ store = Cas.memory()
 entry = Entry(parent=store.put(b"parent"), body=b"message")
 cid = put_typed(store, entry)
 assert get_typed(store, cid, Entry) == entry
+
+class RevisedEntry(Entry):
+    note: str | None = None
+
+assert get_typed(store, cid, RevisedEntry).note is None
 ```
 
-- `link` accepts raw and DRISL BLAKE3 CIDs.
-- `put_typed` checks the schema before writing, verifies the raw block CID
-  returned by the client and returns the DRISL BLAKE3 CID.
-- `get_typed` requires that DRISL CID, verifies the block before decoding,
-  and returns the requested model or `None` on a miss.
-- Both helpers require the validated model to encode to exactly the same
-  bytes. A mismatch raises `IntegrityError`, including when a model would
-  drop fields or turn a text string into a CID.
+- `link` accepts a raw or DRISL CID or its canonical text. The default
+  `profile="bdasl"` accepts SHA-256 and BLAKE3. `profile="strict"` accepts
+  only SHA-256. Both require a 32-byte digest.
+- `put_typed` and `get_typed` accept the same profiles, with the same
+  default. The profile applies to links encoded inside the record.
+- `put_typed` requires the validated model to encode to exactly the same
+  bytes before writing. With either profile it verifies the raw BLAKE3
+  receipt from `client.put` and returns the DRISL BLAKE3 CID.
+- `get_typed` takes a DRISL BLAKE3 or SHA-256 CID. It requests the
+  corresponding raw CID, verifies the bytes and checks canonical DRISL.
+  A SHA-256 read needs a client that can look up that raw SHA-256 key.
+  To require SHA-256 for both the record and its links, use
+  `get_typed(store, link(cid, profile="strict"), Entry, profile="strict")`.
+- Reads return `None` on a miss. Otherwise the schema can supply defaults,
+  transform fields or ignore unknown fields. Use `extra="forbid"` to
+  reject unknown fields in Pydantic.
+- Invalid records on write and schema validation failures on read raise
+  `SchemaError`. Wrong receipts, invalid record CIDs and blocks that fail
+  digest or DRISL checks raise `IntegrityError`.
 
 ### Files and streams
 
@@ -598,7 +621,10 @@ covalence.SqliteError: attempt to write a readonly database (8)
 - Bad input raises `ValueError` or `TypeError`, or `OverflowError` for an int
   below 0 or of 2**64 or more where a size, offset or code is expected.
 - Other failures raise a subclass of `covalence.Error`:
-  - `IntegrityError` (also a `ValueError`) when data does not match its CID;
+  - `IntegrityError` (also a `ValueError`) when a block, its CID or its
+    encoding fails an integrity check.
+  - `SchemaError` (also a `ValueError`) when a typed record fails schema
+    validation or cannot round-trip through DRISL on write.
   - `StoreError` (also an `OSError`) when a store's storage fails;
   - `DeniedError` and `UnavailableError` specialize `StoreError` for access
     failures and outages. They also inherit `PermissionError` and

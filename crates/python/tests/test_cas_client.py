@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Annotated, Literal, Self
 
 import pytest
-from covalence import Cas, Cid, DeniedError, IntegrityError, Value
+from covalence import Cas, Cid, DeniedError, IntegrityError, SchemaError, Value
 from covalence.cas import CachedCas, VerifiedCas, get_typed, link, put_typed
 
 
@@ -91,26 +91,30 @@ def test_read_through() -> None:
 
 @dataclass(frozen=True)
 class Record:
-    """A strict schema that drops unknown fields."""
+    """A schema that supplies a default and drops unknown fields."""
 
     parent: Cid
+    note: str | None = None
 
     def model_dump(self, *, mode: Literal["python"]) -> dict[str, object]:
         assert mode == "python"
-        return {"parent": self.parent}
+        return {"parent": self.parent, "note": self.note}
 
     @classmethod
     def model_validate(cls, obj: object, /, *, strict: bool) -> Self:
         assert strict
         if not isinstance(obj, dict) or "parent" not in obj:
             raise ValueError("missing parent")
-        return cls(link(obj["parent"]))
+        note = obj.get("note")
+        if note is not None and not isinstance(note, str):
+            raise TypeError("expected text for note")
+        return cls(link(obj["parent"]), note)
 
 
 def test_typed_native_interop(local_cas_factory: Callable[[], Cas]) -> None:
     store = local_cas_factory()
     record = Record(store.put(b"parent"))
-    block = Value({"parent": record.parent})
+    block = Value({"parent": record.parent, "note": None})
     assert get_typed(store, block.cid(), Record) is None
     cid = put_typed(VerifiedCas(store), record)
     assert cid == block.cid() == store.put_value(block, profile="bdasl")
@@ -120,50 +124,147 @@ def test_typed_native_interop(local_cas_factory: Callable[[], Cas]) -> None:
         get_typed(store, cid.to_raw(), Record)
 
 
-def test_typed_rejects_bad_cids_and_lossy_schemas() -> None:
+def test_typed_rejects_wrong_receipts_and_corrupt_reads() -> None:
     parent = Cid.of(b"parent")
     record = Record(parent)
-    cid = Value({"parent": parent}).cid()
+    cid = Value(record.model_dump(mode="python")).cid()
     store = Store([], "bad", receipt=cid)
     with pytest.raises(IntegrityError):
         put_typed(store, record)  # Same digest, wrong receipt codec.
     store.data = Value({"parent": cid}).encode()
-    with pytest.raises(IntegrityError):
+    with pytest.raises(IntegrityError, match="does not match"):
         get_typed(store, cid, Record)
-    for data in (
-        b"invalid",
-        Value({}).encode(),
-        Value({"parent": parent, "extra": 1}).encode(),
-        Value({"parent": str(parent)}).encode(),
+
+
+def test_typed_rejects_invalid_roots_before_reading() -> None:
+    store = Store([], "upstream")
+    for cid in (
+        Cid.of(b"x", "sha256", "raw"),
+        Cid.of(b"x", "sha3_256", "drisl"),
+        Cid.from_parts("drisl", "sha256", b"short"),
+        Cid.from_parts("drisl", "blake3", b"short"),
     ):
-        store.data = data
         with pytest.raises(IntegrityError):
-            get_typed(store, Cid.of(data, codec="drisl"), Record)
+            get_typed(store, cid, Record)
+    assert not store.calls
+
+
+@pytest.mark.parametrize("data", (b"invalid", b"\xb8\x00", b"\xa0\x00", b"\xf9\x00\x00"))
+def test_invalid_wire_with_matching_digest_is_an_integrity_error(data: bytes) -> None:
+    # Truncated data, a non-minimal map head, trailing bytes and a float.
+    store = Store([], "upstream", data=data)
+    with pytest.raises(IntegrityError) as raised:
+        get_typed(store, Cid.of(data, codec="drisl"), Record)
+    assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_reads_follow_the_current_schema() -> None:
+    store = Cas.memory()
+    parent = Cid.of(b"parent")
+    old = store.put_value({"parent": parent}, profile="bdasl")
+    assert get_typed(store, old, Record) == Record(parent, note=None)
+    other = store.put_value({"parent": str(parent), "extra": 1})
+    assert get_typed(store, other, Record) == Record(parent)
+    for fields, cause in (({}, ValueError), ({"parent": parent, "note": 3}, TypeError)):
+        cid = store.put_value(fields, profile="bdasl")
+        with pytest.raises(SchemaError) as raised:
+            get_typed(store, cid, Record)
+        assert isinstance(raised.value.__cause__, cause)
+        assert not isinstance(raised.value, IntegrityError)
+
+
+def test_validate_before_writing() -> None:
+    store = Store([], "upstream")
+    parent = Cid.of(b"x")
+    with pytest.raises(SchemaError, match="round-trip"):
+        put_typed(store, Record(str(parent)))  # Validation would turn text into a link.
+    for note in (3, 1.5):  # Wrong schema type and unencodable DRISL, respectively.
+        with pytest.raises(SchemaError) as raised:
+            put_typed(store, Record(parent, note))
+        assert isinstance(raised.value.__cause__, (TypeError, ValueError))
+    assert not store.calls
+
+
+@pytest.mark.parametrize("codec", ("raw", "drisl"))
+def test_link_profiles(codec: str) -> None:
+    sha = Cid.of(b"x", "sha256", codec)
+    blake = Cid.of(b"x", "blake3", codec)
+    assert link(sha) == link(str(sha), profile="strict") == sha
+    assert link(str(blake)) == link(blake, profile="bdasl") == blake
+    with pytest.raises(ValueError):
+        link(blake, profile="strict")
     for invalid in (
-        str(parent).upper(),
-        Cid.of(b"x", "sha256"),
-        Cid.of(b"x", codec="git-raw"),
-        Cid.from_parts("raw", "blake3", b"short"),
+        str(sha).upper(),
+        bytes(sha),
+        Cid.of(b"x", "sha256", "git-raw"),
+        Cid.of(b"x", "sha3_256", codec),
+        Cid.from_parts(codec, "blake3", b"short"),
+        Cid.from_parts(codec, "sha256", b"short"),
     ):
         with pytest.raises(ValueError):
             link(invalid)
 
 
-def test_validate_before_writing() -> None:
+def test_unknown_profile_fails_before_io() -> None:
     store = Store([], "upstream")
-    with pytest.raises(IntegrityError, match="invalid DRISL"):
-        put_typed(store, Record(Cid.of(b"x", "sha256")))
+    cid = Value({}).cid()
+    with pytest.raises(ValueError):
+        link(cid, profile="lenient")
+    with pytest.raises(ValueError):
+        put_typed(store, Record(cid), profile="lenient")
+    with pytest.raises(ValueError):
+        get_typed(store, cid, Record, profile="lenient")
     assert not store.calls
+
+
+def test_typed_profiles_govern_links_without_changing_write_keys() -> None:
+    store = Cas.memory()
+    record = Record(Cid.of(b"x", "sha256"))
+    block = Value(record.model_dump(mode="python"))
+    cid = put_typed(store, record, profile="strict")
+    assert cid == block.cid() == put_typed(store, record)
+    assert get_typed(store, cid, Record, profile="strict") == record
+    assert get_typed(store, block.cid("sha256"), Record) is None
+
+    upstream = Store([], "upstream")
+    with pytest.raises(SchemaError):
+        put_typed(upstream, Record(cid), profile="strict")
+    assert not upstream.calls
+    nested = store.put_value({"parent": record.parent, "extra": [cid]}, profile="bdasl")
+    assert get_typed(store, nested, Record) == record
+    with pytest.raises(IntegrityError):
+        get_typed(store, nested, Record, profile="strict")
+
+
+def test_typed_reads_verify_the_requested_sha256_key() -> None:
+    record = Record(Cid.of(b"x", "sha256"))
+    block = Value(record.model_dump(mode="python"))
+    cid = block.cid("sha256")
+
+    class Indexed(Store):
+        def get(self, key: Cid) -> bytes | None:
+            assert key == cid.to_raw()
+            return self.data
+
+    store = Indexed([], "upstream", data=block.encode())
+    assert get_typed(store, cid, Record) == record
+    assert get_typed(store, cid, Record, profile="strict") == record
+    store.data = Value({}).encode()
+    with pytest.raises(IntegrityError, match="does not match"):
+        get_typed(store, cid, Record, profile="strict")
 
 
 def test_pydantic_v2() -> None:
     pytest.importorskip("pydantic", minversion="2")
-    from pydantic import BaseModel, BeforeValidator, ConfigDict
+    from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
 
     class Message(BaseModel):
-        model_config = ConfigDict(arbitrary_types_allowed=True)
+        model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
         parent: Annotated[Cid, BeforeValidator(link)]
         body: bytes
+
+    class MessageV2(Message):
+        note: str | None = None
 
     store = Cas.memory()
     message = Message.model_validate(
@@ -171,3 +272,17 @@ def test_pydantic_v2() -> None:
     )
     cid = put_typed(store, message)
     assert get_typed(store, cid, Message) == message
+    evolved = get_typed(store, cid, MessageV2)
+    assert evolved == MessageV2(parent=message.parent, body=b"\xff", note=None)
+    assert "note" not in evolved.model_fields_set
+    assert put_typed(store, evolved) != cid
+
+    for fields in (
+        {"parent": message.parent},
+        {"parent": message.parent, "body": "coercible text"},
+        {"parent": message.parent, "body": b"x", "extra": True},
+    ):
+        invalid = store.put_value(fields, profile="bdasl")
+        with pytest.raises(SchemaError) as raised:
+            get_typed(store, invalid, MessageV2)
+        assert isinstance(raised.value.__cause__, ValidationError)

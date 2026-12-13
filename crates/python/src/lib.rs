@@ -28,7 +28,7 @@ use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_memory::MemoryKv;
 use covalence_kv_s3::{AwsOptions, S3Kv, S3Location};
 use covalence_kv_trait::Kv;
-use covalence_lib_cid::{Bdasl, Blake3, Cid, Cid64, Fact, Format, Multicodec};
+use covalence_lib_cid::{Bdasl, Blake3, Cid, Cid64, Codec, Fact, Format, HashFn, Multicodec};
 use covalence_lib_dasl::{Builder, DecodeProfile, Error, Event, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_python::pyo3;
@@ -592,11 +592,20 @@ impl PyValue {
         })
     }
 
-    /// The CID of the DRISL encoding, hashed with BLAKE3.
+    /// The DRISL CID of this value, hashed with BLAKE3 or SHA-256.
     ///
-    /// This is the CID `Cas.put_value` returns.
-    fn cid(&self, py: Python<'_>) -> PyResult<PyCid> {
-        Ok(py.detach(|| self.inner.cid()).map_err(raise)?.into())
+    /// Pass a Hash or its name. The default is BLAKE3, as in `Cas.put_value`.
+    /// Other hashes raise ValueError. The choice leaves embedded links unchanged.
+    #[pyo3(signature = (hash = None))]
+    fn cid(&self, py: Python<'_>, hash: Option<HashArg<'_>>) -> PyResult<PyCid> {
+        let code = hash.map_or(Ok(Multicodec::BLAKE3), |hash| hash.code())?;
+        let hash = HashFn::from_code(code).ok_or_else(|| fail("expected a DASL hash"))?;
+        let cid = py.detach(|| {
+            self.inner
+                .encode()
+                .map(|bytes| Cid::<Bdasl>::of(Codec::Drisl, hash, &bytes))
+        });
+        Ok(cid.map_err(raise)?.into())
     }
 
     /// The CIDs the value links to, in encoding order, with repeats.
@@ -1862,6 +1871,39 @@ mod tests {
             let error = blob.read_range(py, 0, 4).unwrap_err();
             let store = errors::store_error(py).unwrap();
             assert!(error.value(py).is_instance(&store).unwrap());
+        });
+    }
+
+    #[test]
+    fn sha256_value_cid_reads_a_block_indexed_by_sqlite() {
+        use covalence_lib_cid::Sha256;
+
+        let store = SimpleSqliteCas::open_in_memory().unwrap();
+        let value = PyValue {
+            inner: Value::Link(Sha256::of(b"parent").into()),
+        };
+        let bytes = value
+            .inner
+            .encode_with_profile(DecodeProfile::Strict)
+            .unwrap();
+        let key = Put::<Sha256>::put(&store, bytes.clone().into()).unwrap();
+
+        Python::initialize();
+        Python::attach(|py| {
+            let cas = PyCas {
+                inner: store.into_dyn(),
+                #[cfg(unix)]
+                sqlite_path: None,
+            };
+            let hash = PyString::new(py, "sha256").extract().unwrap();
+            let cid = value.cid(py, Some(hash)).unwrap();
+            assert_eq!(cid.inner.codec(), Multicodec::DAG_CBOR);
+            assert_eq!(cid.to_raw().inner, Cid64::from(key));
+            let raw = Bound::new(py, cid.to_raw()).unwrap();
+            assert_eq!(
+                cas.get(py, raw.borrow()).unwrap().unwrap().as_bytes(),
+                bytes
+            );
         });
     }
 

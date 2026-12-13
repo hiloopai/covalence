@@ -33,6 +33,7 @@ __all__ = [
     "SqliteError",
     "Error",
     "IntegrityError",
+    "SchemaError",
     "StoreError",
     "DeniedError",
     "UnavailableError",
@@ -82,9 +83,11 @@ class _BinaryReader(Protocol):
     def read(self, size: int, /) -> _BytesLike: ...
 
 class Error(Exception):
-    """The base class of IntegrityError, SqliteError, StoreError and UnsupportedError."""
+    """The base class for Covalence errors."""
 class IntegrityError(Error, ValueError):
-    """Data does not match its CID."""
+    """A block, its CID or its encoding failed an integrity check."""
+class SchemaError(Error, ValueError):
+    """A typed record failed schema validation or could not round-trip through DRISL."""
 class SqliteError(Error):
     """SQLite refused a statement or a database."""
 class StoreError(Error, OSError):
@@ -111,6 +114,9 @@ class DigestResult:
     @property
     def blake3(self) -> bytes | None:
         """The 32-byte BLAKE3 digest, or None if not requested."""
+    @property
+    def raw_sha256(self) -> Cid | None:
+        """The raw SHA-256 CID, or None if SHA-256 was not requested."""
     @property
     def raw_blake3(self) -> Cid | None:
         """The raw BLAKE3 CID, or None if BLAKE3 was not requested."""
@@ -378,10 +384,11 @@ class Value:
         >>> Value.from_json('{"a": {"$bytes": "eA"}}') == Value({'a': b'x'})
         True
         """
-    def cid(self) -> Cid:
-        """The CID of the DRISL encoding, hashed with BLAKE3.
+    def cid(self, hash: Hash | str | None = None) -> Cid:
+        """The DRISL CID of this value, hashed with BLAKE3 or SHA-256.
 
-        This is the CID `Cas.put_value` returns.
+        Pass a Hash or its name. The default is BLAKE3, as in `Cas.put_value`.
+        Other hashes raise ValueError. The choice leaves embedded links unchanged.
         """
     def links(self) -> list[Cid]:
         """The CIDs the value links to, in encoding order, with repeats."""

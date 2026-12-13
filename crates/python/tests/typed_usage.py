@@ -44,6 +44,8 @@ def use_values(cid: Cid) -> None:
     assert_type(value.kind == "map", bool)
     assert_type(Value.decode(value.encode()), Value)
     assert_type(value.links(), list[Cid])
+    assert_type(value.cid(hash=Hash("sha256")), Cid)
+    assert_type(value.cid("sha256"), Cid)
     native = value.to_native()
     if isinstance(native, dict) and isinstance(native["link"], Cid):
         assert_type(native["link"], Cid)
@@ -61,6 +63,7 @@ def use_digests() -> None:
     assert_type(result.len, int)
     assert_type(result.sha256, bytes | None)
     assert_type(result.blake3, bytes | None)
+    assert_type(result.raw_sha256, Cid | None)
     assert_type(result.raw_blake3, Cid | None)
 
 
@@ -150,7 +153,8 @@ def use_cas_client(record: DrislModel, url: str, bearer: str) -> None:
     assert_type(upstream, Cas)
     client: CasClient = CachedCas(Cas.memory(), VerifiedCas(upstream))
     assert_type(client.get(link(str(Cid.of(b"data")))), bytes | None)
+    assert_type(link(Cid.of(b"data", "sha256"), profile="strict"), Cid)
     assert_type(client.put(b"data"), Cid)
-    cid = put_typed(client, record)
+    cid = put_typed(client, record, profile="strict")
     assert_type(cid, Cid)
-    assert_type(get_typed(client, cid, type(record)), DrislModel | None)
+    assert_type(get_typed(client, cid, type(record), profile="strict"), DrislModel | None)

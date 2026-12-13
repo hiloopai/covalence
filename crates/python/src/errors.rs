@@ -18,7 +18,7 @@ create_exception!(
     covalence,
     Error,
     PyException,
-    "The base class of IntegrityError, SqliteError, StoreError and UnsupportedError."
+    "The base class for Covalence errors."
 );
 
 create_exception!(
@@ -50,13 +50,25 @@ fn subclass<'py>(
 /// `IntegrityError(Error, ValueError)`.
 pub(crate) fn integrity_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    let doc = "Data does not match its CID.";
+    let doc = "A block, its CID or its encoding failed an integrity check.";
     subclass(
         py,
         &CLASS,
         "IntegrityError",
         [py.get_type::<Error>(), py.get_type::<PyValueError>()],
         doc,
+    )
+}
+
+/// `SchemaError(Error, ValueError)`.
+fn schema_error(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
+    static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    subclass(
+        py,
+        &CLASS,
+        "SchemaError",
+        [py.get_type::<Error>(), py.get_type::<PyValueError>()],
+        "A typed record failed schema validation or could not round-trip through DRISL.",
     )
 }
 
@@ -114,6 +126,7 @@ pub(crate) fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("Error", py.get_type::<Error>())?;
     m.add("IntegrityError", integrity_error(py)?)?;
+    m.add("SchemaError", schema_error(py)?)?;
     m.add("SqliteError", py.get_type::<SqliteError>())?;
     m.add("StoreError", store_error(py)?)?;
     m.add("DeniedError", denied_error(py)?)?;
