@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.14] - 2026-12-14
+
+Python wheels and the source distribution are available on
+[GitHub](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.14).
+
 ### Added
 
 - Rust `covalence_cas_fs::host` and Python `covalence.cas` can import and
@@ -836,7 +841,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.13...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.14...HEAD
+[0.1.0-dev.14]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.13...python-v0.1.0-dev.14
 [0.1.0-dev.13]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.12...v0.1.0-dev.13
 [0.1.0-dev.12]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.11...v0.1.0-dev.12
 [0.1.0-dev.11]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.10...v0.1.0-dev.11

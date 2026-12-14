@@ -79,19 +79,25 @@ def check(text):
             raise ValueError("release versions must be newest first")
         if newer["date"] < older["date"]:
             raise ValueError("release dates must be newest first")
+    # A Python-only release uses python-v<version>. Use the same tag at
+    # both ends of adjacent comparisons and check the complete URLs below.
+    tags = {
+        v: f"python-v{v}" if links.get(v, "").endswith(f"python-v{v}") else f"v{v}"
+        for v in versions[1:]
+    }
     for index, section in enumerate(sections):
         version, categories = section["version"], section["categories"]
         if (index and not categories) or any(count == 0 for count in categories.values()):
             raise ValueError(f"{version}: change categories must contain entries")
         if version == "Unreleased":
-            expected = {f"{REPOSITORY}/compare/v{versions[1]}...HEAD"}
+            expected = {f"{REPOSITORY}/compare/{tags[versions[1]]}...HEAD"}
         elif version == PYPI_ONLY:
             expected = {PYPI_LINK}
         else:
             if index + 1 < len(versions) and versions[index + 1] != PYPI_ONLY:
-                expected = {f"{REPOSITORY}/compare/v{versions[index + 1]}...v{version}"}
+                expected = {f"{REPOSITORY}/compare/{tags[versions[index + 1]]}...{tags[version]}"}
             else:
-                expected = {f"{REPOSITORY}/releases/tag/v{version}"}
+                expected = {f"{REPOSITORY}/releases/tag/{tags[version]}"}
         if links.get(version) not in expected:
             raise ValueError(f"{version}: missing or stale release/comparison link")
 

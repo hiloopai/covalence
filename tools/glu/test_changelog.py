@@ -41,6 +41,15 @@ class ChangelogTests(unittest.TestCase):
         check(VALID.replace("2026-10-14", "2026-10-17"))
         check(VALID.replace(" - 2026-10-17", " - 2026-10-17 [YANKED]"))
 
+    def test_python_only_tag_must_match_in_both_release_links(self):
+        for tag in ("v0.1.0-dev.2", "v0.1.0-dev.3"):
+            with self.subTest(tag=tag):
+                check(VALID.replace(tag, f"python-{tag}"))
+                with self.assertRaises(ValueError):
+                    check(VALID.replace(tag, f"python-{tag}", 1))
+                with self.assertRaises(ValueError):
+                    check(VALID.replace(tag, f"other-{tag}"))
+
     def test_rejects_malformed_headings_and_dates(self):
         for old, new in [
             ("# Changelog", "# History"),
