@@ -1,15 +1,19 @@
-"""Composable synchronous clients and typed DRISL records for Covalence stores."""
+"""Synchronous clients, typed DRISL records and directory snapshots for Covalence stores."""
 
+import collections.abc
+import os
 import typing
 
-from . import Cid, IntegrityError, SchemaError, Value
+from . import Cid, IntegrityError, SchemaError, UnsupportedError, Value, _native
 
 __all__ = [
     "CachedCas",
     "CasClient",
     "DrislModel",
     "VerifiedCas",
+    "export_snapshot",
     "get_typed",
+    "import_snapshot",
     "link",
     "put_typed",
 ]
@@ -178,3 +182,71 @@ def get_typed(
         return schema.model_validate(fields, strict=True)
     except (TypeError, ValueError) as exc:
         raise SchemaError("invalid DRISL record for this schema") from exc
+
+
+def import_snapshot(
+    client: CasClient,
+    directory: str | os.PathLike[str],
+    *,
+    exclude: collections.abc.Iterable[str] = (),
+    max_files: int = 10_000,
+    max_entries: int = 20_000,
+    max_file_bytes: int = 32 << 20,
+    max_bytes: int = 256 << 20,
+) -> Cid:
+    """Store a stable Unix directory and return its DRISL BLAKE3 root CID.
+
+    The scan stores raw files and covalence.fs.dir.v1 directories, including
+    empty ones. It rejects symlinks, hard links and special files. Keep the
+    source unchanged throughout the scan.
+
+    - Exclusions are exact paths relative to the root, separated by slashes.
+      Excluding a directory skips its whole subtree.
+    - max_files counts included files. max_entries also counts directories
+      below the root. The byte limits apply per file and across all files.
+      Relative paths may have at most 64 components.
+    - Every distinct block is read back after the last write. Wrong receipts
+      and missing or corrupt blocks on readback raise IntegrityError.
+      Exceeding a limit raises ValueError. Failure can leave stored blocks.
+    """
+    if os.name != "posix":
+        raise UnsupportedError("snapshot import requires Unix")
+    if isinstance(exclude, (str, bytes)):
+        raise TypeError("exclude must be a collection of relative paths")
+    return _native._import_snapshot(
+        client,
+        directory,
+        tuple(exclude),
+        (max_files, max_entries, max_file_bytes, max_bytes),
+    )
+
+
+def export_snapshot(
+    client: CasClient,
+    root: Cid,
+    directory: str | os.PathLike[str],
+    *,
+    max_files: int = 10_000,
+    max_entries: int = 20_000,
+    max_file_bytes: int = 32 << 20,
+    max_bytes: int = 256 << 20,
+) -> None:
+    """Verify a covalence.fs.dir.v1 snapshot and export it to a new Unix directory.
+
+    Checks the whole tree in memory before creating any output. All links
+    must use BLAKE3 and files must be raw blocks. Keep the existing parent
+    and the new directory under exclusive control until this returns.
+
+    - Each path gets its own regular file (0644) or directory (0755).
+      Limits apply as in import_snapshot, counting repeated content per path.
+    - Missing blocks raise StoreError. Invalid CIDs, corrupt blocks and
+      malformed directories raise IntegrityError.
+    - A local I/O failure raises OSError and can leave partial output.
+    """
+    if os.name != "posix":
+        raise UnsupportedError("snapshot export requires Unix")
+    if not isinstance(root, Cid):
+        raise IntegrityError("expected a DRISL BLAKE3 directory CID")
+    _native._export_snapshot(
+        client, root, directory, (max_files, max_entries, max_file_bytes, max_bytes)
+    )

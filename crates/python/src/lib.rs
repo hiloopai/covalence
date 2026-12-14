@@ -5,6 +5,8 @@ mod history;
 mod lean;
 mod lean_graph;
 mod maps;
+#[cfg(unix)]
+mod snapshot;
 mod sqlite;
 mod streams;
 #[cfg(unix)]
@@ -1741,6 +1743,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vfs::PyTreeSnapshot>()?;
     #[cfg(unix)]
     tree::register(m)?;
+    #[cfg(unix)]
+    snapshot::register(m)?;
     m.add_class::<PyBlob>()?;
     m.add_class::<PyBlobFact>()?;
     sqlite::add(m)?;

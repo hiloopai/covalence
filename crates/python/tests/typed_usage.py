@@ -9,7 +9,17 @@ from covalence import (
     Fact, Hash, IntegrityError, Kv, Value, digest_fileobj,
 )
 from covalence import config
-from covalence.cas import CasClient, CachedCas, DrislModel, VerifiedCas, get_typed, link, put_typed
+from covalence.cas import (
+    CachedCas,
+    CasClient,
+    DrislModel,
+    VerifiedCas,
+    export_snapshot,
+    get_typed,
+    import_snapshot,
+    link,
+    put_typed,
+)
 from covalence import ChunkManifest, SqliteConnection, SqliteCursor, SqliteDatabase, SqliteError
 
 
@@ -158,3 +168,9 @@ def use_cas_client(record: DrislModel, url: str, bearer: str) -> None:
     cid = put_typed(client, record, profile="strict")
     assert_type(cid, Cid)
     assert_type(get_typed(client, cid, type(record), profile="strict"), DrislModel | None)
+
+
+def use_snapshots(cas: Cas, path: Path) -> None:
+    root = import_snapshot(cas, path / "src", exclude={"tmp/cache"}, max_files=100)
+    assert_type(root, Cid)
+    export_snapshot(VerifiedCas(cas), root, str(path / "dst"), max_bytes=1 << 20)

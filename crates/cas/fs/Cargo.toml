@@ -15,8 +15,12 @@ covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 covalence-cas-memory.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

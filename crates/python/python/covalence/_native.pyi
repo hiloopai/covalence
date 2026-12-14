@@ -10,6 +10,7 @@ from typing_extensions import disjoint_base
 
 from . import Fact
 from . import config as config
+from .cas import CasClient as _CasClient
 
 __all__ = [
     "__version__",
@@ -71,6 +72,10 @@ def _tree_snapshot(source: _TreeSource, require: str, quiescent: bool) -> TreeSn
 def _tree_hash(path: _TreePath, require: str, quiescent: bool, layout: bool) -> tuple[Literal["file-bytes", "tree-root", "layout-manifest"], Cid, str]: ...
 def _tree_copy(cas: Cas, source: _TreeSource, request_id: str, require: str, quiescent: bool) -> tuple[Cid, str, int, int]: ...
 def _tree_restore(source: Vfs | TreeSnapshot, path: _TreePath) -> None: ...
+
+_Bounds: TypeAlias = tuple[int, int, int, int]
+def _import_snapshot(client: _CasClient, directory: _TreePath, exclude: Sequence[str], bounds: _Bounds) -> Cid: ...
+def _export_snapshot(client: _CasClient, root: Cid, directory: _TreePath, bounds: _Bounds) -> None: ...
 
 _BytesLike: TypeAlias = bytes | bytearray
 _SqlValue: TypeAlias = None | int | float | str | bytes

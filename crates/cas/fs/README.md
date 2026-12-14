@@ -56,6 +56,51 @@ assert_eq!(trees.load(subdir.cid()?)?, Some(subdir));
 # Ok::<(), covalence_cas_fs::Error>(())
 ```
 
+## Directory snapshots on Unix
+
+`host::import_snapshot` stores a directory of regular files on any synchronous
+store that implements `Get` and `Put`. `host::export_snapshot` needs only
+`Get`. Both use raw BLAKE3 block keys. The root and directory links use the
+v1 format below with `LeafMode::Bytes`. Every file is one raw BLAKE3 block.
+
+```rust
+# #[cfg(unix)] {
+use covalence_cas_fs::host::{Limits, export_snapshot, import_snapshot};
+use covalence_cas_memory::MemoryCas;
+
+let cas = MemoryCas::default();
+let temp = tempfile::tempdir()?;
+let base = temp.path().canonicalize()?;
+let source = base.join("src");
+std::fs::create_dir(&source)?;
+std::fs::write(source.join("file"), b"hello")?;
+let limits = Limits { max_files: 1, ..Limits::default() };
+let root = import_snapshot(&cas, &source, &["build/cache"], limits)?;
+let output = base.join("copy");
+export_snapshot(&cas, root, &output, limits)?;
+assert_eq!(std::fs::read(output.join("file"))?, b"hello");
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- Import scans in bytewise name order and preserves empty directories. An
+  exclusion is an exact UTF-8 path relative to the root, separated by slashes.
+  It skips the named file or subtree before opening it.
+- Both operations reject symbolic links and `..` in host paths. Snapshot
+  names follow the v1 component rules, are at most 255 bytes and cannot
+  contain a colon or backslash. Import refuses multiply linked files and
+  special files. Keep the source unchanged during the scan.
+- Import checks exact raw write receipts and reads back every distinct block
+  after the last write. This checks availability at readback. A failed import
+  can leave blocks in the store.
+- Export verifies the whole tree in memory before creating the destination
+  under a trusted parent. Files get separate inodes and mode 0644. Directories
+  get mode 0755. A local write failure can leave partial output.
+- By default, `host::Limits` admits 10,000 files, 20,000 entries below the
+  root, 32 MiB per file and 256 MiB of file contents. Repeated content counts
+  once per path. Paths can have at most 64 components below the root. A store
+  can allocate a whole block before its length is checked.
+
 ## Directory format v1
 
 The exact DRISL value is `["covalence.fs.dir.v1", mode, children]`. `children`

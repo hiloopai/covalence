@@ -1305,6 +1305,8 @@ dependencies = [
  "covalence-lib-dasl",
  "covalence-lib-data",
  "covalence-lib-error",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -2513,6 +2515,7 @@ dependencies = [
  "blake3",
  "covalence-blob-trait",
  "covalence-blob-verify",
+ "covalence-cas-fs",
  "covalence-cas-kv",
  "covalence-cas-memory",
  "covalence-cas-prolly",

@@ -387,6 +387,56 @@ assert get_typed(store, cid, RevisedEntry).note is None
   `SchemaError`. Wrong receipts, invalid record CIDs and blocks that fail
   digest or DRISL checks raise `IntegrityError`.
 
+### Directory snapshots on Unix
+
+`import_snapshot` and `export_snapshot` work with any synchronous `CasClient`.
+They use the [v1 directory format](https://github.com/hiloopai/covalence/blob/main/crates/cas/fs/README.md#directory-format-v1)
+with one DRISL BLAKE3 block per directory and one raw BLAKE3 block per file.
+The root names file bytes, byte names and empty directories. Permissions and
+timestamps do not affect it. The [Vfs tree profile](#filesystem-trees) has
+different root CIDs and supports symbolic links and executable files.
+
+```pycon
+>>> from pathlib import Path
+>>> from tempfile import TemporaryDirectory
+>>> from covalence import Cas
+>>> from covalence.cas import export_snapshot, import_snapshot
+>>> store = Cas.memory()
+>>> with TemporaryDirectory() as scratch:
+...     base = Path(scratch).resolve()
+...     source, copy = base / "src", base / "copy"
+...     source.mkdir()
+...     _ = (source / "data").write_bytes(b"original")
+...     root = import_snapshot(store, source, exclude=["build/cache"], max_files=10)
+...     export_snapshot(store, root, copy)
+...     assert import_snapshot(store, copy) == root
+...     _ = (copy / "data").write_bytes(b"edited")
+...     assert import_snapshot(store, copy) != root
+
+```
+
+- Keep the source stable during import. A scan has no point-in-time
+  guarantee. Exclusions match exact paths relative to the root and skip
+  whole subtrees. An included symlink, multiply linked file or special file
+  fails the scan.
+- Both functions refuse symlinks and `..` in host paths. Snapshot paths have
+  at most 64 slash-separated components. Each name is 1 to 255 bytes and
+  cannot be `.` or `..`, or contain a slash, backslash, colon or NUL.
+- Defaults are `max_files=10_000`, `max_entries=20_000` (files and directories
+  below the root), `max_file_bytes=32 << 20` and `max_bytes=256 << 20` (sum of
+  file lengths). Every included path counts, even when content repeats.
+  Exceeding a limit raises `ValueError`. A client can allocate a whole block
+  before its length is checked.
+- Import checks every raw write receipt and reads back each distinct block
+  after the last write. Failure can leave blocks in the store.
+- Export verifies the complete snapshot in memory before creating a new
+  directory under a trusted parent. Files have mode 0644 and directories
+  0755. An existing destination raises `FileExistsError`. A local write
+  failure can leave partial output.
+- A bad receipt, missing readback, digest mismatch or invalid manifest
+  raises `IntegrityError`. A missing block during export raises `StoreError`.
+  Exceptions from the client propagate.
+
 ### Files and streams
 
 - `Cas.put_file(path)` stores a file and returns its raw BLAKE3 `Cid`, as

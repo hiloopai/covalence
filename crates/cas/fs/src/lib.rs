@@ -2,6 +2,8 @@
 #![deny(missing_docs)]
 
 mod directory;
+#[cfg(unix)]
+pub mod host;
 
 use std::sync::Arc;
 
@@ -89,7 +91,7 @@ impl Trees {
     }
 }
 
-/// An error constructing, storing or loading a filesystem directory.
+/// An error building, reading or transferring a filesystem tree.
 #[derive(Debug, Snafu)]
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
@@ -133,19 +135,45 @@ pub enum Error {
     /// The root table has used every slot index.
     #[snafu(display("filesystem root table is full"))]
     Full,
-    /// The CAS stored a block under a different multihash.
-    #[snafu(display("CAS returned {key} when storing directory {cid}"))]
+    /// The CAS returned an unexpected key for a block.
+    #[snafu(display("CAS returned {key} when storing {cid}"))]
     Rekeyed {
-        /// The computed directory CID.
+        /// The expected CID.
         cid: Cid<Bdasl>,
         /// The key returned by the store.
         key: Cid,
     },
-    /// The CAS reported a successful write but did not serve the directory CID.
-    #[snafu(display("CAS did not serve directory {cid} after writing it"))]
+    /// The CAS reported a successful write but did not serve the block.
+    #[snafu(display("CAS did not serve {cid} after writing it"))]
     MissingAfterWrite {
-        /// The computed directory CID.
+        /// The computed CID.
         cid: Cid<Bdasl>,
+    },
+    /// A block needed for export is absent.
+    #[snafu(display("missing snapshot block {cid}"))]
+    Missing {
+        /// The requested CID.
+        cid: Cid<Bdasl>,
+    },
+    /// A snapshot path or source entry cannot be used.
+    #[snafu(display("{message}: {path:?}"))]
+    InvalidInput {
+        /// What is wrong.
+        message: &'static str,
+        /// The offending path.
+        path: std::path::PathBuf,
+    },
+    /// A snapshot exceeds a size, count or depth limit.
+    #[snafu(display("snapshot exceeds {limit}"))]
+    Limit {
+        /// The limit that was exceeded.
+        limit: &'static str,
+    },
+    /// A local filesystem operation failed.
+    #[snafu(display("snapshot I/O: {source}"), context(false))]
+    Io {
+        /// The local I/O error.
+        source: std::io::Error,
     },
     /// A CID operation failed.
     #[snafu(display("invalid CID: {source}"), context(false))]

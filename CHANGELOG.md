@@ -17,6 +17,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust `covalence_cas_fs::host` and Python `covalence.cas` can import and
+  export verified directory snapshots on Unix. They preserve file bytes and
+  empty directories, support size and count limits, and let import skip named
+  paths.
 - Python `Value.cid("sha256")` hashes the DRISL encoding with SHA-256.
   `DigestResult.raw_sha256` returns a raw CID when SHA-256 was computed.
 - Python `covalence.cas.link`, `put_typed` and `get_typed` accept SHA-256
