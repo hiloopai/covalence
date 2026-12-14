@@ -154,6 +154,8 @@ Stores:
 
 Formats:
 
+- [`crates/cas/checker`](crates/cas/checker/README.md) defines records and a
+  runner contract for checks on named CAS inputs, also available in Python.
 - [`crates/cas/car`](crates/cas/car/README.md): CARv1 and CARv2 archive I/O.
 - [`crates/lean`](crates/lean/README.md): Lean artifact readers, export graphs, checker adapters,
   graph analyses, Python APIs and language-to-Lean compilers.

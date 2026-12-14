@@ -1,3 +1,4 @@
+mod checker;
 mod config;
 mod digest;
 mod errors;
@@ -1737,6 +1738,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHash>()?;
     m.add_class::<PyCid>()?;
     m.add_class::<PyValue>()?;
+    checker::add(m)?;
     m.add_class::<PyKv>()?;
     m.add_class::<PyCas>()?;
     m.add_class::<vfs::PyVfs>()?;

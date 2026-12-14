@@ -1,4 +1,5 @@
 import builtins
+import enum
 from pathlib import Path
 from collections.abc import Iterable, Mapping, Sequence
 from os import PathLike
@@ -21,6 +22,11 @@ __all__ = [
     "DigestResult",
     "digest_fileobj",
     "Value",
+    "OciChecker",
+    "CheckRequest",
+    "Verdict",
+    "CheckResult",
+    "CheckRun",
     "Vfs",
     "TreeSnapshot",
     "Kv",
@@ -1232,3 +1238,130 @@ class SqliteCursor:
         """
     def __iter__(self) -> Self: ...
     def __next__(self) -> tuple[_SqlValue, ...]: ...
+
+class Verdict(enum.StrEnum):
+    """The outcome of a check. Only PASS establishes acceptance."""
+
+    PASS = "pass"
+    FAIL = "fail"
+    ERROR = "error"
+    TIMEOUT = "timeout"
+    INCONCLUSIVE = "inconclusive"
+
+@final
+class OciChecker:
+    """Describe a checker pinned to an OCI manifest digest and resource bounds.
+
+    Defaults allow 30 seconds, one CPU, 512 MiB of memory, 64 processes
+    and 8 MiB of output. The runner is responsible for enforcement.
+    """
+    def __new__(cls, image: str, entrypoint: Sequence[str] | None = None, command: Sequence[str] | None = None, env: Mapping[str, str] | None = None, timeout_ms: int = ..., cpu_millicores: int = ..., memory_bytes: int = ..., pids: int = ..., output_bytes: int = ...) -> Self: ...
+    @property
+    def image(self) -> str:
+        """SHA-256 manifest digest, independent of its registry."""
+    @property
+    def entrypoint(self) -> tuple[str, ...] | None:
+        """Entrypoint override, or None to keep the image default."""
+    @property
+    def command(self) -> tuple[str, ...] | None:
+        """Command override, or None to keep the image default."""
+    @property
+    def env(self) -> Mapping[str, str]:
+        """Permitted environment overrides with fixed values."""
+    @property
+    def timeout_ms(self) -> int:
+        """Wall-clock time limit in milliseconds."""
+    @property
+    def cpu_millicores(self) -> int:
+        """CPU limit in thousandths of one core."""
+    @property
+    def memory_bytes(self) -> int:
+        """Memory limit in bytes."""
+    @property
+    def pids(self) -> int:
+        """Limit on the number of processes."""
+    @property
+    def output_bytes(self) -> int:
+        """Output limit in bytes."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete v1 DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate all fields of a v1 DRISL map, including explicit defaults."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class CheckRequest:
+    """Link a checker specification to named raw blocks, DRISL values or snapshots."""
+    def __new__(cls, checker: Cid, inputs: Mapping[str, Cid]) -> Self: ...
+    @classmethod
+    def theorem(cls, checker: Cid, problem: Cid, *, solution: Cid | None = None, proof: Cid | None = None) -> Self:
+        """Build a named request, omitting absent solution and proof links."""
+    @property
+    def checker(self) -> Cid:
+        """DRISL link to the checker specification."""
+    @property
+    def inputs(self) -> Mapping[str, Cid]:
+        """Named input links."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete v1 DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate all fields of a v1 DRISL map, including explicit defaults."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class CheckResult:
+    """Record the reproducible answer to a check request."""
+    def __new__(cls, request: Cid, verdict: Verdict, output: Cid | None = None, diagnostics: str | None = None, metrics: Mapping[str, int] | None = None) -> Self: ...
+    @property
+    def request(self) -> Cid:
+        """DRISL link to the request."""
+    @property
+    def verdict(self) -> Verdict:
+        """The checker's outcome."""
+    @property
+    def output(self) -> Cid | None:
+        """Optional DRISL link to structured output."""
+    @property
+    def diagnostics(self) -> str | None:
+        """Optional explanation of the answer."""
+    @property
+    def metrics(self) -> Mapping[str, int]:
+        """Named integer measurements that contribute to the answer's identity."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete v1 DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate all fields of a v1 DRISL map, including explicit defaults."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class CheckRun:
+    """Describe one execution with an unsigned receipt."""
+    def __new__(cls, result: Cid, exit_code: int, elapsed_ms: int, log: Cid | None = None, artifacts: Mapping[str, Cid] | None = None) -> Self: ...
+    @property
+    def result(self) -> Cid:
+        """DRISL link to the result."""
+    @property
+    def exit_code(self) -> int:
+        """Exit code reported by the runner."""
+    @property
+    def elapsed_ms(self) -> int:
+        """Elapsed time in milliseconds."""
+    @property
+    def log(self) -> Cid | None:
+        """Optional link to the raw log bytes."""
+    @property
+    def artifacts(self) -> Mapping[str, Cid]:
+        """Named artifact links, including directory snapshots."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete v1 DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate all fields of a v1 DRISL map, including explicit defaults."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...

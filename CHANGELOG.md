@@ -15,6 +15,13 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust `covalence-cas-checker` and Python `covalence.checker` define a
+  runner contract and content-addressed records for checks on named inputs,
+  including directory snapshots. Pin an OCI manifest, store an answer and
+  link it to a separate receipt for each execution.
+
 ## [0.1.0-dev.14] - 2026-12-14
 
 Python wheels and the source distribution are available on

@@ -442,6 +442,57 @@ different root CIDs and supports symbolic links and executable files.
   raises `IntegrityError`. A missing block during export raises `StoreError`.
   Exceptions from the client propagate.
 
+### Content-addressed checks
+
+`covalence.checker` exposes the [Rust checker contract](https://github.com/hiloopai/covalence/blob/main/crates/cas/checker/README.md).
+Its four immutable records work with `put_typed` and `get_typed` without
+Pydantic. Constructors validate fields and link formats. Creating or storing
+a request does not fetch its inputs or run the checker.
+
+- `OciChecker` pins an [OCI image manifest](https://github.com/opencontainers/image-spec/blob/v1.1.1/descriptor.md#digests)
+  by SHA-256 digest. Argument lists, fixed environment overrides and resource
+  bounds contribute to the checker CID.
+- `CheckRequest(checker, inputs)` links a DRISL checker specification and
+  any number of named blobs, DRISL values or directory snapshots.
+- `CheckResult` links the request and an optional DRISL output. Its
+  `Verdict` is `pass`, `fail`, `error`, `timeout` or `inconclusive`.
+  Text diagnostics and integer metrics also contribute to the result CID.
+- `CheckRun` links the result, an optional raw log and named artifacts.
+  Changing the exit code or elapsed time changes only the receipt CID.
+
+A theorem request uses the same named inputs. Omitted `solution` and `proof`
+links are absent from the map. This example uses a placeholder image digest
+and proposes two factors of 221.
+
+```pycon
+>>> from covalence import Cas
+>>> from covalence.cas import get_typed, put_typed
+>>> from covalence.checker import CheckRequest, OciChecker
+>>> store = Cas.memory()
+>>> checker = put_typed(store, OciChecker("sha256:" + "01" * 32))
+>>> n, d, q = (store.put_value(i) for i in (221, 13, 17))
+>>> request = CheckRequest.theorem(checker, n, solution=d, proof=q)
+>>> cid = put_typed(store, request)
+>>> get_typed(store, cid, CheckRequest) == request
+True
+>>> named = CheckRequest(checker, {"proof": q, "solution": d, "problem": n})
+>>> put_typed(store, named) == cid
+True
+
+```
+
+Each v1 record is a DRISL map with an exact `type` tag and all fields,
+including defaults. Missing fields, extra fields and unknown versions fail
+schema validation. Rust and Python share [wire examples and CIDs](https://github.com/hiloopai/covalence/blob/main/crates/python/tests/checker-v1.json).
+
+To run a check, implement the synchronous `CheckerRunner` protocol with
+`run(request: CheckRequest, cas: CasClient, /) -> CheckRun`. The runner
+must select the implementation, verify inputs and enforce any limits.
+Store the request and result with `put_typed`, then return a receipt
+linking the result. A receipt is unsigned. The [example runner](https://github.com/hiloopai/covalence/blob/main/crates/python/tests/test_checker_runner.py)
+checks a repository snapshot against a reference blob and saves the
+edited tree as an artifact.
+
 ### Files and streams
 
 - `Cas.put_file(path)` stores a file and returns its raw BLAKE3 `Cid`, as

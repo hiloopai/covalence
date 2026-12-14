@@ -1296,6 +1296,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-cas-checker"
+version = "0.1.0-dev.14"
+dependencies = [
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-error",
+ "covalence-oci-spec",
+]
+
+[[package]]
 name = "covalence-cas-fs"
 version = "0.1.0-dev.14"
 dependencies = [
@@ -2515,6 +2526,7 @@ dependencies = [
  "blake3",
  "covalence-blob-trait",
  "covalence-blob-verify",
+ "covalence-cas-checker",
  "covalence-cas-fs",
  "covalence-cas-kv",
  "covalence-cas-memory",

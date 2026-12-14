@@ -1,0 +1,54 @@
+{
+  "oci": {
+    "cid": "bafyr4ibi2gq6rida2grclzrfcatuy5xjicjdsssnm74oqrgccvlf5jmdey",
+    "value": {
+      "type": "covalence.check.oci.v1",
+      "image": "sha256:0101010101010101010101010101010101010101010101010101010101010101",
+      "entrypoint": ["/check"],
+      "command": ["--lint"],
+      "env": {"CI": "1"},
+      "timeout_ms": 30000,
+      "cpu_millicores": 1000,
+      "memory_bytes": 536870912,
+      "pids": 64,
+      "output_bytes": 8388608
+    }
+  },
+  "request": {
+    "cid": "bafyr4icsf7f4nuvj4dtc4cfgai5d3f4yurldd7xiwxl5ztdntc3eekqbfi",
+    "value": {
+      "type": "covalence.check.request.v1",
+      "checker": {"$link": "bafyr4ibi2gq6rida2grclzrfcatuy5xjicjdsssnm74oqrgccvlf5jmdey"},
+      "inputs": {
+        "repo": {"$link": "bafyr4ih7p56ncmhlrbvm7c5fnynpgitqfdxy3auz6hq54udsuzhmtrizca"},
+        "cache": {"$link": "bafkr4ib7nlihxo7meuo4v6wi6qvqe23nv2nejxmb7hib2ek2hzbishhsgq"},
+        "config": {"$link": "bafyr4icovkagtzegaeyl5yonsf4waqnfj3f4bwfk3if4mi7qzgn4frvspq"}
+      }
+    }
+  },
+  "result": {
+    "cid": "bafyr4ids7e2ibwmsn47faemvl7zfsjpfy4fyxgd4ompjb25toro7pdclhm",
+    "value": {
+      "type": "covalence.check.result.v1",
+      "request": {"$link": "bafyr4icsf7f4nuvj4dtc4cfgai5d3f4yurldd7xiwxl5ztdntc3eekqbfi"},
+      "verdict": "pass",
+      "output": {"$link": "bafyr4icvdr6m5scrcxvqvvzulgjdcusdx53umupz5hr6mfg3uh4xalzjq4"},
+      "diagnostics": "ok",
+      "metrics": {"tests": 3, "delta": -1}
+    }
+  },
+  "run": {
+    "cid": "bafyr4icusqeiylerqhkydzm6d7pdo5w5q6t2zguux6ts6xqoskxjauxkd4",
+    "value": {
+      "type": "covalence.check.run.v1",
+      "result": {"$link": "bafyr4ids7e2ibwmsn47faemvl7zfsjpfy4fyxgd4ompjb25toro7pdclhm"},
+      "exit_code": 0,
+      "elapsed_ms": 12,
+      "log": {"$link": "bafkr4ifvo27te7qrbi3tmkpx6dak4svjf4jqev3a2csvnatrx6pvgf2gq4"},
+      "artifacts": {
+        "tree": {"$link": "bafyr4ih7p56ncmhlrbvm7c5fnynpgitqfdxy3auz6hq54udsuzhmtrizca"},
+        "cache": {"$link": "bafkr4ib7nlihxo7meuo4v6wi6qvqe23nv2nejxmb7hib2ek2hzbishhsgq"}
+      }
+    }
+  }
+}
