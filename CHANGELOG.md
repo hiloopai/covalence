@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.15] - 2026-12-15
+
+Python wheels and the source distribution are available on
+[GitHub](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.15).
+
 ### Added
 
 - Rust, Python and JavaScript can stream files as ordered CAS blocks and
@@ -870,7 +875,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.14...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.15...HEAD
+[0.1.0-dev.15]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.14...python-v0.1.0-dev.15
 [0.1.0-dev.14]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.13...python-v0.1.0-dev.14
 [0.1.0-dev.13]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.12...v0.1.0-dev.13
 [0.1.0-dev.12]: https://github.com/hiloopai/covalence/compare/v0.1.0-dev.11...v0.1.0-dev.12
