@@ -1,10 +1,10 @@
 """Dependency graphs of Lean 4 developments, read from `.olean` files.
 
-Open a database written by ``lean-graph extract``, select views with the
-same filter configuration as the CLI, and get them as columns, NetworkX
-graphs or Arrow tables; run the Rust analyses, cones and paths; write the
-results of your own analyses back, where the viewer shows them::
+Open a database written by ``lean-graph extract``. The CLI and Python
+share filter configuration, analyses, cones and paths. Views expose columns,
+NetworkX graphs and Arrow tables. Save results from Python for the viewer.
 
+    import networkx as nx
     from covalence import lean_graph as lg
     db = lg.open("g.sqlite")
     v = db.view(packages=["silmaril"], modules=["Silmaril.Compile"])
@@ -12,7 +12,7 @@ results of your own analyses back, where the viewer shows them::
     rust = db.analyze(v, ["pagerank"])["pagerank"]
     db.store("mine", "closeness", scores={"closeness": nx.closeness_centrality(G)})
 
-Declarations are named by *key*: the Lean name, or ``name@Module`` when
+The declaration key is the Lean name, or ``name@Module`` when
 several modules define the name.
 """
 
@@ -21,8 +21,9 @@ from __future__ import annotations
 import array
 import importlib
 import json
-from pathlib import Path
+import sys
 import typing as _typing
+from pathlib import Path
 
 from ._native import LeanGraphDatabase as _Database
 from ._native import LeanGraphView as _View
@@ -32,48 +33,42 @@ from ._native import lean_graph_extract as _extract
 __all__ = [
     "Database",
     "View",
-    "open",
-    "extract",
-    "analyses",
-    "to_networkx",
-    "run_networkx_analysis",
     "__version__",
+    "analyses",
+    "extract",
+    "open",
+    "run_networkx_analysis",
+    "to_networkx",
 ]
 
-_TYPECODES = {"<u1": "B", "<u4": "I", "<u8": "Q", "<i8": "q"}
 
-
-def _column(raw: tuple[bytes, str], numpy: bool) -> _typing.Any:
-    data, dtype = raw
+def _columns(cols: dict[str, _typing.Any], numpy: bool) -> dict[str, _typing.Any]:
+    """Adapt little-endian Rust numeric columns to Python arrays."""
+    np = None
     if numpy:
         try:
             np = importlib.import_module("numpy")
         except ImportError:  # pragma: no cover - depends on the environment
-            numpy = False
+            pass
+    typecodes = {"<u1": "B", "<u4": "I", "<u8": "Q", "<i8": "q"}
+    for name, raw in cols.items():
+        if not isinstance(raw, tuple):
+            continue
+        data, dtype = raw
+        if np is not None:
+            cols[name] = np.frombuffer(data, dtype=np.dtype(dtype))
         else:
-            return np.frombuffer(data, dtype=np.dtype(dtype))
-    a = array.array(_TYPECODES[dtype])
-    a.frombytes(data)
-    return a
-
-
-def _toml(value: _typing.Any) -> str:
-    """A TOML value for a filter key (strings, booleans, numbers, lists)."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, str):
-        return json.dumps(value)
-    if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_toml(x) for x in value) + "]"
-    raise TypeError(f"cannot write {value!r} as a filter value")
+            values = array.array(typecodes[dtype], data)
+            if sys.byteorder != "little":
+                values.byteswap()
+            cols[name] = values
+    return cols
 
 
 class View:
     """A filtered, folded view of the graph: nodes, edges and their attributes."""
 
-    def __init__(self, db: "Database", native: _View):
+    def __init__(self, db: Database, native: _View) -> None:
         self.db = db
         self._v = native
 
@@ -88,9 +83,9 @@ class View:
         return self._v.edge_count()
 
     @property
-    def config(self) -> dict:
+    def config(self) -> dict[str, _typing.Any]:
         """The filter configuration (as in a filter TOML file)."""
-        return json.loads(self._v.config())
+        return _typing.cast(dict[str, _typing.Any], json.loads(self._v.config()))
 
     def keys(self) -> list[str]:
         """Node keys, in the order of the columns."""
@@ -103,15 +98,13 @@ class View:
         ``type_depth``/``value_depth``, ``type_consts``/``value_consts``,
         ``lines`` and ``src_bytes`` (-1 when unknown), as NumPy arrays (or
         ``array.array`` without NumPy)."""
-        cols = self._v.node_columns()
-        return {k: _column(v, numpy) if isinstance(v, tuple) else v for k, v in cols.items()}
+        return _columns(self._v.node_columns(), numpy)
 
     def edges(self, numpy: bool = True) -> dict[str, _typing.Any]:
         """Edge columns: ``source`` and ``target`` (row numbers in
         :meth:`nodes`), ``kinds`` (a bit mask; bit *i* is ``kind_names[i]``)
         and ``weight`` (declaration edges merged by folding)."""
-        cols = self._v.edge_columns()
-        return {k: _column(v, numpy) if isinstance(v, tuple) else v for k, v in cols.items()}
+        return _columns(self._v.edge_columns(), numpy)
 
     def export(self, format: str = "node-link") -> str:
         """The view as text: ``node-link`` (``nx.node_link_graph(json.loads(s),
@@ -119,39 +112,25 @@ class View:
         (``lean-graph.subgraph.v1``) or ``sil-graph`` (``sil graph model``)."""
         return self._v.export(format)
 
-    def to_networkx(self, multigraph: bool = False, attributes: bool = True):
+    def to_networkx(self, multigraph: bool = False, attributes: bool = True) -> _typing.Any:
         """See :func:`to_networkx`."""
         return to_networkx(self, multigraph=multigraph, attributes=attributes)
 
-    def to_arrow(self):
-        """Two ``pyarrow.Table``s: nodes and edges (edges with ``source`` and
-        ``target`` keys and ``kinds`` as a list of names)."""
+    def to_arrow(self) -> tuple[_typing.Any, _typing.Any]:
+        """Return Arrow tables of nodes and edges with named endpoints and kinds."""
         pa = importlib.import_module("pyarrow")
-
-        n = self.nodes()
-        e = self.edges()
-        keys = n["id"]
-        names = e["kind_names"]
-        nodes = pa.table({k: v for k, v in n.items()})
-        edges = pa.table(
-            {
-                "source": [keys[i] for i in e["source"]],
-                "target": [keys[i] for i in e["target"]],
-                "kinds": [[names[b] for b in range(8) if m >> b & 1] for m in e["kinds"]],
-                "weight": e["weight"],
-            }
-        )
-        return nodes, edges
+        edges = _columns(self._v.edge_columns(named=True), numpy=True)
+        return pa.table(self.nodes()), pa.table(edges)
 
 
 class Database:
     """An opened lean-graph database and its graph (loaded once)."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path) -> None:
         self._db = _Database(Path(path))
 
     def __repr__(self) -> str:
-        decls, nodes, edges, modules = self._db.counts()
+        decls, _, edges, modules = self._db.counts()
         return f"<lean_graph.Database {self.path}: {decls} declarations, {edges} edges, {modules} modules>"
 
     @property
@@ -166,12 +145,15 @@ class Database:
         decls, nodes, edges, modules = self._db.counts()
         return {"decls": decls, "nodes": nodes, "edges": edges, "modules": modules}
 
-    def view(self, filter: str | Path | None = None, *, toml: str | None = None, **keys: _typing.Any) -> View:
-        """A view, configured as the CLI's ``--filter FILE --set KEY=VALUE``:
-        a filter file, TOML text, then keyword overrides (``roots=[...]``,
-        ``cone="statement"``, ``trust=["Mathlib.**"]``, ``fold="none"``, …)."""
-        sets = [f"{k} = {_toml(v)}" for k, v in keys.items()]
-        native = self._db.view(toml=toml, file=Path(filter) if filter else None, set=sets)
+    def view(
+        self,
+        filter: str | Path | None = None,
+        *,
+        toml: str | None = None,
+        **keys: bool | str | list[str] | tuple[str, ...],
+    ) -> View:
+        """Apply a filter file, TOML text and keyword overrides in that order."""
+        native = self._db.view(toml=toml, file=Path(filter) if filter else None, set=keys)
         return View(self, native)
 
     def analyze(
@@ -183,7 +165,7 @@ class Database:
         trust: _typing.Iterable[str] = (),
         trust_profile: str | Path | None = None,
         top: int = 15,
-    ) -> dict[str, dict]:
+    ) -> dict[str, dict[str, _typing.Any]]:
         """Runs Rust analyses on a view (default: the default filter). Returns
         ``{analysis: {"metrics", "decl_scores", "module_scores", "groups", "notes"}}``
         with scores keyed by declaration key (or module name)."""
@@ -197,7 +179,7 @@ class Database:
             trust_profile=Path(trust_profile) if trust_profile else None,
             top=top,
         )
-        return json.loads(out)
+        return _typing.cast(dict[str, dict[str, _typing.Any]], json.loads(out))
 
     def cone(
         self,
@@ -225,9 +207,9 @@ class Database:
         view = view or self.view(drop_core=False)
         return self._db.path_between(view._v, a, b)
 
-    def decl(self, key: str) -> dict:
+    def decl(self, key: str) -> dict[str, _typing.Any]:
         """One declaration: kind, module, sizes, direct uses."""
-        return json.loads(self._db.decl(key))
+        return _typing.cast(dict[str, _typing.Any], json.loads(self._db.decl(key)))
 
     def store(
         self,
@@ -250,7 +232,9 @@ class Database:
         run id."""
         output = {
             "metrics": dict(metrics or {}),
-            "decl_scores": {m: {k: float(x) for k, x in rows.items()} for m, rows in (scores or {}).items()},
+            "decl_scores": {
+                m: {k: float(x) for k, x in rows.items()} for m, rows in (scores or {}).items()
+            },
             "module_scores": {m: dict(rows) for m, rows in (module_scores or {}).items()},
             "groups": [list(g) for g in groups],
         }
@@ -263,7 +247,7 @@ class Database:
         )
 
 
-def open(path: str | Path) -> Database:  # noqa: A001 - mirrors sqlite3.connect / io.open
+def open(path: str | Path) -> Database:
     """Opens a database written by ``lean-graph extract``."""
     return Database(path)
 
@@ -276,22 +260,21 @@ def extract(
     cache: str | Path | None = None,
     only: _typing.Iterable[str] = (),
     force: bool = False,
-) -> dict:
+) -> dict[str, _typing.Any]:
     """Brings a database up to date, as ``lean-graph extract``: from a
     ``lean-graph.facts.v1`` file (``facts=``) or from search-path roots
     (``roots=["silmaril=/path/.lake/build/lib/lean", …]``). The facts cache
     (``cache=``, default ``$XDG_CACHE_HOME/lean-graph``) is shared by every
     project and commit. Returns the statistics (cache hit rate, counts)."""
-    return json.loads(
-        _extract(
-            Path(db),
-            facts=Path(facts) if facts else None,
-            roots=list(roots),
-            cache=Path(cache) if cache else None,
-            only=list(only),
-            force=force,
-        )
+    result = _extract(
+        Path(db),
+        facts=Path(facts) if facts else None,
+        roots=list(roots),
+        cache=Path(cache) if cache else None,
+        only=list(only),
+        force=force,
     )
+    return _typing.cast(dict[str, _typing.Any], json.loads(result))
 
 
 def analyses() -> list[tuple[str, str, bool]]:
@@ -299,7 +282,7 @@ def analyses() -> list[tuple[str, str, bool]]:
     return _Database.analyses()
 
 
-def to_networkx(view: View, multigraph: bool = False, attributes: bool = True):
+def to_networkx(view: View, multigraph: bool = False, attributes: bool = True) -> _typing.Any:
     """The view as a NetworkX graph whose node ids are declaration keys.
 
     Node attributes are the columns of :meth:`View.nodes` (``name``,
@@ -311,31 +294,26 @@ def to_networkx(view: View, multigraph: bool = False, attributes: bool = True):
     """
     nx = importlib.import_module("networkx")
 
-    n = view.nodes(numpy=False)
-    e = view.edges(numpy=False)
-    keys = n["id"]
     G = nx.MultiDiGraph() if multigraph else nx.DiGraph()
     G.graph.update(name="lean-graph view", config=view.config)
     if attributes:
-        cols = [(k, v) for k, v in n.items() if k != "id"]
-        for i, key in enumerate(keys):
-            attrs = {}
-            for k, v in cols:
-                x = v[i]
-                if x is None or (k == "src_bytes" and x < 0):
-                    continue
-                attrs[k] = x
+        nodes = view.nodes(numpy=False)
+        for i, key in enumerate(nodes.pop("id")):
+            attrs = {k: v[i] for k, v in nodes.items() if v[i] is not None}
+            if attrs["src_bytes"] < 0:
+                del attrs["src_bytes"]
             G.add_node(key, **attrs)
     else:
-        G.add_nodes_from(keys)
-    names = e["kind_names"]
-    for s, t, m, w in zip(e["source"], e["target"], e["kinds"], e["weight"]):
-        kinds = [names[b] for b in range(len(names)) if m >> b & 1]
+        G.add_nodes_from(view.keys())
+    e = _columns(view._v.edge_columns(named=True), numpy=False)
+    for source, target, kinds, weight in zip(
+        e["source"], e["target"], e["kinds"], e["weight"], strict=True
+    ):
         if multigraph:
             for k in kinds:
-                G.add_edge(keys[s], keys[t], key=k, kind=k, weight=w)
+                G.add_edge(source, target, key=k, kind=k, weight=weight)
         else:
-            G.add_edge(keys[s], keys[t], kinds=kinds, kind=kinds[0], weight=w)
+            G.add_edge(source, target, kinds=kinds, kind=kinds[0], weight=weight)
     return G
 
 
@@ -346,7 +324,7 @@ def run_networkx_analysis(
     fn: _typing.Callable[[_typing.Any], _typing.Mapping[str, _typing.Any]],
     scope: str = "default",
     params: _typing.Mapping[str, _typing.Any] | None = None,
-) -> dict:
+) -> dict[str, _typing.Any]:
     """The quick path for an analysis in Python: ``fn(G)`` gets the view as an
     ``nx.DiGraph`` and returns ``{"scores": {metric: {key: value}},
     "metrics": {name: value}}`` (either may be omitted); the results are

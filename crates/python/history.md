@@ -43,7 +43,7 @@ the pinned part. The cursor identifies the completed part in conjunction with
 ## `wikipedia.main-slot/v1`
 
 - Input: [MediaWiki Content File Exports](https://dumps.wikimedia.org/other/mediawiki_content_history/readme.html),
-  one or more complete bzip2 members forming a single export-0.11 XML document.
+  one or more complete bzip2 members forming one UTF-8 export-0.11 XML document.
   A truncated member or trailing non-member bytes fail import even if the raw
   part matches its pin. The projection covers main-slot text. Extra
   content slots fail import. Original XML, including attribution and unprojected

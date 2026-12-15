@@ -104,7 +104,7 @@ pub(crate) fn cid(error: covalence_lib_cid::Error) -> JsValue {
 pub(crate) fn cas(error: covalence_cas_trait::Error) -> JsValue {
     use covalence_cas_trait::Error::*;
     let code = match &error {
-        Mismatch => Code::Integrity,
+        Mismatch | InvalidDrisl { .. } => Code::Integrity,
         Check { source } => cid_code(source),
         Unsupported { .. } => Code::Unsupported,
         Io { .. } => Code::Io,

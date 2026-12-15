@@ -1,0 +1,239 @@
+#![doc = include_str!("../README.md")]
+#![deny(missing_docs)]
+
+pub mod file;
+mod walk;
+
+pub use file::ChunkedFile;
+pub use walk::{BlockWalk, WalkError};
+
+use covalence_cas_trait::{
+    AsyncGet, AsyncGetExt, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Put,
+};
+use covalence_lib_cache::{Cache, NoopCache};
+use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, Fact};
+use covalence_lib_dasl::{DecodeProfile, Value};
+use covalence_lib_data::{Bytes, MaybeSend, MaybeSync};
+
+fn receipt(expected: Blake3, actual: Cid) -> Result<Blake3, Error> {
+    if Cid::from(expected) != actual {
+        return Err(Error::Mismatch);
+    }
+    Ok(expected)
+}
+
+/// Store bytes and require the exact raw BLAKE3 write receipt, including its codec.
+pub fn put_verified(store: &(impl Put + ?Sized), data: Bytes) -> Result<Blake3, Error> {
+    let fact = Fact::<Blake3>::of(data);
+    receipt(*fact.claim(), store.put_fact(fact.widen())?)
+}
+
+/// Store bytes asynchronously and require their exact raw BLAKE3 receipt.
+pub async fn aput_verified(store: &(impl AsyncPut + ?Sized), data: Bytes) -> Result<Blake3, Error> {
+    let fact = Fact::<Blake3>::of(data);
+    receipt(*fact.claim(), store.aput_fact(fact.widen()).await?)
+}
+
+/// A fallible local block cache, private to one upstream authority.
+///
+/// Any [`Cache`] of CIDs and bytes implements this trait. Both operations
+/// are synchronous even for an asynchronous upstream.
+pub trait BlockCache: MaybeSend + MaybeSync {
+    /// Look up bytes to be verified by the caller. Only a miss returns None.
+    fn lookup(&self, key: &Cid) -> Result<Option<Bytes>, Error>;
+
+    /// Offer verified bytes for reuse. A cache may decline to retain them.
+    fn fill(&self, key: &Cid, bytes: Bytes) -> Result<(), Error>;
+}
+
+impl<C: Cache<Cid, Bytes> + MaybeSend + MaybeSync> BlockCache for C {
+    fn lookup(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
+        Ok(self.get(key))
+    }
+
+    fn fill(&self, key: &Cid, bytes: Bytes) -> Result<(), Error> {
+        let cost = bytes.len().max(1);
+        self.set(*key, bytes, cost, None);
+        Ok(())
+    }
+}
+
+/// Use a writable CAS as a block cache. It stores under raw BLAKE3 keys.
+pub struct StoreCache<S>(pub S);
+
+impl<S: Get + Put + MaybeSend + MaybeSync> BlockCache for StoreCache<S> {
+    fn lookup(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
+        self.0.get(key)
+    }
+
+    fn fill(&self, _: &Cid, bytes: Bytes) -> Result<(), Error> {
+        put_verified(&self.0, bytes)?;
+        Ok(())
+    }
+}
+
+/// A client that verifies every read and raw BLAKE3 write receipt.
+///
+/// A cache hit bypasses upstream access and availability checks. Only a
+/// miss falls through. A fill error propagates even after a successful write.
+pub struct VerifiedCas<S, C = NoopCache> {
+    upstream: S,
+    cache: C,
+}
+
+impl<S> VerifiedCas<S> {
+    /// Verify operations without retaining any blocks.
+    pub fn new(upstream: S) -> Self {
+        Self {
+            upstream,
+            cache: NoopCache,
+        }
+    }
+
+    /// Enable verified read-through and write-through caching for this store.
+    pub fn with_cache<C: BlockCache>(self, cache: C) -> VerifiedCas<S, C> {
+        VerifiedCas {
+            upstream: self.upstream,
+            cache,
+        }
+    }
+}
+
+fn cache_key(cid: &Cid) -> Cid {
+    if let Ok(link) = cid.cast::<Bdasl>() {
+        link.with_codec(Codec::Raw).into()
+    } else {
+        *cid
+    }
+}
+
+impl<S, C: BlockCache> VerifiedCas<S, C> {
+    fn written(&self, fact: Fact<Blake3>, actual: Cid) -> Result<Cid, Error> {
+        let cid = receipt(*fact.claim(), actual)?.into();
+        self.cache.fill(&cid, fact.bytes().clone())?;
+        Ok(cid)
+    }
+
+    fn hit(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        self.cache
+            .lookup(&cache_key(key))?
+            .map(|bytes| Fact::new(*key, bytes).map_err(Error::from))
+            .transpose()
+    }
+
+    fn retain(&self, fact: Option<Fact>) -> Result<Option<Fact>, Error> {
+        if let Some(block) = &fact {
+            self.cache
+                .fill(&cache_key(block.claim()), block.bytes().clone())?;
+        }
+        Ok(fact)
+    }
+}
+
+impl<S: Get, C: BlockCache> Get for VerifiedCas<S, C> {
+    fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
+        Ok(self.get_fact_unchecked(key)?.map(|f| f.bytes().clone()))
+    }
+
+    fn get_fact_unchecked(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        if let Some(hit) = self.hit(key)? {
+            return Ok(Some(hit));
+        }
+        self.retain(self.upstream.get_fact(key)?)
+    }
+}
+
+impl<S: Put, C: BlockCache> Put for VerifiedCas<S, C> {
+    fn put(&self, data: Bytes) -> Result<Cid, Error> {
+        self.put_fact(Fact::<Blake3>::of(data).widen())
+    }
+
+    fn put_fact(&self, fact: Fact) -> Result<Cid, Error> {
+        let raw = raw_fact(fact);
+        let actual = self.upstream.put_fact(raw.clone().widen())?;
+        self.written(raw, actual)
+    }
+}
+
+fn raw_fact(fact: Fact) -> Fact<Blake3> {
+    fact.raw_blake3()
+        .unwrap_or_else(|| Fact::<Blake3>::of(fact.bytes().clone()))
+}
+
+impl<S: AsyncGet, C: BlockCache> AsyncGet for VerifiedCas<S, C> {
+    fn aget_unchecked<'a>(&'a self, key: &'a Cid) -> CasFuture<'a, Option<Bytes>> {
+        Box::pin(async move {
+            Ok(self
+                .aget_fact_unchecked(key)
+                .await?
+                .map(|f| f.bytes().clone()))
+        })
+    }
+
+    fn aget_fact_unchecked<'a>(&'a self, key: &'a Cid) -> CasFuture<'a, Option<Fact>> {
+        Box::pin(async move {
+            if let Some(hit) = self.hit(key)? {
+                return Ok(Some(hit));
+            }
+            self.retain(self.upstream.aget_fact(key).await?)
+        })
+    }
+}
+
+impl<S: AsyncPut, C: BlockCache> AsyncPut for VerifiedCas<S, C> {
+    fn aput(&self, data: Bytes) -> CasFuture<'_, Cid> {
+        self.aput_fact(Fact::<Blake3>::of(data).widen())
+    }
+
+    fn aput_fact(&self, fact: Fact) -> CasFuture<'_, Cid> {
+        Box::pin(async move {
+            let raw = raw_fact(fact);
+            let actual = self.upstream.aput_fact(raw.clone().widen()).await?;
+            self.written(raw, actual)
+        })
+    }
+}
+
+impl<S: Cas, C: BlockCache> Cas for VerifiedCas<S, C> {}
+
+fn record_key(cid: Cid) -> Result<Cid, Error> {
+    let link = cid.cast::<Bdasl>()?;
+    if link.codec() != Codec::Drisl.code() {
+        return Err(covalence_lib_dasl::Error::Codec { codec: cid.codec() }.into());
+    }
+    Ok(link.with_codec(Codec::Raw).into())
+}
+
+fn decode(fact: Fact, profile: DecodeProfile) -> Result<Value, Error> {
+    Ok(Value::decode_with_profile(fact.bytes(), profile)?)
+}
+
+/// Check supplied bytes against a DRISL CID and decode them under the link profile.
+pub fn decode_drisl(cid: Cid, data: Bytes, profile: DecodeProfile) -> Result<Value, Error> {
+    decode(Fact::new(record_key(cid)?, data)?, profile)
+}
+
+/// Read a DRISL record by its raw key and check the digest and link profile.
+pub fn get_drisl(
+    store: &(impl Get + ?Sized),
+    cid: Cid,
+    profile: DecodeProfile,
+) -> Result<Option<Value>, Error> {
+    store
+        .get_fact(&record_key(cid)?)?
+        .map(|fact| decode(fact, profile))
+        .transpose()
+}
+
+/// Read a DRISL record asynchronously and check the digest and link profile.
+pub async fn aget_drisl(
+    store: &(impl AsyncGet + ?Sized),
+    cid: Cid,
+    profile: DecodeProfile,
+) -> Result<Option<Value>, Error> {
+    store
+        .aget_fact(&record_key(cid)?)
+        .await?
+        .map(|fact| decode(fact, profile))
+        .transpose()
+}

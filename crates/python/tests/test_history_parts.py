@@ -13,7 +13,16 @@ import pytest
 from covalence import Cas, Cid
 from covalence.history import Manifest, Source, load, verify
 from covalence.history.commoncrawl import CommonCrawl, lookup
-from covalence.history.osm import Archive, MissingReferenceError, Osm, OsmHistory, SequenceError, bbox, history, _pbf
+from covalence.history.osm import (
+    Archive,
+    MissingReferenceError,
+    Osm,
+    OsmHistory,
+    SequenceError,
+    _pbf,
+    bbox,
+    history,
+)
 
 V = json.loads((Path(__file__).resolve().parents[3] / 'prototypes/cas-provider-laws/vectors/history-parts.json').read_text())
 URL = 'http://example.org/'
@@ -41,7 +50,7 @@ def archive(n, revisit=False, trailing=b'', date=None):
         h['WARC-Refers-To'] = '<urn:test:1>'
     raw = ('WARC/1.0\r\n'+''.join(f'{k}: {v}\r\n' for k,v in h.items())+'\r\n').encode()+body+b'\r\n\r\n'+trailing
     data = gzip.compress(raw, mtime=0)
-    row = dict(filename=FILE, offset='0', length=str(len(data)), url=URL, digest=digest(b'payload'))
+    row = {'filename': FILE, 'offset': '0', 'length': str(len(data)), 'url': URL, 'digest': digest(b'payload')}
     cdx = gzip.compress(f'org,example)/ 2024022900000{n} {json.dumps(row)}\n'.encode(), mtime=0)
     return CommonCrawl(cdx, 0, FILE, 0), data
 
@@ -52,6 +61,9 @@ def test_captures_and_revisit():
     one = load(cas, pin(data), a, data)
     b, revisit = archive(2, True)
     two = load(cas, pin(revisit), b, revisit)
+    # Capture roots from the v1 index, independent of the gzip encoder.
+    assert one.derived.roots['captures'] == 'bafyr4idkepbpkpsgrx6ge6gde3ndcnj6uogk5r3udw3ftzal3tebkuiifa'
+    assert two.derived.roots['captures'] == 'bafyr4igta7htcgrcymv7gslxumlodo6zuqhjdvm72vg77okvvhwybuznr4'
     for t, expected in V['capture']:
         capture = lookup(cas, [two, one], URL, utc(t))
         if expected is None:
@@ -92,6 +104,10 @@ def test_osm_cut_and_geometry_vectors():
                     for i, ((x,y), _) in enumerate(V['bbox'], 1))
     way = f'<way id="12" version="1" timestamp="{utc(1)}"><nd ref="1"/></way>'
     base = replace(change(cas, 1, '<create>'+nodes+way+'</create>'), input_schema=Osm(FEED, 1, utc(1), True).input_schema)
+    assert base.derived.roots == {
+        'objects': 'bafyr4idpb3uvmerh3t73xircxugp5xh3bce3n6e6ghwuibu57uqbktwwhe',
+        'geometry': 'bafyr4iczd2t6jfcwgwtzqyq2tbc346ncb6aheifeknlm3pvf5f3tfrad2i',
+    }
     for seq, identical, same_feed, later, ok in V['sequence']:
         diff = base if identical else change(cas, seq, '', FEED if same_feed else FEED+'/other', utc(2 if later else 1))
         if ok:
@@ -170,6 +186,7 @@ def test_osm_archive_queries_and_gaps(tmp_path):
     adapter = OsmHistory(utc(4))
     cas = Cas.sqlite(tmp_path / 'cas.db')
     manifest = load(cas, pin(data), adapter, data)
+    assert manifest.derived.roots['history'] == 'bafyr4ihn2qe2odn6xmox3ycpew2udi24h7xnisu3aklln53bf44qb5nofq'
     assert load(cas, pin(data), adapter, data) == manifest
     verify(cas, pin(data), adapter, Manifest.from_dict(asdict(manifest)))
     archive = Archive(cas, manifest)

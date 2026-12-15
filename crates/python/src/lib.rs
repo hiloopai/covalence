@@ -1,7 +1,10 @@
+mod cache;
 mod checker;
+mod clients;
 mod config;
 mod digest;
 mod errors;
+mod files;
 mod history;
 mod lean;
 mod lean_graph;
@@ -48,6 +51,12 @@ use crate::errors::{Class, raise, raise_as};
 /// Bad input, as `ValueError`.
 fn fail(error: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(error.to_string())
+}
+
+/// Accept a nonnegative integer bound, excluding booleans.
+fn count<T: TryFrom<u64>>(obj: &Bound<'_, PyAny>) -> PyResult<T> {
+    obj.cast_exact::<PyInt>().map_err(fail)?;
+    T::try_from(obj.extract::<u64>().map_err(fail)?).map_err(|_| fail("size too large"))
 }
 
 /// A code that fits in a CID.
@@ -1283,11 +1292,7 @@ impl PyCas {
         value: &Bound<'_, PyAny>,
         profile: &str,
     ) -> PyResult<PyCid> {
-        let profile = match profile {
-            "strict" => DecodeProfile::Strict,
-            "bdasl" => DecodeProfile::Bdasl,
-            _ => return Err(PyValueError::new_err("expected strict or bdasl")),
-        };
+        let profile = clients::profile_for(profile)?;
         let value = PyValue::new(value)?;
         let data = py
             .detach(|| value.inner.encode_with_profile(profile))
@@ -1739,6 +1744,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCid>()?;
     m.add_class::<PyValue>()?;
     checker::add(m)?;
+    cache::register(m)?;
+    clients::register(m)?;
+    files::register(m)?;
     m.add_class::<PyKv>()?;
     m.add_class::<PyCas>()?;
     m.add_class::<vfs::PyVfs>()?;

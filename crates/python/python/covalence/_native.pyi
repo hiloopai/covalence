@@ -1,64 +1,144 @@
 import builtins
 import enum
-from pathlib import Path
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from os import PathLike
-from typing import Any, BinaryIO, Literal, Protocol, Self, TypeAlias, final
+from pathlib import Path
+from types import GenericAlias
+from typing import (
+    Any,
+    BinaryIO,
+    ClassVar,
+    Literal,
+    Protocol,
+    Self,
+    TypeAlias,
+    TypeVar,
+    final,
+    overload,
+)
 
 from _typeshed import SupportsWrite as _SupportsWrite
-
 from typing_extensions import disjoint_base
 
 from . import Fact
 from . import config as config
+from . import history as _history
+from .cache import Cache as _Cache
 from .cas import CasClient as _CasClient
+from .history import osm as _osm
+from .history import wikipedia as _wiki
+from .history import wikipedia_release as _release
 
 __all__ = [
-    "__version__",
-    "Codec",
-    "Hash",
-    "Cid",
-    "DigestAccumulator",
-    "DigestResult",
-    "digest_fileobj",
-    "Value",
-    "OciChecker",
-    "CheckRequest",
-    "Verdict",
-    "CheckResult",
-    "CheckRun",
-    "Vfs",
-    "TreeSnapshot",
-    "Kv",
-    "Cas",
     "Blob",
     "BlobFact",
+    "CacheStats",
+    "CachedCas",
+    "Cas",
+    "CheckRequest",
+    "CheckResult",
+    "CheckRun",
     "ChunkManifest",
+    "ChunkedFile",
+    "Cid",
+    "Codec",
+    "DeniedError",
+    "DigestAccumulator",
+    "DigestResult",
+    "Error",
+    "Hash",
+    "IntegrityError",
+    "Kv",
+    "LeanExport",
+    "LeanGraphDatabase",
+    "LeanGraphView",
+    "MemoryLruCache",
+    "NoopCache",
+    "OciChecker",
+    "SchemaError",
     "SqliteConnection",
     "SqliteCursor",
     "SqliteDatabase",
     "SqliteError",
-    "Error",
-    "IntegrityError",
-    "SchemaError",
     "StoreError",
-    "DeniedError",
+    "TreeSnapshot",
     "UnavailableError",
     "UnsupportedError",
+    "Value",
+    "Verdict",
+    "VerifiedCas",
+    "Vfs",
+    "__version__",
     "config",
-    "LeanExport",
-    "LeanGraphDatabase",
-    "LeanGraphView",
+    "digest_fileobj",
+    "get_export",
     "lean_graph_extract",
     "lean_olean_facts",
+    "link",
+    "olean_facts",
+    "put_export",
+    "walk_blocks",
 ]
 
 __version__: str
 
-def _history_delta(base: bytes, target: bytes) -> tuple[int, int, bytes]:
-    """Split target bytes into an unchanged prefix, unchanged suffix and replacement."""
-def _history_patch(base: bytes, prefix: int, suffix: int, middle: bytes) -> bytes:
-    """Apply a history delta, rejecting ranges that overlap or exceed the base."""
+def _history_check(pin: _history.Source, data: bytes) -> None:
+    """Check a pinned source length and digest."""
+def _history_validate(record: _history.Manifest) -> None:
+    """Check a v1 history manifest and its completed-part cursor."""
+def _history_load(cas: Cas, pin: _history.Source, adapter: _history.Adapter, data: bytes) -> _history.Manifest:
+    """Retain a pinned part and derive its indexes."""
+def _history_verify(cas: Cas, pin: _history.Source, adapter: _history.Adapter, record: _history.Manifest) -> None:
+    """Replay the pinned part in scratch and check the derived graph in the supplied store."""
+
+_crawl_ids: tuple[str, str]
+def _crawl_derive(cas: Cas, data: bytes, cdx: bytes, line: int, filename: str, offset: int) -> _history.Projection:
+    """Index one gzip WARC member after checking the compressed CDXJ range."""
+def _crawl_lookup(cas: Cas, manifests: Iterable[_history.Manifest], url: str, utc: str) -> tuple[str, str, bytes, str, bytes | None] | None:
+    """Read the latest exact URL at or before the given UTC timestamp."""
+
+_osm_translation: str
+_osm_archive_ids: tuple[str, str]
+
+def _osm_pbf(data: bytes) -> None:
+    """Check the complete framing of an OSM PBF part."""
+def _osm_schema(baseline: bool) -> str:
+    """Name the wire format for this regional part."""
+def _osm_derive(cas: Cas, data: bytes, feed: str, sequence: int, utc: str, baseline: bool) -> _history.Projection:
+    """Index one pinned regional cut."""
+def _osm_derive_archive(cas: Cas, data: bytes, through: str) -> _history.Projection:
+    """Index one complete OSM history part."""
+def _osm_history(cas: Cas, manifests: Iterable[_history.Manifest], kind: str, oid: int | str, utc: str) -> list[_osm.Version]:
+    """Read available versions through an exact cut."""
+def _osm_bbox(cas: Cas, manifests: Iterable[_history.Manifest], utc: str, bounds: Sequence[int]) -> _osm.Spatial:
+    """Select live nodes inside closed E7 bounds and ways with any such node."""
+
+@final
+class _OsmArchive:
+    """Read the CAS indexes of an OSM archive after verifying its manifest."""
+    def __new__(cls, cas: Cas, manifest: _history.Manifest) -> Self: ...
+    def object_version(self, kind: str, oid: int | str, version: int | str) -> _osm.ObjectState:
+        """Read an exact version, reporting missing versions in the observed range."""
+    def object_at(self, kind: str, oid: int | str, utc: str) -> _osm.ObjectState:
+        """Read an object at an inclusive UTC time or report deletion, absence or a gap."""
+    def snapshot(self, utc: str) -> _osm.Snapshot:
+        """Read all live versions and report uncertain versions and unresolved references."""
+    def bbox(self, utc: str, bounds: Sequence[int]) -> _osm.HistorySpatial:
+        """Read live nodes in closed E7 bounds and ways with a live vertex in bounds."""
+
+_wiki_ids: tuple[str, str]
+_ReleaseFields: TypeAlias = tuple[Cid, _history.Source, Cid | None, Cid, int, int, int]
+
+def _wiki_derive(cas: Cas, data: bytes) -> _history.Projection:
+    """Translate all revisions in a compressed export part."""
+def _wiki_restore(cas: Cas, part: _history.Manifest | _release.Release, page: int, revision: int) -> _wiki.Revision:
+    """Read an exact revision from a v1 part or v2 release."""
+def _wiki_page_at(cas: Cas, part: _history.Manifest | _release.Release, page: int, utc: str) -> _wiki.Revision | None:
+    """Find the last revision through an inclusive UTC cutoff."""
+def _wiki_open(cas: Cas, cid: Cid) -> _ReleaseFields:
+    """Read and validate the named release manifest."""
+def _wiki_ingest(cas: Cas, pin: _history.Source, data: bytes, previous: Cid | None, interval: int | None) -> _ReleaseFields:
+    """Build a release from pinned bytes, optionally reusing earlier revisions."""
 
 
 @final
@@ -79,6 +159,45 @@ def _tree_hash(path: _TreePath, require: str, quiescent: bool, layout: bool) -> 
 def _tree_copy(cas: Cas, source: _TreeSource, request_id: str, require: str, quiescent: bool) -> tuple[Cid, str, int, int]: ...
 def _tree_restore(source: Vfs | TreeSnapshot, path: _TreePath) -> None: ...
 
+@disjoint_base
+class VerifiedCas:
+    """Check a client's write receipts and the bytes of every read."""
+    def __new__(cls, client: _CasClient) -> Self: ...
+    def put(self, data: bytes, /) -> Cid:
+        """Store data and require its exact raw BLAKE3 write receipt."""
+    def get(self, cid: Cid, /) -> bytes | None:
+        """Verify returned bytes against the requested CID, or return None."""
+
+class CachedCas(VerifiedCas):
+    """Cache verified reads and writes for one upstream authority.
+
+    Use a key-value cache or a writable CAS. Only a miss falls through.
+    Hits bypass upstream access and availability checks. Cache errors
+    propagate even after a successful upstream write.
+    """
+    def __new__(cls, cache: _CasClient | _Cache[Cid, bytes], upstream: _CasClient) -> Self: ...
+
+def link(value: object, *, profile: Literal["bdasl", "strict"] = "bdasl") -> Cid:
+    """Accept a raw or DRISL CID or its canonical text.
+
+    "strict" requires SHA-256. "bdasl" also allows BLAKE3.
+    Invalid links or profiles raise ValueError.
+    """
+def walk_blocks(
+    client: _CasClient, roots: Iterable[Cid], *, max_blocks: int, max_bytes: int,
+) -> Iterator[tuple[Cid, bytes]]:
+    """Yield each reachable CID and its verified bytes once, in breadth-first order.
+
+    Only DRISL blocks are decoded for links. Distinct codecs count separately.
+    The count includes pending links. The byte limit applies after a whole read.
+    Invalid or exceeded limits raise ValueError. Missing blocks raise StoreError.
+    Corrupt blocks or malformed links raise IntegrityError. Earlier blocks
+    may already have been yielded.
+    """
+def _put_record(client: _CasClient, value: Value, validated: Value, profile: str) -> Cid: ...
+def _get_record(client: _CasClient, cid: Cid, profile: str) -> Value | None: ...
+def _decode_record(cid: Cid, data: bytes, profile: str) -> Value: ...
+
 _Bounds: TypeAlias = tuple[int, int, int, int]
 def _import_snapshot(client: _CasClient, directory: _TreePath, exclude: Sequence[str], bounds: _Bounds) -> Cid: ...
 def _export_snapshot(client: _CasClient, root: Cid, directory: _TreePath, bounds: _Bounds) -> None: ...
@@ -88,7 +207,7 @@ _SqlValue: TypeAlias = None | int | float | str | bytes
 _SqlParameters: TypeAlias = Sequence[_SqlValue | bytearray] | Mapping[str, _SqlValue | bytearray]
 _DigestAlgorithms: TypeAlias = Literal["sha256", "blake3", "both"]
 _NativeInput: TypeAlias = None | bool | int | str | _BytesLike | Cid | Value | list[Any] | tuple[Any, ...] | dict[str, Any]
-_Native: TypeAlias = None | bool | int | str | bytes | Cid | list["_Native"] | dict[str, "_Native"]
+_Native: TypeAlias = None | bool | int | str | bytes | Cid | list[_Native] | dict[str, _Native]
 
 class _BinaryReader(Protocol):
     def read(self, size: int, /) -> _BytesLike: ...
@@ -321,7 +440,6 @@ class Cid:
         """
     def to_raw(self) -> Cid:
         """The CID with the same hash and digest and the raw codec."""
-    def __str__(self) -> str: ...
     def __bytes__(self) -> bytes:
         """The binary form."""
     def __eq__(self, other: object, /) -> bool: ...
@@ -853,53 +971,44 @@ class LeanGraphDatabase:
 
     def __new__(cls, path: Path) -> Self:
         """Opens a database written by `lean-graph extract` and loads its graph."""
-        ...
 
     @property
     def path(self) -> Path:
         """The path of the opened graph database."""
-        ...
 
     def meta(self) -> list[tuple[str, str]]:
         """Provenance: project, commit, toolchain, … (the `meta` table)."""
-        ...
 
     def counts(self) -> tuple[int, int, int, int]:
         """Counts: declarations (scanned), all nodes, edges, modules."""
-        ...
 
-    def view(self, toml: str | None=None, file: Path | None=None, set: list[str]=...) -> LeanGraphView:
-        """A view from a filter configuration: TOML text, a file (TOML or
-JSON), and `KEY=VALUE` overrides, in that order."""
-        ...
+    def view(self, toml: str | None=None, file: Path | None=None, set: list[str] | dict[str, bool | str | list[str] | tuple[str, ...]]=...) -> LeanGraphView:
+        """Apply a filter file, TOML text and overrides in that order.
+
+        Pass a dictionary of filter fields or a list of `KEY=VALUE` lines.
+        """
 
     def analyze(self, view: LeanGraphView, analyses: list[str]=..., roots: list[str]=..., params: str | None=None, trust: list[str]=..., trust_profile: Path | None=None, top: int=15) -> str:
         """Runs analyses on a view; returns JSON `{analysis: {metrics,
 decl_scores, module_scores, groups, notes}}`."""
-        ...
 
     def store(self, scope: str, analysis: str, output: str, params: str | None=None, filter: str | None=None) -> int:
         """Stores an analysis output (JSON as `covalence.LeanGraphDatabase.analyze` returns
 per analysis) under a scope; returns the run id. The viewer shows the
 scores under "Top" and the metrics under "Metrics"."""
-        ...
 
     def cone(self, roots: list[str], mode: str='statement', subjects: list[str]=..., trust: list[str]=..., trust_profile: Path | None=None, reverse: bool=False) -> list[str]:
         """The cone of some declarations (keys) on the raw graph."""
-        ...
 
     def path_between(self, view: LeanGraphView, a: str, b: str) -> list[str] | None:
         """A shortest dependency path between two declarations in a view."""
-        ...
 
     def decl(self, key: str) -> str:
         """One declaration's record, as JSON."""
-        ...
 
     @staticmethod
     def analyses() -> list[tuple[str, str, bool]]:
         """The names of the analyses, with their descriptions."""
-        ...
 
 @final
 class LeanGraphView:
@@ -907,33 +1016,30 @@ class LeanGraphView:
 
     def __len__(self) -> int:
         """Return the number of declarations in this view."""
-        ...
 
     def edge_count(self) -> int:
         """The number of (deduplicated) edges."""
-        ...
 
     def config(self) -> str:
         """The filter configuration, as JSON."""
-        ...
 
     def keys(self) -> list[str]:
         """The node keys, in local order."""
-        ...
 
     def export(self, format: str) -> str:
         """The view in an export format: `json` (`lean-graph.subgraph.v1`),
 `node-link` (NetworkX), `graphml`, `sil-graph`."""
-        ...
 
-    def node_columns(self) -> dict[str, list | tuple[bytes, str]]:
+    def node_columns(self) -> dict[str, list[str | None] | tuple[bytes, str]]:
         """Node columns: strings as lists, numbers as `(bytes, dtype)`."""
-        ...
 
-    def edge_columns(self) -> dict[str, list | tuple[bytes, str]]:
-        """Edge columns: `source`, `target` (local node indices), `kinds` (a
-bit mask over `kind_names`), `weight` (merged declaration edges)."""
-        ...
+    def edge_columns(self, *, named: bool=False) -> dict[str, list[str] | list[list[str]] | tuple[bytes, str]]:
+        """Return source, target, kinds and weight columns in edge order.
+
+        By default, endpoints are row numbers and kinds are masks over
+        `kind_names`. With `named=True`, endpoints are declaration keys
+        and each edge has a list of kind names.
+        """
 
 def lean_graph_extract(db: Path, facts: Path | None=None, roots: list[str]=..., cache: Path | None=None, only: list[str]=..., force: bool=False) -> str:
     ...
@@ -944,30 +1050,90 @@ class LeanExport:
     @staticmethod
     def from_ndjson(data: bytes, *, max_bytes: int = 268435456, max_line_bytes: int = 16777216, max_events: int = 4000000) -> LeanExport:
         """Decode NDJSON with byte, line and event budgets."""
-        ...
     def to_ndjson(self) -> bytes:
         """Return the export as one compact JSON event per line."""
-        ...
     def to_dag(self) -> tuple[str, dict[str, bytes]]:
         """Return the manifest CID and a dictionary of CID to encoded DRISL blocks."""
-        ...
     @staticmethod
     def from_dag(root: str, blocks: dict[str, bytes], *, max_bytes: int = 268435456) -> LeanExport:
         """Verify supplied DAG blocks and reconstruct a validated NDJSON export."""
-        ...
     def dependencies(self, max_visits: int = 20000000) -> str:
         """Return declaration dependency names as JSON, preserving name segments."""
-        ...
     def axiom_closure_digest(self, name: str) -> str:
         """Compute the declaration-closure CID of an axiom in a trusted export."""
-        ...
     def check_nanoda(self, executable: Path, digest: str, allowed_axioms: list[tuple[str, str]] | None = None, *, timeout: float = 60.0, threads: int = 1, nat_extension: bool = False, string_extension: bool = False) -> str:
         """Run a pinned nanoda executable with an explicit axiom policy and timeout."""
-        ...
 
 def lean_olean_facts(module: str, parts: list[Path]) -> str:
     """Decode local-module facts from the explicitly supplied ordered object-file parts."""
-    ...
+
+def olean_facts(module: str, path: str | Path) -> dict[str, Any]:
+    """Read local-module facts, including sibling server and private parts.
+
+    Use only trusted compiler artifacts. Semantic decoding has no traversal
+    budget and supports the tested Lean 4.35.0-rc4 layout.
+    """
+
+def put_export(cas: _CasClient, export: LeanExport) -> Cid:
+    """Store a linked export's DRISL blocks and return its manifest CID."""
+
+def get_export(cas: _CasClient, root: Cid, *, max_bytes: int = 268435456, max_blocks: int = 4000000) -> LeanExport:
+    """Fetch and verify a linked export within byte and block budgets.
+
+    Missing blocks raise KeyError. A store may fetch a whole block before
+    the byte limit is checked.
+    """
+
+@final
+class ChunkedFile:
+    """An immutable manifest of raw BLAKE3 blocks in file order.
+
+    Repeated links count each time. Empty files have no links.
+    Construction checks the manifest's shape. Read the file to check its bytes.
+    """
+    TAG: ClassVar[str]
+    """Type and version stored in the DRISL record."""
+    MAX_BLOCK_SIZE: ClassVar[int]
+    """Maximum payload length in bytes of one block."""
+    MAX_BLOCKS: ClassVar[int]
+    """Maximum number of links in a manifest, including repeats."""
+    def __new__(cls, size: int, sha256: bytes, blocks: tuple[Cid, ...]) -> Self: ...
+    @property
+    def size(self) -> int:
+        """Total length of the file in bytes."""
+    @property
+    def sha256(self) -> bytes:
+        """The 32-byte SHA-256 digest of the concatenated blocks."""
+    @property
+    def blocks(self) -> tuple[Cid, ...]:
+        """Raw BLAKE3 links in file order, including repeats."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the DRISL fields with native CID links and digest bytes."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Check the version and exact fields of a decoded DRISL manifest."""
+    @classmethod
+    def store(cls, client: _CasClient, source: _BinaryReader, *, size: int, sha256: bytes, block_size: int = ...) -> Self:
+        """Store blocks in one pass and return the verified manifest.
+
+        Read from the current position without seeking or closing the source.
+        Short reads are combined into full blocks except for the last one.
+        One extra byte is requested to check EOF. Reader and store errors propagate.
+
+        - Invalid limits or metadata raise ValueError before reading.
+        - A wrong length, digest or write receipt raises IntegrityError.
+        - Failure can leave blocks in the store. Publish the returned manifest
+          separately with put_typed or embed its fields in another record.
+        """
+    def iter_bytes(self, client: _CasClient) -> Iterator[bytes]:
+        """Read one verified block at a time and check the full file by the end.
+
+        A missing block raises StoreError. A bad CID, length or digest raises
+        IntegrityError. Earlier blocks may already have been yielded. Consume
+        the entire iterator before accepting the file.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
 
 @final
 class ChunkManifest:
@@ -1365,3 +1531,84 @@ class CheckRun:
         """Validate all fields of a v1 DRISL map, including explicit defaults."""
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+_D = TypeVar("_D")
+
+@final
+class CacheStats:
+    """A snapshot of cumulative cache counters and current usage."""
+    @property
+    def hits(self) -> int:
+        """Number of successful reads."""
+    @property
+    def misses(self) -> int:
+        """Number of reads with no live entry."""
+    @property
+    def evictions(self) -> int:
+        """Number of entries displaced to make room."""
+    @property
+    def entries(self) -> int:
+        """Number of live entries."""
+    @property
+    def weight(self) -> int:
+        """Total cost of live entries."""
+    @property
+    def budget(self) -> int:
+        """Maximum total cost."""
+    def __eq__(self, other: object, /) -> bool: ...
+
+@disjoint_base
+class MemoryLruCache(_Cache[_K, _V]):
+    """A thread-safe, cost-budgeted cache with least-recently-used eviction.
+
+    Keys must be hashable. The optional ttl is a lifetime in seconds from
+    insertion. Reads refresh recency without extending the lifetime.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: object) -> GenericAlias: ...
+    def __new__(cls, budget: int, *, ttl: float | None = None) -> Self: ...
+    @overload
+    def get(self, key: _K, /, default: None = None) -> _V | None:
+        """Return a hit and mark it most recently used, or return default."""
+    @overload
+    def get(self, key: _K, /, default: _V) -> _V:
+        """Return a hit and mark it most recently used, or return default."""
+    @overload
+    def get(self, key: _K, /, default: _D) -> _V | _D:
+        """Return a hit and mark it most recently used, or return default."""
+    def set(self, key: _K, value: _V, /, *, cost: int | None = None, ttl: float | None = None) -> None:
+        """Replace an entry, charging at least one unit.
+
+        The default cost is the byte length for bytes, bytearray and memoryview,
+        or one for other values. An oversized replacement drops only its old
+        entry. A ttl in seconds overrides the cache default for this write.
+        """
+    def get_or_set(self, key: _K, loader: Callable[[], _V], /, *, cost: int | None = None, ttl: float | None = None) -> _V:
+        """Return a hit or call loader() and cache its result.
+
+        The loader runs outside the lock. Racing misses may each call it.
+        """
+    @overload
+    def pop(self, key: _K, /) -> _V | None:
+        """Remove key and return its value, or return default on a miss."""
+    @overload
+    def pop(self, key: _K, /, default: _D) -> _V | _D:
+        """Remove key and return its value, or return default on a miss."""
+    def delete(self, key: _K, /) -> bool:
+        """Remove key and report whether it was live."""
+    def clear(self) -> None:
+        """Drop all entries and retain cumulative counters."""
+    def stats(self) -> CacheStats:
+        """Return a frozen snapshot of counters, usage and budget."""
+    def __len__(self) -> int: ...
+    def __contains__(self, key: object, /) -> bool: ...
+    def __getitem__(self, key: _K, /) -> _V: ...
+    def __setitem__(self, key: _K, value: _V, /) -> None: ...
+    def __delitem__(self, key: _K, /) -> None: ...
+
+@final
+class NoopCache(MemoryLruCache[_K, _V]):
+    """A zero-budget cache that always misses."""
+    def __new__(cls) -> Self: ...

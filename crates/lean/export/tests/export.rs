@@ -6,6 +6,30 @@ fn fixture() -> Vec<u8> {
 {"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
 "#.to_vec()
 }
+
+#[cfg(feature = "cas")]
+#[test]
+fn stored_export_matches_portable_manifest_and_enforces_traversal_limits() {
+    use covalence_cas_client::WalkError;
+    use covalence_cas_memory::MemoryCas;
+    use covalence_lean_export::StoreError;
+
+    let export = Export::parse(&fixture(), Limits::default()).unwrap();
+    let expected = export.to_dag().unwrap();
+    let store = MemoryCas::default();
+    let root = export.put(&store).unwrap();
+    assert_eq!(root.to_string(), expected.root());
+    let restored = Export::get(&store, root.into(), Limits::default(), 16).unwrap();
+    let actual = restored.to_dag().unwrap();
+    assert_eq!(actual.root(), expected.root());
+    assert_eq!(actual.blocks(), expected.blocks());
+    assert!(matches!(
+        Export::get(&store, root.into(), Limits::default(), 1),
+        Err(StoreError::Walk {
+            source: WalkError::BlockLimit
+        })
+    ));
+}
 #[test]
 fn portable_dag_roundtrip_and_tamper() {
     let ex = Export::parse(&fixture(), Limits::default()).unwrap();

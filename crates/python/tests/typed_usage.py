@@ -1,26 +1,47 @@
 """Typed use of the public API, which `mypy --strict` checks in test_stubs.py."""
 
-from typing import assert_type
+from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
+from typing import assert_type
 
 from covalence import (
-    Blob, BlobFact, Cas, Cid, Codec, DigestAccumulator, DigestResult, Error,
-    Fact, Hash, IntegrityError, Kv, Value, digest_fileobj,
+    Blob,
+    BlobFact,
+    Cas,
+    ChunkManifest,
+    Cid,
+    Codec,
+    DigestAccumulator,
+    DigestResult,
+    Error,
+    Fact,
+    Hash,
+    IntegrityError,
+    Kv,
+    SqliteConnection,
+    SqliteCursor,
+    SqliteDatabase,
+    SqliteError,
+    Value,
+    config,
+    digest_fileobj,
 )
-from covalence import config
+from covalence.cache import Cache, CacheStats, MemoryLruCache, NoopCache, cached
 from covalence.cas import (
     CachedCas,
     CasClient,
     DrislModel,
     VerifiedCas,
+    decode_typed,
     export_snapshot,
     get_typed,
     import_snapshot,
     link,
     put_typed,
+    walk_blocks,
 )
-from covalence import ChunkManifest, SqliteConnection, SqliteCursor, SqliteDatabase, SqliteError
+from covalence.files import ChunkedFile
 
 
 def use_config(path: Path) -> None:
@@ -29,7 +50,7 @@ def use_config(path: Path) -> None:
     assert_type(config.data_dir("example"), Path)
     assert_type(config.state_dir("example"), Path)
     assert_type(config.runtime_dir("example"), Path)
-    assert_type(config.parse("enabled = true")["enabled"] == True, bool)
+    assert_type(config.parse("enabled = true")["enabled"] is True, bool)
     for value in config.read(path).values():
         if isinstance(value, str):
             assert_type(value, str)
@@ -67,9 +88,9 @@ def use_digests() -> None:
     digest.update(bytearray(b"def"))
     finished = digest.finish()
     assert_type(finished, DigestResult)
-    assert_type(finished == finished, bool)
     assert_type(hash(finished), int)
     result = digest_fileobj(BytesIO(b"abc"), algorithms="blake3", max_len=3)
+    assert_type(finished == result, bool)
     assert_type(result.len, int)
     assert_type(result.sha256, bytes | None)
     assert_type(result.blake3, bytes | None)
@@ -174,3 +195,32 @@ def use_snapshots(cas: Cas, path: Path) -> None:
     root = import_snapshot(cas, path / "src", exclude={"tmp/cache"}, max_files=100)
     assert_type(root, Cid)
     export_snapshot(VerifiedCas(cas), root, str(path / "dst"), max_bytes=1 << 20)
+
+
+def use_cache() -> None:
+    cache = MemoryLruCache[str, bytes](1024, ttl=60)
+    assert_type(cache.get("key", b""), bytes)
+    assert_type(cache.get_or_set("key", lambda: b"data"), bytes)
+    assert_type(cache.stats(), CacheStats)
+
+    @cached(cache, key=str.lower, cost=len)
+    def encode(text: str) -> bytes:
+        return text.lower().encode()
+
+    assert_type(encode("hello"), bytes)
+
+
+def use_chunked_files(store: CasClient, budget: int) -> None:
+    cache: Cache[Cid, bytes] = MemoryLruCache(budget) if budget else NoopCache[Cid, bytes]()
+    client: CasClient = CachedCas(cache, store)
+    digest = Cid.of(b"hello", "sha256").digest
+    file = ChunkedFile.store(client, BytesIO(b"hello"), size=5, sha256=digest, block_size=2)
+    assert_type(file.blocks, tuple[Cid, ...])
+    assert_type(file.iter_bytes(client), Iterator[bytes])
+    cid = put_typed(client, file)
+    assert_type(get_typed(client, cid, ChunkedFile), ChunkedFile | None)
+    encoded = cache.get(cid.to_raw())
+    if encoded is not None:
+        assert_type(decode_typed(cid, encoded, ChunkedFile), ChunkedFile)
+    graph = walk_blocks(client, [cid], max_blocks=4, max_bytes=1024)
+    assert_type(graph, Iterator[tuple[Cid, bytes]])

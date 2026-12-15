@@ -1,0 +1,13 @@
+# History indexes
+
+Check an immutable source part against its length and SHA-256, then index it
+in a [content-addressed store (CAS)](https://docs.rs/covalence-cas-trait/).
+A [content identifier (CID)](https://dasl.ing/cid.html) names bytes by hash
+and codec. [DRISL](https://dasl.ing/drisl.html) encodes
+[DASL](https://dasl.ing/) values and their links.
+
+Keep the source pin independently of the returned manifest. Verification
+replays a trusted adapter in a scratch store and checks that the original
+store has the complete derived graph. Readers assume the caller has checked
+the manifest. The [format guide](../../python/history.md) describes the
+Wikipedia, Common Crawl and OpenStreetMap profiles.

@@ -6,6 +6,7 @@ from xml.sax.saxutils import escape
 import pytest
 from covalence import Cas, Cid, Value
 from covalence.history.wikipedia_release import Release, ingest
+
 from .history_fixture import fixture
 
 STAMP = '2003-01-01T00:00:00Z'
@@ -40,6 +41,8 @@ def test_checkpoints_and_delta_roundtrip():
     cas = Cas.memory()
     source, data = archive('one', [(i, i-1, text(i)) for i in range(1, 36)])
     release = ingest(cas, source, data)
+    # The v2 index must keep its original identity across implementations.
+    assert str(release.history) == 'bafyr4ifyzr7ud2gfhz26opzolxsjc2cxxdgjkhncbapmjspljc3xfxmx5y'
     assert release.checkpoint_interval == 16
     for i in range(1, 36):
         restored = release.restore(cas, 7, i)

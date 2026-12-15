@@ -1,11 +1,12 @@
 //! Lean export, checking and artifact inspection bindings.
-use covalence_lean_export::{Dag, Export, Limits};
+use covalence_cas_client::WalkError;
+use covalence_lean_export::{Dag, Export, Limits, StoreError};
 use covalence_lib_python::pyo3;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use pyo3::{exceptions::PyKeyError, prelude::*, types::PyBytes};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-fn fail(e: impl std::fmt::Display) -> PyErr {
-    PyValueError::new_err(e.to_string())
-}
+
+use crate::{PyCid, clients, fail};
+
 /// A structurally validated Lean-NDJSON 3.1.0 export; this does not check proofs.
 #[pyclass(frozen, name = "LeanExport", module = "covalence")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
@@ -163,8 +164,76 @@ fn lean_olean_facts(py: Python<'_>, module: String, parts: Vec<PathBuf>) -> PyRe
         serde_json::to_string(&m.facts(&module).map_err(fail)?).map_err(fail)
     })
 }
+
+/// Read local-module facts, including sibling server and private parts.
+///
+/// Use only trusted compiler artifacts. Semantic decoding has no traversal
+/// budget and supports the tested Lean 4.35.0-rc4 layout.
+#[pyfunction]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+fn olean_facts(py: Python<'_>, module: String, path: PathBuf) -> PyResult<Bound<'_, PyAny>> {
+    let parts = py.detach(|| covalence_lean_olean::module_parts(&path));
+    let facts = lean_olean_facts(py, module, parts)?;
+    py.import("json")?.call_method1("loads", (facts,))
+}
+
+fn store_error(error: StoreError) -> PyErr {
+    match error {
+        StoreError::Write { source }
+        | StoreError::Walk {
+            source: WalkError::Cas { source },
+        } => clients::cas_error(source),
+        StoreError::Walk {
+            source: WalkError::Missing { cid },
+        } => PyKeyError::new_err(cid.to_string()),
+        error => fail(error),
+    }
+}
+
+/// Store a linked export's DRISL blocks and return its manifest CID.
+#[pyfunction]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+fn put_export(py: Python<'_>, cas: Bound<'_, PyAny>, export: &PyExport) -> PyResult<PyCid> {
+    let store = clients::store(cas);
+    py.detach(|| export.export.put(&*store))
+        .map(Into::into)
+        .map_err(store_error)
+}
+
+/// Fetch and verify a linked export within byte and block budgets.
+///
+/// Missing blocks raise KeyError. A store may fetch a whole block before
+/// the byte limit is checked.
+#[pyfunction]
+#[pyo3(crate = "covalence_lib_python::pyo3", signature=(cas, root, *, max_bytes=268435456, max_blocks=4000000))]
+fn get_export(
+    py: Python<'_>,
+    cas: Bound<'_, PyAny>,
+    root: &PyCid,
+    #[pyo3(from_py_with = crate::count)] max_bytes: usize,
+    #[pyo3(from_py_with = crate::count)] max_blocks: usize,
+) -> PyResult<PyExport> {
+    let store = clients::store(cas);
+    let root = root.key()?;
+    let limits = Limits {
+        bytes: max_bytes,
+        ..Limits::default()
+    };
+    py.detach(|| Export::get(&*store, root, limits, max_blocks))
+        .map(|export| PyExport { export })
+        .map_err(store_error)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExport>()?;
-    m.add_function(wrap_pyfunction!(lean_olean_facts, m)?)?;
+    for func in [
+        wrap_pyfunction!(lean_olean_facts, m)?,
+        wrap_pyfunction!(olean_facts, m)?,
+        wrap_pyfunction!(put_export, m)?,
+        wrap_pyfunction!(get_export, m)?,
+    ] {
+        func.setattr("__module__", "covalence.lean")?;
+        m.add_function(func)?;
+    }
     Ok(())
 }

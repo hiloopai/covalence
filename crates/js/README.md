@@ -46,9 +46,61 @@ empty.
 - `parseCid`, `formatCid` and `blake3Cid`: CIDs between text and bytes, and
   the CID of some bytes.
 
-Objects of the `Cas`, `Hasher`, `Verifier`, `DigestAccumulator`,
+Objects of the `Cas`, `MemoryLruCache`, `Hasher`, `Verifier`, `DigestAccumulator`,
 `ProllyMap` and `ObjectIndex` classes hold WebAssembly memory. Call
 `free()` when done with one.
+
+## Caching
+
+`cas.withCache(budget, ttl?)` returns a client over the same host with a
+fresh, private block cache. After a successful write or verified read,
+it can reuse those bytes up to the payload budget in bytes. A hit
+verifies the bytes but bypasses current host access and availability
+checks. Use the original client for a fresh read. `size`, `getStream`
+and `putFrom` always go to the host.
+
+`new MemoryLruCache(budget, ttl?)` holds JavaScript values by reference
+under string keys. Its budget and costs are nonnegative 32-bit integers.
+A zero budget disables retention.
+
+- `get(key, fallback?)` refreshes recency. `set(key, value, options?)`
+  replaces an entry. `getOrSet(key, loader, options?)` calls the loader
+  synchronously on a miss.
+- Options can override the `cost` and fixed lifetime `ttl` in seconds.
+  Buffers and views cost their byte length by default. Other values cost
+  one. The minimum charge is one.
+- `has(key)`, `pop(key, fallback?)`, `delete(key)`, `clear()` and
+  `size` manage entries. `stats()` returns a frozen snapshot of hits,
+  misses, evictions, entries, weight and budget.
+
+## Chunked files and linked blocks
+
+`putFile` stores raw BLAKE3 blocks and returns the DRISL CID of the
+`covalence.chunked-file.v1` manifest. Supply the known size in bytes
+and SHA-256 digest as a 32-byte `Uint8Array`. The default and maximum
+block size is 4 MiB. A manifest holds up to 65,536 links, including
+repeats. A failed write can leave blocks in the store.
+
+```js
+const client = cas.withCache(32 << 20);
+try {
+  const root = await client.putFile(source, { size, sha256, blockSize: 1 << 20 });
+  const file = await client.getFile(root);
+  if (file) await file.body.pipeTo(destination);
+} finally {
+  client.free();
+}
+```
+
+`getFile` returns `null` for a missing manifest. Each block is checked
+before delivery. Read the stream to completion to check the file's length
+and SHA-256. Discard partial output on error.
+
+`cas.walkBlocks(roots, { maxBlocks, maxBytes })` returns a
+`ReadableStream` of `{ cid, bytes }` pairs. It verifies blocks and
+follows native DRISL links in breadth-first order. Each full CID counts
+once, including its codec. The count limit includes queued links. Both
+the walk and file reads can fetch a whole block before checking its size.
 
 ## Browsing stored records
 

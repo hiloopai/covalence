@@ -84,13 +84,17 @@ pub(crate) fn link(value: &Value, name: &str) -> Result<Cid<Bdasl>, JsValue> {
 }
 
 pub(crate) async fn block(cas: &Cas, cid: &Cid) -> Result<Bytes, JsValue> {
-    cas.0.aget(cid).await.map_err(errors::cas)?.ok_or_else(|| {
-        errors::error(
-            errors::Code::Store,
-            &format!("missing CAS block {cid}"),
-            None,
-        )
-    })
+    cas.blocks
+        .aget(cid)
+        .await
+        .map_err(errors::cas)?
+        .ok_or_else(|| {
+            errors::error(
+                errors::Code::Store,
+                &format!("missing CAS block {cid}"),
+                None,
+            )
+        })
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<Value, JsValue> {
@@ -392,7 +396,7 @@ pub async fn read_sqlite_graph(
     let root = crate::key(&root_cid)?;
     let value = decode(&block(cas, &root).await?)?;
     let graph = Graph::parse(&value)?;
-    let bridge = Bridge::new(&cas.0);
+    let bridge = Bridge::new(cas);
     let map = LexiconTree::open(bridge.cas(), graph.index);
     let (count, entries) = bridge
         .drive(|| {

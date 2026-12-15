@@ -130,6 +130,10 @@ Stores:
 
 - [`crates/git/gix`](crates/git/gix/README.md): a native Git object-store reader.
 - `crates/cas/trait`: the content-addressed storage traits.
+- [`crates/cas/client`](crates/cas/client/README.md): verified block clients,
+  chunked file streams and bounded walks over linked records.
+- `crates/lib/cache`: a cache trait and a thread-safe, weighted LRU with
+  optional expiration.
 - [`crates/cas/checked`](crates/cas/checked/README.md): experimental scoped I/O,
   checked ranges and streams.
 - `crates/cas/memory`: an in-memory store.
@@ -154,6 +158,8 @@ Stores:
 
 Formats:
 
+- [`crates/cas/history`](crates/cas/history/README.md): build and verify
+  searchable history indexes from pinned source data.
 - [`crates/cas/checker`](crates/cas/checker/README.md) defines records and a
   runner contract for checks on named CAS inputs, also available in Python.
 - [`crates/cas/car`](crates/cas/car/README.md): CARv1 and CARv2 archive I/O.

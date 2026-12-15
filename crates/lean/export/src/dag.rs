@@ -138,7 +138,21 @@ impl Dag {
                 return Err(bad("block CID mismatch"));
             }
         }
-        let manifest = blocks.get(&root).ok_or_else(|| bad("missing manifest"))?;
+        let ndjson = Self::resolve(&root, &blocks, limits)?.to_ndjson();
+        Ok(Self {
+            root,
+            blocks,
+            ndjson,
+        })
+    }
+
+    /// Resolve blocks after their names and encoded byte budget have been checked.
+    pub(crate) fn resolve(
+        root: &str,
+        blocks: &BTreeMap<String, DagValue>,
+        limits: Limits,
+    ) -> Result<Export, Error> {
+        let manifest = blocks.get(root).ok_or_else(|| bad("missing manifest"))?;
         let DagValue::Map(m) = manifest else {
             return Err(bad("manifest must be a map"));
         };
@@ -232,19 +246,7 @@ impl Dag {
         if export.to_dag()?.root() != root {
             return Err(bad("noncanonical or domain-inconsistent export DAG"));
         }
-        let ndjson = export.to_ndjson();
-        if ndjson.len() > limits.bytes
-            || ndjson
-                .split(|b| *b == b'\n')
-                .any(|l| l.len() > limits.line_bytes)
-        {
-            return Err(bad("decoded stream exceeds budget"));
-        }
-        Ok(Self {
-            root,
-            blocks,
-            ndjson,
-        })
+        Ok(export)
     }
 
     /// Serialize the validated stream from which this DAG was built.

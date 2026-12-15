@@ -141,6 +141,8 @@ pub(crate) enum Class {
     Value,
     /// `IntegrityError`.
     Integrity,
+    /// `SchemaError`.
+    Schema,
     /// `StoreError`.
     Store,
     /// `DeniedError`.
@@ -163,6 +165,7 @@ pub(crate) fn raise_as(class: Class, message: impl Display) -> PyErr {
         Class::Os => return PyOSError::new_err(message),
         Class::Sqlite => return SqliteError::new_err(message),
         Class::Integrity => integrity_error,
+        Class::Schema => schema_error,
         Class::Store => store_error,
         Class::Denied => denied_error,
         Class::Unavailable => unavailable_error,

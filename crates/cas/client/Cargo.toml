@@ -1,0 +1,24 @@
+[package]
+name = "covalence-cas-client"
+description = "Verified block clients, linked records and chunked files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-blob-verify.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-cache.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+
+[lints]
+workspace = true

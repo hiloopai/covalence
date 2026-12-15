@@ -14,6 +14,8 @@ from covalence import (
     UnsupportedError,
     Value,
 )
+from covalence.cache import MemoryLruCache
+from covalence.cas import CachedCas
 
 
 def test_block_transport(
@@ -38,6 +40,7 @@ def test_block_transport(
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 blocks[self.path] = b"bad" if corrupt else body
                 self.send_response(201)
+                self.send_header("Connection", "close")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -124,6 +127,19 @@ def test_block_transport(
     corrupt = True
     with pytest.raises(IntegrityError):
         client.put(b"new")
+
+    cache = MemoryLruCache[Cid, bytes](4)
+    cached = CachedCas(cache, client)
+    with pytest.raises(IntegrityError):
+        cached.put(value.encode())
+    assert cache.get(key.to_raw()) is None
+    corrupt = False
+    requests.clear()
+    assert cached.put(value.encode()) == key.to_raw()
+    assert cached.get(key) == value.encode()
+    with pytest.raises(UnsupportedError):
+        cached.get(Cid.of(value.encode(), codec="git-raw"))
+    assert [method for method, _, _ in requests] == ["PUT", "GET"]
 
 
 @pytest.mark.parametrize(

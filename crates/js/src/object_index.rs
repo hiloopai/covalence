@@ -1,6 +1,5 @@
-use std::{collections::BTreeMap, num::NonZeroU64, rc::Rc};
+use std::{collections::BTreeMap, num::NonZeroU64};
 
-use covalence_cas_kv::KvCas;
 use covalence_cas_object_index::{DomainId, ObjectId, ObjectIndex as Index};
 use covalence_cas_prolly::LexiconTree;
 use covalence_cas_trait::Get;
@@ -162,7 +161,7 @@ fn slot(bytes: &[u8]) -> Result<NonZeroU64, JsValue> {
 /// A checked object index snapshot with global IDs and domain-local numbers.
 #[wasm_bindgen]
 pub struct ObjectIndex {
-    host: Rc<KvCas>,
+    host: Cas,
     root: Cid<Bdasl>,
     snapshot: Snapshot,
 }
@@ -172,7 +171,7 @@ impl ObjectIndex {
     /// Open a v1 or v2 object index descriptor.
     pub async fn open(cas: &Cas, root_cid: String) -> Result<ObjectIndex, JsValue> {
         let root = tree_cid(&root_cid)?;
-        let bridge = Bridge::new(&cas.0);
+        let bridge = Bridge::new(cas);
         let snapshot = bridge
             .drive_js(|| {
                 let cache = bridge.cas();
@@ -185,7 +184,7 @@ impl ObjectIndex {
             })
             .await?;
         Ok(Self {
-            host: cas.0.clone(),
+            host: cas.clone(),
             root,
             snapshot,
         })
@@ -460,9 +459,8 @@ impl ObjectIndex {
     /// Summarize a typed assembly or assembly claim from verified bytes.
     #[wasm_bindgen(js_name = inspectAssembly, unchecked_return_type = "AssemblyInspection")]
     pub async fn inspect_assembly(&self, cid: String) -> Result<JsValue, JsValue> {
-        let cas = Cas(self.host.clone());
         let cid = crate::key(&cid)?;
-        let value = records::decode(&records::block(&cas, &cid).await?)?;
+        let value = records::decode(&records::block(&self.host, &cid).await?)?;
         let tag = records::tag(&value)
             .filter(|tag| !tag.is_empty())
             .ok_or_else(|| errors::invalid("expected a typed assembly record"))?;

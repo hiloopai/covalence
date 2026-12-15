@@ -1,6 +1,5 @@
-use std::{ops::Bound, rc::Rc};
+use std::{ops::Bound, sync::Arc};
 
-use covalence_cas_kv::KvCas;
 use covalence_cas_prolly::{Layout, LexiconLayout, LexiconTree, Node};
 use covalence_cas_trait::Get;
 use covalence_lib_cid::{Bdasl, Cid, Format};
@@ -120,7 +119,7 @@ fn load_node(cas: &dyn Get, cid: Cid<Bdasl>) -> Result<Node, JsValue> {
 /// An immutable, ordered map of byte keys to DASL values.
 #[wasm_bindgen]
 pub struct ProllyMap {
-    host: Rc<KvCas>,
+    host: Cas,
     root: Cid<Bdasl>,
 }
 
@@ -130,13 +129,13 @@ impl ProllyMap {
     #[wasm_bindgen]
     pub async fn open(cas: &Cas, root_cid: String) -> Result<ProllyMap, JsValue> {
         let root = tree_cid(&root_cid)?;
-        let bridge = Bridge::new(&cas.0);
+        let bridge = Bridge::new(cas);
         let tree = tree(&bridge, root);
         bridge
             .drive(|| tree.visit_root::<covalence_cas_prolly::Error>(|_, _| Ok(())))
             .await?;
         Ok(Self {
-            host: cas.0.clone(),
+            host: cas.clone(),
             root,
         })
     }
@@ -305,7 +304,7 @@ impl ProllyMap {
         let right = Bridge::new(&other.host);
         let left_tree = tree(&left, self.root);
         let right_tree = tree(
-            if Rc::ptr_eq(&self.host, &other.host) {
+            if Arc::ptr_eq(&self.host.blocks, &other.host.blocks) {
                 &left
             } else {
                 &right
@@ -389,13 +388,13 @@ impl ProllyMap {
 
 impl ProllyMap {
     async fn build_entries(cas: &Cas, entries: Vec<(Bytes, Value)>) -> Result<Self, JsValue> {
-        let bridge = Bridge::new(&cas.0);
+        let bridge = Bridge::new(cas);
         let root = LexiconTree::build(bridge.cas(), entries)
             .map_err(|error| errors::invalid(&error.to_string()))?
             .root();
         bridge.flush().await?;
         Ok(Self {
-            host: cas.0.clone(),
+            host: cas.clone(),
             root,
         })
     }

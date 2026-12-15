@@ -88,8 +88,8 @@ impl Error {
 pub fn module_parts(olean: &Path) -> Vec<PathBuf> {
     let mut parts = vec![olean.to_path_buf()];
     for ext in ["server", "private"] {
-        let p = PathBuf::from(format!("{}.{ext}", olean.display()));
-        if p.exists() {
+        let p = olean.with_added_extension(ext);
+        if p.is_file() {
             parts.push(p);
         }
     }

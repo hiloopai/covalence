@@ -81,8 +81,12 @@ pub struct Export {
     events: Vec<Event>,
 }
 
+#[cfg(feature = "cas")]
+mod cas;
 mod dag;
 mod dependencies;
 mod ndjson;
+#[cfg(feature = "cas")]
+pub use cas::StoreError;
 pub use dag::Dag;
 pub use dependencies::Dependencies;

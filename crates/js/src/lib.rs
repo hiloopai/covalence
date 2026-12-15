@@ -3,6 +3,8 @@
 #![cfg(target_arch = "wasm32")]
 
 mod bridge;
+mod cache;
+mod client;
 mod dasl;
 mod digest;
 mod errors;
@@ -12,11 +14,11 @@ mod prolly;
 mod records;
 mod stream;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use covalence_blob_verify::{Expected, HashFn, Verifier as Check};
 use covalence_cas_kv::KvCas;
-use covalence_cas_trait::{AsyncGet, AsyncPut, Cas as _};
+use covalence_cas_trait::{AsyncGet, AsyncPut, Cas as Store};
 use covalence_kv_trait::Kv as _;
 use covalence_lib_cid::{Blake3, Cid, Cid64, Format};
 use errors::Code;
@@ -24,6 +26,7 @@ use js_sys::{Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use web_sys::ReadableStream;
 
+pub use cache::MemoryLruCache;
 pub use dasl::{decode_drisl, encode_drisl};
 pub use digest::DigestAccumulator;
 pub use host::HostStorage;
@@ -76,7 +79,11 @@ fn number(count: u64) -> JsValue {
 ///   other CIDs find nothing.
 /// - Reads are checked against the CID, except `size`.
 #[wasm_bindgen]
-pub struct Cas(Rc<KvCas>);
+#[derive(Clone)]
+pub struct Cas {
+    origin: Arc<dyn Store>,
+    blocks: Arc<dyn Store>,
+}
 
 #[wasm_bindgen]
 impl Cas {
@@ -91,11 +98,16 @@ impl Cas {
         prefix: Option<String>,
     ) -> Result<Cas, JsValue> {
         let kv = host::JsKv::new(host).into_dyn();
-        Ok(Cas(Rc::new(match prefix {
+        let origin = match prefix {
             None => KvCas::new(kv),
             Some(prefix) => KvCas::with_prefix(kv, &prefix)
                 .map_err(|error| errors::invalid(&error.to_string()))?,
-        })))
+        }
+        .into_dyn();
+        Ok(Cas {
+            blocks: origin.clone(),
+            origin,
+        })
     }
 
     /// Store `bytes` through the host's `putNew` and return their raw BLAKE3
@@ -103,7 +115,7 @@ impl Cas {
     ///
     /// Throws a `"store"` error if the host fails.
     pub async fn put(&self, bytes: Vec<u8>) -> Result<String, JsValue> {
-        let cid = self.0.aput(bytes.into()).await.map_err(errors::cas)?;
+        let cid = self.blocks.aput(bytes.into()).await.map_err(errors::cas)?;
         Ok(cid.to_string())
     }
 
@@ -115,7 +127,7 @@ impl Cas {
     #[wasm_bindgen(unchecked_return_type = "Uint8Array | null")]
     pub async fn get(&self, cid: String) -> Result<JsValue, JsValue> {
         let cid = key(&cid)?;
-        Ok(match self.0.aget(&cid).await.map_err(errors::cas)? {
+        Ok(match self.blocks.aget(&cid).await.map_err(errors::cas)? {
             Some(bytes) => Uint8Array::from(&bytes[..]).into(),
             None => JsValue::NULL,
         })
@@ -128,7 +140,7 @@ impl Cas {
     #[wasm_bindgen(unchecked_return_type = "number | null")]
     pub async fn size(&self, cid: String) -> Result<JsValue, JsValue> {
         let cid = key(&cid)?;
-        Ok(match self.0.asize(&cid).await.map_err(errors::cas)? {
+        Ok(match self.origin.asize(&cid).await.map_err(errors::cas)? {
             Some(size) => number(size),
             None => JsValue::NULL,
         })
@@ -177,7 +189,7 @@ impl Cas {
         })?;
         let len = byte_count(length)?;
         let body = stream::from_js(body).map_err(|_| errors::invalid("the body is locked"))?;
-        let stored = self.0.aput_from(claim, body, len).await;
+        let stored = self.origin.aput_from(claim, body, len).await;
         Ok(stored.map_err(errors::cas)?.to_string())
     }
 
@@ -194,7 +206,7 @@ impl Cas {
     #[wasm_bindgen(js_name = getStream, unchecked_return_type = "SizedStream | null")]
     pub async fn get_stream(&self, cid: String) -> Result<JsValue, JsValue> {
         let cid = key(&cid)?;
-        let Some((size, body)) = self.0.aget_stream(&cid).await.map_err(errors::cas)? else {
+        let Some((size, body)) = self.origin.aget_stream(&cid).await.map_err(errors::cas)? else {
             return Ok(JsValue::NULL);
         };
         let sized = Object::new();

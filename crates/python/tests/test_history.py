@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 from covalence import Cas, Cid
-from covalence.history import Manifest, load, verify
+from covalence.history import Manifest, Projection, load, verify
 from covalence.history.wikipedia import Wikipedia, page_at, restore
+
 from .history_fixture import FIXTURE, fixture, generate, xml
 
 VECTORS = Path(__file__).resolve().parents[3] / 'prototypes/cas-provider-laws/vectors/history-text.json'
@@ -52,6 +53,38 @@ def test_verify_fails_without_repair():
         verify(damaged, source, Wikipedia(), m)
     assert restore(damaged, m, 7, 2).state == 'suppressed'
     assert not damaged.has(Cid.of(b''))
+
+
+def test_custom_adapter_replays_in_scratch_and_preserves_exceptions():
+    source, data = fixture(xml())
+    db = Cas.memory()
+    marker = db.put(b'local only')
+    stores = []
+
+    class Adapter:
+        input_schema = 'example/raw'
+        translation = 'example/reversed'
+
+        def derive(self, cas, part):
+            stores.append(cas)
+            assert cas.has(Cid.of(part))
+            return Projection({'reverse': str(cas.put(part[::-1]))}, {'offset': len(part)})
+
+    manifest = load(db, source, Adapter(), data)
+    verify(db, source, Adapter(), manifest)
+    original, scratch = stores
+    assert original is db
+    assert not scratch.has(marker)
+
+    failure = RuntimeError('callback interrupted')
+
+    class Interrupted(Adapter):
+        def derive(self, cas, part):
+            raise failure
+
+    with pytest.raises(RuntimeError) as caught:
+        verify(db, source, Interrupted(), manifest)
+    assert caught.value is failure
 
 
 def test_pin_schema_and_duplicate_id_refusal():

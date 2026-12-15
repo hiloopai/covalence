@@ -16,6 +16,8 @@ crate-type = ["cdylib"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 blake3.workspace = true
 covalence-blob-verify.workspace = true
+covalence-cas-client.workspace = true
+covalence-lib-cache.workspace = true
 covalence-cas-kv = { path = "../cas/kv", default-features = false }
 covalence-cas-object-index = { path = "../cas/object-index" }
 covalence-cas-prolly = { path = "../cas/prolly", default-features = false }

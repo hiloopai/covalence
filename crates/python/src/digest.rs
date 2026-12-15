@@ -183,11 +183,7 @@ fn digest_fileobj(
             .remaining()
             .map_err(value_error)?
             .clamp(1, CHUNK_BYTES);
-        let result = source.call_method1("read", (size,))?;
-        let bytes: PyBackedBytes = result.extract()?;
-        if bytes.len() as u64 > size {
-            return Err(value_error("read returned more bytes than requested"));
-        }
+        let bytes = crate::streams::read_chunk(source, size as usize)?;
         if bytes.is_empty() {
             return finish(py, digest);
         }

@@ -313,7 +313,8 @@ True
 `covalence.cas.CasClient` is a synchronous protocol with two methods,
 `put(bytes) -> Cid` and `get(Cid) -> bytes | None`. Pass a `Cas` directly.
 For other implementations, `VerifiedCas(client)` checks the raw BLAKE3 CID
-returned by each write and hashes each read against its requested CID.
+returned by each write and verifies each read against its requested CID.
+Both client wrappers use the native store limit of 32 digest bytes per key.
 
 ```pycon
 >>> from covalence.cas import CachedCas
@@ -327,10 +328,19 @@ b'next'
 
 ```
 
-`CachedCas` verifies both stores. Only a cache miss falls through to the
-upstream. Writes succeed upstream before the cache is filled. Cache errors
-propagate even if the upstream write succeeded. Keep a separate cache per
-authority because hits bypass upstream access checks.
+`CachedCas` also accepts a `covalence.cache.Cache[Cid, bytes]` in place of
+the first store. It checks the upstream write receipt before filling the
+cache and verifies every read, including hits. Only a miss falls through.
+Cache errors propagate even if the upstream write succeeded.
+
+Keep a separate cache for each upstream authority. Hits bypass upstream
+access and availability checks. If a caller needs fresh evidence that a
+block is still available, read the upstream directly.
+
+With a key-value cache, `CachedCas` charges payload bytes (at least one),
+excluding object overhead. Raw and DRISL requests for the same BLAKE3 or
+SHA-256 digest share the raw CID key. Other codecs keep separate keys.
+For a persistent BLAKE3 block cache, pass `Cas.sqlite(path)` directly.
 
 `Cas.http(url, bearer=token, max_bytes=32 << 20)` takes the base URL of a
 block endpoint. Use HTTPS, except for loopback tests on `127.0.0.1`.
@@ -340,6 +350,52 @@ by a verified GET. The limit applies to both uploads and downloads.
 Redirects are disabled. A missing read returns `None`. Access failures
 (401 or 403) raise `DeniedError`, and throttling or outages raise
 `UnavailableError`.
+
+### Bounded caches
+
+Implement just `get(key, default=None)` and
+`set(key, value, *, cost=None, ttl=None)` to satisfy the synchronous
+`covalence.cache.Cache[K, V]` protocol. Both `CachedCas` and the
+`@cached` decorator accept custom backends.
+
+```pycon
+>>> from covalence.cache import MemoryLruCache, cached
+>>> results = MemoryLruCache[str, bytes](1024, ttl=60)
+>>> @cached(results, key=str.casefold)
+... def encode_label(text: str) -> bytes:
+...     return text.casefold().encode()
+>>> encode_label("Blue") == encode_label("BLUE")
+True
+>>> results.stats().hits, results.stats().weight
+(1, 4)
+>>> results.get_or_set("red", lambda: b"red")
+b'red'
+>>> del results["blue"]
+>>> "blue" in results
+False
+
+```
+
+- `MemoryLruCache(budget, *, ttl=None)` is a thread-safe Rust cache.
+  By default, bytes, bytearrays and memoryviews cost their byte length
+  at insertion. Other objects cost one unit. Override with a nonnegative
+  integer `cost`. Each entry costs at least one unit. An oversized write
+  leaves its key absent without displacing other keys.
+- Reads refresh recency. A fixed lifetime in seconds runs from insertion.
+  Set `ttl` per write to override the default. Zero expires immediately.
+  `NoopCache()` always misses.
+- Both caches support `in`, `len`, indexing, assignment, deletion,
+  `get_or_set(key, loader, *, cost=None, ttl=None)`, `pop(key, default=None)`,
+  `delete(key)` and `clear()`. Membership checks leave recency unchanged.
+  `stats()` returns a frozen `CacheStats` with cumulative `hits`, `misses`
+  and capacity `evictions`, plus live `entries`, `weight` and `budget`.
+- `@cached(cache, *, key=None, cost=None, ttl=None)` preserves the function
+  signature. The default key includes the function, positional arguments
+  and sorted keyword pairs. Arguments must be hashable. A custom key
+  receives the original call arguments and controls sharing across functions.
+  `cost` can be an integer or a function of the result.
+- Loaders and decorated functions run outside the lock. Concurrent misses
+  can compute more than once. Exceptions propagate without caching a result.
 
 ### Typed DRISL records
 
@@ -388,9 +444,81 @@ assert get_typed(store, cid, RevisedEntry).note is None
 - Reads return `None` on a miss. Otherwise the schema can supply defaults,
   transform fields or ignore unknown fields. Use `extra="forbid"` to
   reject unknown fields in Pydantic.
+- When a database or message already carries the record bytes, use
+  `decode_typed(cid, data, schema, profile="bdasl")` with the expected CID.
+  It applies the same digest, codec, profile and schema checks without
+  reading or filling a store.
 - Invalid records on write and schema validation failures on read raise
   `SchemaError`. Wrong receipts, invalid record CIDs and blocks that fail
   digest or DRISL checks raise `IntegrityError`.
+
+### Chunked files
+
+`ChunkedFile.store` accepts a binary stream with a known length and
+SHA-256 digest. It stores separately addressed raw BLAKE3 blocks,
+combining short reads so the layout depends only on the bytes and
+`block_size`. Publish the returned manifest with `put_typed`.
+
+```pycon
+>>> from hashlib import sha256
+>>> from io import BytesIO
+>>> from covalence import Cas, Cid
+>>> from covalence.cache import MemoryLruCache
+>>> from covalence.cas import CachedCas, get_typed, put_typed, walk_blocks
+>>> from covalence.files import ChunkedFile
+>>> origin = Cas.memory()
+>>> client = CachedCas(MemoryLruCache[Cid, bytes](32 << 20), origin)
+>>> data = b"abcabc!"
+>>> file = ChunkedFile.store(client, BytesIO(data), size=len(data),
+...                          sha256=sha256(data).digest(), block_size=3)
+>>> root = put_typed(client, file)
+>>> manifest = get_typed(client, root, ChunkedFile)
+>>> list(manifest.iter_bytes(client))
+[b'abc', b'abc', b'!']
+>>> graph = dict(walk_blocks(client, [root], max_blocks=3, max_bytes=1024))
+>>> set(graph) == {root, Cid.of(b"abc"), Cid.of(b"!")}
+True
+
+```
+
+- The versioned DRISL map has exactly four fields. `type` is
+  `"covalence.chunked-file.v1"`, `size` is the total byte count,
+  `sha256` is the 32-byte digest and `blocks` is a list of native links
+  in file order. To read an existing list without changing its enclosing
+  record, construct `ChunkedFile(size, bytes.fromhex(checksum), tuple(links))`.
+- Each block holds between one byte and 4 MiB.
+  The default block size is 4 MiB. A manifest has at most 65,536 links,
+  counting repeats. An empty file has none.
+- Storage reads from the current position and probes for EOF with one extra
+  byte. A length, digest or receipt mismatch raises `IntegrityError`.
+  A failed write may leave blocks behind.
+- Streaming checks every block before yielding it. Complete the read to
+  verify the total length and SHA-256. A missing block raises `StoreError`.
+  Keep output private until completion if a partial file is unusable.
+
+One `CachedCas` can serve both the manifest and its blocks. It keeps
+encoded records, so each `get_typed` applies the requested schema.
+To avoid evicting frequently used blocks during a large download, pass
+`origin` to `manifest.iter_bytes` for that file.
+
+This manifest names a list of stored blocks. `ChunkManifest` checks
+ranges of one stored blob. Directory snapshots and `Vfs` have their own
+file representations.
+
+### Walking linked blocks
+
+`walk_blocks(client, roots, max_blocks=..., max_bytes=...)` yields
+`(cid, bytes)` pairs in breadth-first order. It verifies every block,
+follows native links in DRISL and treats raw blocks as leaves. It visits
+each distinct CID once, including its codec in the comparison. Traversal
+checks the graph's blocks and links. Use `iter_bytes` to check a file's
+order, length and digest.
+
+The count limit includes discovered links waiting to be read. The byte
+limit applies to the total size of visited blocks. Both this iterator
+and `ChunkedFile.iter_bytes` call `CasClient.get`, which may fetch a whole
+oversized block before the length check. Set a transport limit if needed.
+Use a client authorized for the entire graph.
 
 ### Directory snapshots on Unix
 

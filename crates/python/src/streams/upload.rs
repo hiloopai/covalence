@@ -130,16 +130,7 @@ impl FileReader {
 
     /// One bounded read, retaining only the bytes this call returns.
     fn chunk(&self, length: usize) -> PyResult<PyBackedBytes> {
-        Python::attach(|py| {
-            let result = self.source.bind(py).call_method1("read", (length,))?;
-            let bytes: PyBackedBytes = result.extract()?;
-            if bytes.len() > length {
-                return Err(PyValueError::new_err(
-                    "read returned more bytes than requested",
-                ));
-            }
-            Ok(bytes)
-        })
+        Python::attach(|py| super::read_chunk(self.source.bind(py), length))
     }
 
     /// No extra byte may follow the declared end, even if a store stops there.

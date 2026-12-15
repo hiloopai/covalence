@@ -815,6 +815,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "cbor4ii"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1307,6 +1316,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-cas-client"
+version = "0.1.0-dev.14"
+dependencies = [
+ "covalence-blob-verify",
+ "covalence-cas-memory",
+ "covalence-cas-trait",
+ "covalence-lib-cache",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+]
+
+[[package]]
 name = "covalence-cas-fs"
 version = "0.1.0-dev.14"
 dependencies = [
@@ -1318,6 +1341,30 @@ dependencies = [
  "covalence-lib-error",
  "rustix",
  "tempfile",
+]
+
+[[package]]
+name = "covalence-cas-history"
+version = "0.1.0-dev.14"
+dependencies = [
+ "bzip2",
+ "chrono",
+ "covalence-cas-client",
+ "covalence-cas-memory",
+ "covalence-cas-prolly",
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-serde",
+ "data-encoding",
+ "flate2",
+ "quick-xml 0.42.0",
+ "roxmltree",
+ "serde_json",
+ "sha1 0.11.0",
+ "xmlparser",
 ]
 
 [[package]]
@@ -1864,11 +1911,13 @@ version = "0.1.0-dev.14"
 dependencies = [
  "blake3",
  "covalence-blob-verify",
+ "covalence-cas-client",
  "covalence-cas-kv",
  "covalence-cas-object-index",
  "covalence-cas-prolly",
  "covalence-cas-trait",
  "covalence-kv-trait",
+ "covalence-lib-cache",
  "covalence-lib-cid",
  "covalence-lib-dasl",
  "covalence-lib-data",
@@ -2036,6 +2085,9 @@ dependencies = [
 name = "covalence-lean-export"
 version = "0.1.0-dev.14"
 dependencies = [
+ "covalence-cas-client",
+ "covalence-cas-memory",
+ "covalence-cas-trait",
  "covalence-lib-cid",
  "covalence-lib-dasl",
  "covalence-lib-error",
@@ -2271,6 +2323,14 @@ dependencies = [
  "covalence-proof-ir",
  "wasmparser 0.261.0",
  "wat",
+]
+
+[[package]]
+name = "covalence-lib-cache"
+version = "0.1.0-dev.14"
+dependencies = [
+ "hashlink",
+ "web-time",
 ]
 
 [[package]]
@@ -2527,7 +2587,9 @@ dependencies = [
  "covalence-blob-trait",
  "covalence-blob-verify",
  "covalence-cas-checker",
+ "covalence-cas-client",
  "covalence-cas-fs",
+ "covalence-cas-history",
  "covalence-cas-kv",
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2545,6 +2607,7 @@ dependencies = [
  "covalence-lean-graph-session",
  "covalence-lean-graph-store",
  "covalence-lean-olean",
+ "covalence-lib-cache",
  "covalence-lib-cid",
  "covalence-lib-config",
  "covalence-lib-dasl",
@@ -4515,6 +4578,12 @@ name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
+
+[[package]]
+name = "libbz2-rs-sys"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5314d1d545fce0307c770d791adf20d997e0b63b64e1ffeed8a920e290eabe4"
 
 [[package]]
 name = "libc"

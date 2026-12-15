@@ -3,73 +3,18 @@
 use std::path::PathBuf;
 
 use covalence_cas_fs::{Error, host};
-use covalence_cas_trait::{Error as CasError, Get, Put};
-use covalence_lib_cid::Cid;
-use covalence_lib_data::Bytes;
-use covalence_lib_python::pyo3::{prelude::*, pybacked::PyBackedBytes, types::PyBytes};
+use covalence_lib_python::pyo3::prelude::*;
 
-use crate::{PyCas, PyCid, errors::Class, raise, raise_as};
-
-struct PythonClient(Py<PyAny>);
-
-fn client_error(source: PyErr) -> CasError {
-    CasError::Backend {
-        source: Box::new(source),
-    }
-}
-
-impl Get for PythonClient {
-    fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, CasError> {
-        Python::attach(|py| {
-            let cid = PyCid {
-                inner: (*key).into(),
-            };
-            let value = self.0.bind(py).call_method1("get", (cid,))?;
-            Ok(value
-                .extract::<Option<PyBackedBytes>>()?
-                .map(Bytes::from_owner))
-        })
-        .map_err(client_error)
-    }
-}
-
-impl Put for PythonClient {
-    fn put(&self, data: Bytes) -> Result<Cid, CasError> {
-        Python::attach(|py| {
-            let receipt = self
-                .0
-                .bind(py)
-                .call_method1("put", (PyBytes::new(py, &data),))?;
-            receipt
-                .cast::<PyCid>()
-                .ok()
-                .and_then(|cid| cid.get().key().ok())
-                .ok_or_else(|| raise_as(Class::Integrity, "invalid CAS write receipt"))
-        })
-        .map_err(client_error)
-    }
-}
-
-trait Client: Get + Put + Sync {}
-impl<T: Get + Put + Sync> Client for T {}
-
-fn store(client: Bound<'_, PyAny>) -> Box<dyn Client> {
-    if let Ok(cas) = client.cast::<PyCas>() {
-        Box::new(cas.get().inner.clone())
-    } else {
-        Box::new(PythonClient(client.unbind()))
-    }
-}
+use crate::{
+    PyCid,
+    clients::{cas_error, store},
+    errors::Class,
+    raise_as,
+};
 
 fn snapshot_error(error: Error) -> PyErr {
     match error {
-        Error::Cas {
-            source: CasError::Backend { source },
-        } => match source.downcast::<PyErr>() {
-            Ok(original) => *original,
-            Err(source) => raise(CasError::Backend { source }),
-        },
-        Error::Cas { source } => raise(source),
+        Error::Cas { source } => cas_error(source),
         Error::Io { source } => source.into(),
         Error::InvalidInput { .. } | Error::Limit { .. } => raise_as(Class::Value, error),
         Error::Missing { .. } => raise_as(Class::Store, error),

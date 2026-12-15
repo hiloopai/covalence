@@ -12,6 +12,8 @@ IDs with CID links. The manifest preserves event order and atomic mutual groups.
 Metadata is preserved as data: `$link` JSON objects are never interpreted as links.
 
 The builder and portable manifest decoder support NDJSON re-emission. The
-decoder verifies supplied block CIDs and byte budgets. CAS fetch scheduling and
-distributed checking remain separate adapter work; this schema is experimental. Shape hashes in graph
-analysis are not proof certificates. Unsupported numeric ranges are rejected.
+decoder verifies supplied block CIDs and byte budgets. With the `cas` feature,
+`Export::put` checks write receipts and `Export::get` verifies the reachable
+blocks within an explicit block count and the export byte budget. Shape hashes
+in graph analysis are not proof certificates. Unsupported numeric ranges
+are rejected.

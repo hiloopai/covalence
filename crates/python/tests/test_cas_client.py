@@ -89,6 +89,21 @@ def test_read_through() -> None:
     assert calls == ["cache.get", "cache.get"]
 
 
+def test_wrapping_a_native_subclass_preserves_python_overrides() -> None:
+    refusal = DeniedError("outside this client's scope")
+
+    class Restricted(VerifiedCas):
+        def get(self, cid: Cid, /) -> bytes | None:
+            raise refusal
+
+    upstream = Cas.memory()
+    cid = upstream.put(b"hidden")
+    client = CachedCas(Cas.memory(), Restricted(upstream))
+    with pytest.raises(DeniedError) as raised:
+        client.get(cid)
+    assert raised.value is refusal
+
+
 @dataclass(frozen=True)
 class Record:
     """A schema that supplies a default and drops unknown fields."""

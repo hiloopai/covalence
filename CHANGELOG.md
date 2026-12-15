@@ -17,10 +17,32 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust, Python and JavaScript can stream files as ordered CAS blocks and
+  verify the total length and SHA-256. They share the
+  `covalence.chunked-file.v1` record and a verified graph walk with
+  block and byte limits.
+- Rust, Python and JavaScript now offer a weighted LRU cache with optional
+  expiration and usage counters. Python's `covalence.cache.cached`
+  memoizes calls using a built-in or custom cache.
+- Python `CachedCas` accepts a key-value cache or a writable CAS.
+  `covalence.cas.decode_typed` checks supplied record bytes without a store
+  lookup. JavaScript `Cas.withCache` adds a private cache for verified blocks.
 - Rust `covalence-cas-checker` and Python `covalence.checker` define a
   runner contract and content-addressed records for checks on named inputs,
   including directory snapshots. Pin an OCI manifest, store an answer and
   link it to a separate receipt for each execution.
+
+### Changed
+
+- Python CAS clients, history indexes and Lean export storage use shared
+  Rust implementations. Python can store and fetch Lean exports through
+  custom `CasClient` providers.
+- **Breaking:** Python `VerifiedCas` and `CachedCas` now use the native
+  store key limit of 32 digest bytes. For custom clients with longer
+  digests, use the client directly or address blocks by BLAKE3 or SHA-256.
+- **Breaking:** Wikipedia history imports require UTF-8 XML. Re-encode
+  other inputs and recompute the source pin before importing. Numeric
+  history cursor fields must fit a signed or unsigned 64-bit integer.
 
 ## [0.1.0-dev.14] - 2026-12-14
 

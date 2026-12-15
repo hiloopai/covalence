@@ -3,11 +3,9 @@
 use std::{
     collections::HashMap,
     fmt::Display,
-    rc::Rc,
     sync::{Arc, Mutex},
 };
 
-use covalence_cas_kv::KvCas;
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, ready};
 use covalence_lib_cid::{Blake3, Cid};
 use covalence_lib_data::Bytes;
@@ -68,14 +66,14 @@ impl AsyncPut for Cache {
 impl Cas for Cache {}
 
 pub(crate) struct Bridge {
-    host: Rc<KvCas>,
+    host: Arc<dyn Cas>,
     cache: Arc<Cache>,
 }
 
 impl Bridge {
-    pub(crate) fn new(host: &Rc<KvCas>) -> Self {
+    pub(crate) fn new(host: &crate::Cas) -> Self {
         Self {
-            host: host.clone(),
+            host: host.blocks.clone(),
             cache: Arc::default(),
         }
     }

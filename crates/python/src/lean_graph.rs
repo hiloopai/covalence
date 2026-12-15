@@ -2,7 +2,7 @@
 //!
 //! PyO3 comes through covalence's facade (`covalence-lib-python`, the
 //! stable ABI for Python 3.11 and later), as in covalence's own bindings.
-//! The Python half (`python/lean_graph/__init__.py`) turns the columns
+//! The Python module (`python/covalence/lean_graph.py`) turns the columns
 //! returned here into NumPy arrays, NetworkX graphs and dictionaries.
 //!
 //! Numeric columns cross as little-endian `bytes` with a dtype, so no
@@ -17,15 +17,28 @@ use lean_graph_model::{
 };
 use lean_graph_session::{Session, load_config, load_profile};
 use pyo3::{
-    exceptions::{PyKeyError, PyValueError},
+    exceptions::PyKeyError,
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::{PyBytes, PyDict, PyList, PyString},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-fn fail(e: impl std::fmt::Display) -> PyErr {
-    PyValueError::new_err(e.to_string())
+use crate::fail;
+
+#[derive(FromPyObject)]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+enum FilterValue {
+    Flag(bool),
+    Text(String),
+    Names(Vec<String>),
+}
+
+#[derive(FromPyObject)]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+enum Overrides {
+    Fields(BTreeMap<String, FilterValue>),
+    Lines(Vec<String>),
 }
 
 /// An opened lean-graph database and its loaded graph.
@@ -222,18 +235,36 @@ impl PyDatabase {
         )
     }
 
-    /// A view from a filter configuration: TOML text, a file (TOML or
-    /// JSON), and `KEY=VALUE` overrides, in that order.
-    #[pyo3(signature = (toml = None, file = None, set = Vec::new()))]
+    /// Apply a filter file, TOML text and overrides in that order.
+    ///
+    /// Pass a dictionary of filter fields or a list of `KEY=VALUE` lines.
+    #[pyo3(signature = (toml = None, file = None, set = Overrides::Lines(Vec::new())))]
     fn view(
         &self,
         py: Python<'_>,
         toml: Option<String>,
         file: Option<PathBuf>,
-        set: Vec<String>,
+        set: Overrides,
     ) -> PyResult<PyView> {
         let mut lines: Vec<String> = toml.into_iter().collect();
-        lines.extend(set);
+        match set {
+            Overrides::Lines(set) => lines.extend(set),
+            Overrides::Fields(fields) if fields.is_empty() => {}
+            Overrides::Fields(fields) => {
+                let fields: toml::Table = fields
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            FilterValue::Flag(v) => toml::Value::Boolean(v),
+                            FilterValue::Text(v) => toml::Value::String(v),
+                            FilterValue::Names(v) => v.into(),
+                        };
+                        (key, value)
+                    })
+                    .collect();
+                lines.push(toml::to_string(&fields).map_err(fail)?);
+            }
+        }
         let config = load_config(file.as_deref(), &lines).map_err(fail)?;
         let sess = self.sess.clone();
         Ok(py.detach(|| PyView::of(&sess, config)))
@@ -535,9 +566,13 @@ impl PyView {
         Ok(d)
     }
 
-    /// Edge columns: `source`, `target` (local node indices), `kinds` (a
-    /// bit mask over `kind_names`), `weight` (merged declaration edges).
-    fn edge_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    /// Return source, target, kinds and weight columns in edge order.
+    ///
+    /// By default, endpoints are row numbers and kinds are masks over
+    /// `kind_names`. With `named=True`, endpoints are declaration keys
+    /// and each edge has a list of kind names.
+    #[pyo3(signature = (*, named = false))]
+    fn edge_columns<'py>(&self, py: Python<'py>, named: bool) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let n = self.nodes.len();
         let mut src = Vec::with_capacity(self.out.len());
@@ -549,18 +584,44 @@ impl PyView {
         let col = |name: &str, bytes: Vec<u8>, dtype: &str| -> PyResult<()> {
             d.set_item(name, (PyBytes::new(py, &bytes), dtype))
         };
-        col("source", le_bytes(&src, u32::to_le_bytes), "<u4")?;
-        col("target", le_bytes(&self.out, u32::to_le_bytes), "<u4")?;
-        col("kinds", self.out_kinds.clone(), "<u1")?;
+        if named {
+            let keys: Vec<_> = self
+                .nodes
+                .iter()
+                .map(|&id| PyString::new(py, &self.sess.graph.key(id)))
+                .collect();
+            for (name, ids) in [("source", &src), ("target", &self.out)] {
+                d.set_item(
+                    name,
+                    PyList::new(py, ids.iter().map(|&id| &keys[id as usize]))?,
+                )?;
+            }
+            d.set_item(
+                "kinds",
+                PyList::new(
+                    py,
+                    self.out_kinds
+                        .iter()
+                        .copied()
+                        .map(lean_graph_model::export::kind_names),
+                )?,
+            )?;
+        } else {
+            col("source", le_bytes(&src, u32::to_le_bytes), "<u4")?;
+            col("target", le_bytes(&self.out, u32::to_le_bytes), "<u4")?;
+            col("kinds", self.out_kinds.clone(), "<u1")?;
+        }
         col(
             "weight",
             le_bytes(&self.out_weight, u32::to_le_bytes),
             "<u4",
         )?;
-        d.set_item(
-            "kind_names",
-            EdgeKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-        )?;
+        if !named {
+            d.set_item(
+                "kind_names",
+                EdgeKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+            )?;
+        }
         Ok(d)
     }
 }
