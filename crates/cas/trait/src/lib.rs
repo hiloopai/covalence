@@ -539,6 +539,25 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
         ScopeReader::new(storage, self.scope_id().unwrap_or(ScopeId::ROOT), root)
     }
 
+    /// Read facts in input order within a total payload limit.
+    ///
+    /// Backends may overlap reads. The default checks the limit after each
+    /// whole read. Use [`CasExt::get_facts`] to verify the returned keys.
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        mut max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        keys.iter()
+            .map(|key| {
+                let fact = self.get_fact_unchecked(key)?;
+                charge(&mut max_bytes, &fact)?;
+                Ok(fact)
+            })
+            .collect()
+    }
+
     /// Whether the store holds bytes for `key`, unchecked, as
     /// [`Get::get_unchecked`] would find them. Reads them by default; stores
     /// override it to avoid that.
@@ -703,6 +722,36 @@ fn check<K: Key>(key: &K, fact: Option<Fact<K>>) -> Result<Option<Fact<K>>, Erro
     Ok(Some(key.relabel(fact)?))
 }
 
+/// Checked batch reads for every [`Cas`] with the `batch` feature.
+#[cfg(feature = "batch")]
+pub trait CasExt: Cas {
+    /// Read verified facts in input order, retaining duplicates and missing entries.
+    ///
+    /// Each occurrence counts against `max_bytes`. Failure returns no partial batch.
+    fn get_facts(&self, keys: &[Cid], mut max_bytes: u64) -> Result<Vec<Option<Fact>>, Error> {
+        let mut facts = self.get_facts_unchecked(keys, max_bytes)?;
+        ensure!(facts.len() == keys.len(), MismatchSnafu);
+        for (key, fact) in keys.iter().zip(&mut facts) {
+            charge(&mut max_bytes, fact)?;
+            *fact = check(key, fact.take())?;
+        }
+        Ok(facts)
+    }
+}
+
+#[cfg(feature = "batch")]
+impl<T: Cas + ?Sized> CasExt for T {}
+
+#[cfg(feature = "batch")]
+fn charge(remaining: &mut u64, fact: &Option<Fact>) -> Result<(), Error> {
+    if let Some(fact) = fact {
+        *remaining = remaining
+            .checked_sub(fact.bytes().len() as u64)
+            .ok_or(Error::ByteLimit)?;
+    }
+    Ok(())
+}
+
 /// A shared store is a store: each method forwards to it.
 impl Get for Arc<dyn Cas> {
     fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
@@ -826,6 +875,14 @@ impl Cas for Arc<dyn Cas> {
     fn aclose(&self) -> CasFuture<'_, Reclaimed> {
         (**self).aclose()
     }
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        (**self).get_facts_unchecked(keys, max_bytes)
+    }
     fn has(&self, key: &Cid) -> Result<bool, Error> {
         (**self).has(key)
     }
@@ -943,4 +1000,8 @@ pub enum Error {
         /// The I/O error.
         source: io::Error,
     },
+    /// The sum of block payloads exceeds the caller's byte limit.
+    #[snafu(display("batch exceeds max_bytes"))]
+    #[cfg(feature = "batch")]
+    ByteLimit,
 }

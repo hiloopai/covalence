@@ -11,6 +11,10 @@ keywords = ["cas", "content-addressing", "cid", "storage"]
 categories = ["database"]
 publish = true
 
+[features]
+# Opt in to batch methods without changing the CAS vtable in pinned guests.
+batch = []
+
 [dependencies]
 covalence-lib-cid.workspace = true
 covalence-lib-dasl.workspace = true

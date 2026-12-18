@@ -15,6 +15,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust `CasExt::get_facts` (feature `batch`) and Python `Cas.get_many` read verified blocks
+  in order with a total byte limit. HTTP stores can share a configurable
+  pool of concurrent readers across batches.
+
 ## [0.1.0-dev.15] - 2026-12-15
 
 Python wheels and the source distribution are available on

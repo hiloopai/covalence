@@ -89,7 +89,14 @@ impl AsyncPut for Untouched {
     }
 }
 
-impl Cas for Untouched {}
+impl Cas for Untouched {
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(&self, _: &[Cid], _: u64) -> Result<Vec<Option<Fact>>, Error> {
+        Ok(vec![Some(
+            Fact::new(key(b"x"), Bytes::from_static(b"x")).unwrap(),
+        )])
+    }
+}
 
 #[test]
 fn async_typed_writes_validate_before_using_the_store() -> Result<(), Error> {
@@ -552,4 +559,20 @@ fn noncollecting_scopes_forward_and_keep_parent_identity() {
         Err(Error::Unsupported { op: Op::Delete })
     ));
     assert!(matches!(child.gc(), Err(Error::Unsupported { op: Op::Gc })));
+}
+
+#[cfg(feature = "batch")]
+#[test]
+fn batch_checks_provider_keys_count_and_budget() {
+    use covalence_cas_trait::CasExt;
+    let provider = Untouched.into_dyn();
+    assert!(matches!(provider.get_facts(&[], 1), Err(Error::Mismatch)));
+    assert!(matches!(
+        provider.get_facts(&[key(b"y")], 1),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(
+        provider.get_facts(&[key(b"x")], 0),
+        Err(Error::ByteLimit)
+    ));
 }

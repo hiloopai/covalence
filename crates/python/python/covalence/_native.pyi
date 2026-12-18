@@ -692,7 +692,7 @@ class Cas:
     True
     """
     @staticmethod
-    def http(url: str, *, bearer: str, max_bytes: int = ...) -> Cas:
+    def http(url: str, *, bearer: str, max_bytes: int = ..., max_concurrency: int | None = None) -> Cas:
         """Open a bearer-authenticated HTTP block store.
 
         Use an HTTPS base URL without credentials, query or fragment. HTTP
@@ -700,6 +700,9 @@ class Cas:
         Raw and DRISL BLAKE3 CIDs use the same raw CID path under the base.
         Each PUT requires a 201 response and a verified GET of the block.
         Blocks larger than `max_bytes` (default 32 MiB) raise StoreError.
+        Set a positive `max_concurrency` to share that many HTTP readers and
+        idle connections across `get_many` calls. By default batches read
+        serially. Single reads and writes do not use the batch workers.
         """
     @staticmethod
     def memory() -> Cas:
@@ -860,6 +863,14 @@ class Cas:
         """
     def get(self, cid: Cid) -> bytes | None:
         """The bytes under `cid`, checked against it, or None if missing."""
+    def get_many(self, cids: Sequence[Cid], *, max_bytes: int) -> list[bytes | None]:
+        """Read verified blocks in order, returning None for missing entries.
+
+        Each occurrence counts against `max_bytes`. Exceeding the total raises
+        OverflowError. A failed read returns no partial batch. HTTP charges the
+        declared length or each streamed chunk before buffering it. Other stores
+        can read a whole block before checking the limit.
+        """
     def get_file(self, cid: Cid, path: str | PathLike[str]) -> int | None:
         """Write the bytes under `cid` to the file at `path` and return their length.
 

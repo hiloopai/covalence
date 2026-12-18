@@ -30,7 +30,7 @@ use covalence_blob_trait::{Blob, BlobExt, Slice};
 use covalence_cas_kv::{Compression, KvCas};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::{FossilCas, SimpleSqliteCas};
-use covalence_cas_trait::{Cas, GetExt};
+use covalence_cas_trait::{Cas, CasExt, GetExt};
 use covalence_kv_memory::MemoryKv;
 use covalence_kv_s3::{AwsOptions, S3Kv, S3Location};
 use covalence_kv_trait::Kv;
@@ -1067,10 +1067,23 @@ impl PyCas {
     /// Raw and DRISL BLAKE3 CIDs use the same raw CID path under the base.
     /// Each PUT requires a 201 response and a verified GET of the block.
     /// Blocks larger than `max_bytes` (default 32 MiB) raise StoreError.
+    /// Set a positive `max_concurrency` to share that many HTTP readers and
+    /// idle connections across `get_many` calls. By default batches read
+    /// serially. Single reads and writes do not use the batch workers.
     #[staticmethod]
-    #[pyo3(signature = (url, *, bearer, max_bytes = covalence_cas_qr::DEFAULT_BODY_LIMIT))]
-    fn http(url: &str, bearer: &str, max_bytes: u64) -> PyResult<Self> {
-        let store = covalence_cas_qr::HttpCas::bearer(url, bearer, max_bytes).map_err(raise)?;
+    #[pyo3(signature = (url, *, bearer, max_bytes = covalence_cas_qr::DEFAULT_BODY_LIMIT, max_concurrency = None))]
+    fn http(
+        url: &str,
+        bearer: &str,
+        max_bytes: u64,
+        max_concurrency: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let mut store = covalence_cas_qr::HttpCas::bearer(url, bearer, max_bytes).map_err(raise)?;
+        if let Some(n) = max_concurrency {
+            let width = std::num::NonZeroUsize::new(count(n)?)
+                .ok_or_else(|| fail("max_concurrency must be positive"))?;
+            store = store.with_read_concurrency(width).map_err(raise)?;
+        }
         Ok(Self {
             inner: store.into_dyn(),
             #[cfg(unix)]
@@ -1484,6 +1497,32 @@ impl PyCas {
         let cid = cid.key()?;
         let fact = py.detach(|| self.inner.get_fact(&cid)).map_err(raise)?;
         Ok(fact.map(|fact| PyBytes::new(py, fact.bytes())))
+    }
+
+    /// Read verified blocks in order, returning None for missing entries.
+    ///
+    /// Each occurrence counts against `max_bytes`. Exceeding the total raises
+    /// OverflowError. A failed read returns no partial batch. HTTP charges the
+    /// declared length or each streamed chunk before buffering it. Other stores
+    /// can read a whole block before checking the limit.
+    #[pyo3(signature = (cids, *, max_bytes))]
+    fn get_many<'py>(
+        &self,
+        py: Python<'py>,
+        cids: Vec<PyRef<'_, PyCid>>,
+        #[pyo3(from_py_with = count)] max_bytes: u64,
+    ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
+        let keys = cids
+            .iter()
+            .map(|cid| cid.key())
+            .collect::<PyResult<Vec<_>>>()?;
+        let facts = py
+            .detach(|| self.inner.get_facts(&keys, max_bytes))
+            .map_err(raise)?;
+        Ok(facts
+            .into_iter()
+            .map(|fact| fact.map(|f| PyBytes::new(py, f.bytes())))
+            .collect())
     }
 
     /// Whether the store holds bytes for `cid`, without checking their integrity.
