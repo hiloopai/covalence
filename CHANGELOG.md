@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust `BlobManifest::windows` lets callers fetch Xorb packs themselves and
+  reconstruct a blob range in bounded pieces.
+
 ## [0.1.0-dev.16] - 2026-12-18
 
 Python wheels and the source distribution are available on

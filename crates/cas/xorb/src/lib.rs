@@ -6,8 +6,8 @@ mod chunk;
 mod wire;
 
 pub use blob::{
-    BlobManifest, XorbPackOptions, XorbSlice, XorbStore, get_large_blob, get_large_blob_bytes,
-    put_large_blob, put_large_blob_bytes, read_large_blob_range,
+    BlobManifest, XorbPackOptions, XorbSlice, XorbStore, XorbWindow, get_large_blob,
+    get_large_blob_bytes, put_large_blob, put_large_blob_bytes, read_large_blob_range,
 };
 pub use chunk::{ChunkerConfig, chunk_bytes, chunk_reader};
 pub use wire::{

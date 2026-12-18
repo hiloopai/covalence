@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     io::{self, Read},
+    num::NonZeroUsize,
     sync::Mutex,
     thread,
 };
@@ -58,6 +59,68 @@ fn random_bytes(data: &mut [u8]) {
         state ^= state << 17;
         *byte = state as u8;
     }
+}
+
+#[test]
+fn windows_follow_reordered_and_repeated_chunks_in_a_shared_pack() {
+    let store = ObservedCas::default();
+    let mut builder = XorbBuilder::new(CompressionScheme::None);
+    for chunk in [b"sun".as_slice(), b"star", b"moon"] {
+        builder.push_chunk(chunk).unwrap();
+    }
+    let wire = builder.finish().to_bytes();
+    let pack = Blake3::of(&wire);
+    store.put(wire.clone()).unwrap();
+    let slices =
+        [(1, 3, 8), (0, 1, 3), (2, 3, 4)].map(|(chunk_start, chunk_end, uncompressed_len)| {
+            XorbSlice {
+                xorb_cid: pack.into(),
+                chunk_start,
+                chunk_end,
+                uncompressed_len,
+            }
+        });
+    let blob = b"starmoonsunmoon";
+    let manifest = BlobManifest::new(Blake3::of(blob), blob.len() as u64, slices.into()).unwrap();
+    let cid = store.put_bdasl(manifest.encode().unwrap()).unwrap();
+    let native = XorbStore::open(&store, &cid.into()).unwrap();
+    store.reads.lock().unwrap().clear();
+    assert_eq!(native.read_range(2, u64::MAX).unwrap(), &blob[2..]);
+    assert_eq!(*store.reads.lock().unwrap(), [Cid::from(pack)]);
+
+    let limit = NonZeroUsize::new(3).unwrap();
+    for (start, end) in [(5, 5), (8, 7), (15, 20), (16, u64::MAX)] {
+        assert!(manifest.windows(start..end, limit).next().is_none());
+    }
+    let windows = manifest.windows(2..u64::MAX, limit);
+    drop(manifest);
+    let reader = XorbReader::open_indexed(wire).unwrap();
+    let pieces = windows.map(|window| {
+        assert_eq!(window.xorb_cid(), pack);
+        window.read(&reader).unwrap()
+    });
+    assert!(pieces.eq(["arm", "oon", "sun", "moo", "n"]));
+}
+
+#[test]
+fn a_short_window_checks_the_entire_slice_before_writing() {
+    let store = MemoryCas::default();
+    let (packed, _) = put_large_blob_bytes(&store, b"sample", &XorbPackOptions::default()).unwrap();
+    let mut slice = packed.slices()[0].clone();
+    slice.uncompressed_len -= 1;
+    let wire = store.get_unchecked(&slice.xorb_cid).unwrap().unwrap();
+    let reader = XorbReader::open_indexed(wire).unwrap();
+    let manifest = BlobManifest::new(Blake3::of(b"sampl"), 5, vec![slice]).unwrap();
+    let window = manifest.windows(0..1, NonZeroUsize::MIN).next().unwrap();
+    assert!(matches!(window.read(&reader), Err(Error::Integrity { .. })));
+
+    let cid = store.put_bdasl(manifest.encode().unwrap()).unwrap();
+    let mut output = Vec::new();
+    assert!(matches!(
+        get_large_blob(&store, &cid.into(), &mut output),
+        Err(Error::Integrity { .. })
+    ));
+    assert!(output.is_empty());
 }
 
 #[test]

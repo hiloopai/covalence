@@ -1,5 +1,7 @@
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::Arc;
 
 use covalence_cas_trait::{Cas, GetExt, PutDrisl};
 use covalence_lib_cid::{Blake3, Cid, Fact, Format};
@@ -29,8 +31,56 @@ pub struct XorbSlice {
 pub struct BlobManifest {
     blob_cid: Blake3,
     total_bytes: u64,
+    index: Arc<SliceIndex>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SliceIndex {
     slices: Vec<XorbSlice>,
     ends: Vec<u64>,
+}
+
+/// A bounded run of bytes from one manifest slice.
+#[derive(Debug)]
+pub struct XorbWindow {
+    slice: XorbSlice,
+    range: Range<usize>,
+}
+
+impl XorbWindow {
+    /// Return the raw BLAKE3 CID of the pack needed for this window.
+    pub fn xorb_cid(&self) -> Blake3 {
+        self.slice
+            .xorb_cid
+            .raw_blake3()
+            .expect("validated BLAKE3 CID")
+    }
+
+    fn pack_range(&self, pack: &XorbReader) -> Result<Range<usize>, Error> {
+        let slice = &self.slice;
+        let span = pack.chunk_span(slice.chunk_start as usize..slice.chunk_end as usize)?;
+        if span.len() as u64 != slice.uncompressed_len {
+            return Err(Error::Integrity {
+                what: "manifest slice length",
+            });
+        }
+        Ok(span.start + self.range.start..span.start + self.range.end)
+    }
+
+    /// Check the full slice length and decode only chunks touching this window.
+    ///
+    /// The caller must verify the pack bytes against [`Self::xorb_cid`]
+    /// and open them with [`XorbReader::open_indexed`].
+    pub fn read(&self, pack: &XorbReader) -> Result<Bytes, Error> {
+        let range = self.pack_range(pack)?;
+        let bytes = pack.read_byte_range(range.start, range.len())?;
+        if bytes.len() != range.len() {
+            return Err(Error::Integrity {
+                what: "window length",
+            });
+        }
+        Ok(bytes)
+    }
 }
 
 impl BlobManifest {
@@ -64,8 +114,7 @@ impl BlobManifest {
         Ok(Self {
             blob_cid,
             total_bytes,
-            slices,
-            ends,
+            index: Arc::new(SliceIndex { slices, ends }),
         })
     }
 
@@ -81,13 +130,46 @@ impl BlobManifest {
 
     /// Return the physical chunk slices in logical blob order.
     pub fn slices(&self) -> &[XorbSlice] {
-        &self.slices
+        &self.index.slices
+    }
+
+    /// Iterate in blob order over windows of at most `max_bytes` decoded bytes.
+    ///
+    /// The range is clipped at EOF. Empty or reversed ranges yield no windows.
+    /// The iterator shares the slice index, seeks once and performs no I/O.
+    /// Fetch each pack by [`XorbWindow::xorb_cid`] and call [`XorbWindow::read`].
+    /// Reading windows does not verify the whole-blob digest.
+    pub fn windows(
+        &self,
+        mut range: Range<u64>,
+        max_bytes: NonZeroUsize,
+    ) -> impl Iterator<Item = XorbWindow> + use<> {
+        let index = Arc::clone(&self.index);
+        range.end = range.end.min(self.total_bytes);
+        let mut i = index.ends.partition_point(|&end| end <= range.start);
+        std::iter::from_fn(move || {
+            if range.is_empty() {
+                return None;
+            }
+            let slice = &index.slices[i];
+            let end = index.ends[i];
+            let offset = (range.start - (end - slice.uncompressed_len)) as usize;
+            let len = (range.end.min(end) - range.start).min(max_bytes.get() as u64) as usize;
+            range.start += len as u64;
+            if range.start == end {
+                i += 1;
+            }
+            Some(XorbWindow {
+                slice: slice.clone(),
+                range: offset..offset + len,
+            })
+        })
     }
 
     /// Encode the versioned manifest as canonical DRISL in the BDASL profile.
     pub fn encode(&self) -> Result<Bytes, Error> {
         let slices = self
-            .slices
+            .slices()
             .iter()
             .map(|slice| {
                 let cid = slice.xorb_cid.raw_blake3().expect("validated BLAKE3 CID");
@@ -338,37 +420,15 @@ impl<'a> XorbStore<'a> {
     }
 
     fn write_range(&self, range: Range<u64>, out: &mut impl Write) -> Result<(), Error> {
-        if range.is_empty() {
-            return Ok(());
-        }
-        let first = self
-            .manifest
-            .ends
-            .partition_point(|&end| end <= range.start);
-        let mut slice_start = first.checked_sub(1).map_or(0, |i| self.manifest.ends[i]);
         let mut current: Option<(Cid, XorbReader)> = None;
-        for slice in &self.manifest.slices[first..] {
-            if slice_start >= range.end {
-                break;
-            }
-            if current
-                .as_ref()
-                .is_none_or(|(cid, _)| *cid != slice.xorb_cid)
-            {
-                let bytes = get_block(self.store, &slice.xorb_cid)?;
-                current = Some((slice.xorb_cid, XorbReader::open_indexed(bytes)?));
+        for window in self.manifest.windows(range, NonZeroUsize::MAX) {
+            let cid = window.slice.xorb_cid;
+            if current.as_ref().is_none_or(|(loaded, _)| *loaded != cid) {
+                let bytes = get_block(self.store, &cid)?;
+                current = Some((cid, XorbReader::open_indexed(bytes)?));
             }
             let (_, reader) = current.as_ref().expect("a pack is loaded");
-            let span = reader.chunk_span(slice.chunk_start as usize..slice.chunk_end as usize)?;
-            if span.len() as u64 != slice.uncompressed_len {
-                return Err(Error::Integrity {
-                    what: "manifest slice length",
-                });
-            }
-            let from = range.start.saturating_sub(slice_start) as usize;
-            let to = (range.end - slice_start).min(slice.uncompressed_len) as usize;
-            reader.write_range(span.start + from..span.start + to, out)?;
-            slice_start += slice.uncompressed_len;
+            reader.write_range(window.pack_range(reader)?, out)?;
         }
         Ok(())
     }
