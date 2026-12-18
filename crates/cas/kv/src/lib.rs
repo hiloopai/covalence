@@ -5,6 +5,7 @@
 //! `blake3/<digest>/bytes`, after an optional prefix, where `<digest>` is its
 //! [BLAKE3](https://github.com/BLAKE3-team/BLAKE3-specs) digest in lowercase,
 //! unpadded [base32](https://www.rfc-editor.org/rfc/rfc4648#section-6).
+//! [`key_digest`] and [`parse_key_digest`] format and read this component.
 //! A [content identifier (CID)](https://github.com/multiformats/cid)
 //! addresses the uncompressed bytes of a block.
 //! [`Compression::identity`] is the default. [`Compression::zstd`] instead stores
@@ -51,7 +52,7 @@ mod zstd;
 
 use std::{
     io::{self, Read, Write},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use covalence_blob_verify::{Error as VerifyError, Expected, HashFn, VerifyingReader};
@@ -63,8 +64,32 @@ use covalence_lib_cid::{Blake3, Cid};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
-use data_encoding::BASE32_NOPAD;
+use data_encoding::{BASE32_NOPAD, Encoding};
 use stream::{Checked, Lent};
+
+static KEY_BASE32: LazyLock<Encoding> = LazyLock::new(|| {
+    let mut spec = BASE32_NOPAD.specification();
+    spec.symbols.make_ascii_lowercase();
+    spec.encoding().expect("valid lowercase base32 alphabet")
+});
+
+/// Format a 32-byte digest as the lowercase, unpadded base32 component of a [`KvCas`] key.
+pub fn key_digest(digest: &[u8; 32]) -> String {
+    KEY_BASE32.encode(digest)
+}
+
+/// Parse exactly the digest component written by [`key_digest`].
+///
+/// Returns `None` unless the input has 52 characters from `a-z` and `2-7`
+/// and the last character's four unused bits are zero.
+pub fn parse_key_digest(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 52 {
+        return None;
+    }
+    let mut digest = [0; 32];
+    KEY_BASE32.decode_mut(text.as_bytes(), &mut digest).ok()?;
+    Some(digest)
+}
 
 /// The stored representation of a block: identity by default.
 #[derive(Clone, Debug, Default)]
@@ -414,7 +439,7 @@ impl KvCas {
 
     /// The key for `cid`.
     fn key(&self, cid: &Blake3) -> String {
-        let digest = BASE32_NOPAD.encode(cid.digest()).to_ascii_lowercase();
+        let digest = key_digest(cid.digest());
         format!(
             "{}blake3/{digest}/bytes{}",
             self.prefix,

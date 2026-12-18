@@ -6,7 +6,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use covalence_cas_kv::{Compression, KvCas};
+use covalence_cas_kv::{Compression, KvCas, key_digest, parse_key_digest};
 use covalence_cas_trait::{AsyncGet, AsyncGetExt, AsyncPut, Cas, Error, Get, GetExt, Put};
 use covalence_kv_memory::MemoryKv;
 use covalence_kv_s3::{Credentials, Error as S3Error, FailureKind, S3Kv};
@@ -33,6 +33,8 @@ fn check(store: &KvCas, corrupt: impl FnOnce()) {
     assert_eq!(store.get(&cid).unwrap().unwrap(), "hello");
     let drisl: Cid = Cid::new(Format::DRISL_BLAKE3, cid.digest()).unwrap();
     assert_eq!(store.get_fact(&drisl).unwrap().unwrap().bytes(), "hello");
+    let other_hash: Cid = Cid::new(Format::SHA2_256, cid.digest()).unwrap();
+    assert_eq!(store.get(&other_hash).unwrap(), None);
 
     let world = block_on(store.aput("world".into())).unwrap();
     assert_eq!(block_on(store.aget(&world)).unwrap().unwrap(), "world");
@@ -184,6 +186,65 @@ fn keys_are_the_base32_blake3_digest() {
     let _: Cid = KvCas::new(kv.clone()).put("".into()).unwrap();
     let key = b"blake3/v4jutopv7gq2nicajxvdnxgjjgn4wjojvxarfn6mtkj4vza7gjra/bytes";
     assert_eq!(kv.get(key).unwrap().unwrap(), "");
+}
+
+#[test]
+fn key_digest_matches_stored_spellings() {
+    for (digest, text) in [
+        (
+            *Blake3::of(b"").digest(),
+            "v4jutopv7gq2nicajxvdnxgjjgn4wjojvxarfn6mtkj4vza7gjra",
+        ),
+        (
+            std::array::from_fn(|i| i as u8),
+            "aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypq",
+        ),
+        // These two listing vectors share the first key character despite distinct hex prefixes.
+        (
+            [0xab; 32],
+            "vov2xk5lvov2xk5lvov2xk5lvov2xk5lvov2xk5lvov2xk5lvovq",
+        ),
+        (
+            [0xac; 32],
+            "vswkzlfmvswkzlfmvswkzlfmvswkzlfmvswkzlfmvswkzlfmvswa",
+        ),
+    ] {
+        assert_eq!(key_digest(&digest), text);
+        assert_eq!(parse_key_digest(text), Some(digest));
+    }
+
+    // Compare with the original KV encoder across every byte value at each position.
+    for start in 0..=u8::MAX {
+        let digest = std::array::from_fn(|i| start.wrapping_add(i as u8));
+        let old = data_encoding::BASE32_NOPAD
+            .encode(&digest)
+            .to_ascii_lowercase();
+        assert_eq!(key_digest(&digest), old);
+        assert_eq!(parse_key_digest(&old), Some(digest));
+    }
+}
+
+#[test]
+fn key_digest_requires_canonical_text() {
+    let prefix = "a".repeat(51);
+    for last in "abcdefghijklmnopqrstuvwxyz234567".chars() {
+        let text = format!("{prefix}{last}");
+        assert_eq!(parse_key_digest(&text).is_some(), matches!(last, 'a' | 'q'));
+    }
+    for text in [
+        String::new(),
+        prefix.clone(),
+        format!("{prefix}aa"),
+        format!("{prefix}a===="),
+        "A".repeat(52),
+        format!("é{}", "a".repeat(50)),
+        HELLO.to_owned(),
+    ] {
+        assert_eq!(parse_key_digest(&text), None, "{text:?}");
+    }
+    for c in ['A', '0', '1', '8', '9', '=', '/', ' ', '\n', '\0'] {
+        assert_eq!(parse_key_digest(&format!("{c}{prefix}")), None, "{c:?}");
+    }
 }
 
 #[test]
