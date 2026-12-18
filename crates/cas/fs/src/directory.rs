@@ -143,7 +143,13 @@ impl Directory {
             .with_codec(Codec::Drisl.code())?)
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    /// Decode a canonical directory block without reading from a store.
+    ///
+    /// Validates the mode, names, ordering and link formats. No child is fetched.
+    /// Callers set the input size limit. When reading by CID, require DRISL
+    /// and BLAKE3 and verify the bytes against that CID first, or use
+    /// [`crate::Trees::load`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let Value::List(fields) = Value::decode(bytes)? else {
             return malformed("expected a directory tuple");
         };

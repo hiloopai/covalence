@@ -160,6 +160,7 @@ fn canonical_bytes_and_cid_are_fixed() {
 
     let cas = Arc::new(MemoryCas::default());
     let trees = Trees::new(cas.clone());
+    assert_eq!(Directory::decode(WIRE).unwrap(), forward);
     assert_eq!(forward.cid().unwrap(), expected);
     assert_eq!(trees.store(&reverse).unwrap(), expected);
     assert_eq!(
@@ -270,7 +271,9 @@ fn load_rejects_wrong_tags_shapes_order_and_links_even_at_the_correct_digest() {
         block(tag, 0, vec![child("a", 1, raw)]),
         block(tag, 1, vec![child("a", 0, raw)]),
     ] {
-        Put::<Cid>::put(&*cas, value.encode().unwrap().into()).unwrap();
+        let bytes = value.encode().unwrap();
+        assert!(Directory::decode(&bytes).is_err());
+        Put::<Cid>::put(&*cas, bytes.into()).unwrap();
         assert!(matches!(
             trees.load(value.cid().unwrap()),
             Err(Error::Malformed { .. }
@@ -281,6 +284,7 @@ fn load_rejects_wrong_tags_shapes_order_and_links_even_at_the_correct_digest() {
     }
     let bytes = Bytes::from_static(b"\x98\x03\x73covalence.fs.dir.v1\x00\x80");
     let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &bytes);
+    assert!(matches!(Directory::decode(&bytes), Err(Error::Dasl { .. })));
     Put::<Cid>::put(&*cas, bytes).unwrap();
     assert!(matches!(trees.load(cid), Err(Error::Dasl { .. })));
 }

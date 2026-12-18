@@ -24,7 +24,9 @@ leave the block in the CAS. Root indices live only in their issuing table.
 
 `Trees::load` checks the requested CID and decodes one directory. It returns
 `None` for a missing block and an error for invalid bytes or a failed read.
-None of these operations follows links. A known or retained root gives no
+Use `Directory::decode` on bytes already in memory. When reading by CID,
+require a DRISL/BLAKE3 CID and verify the bytes against it first.
+Neither reader follows links. A known or retained root gives no
 guarantee that its descendants exist, that links point to blocks of the
 declared kind, or that the CAS provides durable storage. Use stored child CIDs
 at each step when the whole tree needs to be available.
