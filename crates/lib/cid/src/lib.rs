@@ -31,7 +31,7 @@ use covalence_lib_error::snafu::{Snafu, ensure};
 use data_encoding::BASE32_NOPAD_NOCASE;
 
 pub use dasl::{Codec, HashFn};
-pub use fact::{Claim, Fact};
+pub use fact::{BlockBuffer, BlockError, Claim, Fact};
 pub use git::{Git, GitSha1, GitSha256};
 pub use multicodec::{Format, Multicodec};
 pub use o256::{CtxKey, O256};

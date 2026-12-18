@@ -19,6 +19,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - Rust `BlobManifest::windows` lets callers fetch Xorb packs themselves and
   reconstruct a blob range in bounded pieces.
+- Rust `covalence_lib_cid::BlockBuffer` collects a block within a byte limit,
+  checks an optional exact length and verifies the CID when input ends.
 
 ## [0.1.0-dev.16] - 2026-12-18
 
