@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust `covalence_lib_cid::BlockBuffer` collects a block within a byte limit,
+  checks an optional exact length and verifies the CID when input ends.
+
 ## [0.1.0-dev.16] - 2026-12-18
 
 Python wheels and the source distribution are available on

@@ -239,6 +239,7 @@ fn exact_qr_capacity_and_ecc_budget() {
 enum Override {
     Body(Vec<u8>),
     Chunked(Vec<u8>),
+    Truncated,
     Missing,
     Redirect,
 }
@@ -326,6 +327,7 @@ impl Server {
                             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
                             if !head { socket.write_all(&bytes).unwrap(); }
                         }
+                        Override::Truncated => write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nshort").unwrap(),
                         Override::Chunked(bytes) => {
                             write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
                             if !head {
@@ -384,6 +386,23 @@ fn backend(error: &StoreError) -> &HttpError {
         StoreError::Backend { source } => source.downcast_ref::<HttpError>().unwrap(),
         other => panic!("expected typed HTTP backend error, got {other}"),
     }
+}
+
+#[test]
+fn batch_reserves_declared_length_before_reading_and_rejects_short_body() {
+    let server = Server::new(MemoryCas::default().into_dyn());
+    let cid = raw(b"short");
+    server.set(cid, Override::Truncated);
+    let cas = server.client(6);
+    let keys = [cid.into()];
+    assert!(matches!(
+        cas.get_facts_unchecked(&keys, 5),
+        Err(StoreError::ByteLimit)
+    ));
+    assert!(matches!(
+        backend(&cas.get_facts_unchecked(&keys, 6).unwrap_err()),
+        HttpError::Body { .. } | HttpError::Length
+    ));
 }
 
 #[test]

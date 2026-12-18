@@ -9,7 +9,7 @@ use std::{
 };
 
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, ready};
-use covalence_lib_cid::{Blake3, Cid, Codec, Fact, HashFn};
+use covalence_lib_cid::{Blake3, BlockBuffer, BlockError, Cid, Codec, Fact, HashFn};
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
@@ -256,7 +256,7 @@ impl HttpCas {
         }
     }
 
-    fn length(&self, reply: &Response<Body>) -> Result<Option<u64>, HttpError> {
+    fn length(reply: &Response<Body>) -> Result<Option<u64>, HttpError> {
         if reply
             .headers()
             .get_all(header::CONTENT_ENCODING)
@@ -277,11 +277,10 @@ impl HttpCas {
                     .ok_or(HttpError::Length)
             })
             .transpose()?;
-        if let Some(size) = length {
-            if lengths.next().is_some() || reply.headers().contains_key(header::TRANSFER_ENCODING) {
-                return Err(HttpError::Length);
-            }
-            self.check_size(size)?;
+        if length.is_some()
+            && (lengths.next().is_some() || reply.headers().contains_key(header::TRANSFER_ENCODING))
+        {
+            return Err(HttpError::Length);
         }
         Ok(length)
     }
@@ -313,8 +312,15 @@ impl HttpCas {
         let Some(mut reply) = self.request(Method::GET, key, ())? else {
             return Ok(None);
         };
-        let length = self.length(&reply)?;
-        let mut bytes = Vec::new();
+        let length = Self::length(&reply)?;
+        let invalid = |err| match err {
+            BlockError::TooLarge { .. } => HttpError::TooLarge {
+                limit: self.max_bytes,
+            },
+            BlockError::Length => HttpError::Length,
+            BlockError::Check { source } => HttpError::DigestMismatch { cid: *key, source },
+        };
+        let mut block = BlockBuffer::new(self.max_bytes, length).map_err(invalid)?;
         let mut body = reply
             .body_mut()
             .as_reader()
@@ -326,33 +332,23 @@ impl HttpCas {
                 })
                 .map_err(|_| Error::ByteLimit)
         };
-        if let (Some(budget), None) = (remaining, length) {
-            // A chunked response has no length to reserve before the read.
-            let mut buf = [0; 8192];
-            loop {
-                let n = body
-                    .read(&mut buf)
-                    .map_err(|source| HttpError::Body { source })?;
-                if n == 0 {
-                    break;
-                }
+        if let (Some(budget), Some(n)) = (remaining, length) {
+            reserve(budget, n)?;
+        }
+        let mut buf = [0; 8192];
+        loop {
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(HttpError::Body { source }.into()),
+            };
+            if let (Some(budget), None) = (remaining, length) {
                 reserve(budget, n as u64)?;
-                bytes.extend_from_slice(&buf[..n]);
             }
-        } else {
-            if let (Some(budget), Some(n)) = (remaining, length) {
-                reserve(budget, n)?;
-            }
-            body.read_to_end(&mut bytes)
-                .map_err(|source| HttpError::Body { source })?;
+            block = block.push(&buf[..n]).map_err(invalid)?;
         }
-        self.check_size(bytes.len() as u64)?;
-        if length.is_some_and(|len| len != bytes.len() as u64) {
-            return Err(HttpError::Length.into());
-        }
-        Fact::new(*key, bytes.into())
-            .map(Some)
-            .map_err(|source| HttpError::DigestMismatch { cid: *key, source }.into())
+        Ok(Some(block.verify(*key).map_err(invalid)?))
     }
 }
 
@@ -369,7 +365,9 @@ impl Get for HttpCas {
         let Some(reply) = self.request(Method::HEAD, key, ())? else {
             return Ok(None);
         };
-        Ok(Some(self.length(&reply)?.ok_or(HttpError::Length)?))
+        let size = Self::length(&reply)?.ok_or(HttpError::Length)?;
+        self.check_size(size)?;
+        Ok(Some(size))
     }
 }
 

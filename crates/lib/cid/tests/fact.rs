@@ -1,5 +1,6 @@
 use covalence_lib_cid::{
-    Bdasl, Blake3, Cid, Cid32, Cid64, Codec, Error, Fact, Format, HashFn, Multicodec, Packed32,
+    Bdasl, Blake3, BlockBuffer, BlockError, Cid, Cid32, Cid64, Codec, Error, Fact, Format, HashFn,
+    Multicodec, Packed32,
 };
 use covalence_lib_data::Bytes;
 
@@ -135,4 +136,54 @@ fn facts_change_codec() {
             .with_codec(Multicodec::DAG_CBOR),
         Err(Error::Unsupported { .. })
     ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn block_checks_do_not_depend_on_chunk_boundaries(
+        chunks in proptest::collection::vec(proptest::collection::vec(0u8..=255, 0..64), 0..32),
+        known in proptest::bool::ANY,
+    ) {
+        let bytes = chunks.concat();
+        let len = bytes.len() as u64;
+        let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Sha256, &bytes);
+        let collect = |limit| {
+            let block = BlockBuffer::new(limit, known.then_some(len))?;
+            chunks.iter().try_fold(block, |b, c| b.push(c.as_slice()))
+        };
+        let fact = collect(len).unwrap().verify(cid).unwrap();
+        assert_eq!(*fact.claim(), cid);
+        assert_eq!(fact.bytes().as_ref(), bytes);
+        if len > 0 {
+            assert!(matches!(collect(len - 1), Err(BlockError::TooLarge { size }) if size == len));
+        }
+    }
+}
+
+#[test]
+fn exact_length_and_digest_are_independent_checks() {
+    let key = Blake3::of(&HELLO);
+    let block = |len| BlockBuffer::new(u64::MAX, Some(len)).unwrap().push(HELLO);
+    assert!(matches!(block(4), Err(BlockError::Length)));
+    assert!(matches!(
+        block(u64::MAX).unwrap().verify(key),
+        Err(BlockError::Length)
+    ));
+    assert!(matches!(
+        block(5).unwrap().verify(Blake3::of(b"other")),
+        Err(BlockError::Check {
+            source: Error::Mismatch
+        })
+    ));
+}
+
+#[test]
+fn a_single_owned_chunk_keeps_its_allocation() {
+    let bytes = Bytes::from(HELLO.to_vec());
+    let ptr = bytes.as_ptr();
+    let block = BlockBuffer::new(5, None).unwrap().push(bytes).unwrap();
+    assert_eq!(
+        block.verify(Blake3::of(&HELLO)).unwrap().bytes().as_ptr(),
+        ptr
+    );
 }

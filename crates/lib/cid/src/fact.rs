@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 
-use covalence_lib_data::Bytes;
-use covalence_lib_error::snafu::ensure;
+use covalence_lib_data::{Buf, BufMut, Bytes, BytesMut};
+use covalence_lib_error::snafu::{Snafu, ensure};
 
 use crate::{Blake3, Cid, CidFormat, Error, Format, Hashed, MismatchSnafu, Multicodec};
 
@@ -30,6 +30,76 @@ impl<S: CidFormat> Claim for Cid<S> {
             MismatchSnafu
         );
         Ok(())
+    }
+}
+
+/// Why a block could not be collected or verified.
+#[derive(Debug, Snafu)]
+#[snafu(crate_root(covalence_lib_error::snafu))]
+pub enum BlockError {
+    /// The block exceeds the payload limit or cannot fit in a byte slice.
+    #[snafu(display("block of {size} bytes exceeds the limit"))]
+    TooLarge {
+        /// The declared size or the total including the rejected chunk.
+        size: u64,
+    },
+    /// The received size differs from the declared length.
+    #[snafu(display("block length mismatch"))]
+    Length,
+    /// The bytes could not be verified against the requested CID.
+    #[snafu(context(false), display("{source}"))]
+    Check {
+        /// The failed CID check.
+        source: Error,
+    },
+}
+
+/// Collect a bounded block and verify it against a CID at end of input.
+pub struct BlockBuffer {
+    bytes: BytesMut,
+    limit: u64,
+    length: Option<u64>,
+}
+
+impl BlockBuffer {
+    /// Check the optional exact length against the payload limit without allocating.
+    pub fn new(limit: u64, length: Option<u64>) -> Result<Self, BlockError> {
+        if let Some(size) = length.filter(|size| *size > limit) {
+            return Err(BlockError::TooLarge { size });
+        }
+        Ok(Self {
+            bytes: BytesMut::new(),
+            limit,
+            length,
+        })
+    }
+
+    /// The number of bytes collected so far.
+    pub fn received(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    /// Append a slice or owned bytes, rejecting excess input before buffering it.
+    ///
+    /// An error discards the block, so a rejected suffix cannot leave a verifiable prefix.
+    pub fn push(mut self, chunk: impl Buf) -> Result<Self, BlockError> {
+        let size = self.received().saturating_add(chunk.remaining() as u64);
+        if size > self.limit || size > isize::MAX as u64 {
+            return Err(BlockError::TooLarge { size });
+        }
+        if self.length.is_some_and(|n| size > n) {
+            return Err(BlockError::Length);
+        }
+        self.bytes.put(chunk);
+        Ok(self)
+    }
+
+    /// Check the final length and digest, keeping the requested CID and the buffered bytes.
+    pub fn verify<S: CidFormat>(self, cid: Cid<S>) -> Result<Fact<Cid<S>>, BlockError> {
+        if self.length.is_some_and(|n| self.received() != n) {
+            return Err(BlockError::Length);
+        }
+        Ok(Fact::new(cid, self.bytes.freeze())?)
     }
 }
 
