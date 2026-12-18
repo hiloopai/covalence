@@ -2587,6 +2587,7 @@ dependencies = [
  "blake3",
  "covalence-blob-trait",
  "covalence-blob-verify",
+ "covalence-cas-car",
  "covalence-cas-checker",
  "covalence-cas-client",
  "covalence-cas-fs",

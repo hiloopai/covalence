@@ -27,6 +27,7 @@ serde_json.workspace = true
 blake3.workspace = true
 covalence-blob-trait.workspace = true
 covalence-blob-verify.workspace = true
+covalence-cas-car.workspace = true
 covalence-cas-checker = { path = "../cas/checker" }
 covalence-cas-client.workspace = true
 covalence-cas-history.workspace = true

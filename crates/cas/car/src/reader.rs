@@ -21,6 +21,7 @@ pub struct CarStreamReader<R> {
     roots: Vec<Cid>,
     blocks: BlockCursor,
     indexed: Vec<(Cid, u64)>,
+    chunk_size: Option<u64>,
 }
 
 impl<R: Read> CarStreamReader<R> {
@@ -35,14 +36,62 @@ impl<R: Read> CarStreamReader<R> {
                 (Some(header), roots, add(header.data_offset, pos)?)
             }
         };
+        Ok(Self::new(input, header, roots, pos, limits))
+    }
+
+    /// Open a CARv2 chunk of known length with one expected root.
+    ///
+    /// The inner header must be canonical and name only `root`. The chunk
+    /// need not contain that block. Exhaust the reader to check the exact
+    /// extent and validate any index. Indexed reads retain section metadata
+    /// and buffer the index within its declared extent and configured limit.
+    pub fn open_chunk(
+        mut input: R,
+        size: u64,
+        root: &Cid,
+        limits: &CarLimits,
+    ) -> Result<Self, Error> {
+        if wire::array(&mut input)? != crate::PRAGMA {
+            return Err(invalid("expected CARv2"));
+        }
+        let header = CarV2Header::read(&mut input, limits)?;
+        let end = header.data_offset + header.data_size;
+        if (header.index_offset == 0 && end != size)
+            || (header.index_offset != 0 && header.index_offset >= size)
+        {
+            return Err(invalid("invalid CARv2 data range"));
+        }
+        skip(&mut input, header.data_offset - DATA_START)?;
+        let mut data = (&mut input).take(header.data_size);
+        let (len, width) =
+            wire::varint(&mut data)?.ok_or_else(|| invalid("missing CARv1 header"))?;
+        bound(len, limits.max_header_size, "header")?;
+        let expected = iroh_car::CarHeader::new_v1(vec![crate::to_iroh_cid(root)?]).encode()?;
+        if len != expected.len() as u64 || wire::blob(&mut data, len)? != expected {
+            return Err(invalid("CAR header does not match the requested root"));
+        }
+        let pos = header.data_offset + width + len;
+        let mut reader = Self::new(input, Some(header), vec![*root], pos, limits);
+        reader.chunk_size = Some(size);
+        Ok(reader)
+    }
+
+    fn new(
+        input: R,
+        header: Option<CarV2Header>,
+        roots: Vec<Cid>,
+        pos: u64,
+        limits: &CarLimits,
+    ) -> Self {
         let end = header.map(|h| h.data_offset + h.data_size);
-        Ok(Self {
+        Self {
             input,
             header,
             roots,
             blocks: BlockCursor::new(pos, end, *limits),
             indexed: Vec::new(),
-        })
+            chunk_size: None,
+        }
     }
 
     /// The archive version, either 1 or 2.
@@ -69,11 +118,21 @@ impl<R: Read> CarStreamReader<R> {
                     .push((*fact.claim(), start - header.data_offset));
             } else {
                 skip(&mut self.input, header.index_offset - start)?;
-                let index = CarIndex::read(
-                    &mut self.input,
-                    &self.blocks.limits,
-                    self.blocks.start - header.data_offset..header.data_size,
-                )?;
+                let data = self.blocks.start - header.data_offset..header.data_size;
+                let mut limits = self.blocks.limits;
+                let index = if let Some(chunk_size) = self.chunk_size {
+                    let size = chunk_size - header.index_offset;
+                    bound(size, limits.max_index_size, "index")?;
+                    limits.max_index_size = size;
+                    let mut input = (&mut self.input).take(size);
+                    let index = CarIndex::read(&mut input, &limits, data)?;
+                    if input.limit() != 0 {
+                        return Err(invalid("truncated index"));
+                    }
+                    index
+                } else {
+                    CarIndex::read(&mut self.input, &limits, data)?
+                };
                 let matches = self
                     .indexed
                     .iter()
@@ -81,6 +140,10 @@ impl<R: Read> CarStreamReader<R> {
                     .count();
                 validate_coverage(&header, &index, matches, self.blocks.count)?;
             }
+        }
+        // A bounded index read cannot itself see bytes past the chunk.
+        if fact.is_none() && self.chunk_size.is_some() && self.input.read(&mut [0])? != 0 {
+            return Err(invalid("trailing chunk bytes"));
         }
         Ok(fact)
     }

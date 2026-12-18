@@ -5,6 +5,7 @@ import os as _os
 from . import config
 
 from ._native import (
+    ArchiveCodec,
     Blob,
     BlobFact,
     Cas,
@@ -54,6 +55,7 @@ class Fact(abc.ABC):
 Fact.register(BlobFact)
 
 __all__ = [
+    "ArchiveCodec",
     "Blob",
     "BlobFact",
     "Cas",

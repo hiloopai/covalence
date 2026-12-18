@@ -42,6 +42,7 @@ pub struct CarV2Writer<W> {
     v1: CarWriter<Stage>,
     stage: Stage,
     base: u64,
+    prefix: u64,
     pos: u64,
     count: usize,
     records: Vec<(Cid, u64)>,
@@ -81,12 +82,35 @@ impl<W: Write + Seek> CarV2Writer<W> {
             v1,
             stage,
             base,
+            prefix: pos,
             pos,
             count: 0,
             records: Vec::new(),
             options: options.clone(),
             failed: false,
         })
+    }
+
+    fn section_size(&self, cid: &cid::Cid, size: usize) -> Result<u64, Error> {
+        let len = add(cid.encoded_len() as u64, size as u64)?;
+        bound(len, self.options.limits.max_section_size, "section")?;
+        bound(len, usize::MAX as u64, "section")?;
+        add(varint_len(len), len)
+    }
+
+    /// Check whether another block fits the count and framed data limits.
+    ///
+    /// At the count limit, return false without inspecting the block.
+    /// Otherwise, a block too large even for a fresh archive with the same
+    /// roots raises a limit error. This does not check the digest or index.
+    pub fn fits_block(&self, cid: &Cid, size: usize) -> Result<bool, Error> {
+        if self.count >= self.options.limits.max_blocks {
+            return Ok(false);
+        }
+        let size = self.section_size(&to_iroh_cid(cid)?, size)?;
+        let cap = self.options.limits.max_total_bytes;
+        bound(size, cap - self.prefix, "archive data")?;
+        Ok(size <= cap - self.pos)
     }
 
     /// Append one verified block, retaining duplicate sections in input order.
@@ -98,10 +122,7 @@ impl<W: Write + Seek> CarV2Writer<W> {
             return Err(limit("block count"));
         }
         let cid = to_iroh_cid(fact.claim())?;
-        let len = add(cid.encoded_len() as u64, fact.bytes().len() as u64)?;
-        bound(len, self.options.limits.max_section_size, "section")?;
-        bound(len, usize::MAX as u64, "section")?;
-        let pos = add(self.pos, add(varint_len(len), len)?)?;
+        let pos = add(self.pos, self.section_size(&cid, fact.bytes().len())?)?;
         bound(pos, self.options.limits.max_total_bytes, "archive data")?;
         add(self.base, pos)?;
 

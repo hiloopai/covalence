@@ -30,6 +30,7 @@ from .history import wikipedia as _wiki
 from .history import wikipedia_release as _release
 
 __all__ = [
+    "ArchiveCodec",
     "Blob",
     "BlobFact",
     "CacheStats",
@@ -306,6 +307,70 @@ def digest_fileobj(
     >>> digest_fileobj(BytesIO(b'hello'), algorithms='blake3', max_len=5).len
     5
     """
+
+@final
+class ArchiveCodec:
+    """Read and write single-root CARv2 files with raw or DRISL BLAKE3 CIDs.
+
+    The root may be external. Duplicate sections retain their order.
+    Verification checks digests without decoding payloads or following links.
+
+    >>> from itertools import chain
+    >>> from pathlib import Path
+    >>> from tempfile import TemporaryDirectory
+    >>> from covalence import ArchiveCodec, Cid
+    >>> root = Cid.of(b"root")
+    >>> blocks = [(Cid.of(b"leaf"), b"leaf"), (root, b"root")]
+    >>> limits = dict(max_bytes=1024, max_blocks=1)
+    >>> source = remaining = iter(blocks)
+    >>> received = []
+    >>> with TemporaryDirectory() as directory:
+    ...     path = Path(directory) / "chunk.car"
+    ...     while True:
+    ...         cids, pending = ArchiveCodec.write_chunk(path, root, remaining, **limits)
+    ...         if cids:
+    ...             received.extend(ArchiveCodec.iter_verified(path, root, max_index_bytes=0, **limits))
+    ...         if pending is None:
+    ...             break
+    ...         remaining = chain([pending], source)
+    >>> received == blocks
+    True
+    """
+    @staticmethod
+    def iter_verified(
+        path: str | PathLike[str], root: Cid, *, max_bytes: int, max_blocks: int, max_index_bytes: int
+    ) -> Iterator[tuple[Cid, bytes]]:
+        """Open a CARv2 file and yield each verified (CID, bytes) pair.
+
+        The canonical header must name only root. max_bytes includes framing
+        and padding before the optional index. max_blocks counts duplicates.
+        Indexed reads retain a CID and offset per section and buffer the
+        index up to its file extent, subject to max_index_bytes.
+        Exhaust the iterator to check index entries, coverage and file metadata.
+        Invalid input or exceeded limits raise ValueError. Earlier verified
+        blocks may already have been yielded. File errors raise OSError.
+        Keep the file unchanged while reading.
+        """
+    @staticmethod
+    def write_chunk(
+        path: str | PathLike[str],
+        root: Cid,
+        blocks: Iterator[tuple[Cid, bytes]],
+        *,
+        max_bytes: int,
+        max_blocks: int,
+    ) -> tuple[list[Cid], tuple[Cid, bytes] | None]:
+        """Write one verified, unindexed CARv2 chunk and return (cids, pending).
+
+        Both limits must be positive. max_bytes includes all framing.
+        Prepend pending to the remaining iterator for the next call unless
+        it is None. Only written blocks have been verified. Empty input
+        returns ([], None) without touching path.
+
+        An oversized block or bad digest raises ValueError. File errors raise
+        OSError. The file is replaced only on success. Consumed input is lost
+        on failure.
+        """
 
 @final
 class Codec:

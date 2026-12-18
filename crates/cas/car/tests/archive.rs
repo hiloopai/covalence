@@ -100,6 +100,22 @@ fn envelope_and_inner_car_match_the_wire_layout() {
 }
 
 #[test]
+fn chunk_index_must_fill_the_supplied_extent_and_end_at_eof() {
+    let fact = raw(b"hello");
+    let mut bytes = archive(std::slice::from_ref(&fact));
+    let size = bytes.len() as u64;
+    let limits = CarLimits::default();
+    bytes.push(0);
+    for (input, declared) in [(&bytes[..bytes.len() - 1], size + 1), (&bytes[..], size)] {
+        let mut reader =
+            CarStreamReader::open_chunk(input, declared, fact.claim(), &limits).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), fact);
+        assert!(reader.next().unwrap().is_err());
+        assert!(reader.next().is_none());
+    }
+}
+
+#[test]
 fn both_index_formats_resolve_exact_cids_and_duplicates() {
     let a = raw(b"same");
     let alias = block(HashFn::Blake3, Codec::Drisl, a.bytes().clone());

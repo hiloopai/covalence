@@ -1,3 +1,4 @@
+mod archive;
 mod cache;
 mod checker;
 mod clients;
@@ -1778,6 +1779,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // pep440_rs (0.1.0-dev.2 is 0.1.0.dev2), so match the installed metadata.
     let version: pep440_rs::Version = env!("CARGO_PKG_VERSION").parse().map_err(fail)?;
     m.add("__version__", version.to_string())?;
+    m.add_class::<archive::ArchiveCodec>()?;
     m.add_class::<PyCodec>()?;
     m.add_class::<PyHash>()?;
     m.add_class::<PyCid>()?;
