@@ -232,24 +232,6 @@ pub trait Get<K: Key = Cid> {
         to_fact(key, self.get_unchecked(key)?)
     }
 
-    /// Read facts in input order within a total payload limit.
-    ///
-    /// Backends may overlap reads. The default checks the limit after each
-    /// whole read. Use [`GetExt::get_facts`] to verify the returned keys.
-    fn get_facts_unchecked(
-        &self,
-        keys: &[K],
-        mut max_bytes: u64,
-    ) -> Result<Vec<Option<Fact<K>>>, Error> {
-        keys.iter()
-            .map(|key| {
-                let fact = self.get_fact_unchecked(key)?;
-                charge(&mut max_bytes, &fact)?;
-                Ok(fact)
-            })
-            .collect()
-    }
-
     /// Return an already verified whole fact that fits within `max_bytes`.
     ///
     /// The default returns `None`. `None` only means this fast path could not
@@ -430,19 +412,6 @@ pub trait GetExt<K: Key>: Get<K> {
     fn get_fact(&self, key: &K) -> Result<Option<Fact<K>>, Error> {
         check(key, self.get_fact_unchecked(key)?)
     }
-
-    /// Read verified facts in input order, retaining duplicates and missing entries.
-    ///
-    /// Each occurrence counts against `max_bytes`. Failure returns no partial batch.
-    fn get_facts(&self, keys: &[K], mut max_bytes: u64) -> Result<Vec<Option<Fact<K>>>, Error> {
-        let mut facts = self.get_facts_unchecked(keys, max_bytes)?;
-        ensure!(facts.len() == keys.len(), MismatchSnafu);
-        for (key, fact) in keys.iter().zip(&mut facts) {
-            charge(&mut max_bytes, fact)?;
-            *fact = check(key, fact.take())?;
-        }
-        Ok(facts)
-    }
 }
 
 impl<K: Key, T: Get<K> + ?Sized> GetExt<K> for T {}
@@ -568,6 +537,25 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
     fn hold(&self, root: &Cid) -> Result<ScopeReader<'_>, Error> {
         let storage = self.scope_storage().ok_or_else(|| Op::Hold.unsupported())?;
         ScopeReader::new(storage, self.scope_id().unwrap_or(ScopeId::ROOT), root)
+    }
+
+    /// Read facts in input order within a total payload limit.
+    ///
+    /// Backends may overlap reads. The default checks the limit after each
+    /// whole read. Use [`CasExt::get_facts`] to verify the returned keys.
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        mut max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        keys.iter()
+            .map(|key| {
+                let fact = self.get_fact_unchecked(key)?;
+                charge(&mut max_bytes, &fact)?;
+                Ok(fact)
+            })
+            .collect()
     }
 
     /// Whether the store holds bytes for `key`, unchecked, as
@@ -734,7 +722,28 @@ fn check<K: Key>(key: &K, fact: Option<Fact<K>>) -> Result<Option<Fact<K>>, Erro
     Ok(Some(key.relabel(fact)?))
 }
 
-fn charge<K: Key>(remaining: &mut u64, fact: &Option<Fact<K>>) -> Result<(), Error> {
+/// Checked batch reads for every [`Cas`] with the `batch` feature.
+#[cfg(feature = "batch")]
+pub trait CasExt: Cas {
+    /// Read verified facts in input order, retaining duplicates and missing entries.
+    ///
+    /// Each occurrence counts against `max_bytes`. Failure returns no partial batch.
+    fn get_facts(&self, keys: &[Cid], mut max_bytes: u64) -> Result<Vec<Option<Fact>>, Error> {
+        let mut facts = self.get_facts_unchecked(keys, max_bytes)?;
+        ensure!(facts.len() == keys.len(), MismatchSnafu);
+        for (key, fact) in keys.iter().zip(&mut facts) {
+            charge(&mut max_bytes, fact)?;
+            *fact = check(key, fact.take())?;
+        }
+        Ok(facts)
+    }
+}
+
+#[cfg(feature = "batch")]
+impl<T: Cas + ?Sized> CasExt for T {}
+
+#[cfg(feature = "batch")]
+fn charge(remaining: &mut u64, fact: &Option<Fact>) -> Result<(), Error> {
     if let Some(fact) = fact {
         *remaining = remaining
             .checked_sub(fact.bytes().len() as u64)
@@ -765,13 +774,6 @@ impl Get for Arc<dyn Cas> {
     }
     fn get_fact_unchecked(&self, key: &Cid) -> Result<Option<Fact>, Error> {
         (**self).get_fact_unchecked(key)
-    }
-    fn get_facts_unchecked(
-        &self,
-        keys: &[Cid],
-        max_bytes: u64,
-    ) -> Result<Vec<Option<Fact>>, Error> {
-        (**self).get_facts_unchecked(keys, max_bytes)
     }
     fn get_retained_fact(&self, key: &Cid, max_bytes: usize) -> Result<Option<Fact>, Error> {
         (**self).get_retained_fact(key, max_bytes)
@@ -873,6 +875,14 @@ impl Cas for Arc<dyn Cas> {
     fn aclose(&self) -> CasFuture<'_, Reclaimed> {
         (**self).aclose()
     }
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        (**self).get_facts_unchecked(keys, max_bytes)
+    }
     fn has(&self, key: &Cid) -> Result<bool, Error> {
         (**self).has(key)
     }
@@ -947,9 +957,6 @@ impl Op {
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
 pub enum Error {
-    /// The sum of block payloads exceeds the caller's byte limit.
-    #[snafu(display("batch exceeds max_bytes"))]
-    ByteLimit,
     /// The store returned a fact for another multihash than the key asked for.
     #[snafu(display("the store returned a fact for another key"))]
     Mismatch,
@@ -993,4 +1000,8 @@ pub enum Error {
         /// The I/O error.
         source: io::Error,
     },
+    /// The sum of block payloads exceeds the caller's byte limit.
+    #[snafu(display("batch exceeds max_bytes"))]
+    #[cfg(feature = "batch")]
+    ByteLimit,
 }

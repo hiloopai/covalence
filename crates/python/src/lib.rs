@@ -30,7 +30,7 @@ use covalence_blob_trait::{Blob, BlobExt, Slice};
 use covalence_cas_kv::{Compression, KvCas};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::{FossilCas, SimpleSqliteCas};
-use covalence_cas_trait::{Cas, GetExt};
+use covalence_cas_trait::{Cas, CasExt, GetExt};
 use covalence_kv_memory::MemoryKv;
 use covalence_kv_s3::{AwsOptions, S3Kv, S3Location};
 use covalence_kv_trait::Kv;
@@ -1502,7 +1502,7 @@ impl PyCas {
     /// Read verified blocks in order, returning None for missing entries.
     ///
     /// Each occurrence counts against `max_bytes`. Exceeding the total raises
-    /// ValueError. A failed read returns no partial batch. HTTP charges the
+    /// OverflowError. A failed read returns no partial batch. HTTP charges the
     /// declared length or each streamed chunk before buffering it. Other stores
     /// can read a whole block before checking the limit.
     #[pyo3(signature = (cids, *, max_bytes))]

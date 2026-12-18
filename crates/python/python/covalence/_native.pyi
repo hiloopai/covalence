@@ -867,7 +867,7 @@ class Cas:
         """Read verified blocks in order, returning None for missing entries.
 
         Each occurrence counts against `max_bytes`. Exceeding the total raises
-        ValueError. A failed read returns no partial batch. HTTP charges the
+        OverflowError. A failed read returns no partial batch. HTTP charges the
         declared length or each streamed chunk before buffering it. Other stores
         can read a whole block before checking the limit.
         """

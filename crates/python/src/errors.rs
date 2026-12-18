@@ -6,8 +6,8 @@ use covalence_kv_s3::FailureKind;
 use covalence_lib_python::pyo3::{
     create_exception,
     exceptions::{
-        PyConnectionError, PyException, PyNotImplementedError, PyOSError, PyPermissionError,
-        PyValueError,
+        PyConnectionError, PyException, PyNotImplementedError, PyOSError, PyOverflowError,
+        PyPermissionError, PyValueError,
     },
     prelude::*,
     sync::PyOnceLock,
@@ -137,6 +137,8 @@ pub(crate) fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Which exception an error becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
+    /// `OverflowError`: the batch exceeds the supplied byte budget.
+    Overflow,
     /// `ValueError`: bad input.
     Value,
     /// `IntegrityError`.
@@ -161,6 +163,7 @@ pub(crate) enum Class {
 pub(crate) fn raise_as(class: Class, message: impl Display) -> PyErr {
     let message = message.to_string();
     let class = match class {
+        Class::Overflow => return PyOverflowError::new_err(message),
         Class::Value => return PyValueError::new_err(message),
         Class::Os => return PyOSError::new_err(message),
         Class::Sqlite => return SqliteError::new_err(message),
@@ -282,6 +285,7 @@ impl Raise for covalence_cas_trait::Error {
     fn class(&self) -> Class {
         use covalence_cas_trait::Error::*;
         match self {
+            ByteLimit => Class::Overflow,
             Mismatch | Check { .. } => Class::Integrity,
             Unsupported { .. } => Class::Unsupported,
             Backend { source } => source

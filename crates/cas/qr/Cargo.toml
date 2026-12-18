@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 covalence-cas-object-index = { path = "../object-index" }
-covalence-cas-trait.workspace = true
+covalence-cas-trait = { workspace = true, features = ["batch"] }
 covalence-lib-cid.workspace = true
 covalence-lib-cli.workspace = true
 covalence-lib-dasl.workspace = true

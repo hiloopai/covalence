@@ -87,7 +87,7 @@ def test_block_transport(
     pooled = Cas.http(url, bearer="fixture", max_bytes=4, max_concurrency=2)
     for chunked in (False, True):
         assert pooled.get_many([key, key], max_bytes=8) == [value.encode()] * 2
-        with pytest.raises(ValueError, match="max_bytes"):
+        with pytest.raises(OverflowError, match="max_bytes"):
             pooled.get_many([key, key], max_bytes=7)
     chunked = False
     requests.clear()
@@ -224,5 +224,5 @@ def test_local_batch(local_cas_factory) -> None:
         None,
         b"abc",
     ]
-    with pytest.raises(ValueError, match="max_bytes"):
+    with pytest.raises(OverflowError, match="max_bytes"):
         cas.get_many([key, key], max_bytes=5)

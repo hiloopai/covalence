@@ -365,19 +365,6 @@ impl Get for HttpCas {
         self.fetch(key, None)
     }
 
-    fn get_facts_unchecked(
-        &self,
-        keys: &[Cid],
-        max_bytes: u64,
-    ) -> Result<Vec<Option<Fact>>, Error> {
-        let remaining = AtomicU64::new(max_bytes);
-        let read = |key: &Cid| self.fetch(key, Some(&remaining));
-        match &self.readers {
-            Some(pool) => pool.install(|| keys.par_iter().map(read).collect()),
-            None => keys.iter().map(read).collect(),
-        }
-    }
-
     fn size_unchecked(&self, key: &Cid) -> Result<Option<u64>, Error> {
         let Some(reply) = self.request(Method::HEAD, key, ())? else {
             return Ok(None);
@@ -414,6 +401,19 @@ impl AsyncPut for HttpCas {
 }
 
 impl Cas for HttpCas {
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        let remaining = AtomicU64::new(max_bytes);
+        let read = |key: &Cid| self.fetch(key, Some(&remaining));
+        match &self.readers {
+            Some(pool) => pool.install(|| keys.par_iter().map(read).collect()),
+            None => keys.iter().map(read).collect(),
+        }
+    }
+
     fn has(&self, key: &Cid) -> Result<bool, Error> {
         Ok(self.request(Method::HEAD, key, ())?.is_some())
     }
