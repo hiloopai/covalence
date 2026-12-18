@@ -1,5 +1,10 @@
 use std::{
     io::{self, Read},
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -7,6 +12,7 @@ use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, r
 use covalence_lib_cid::{Blake3, Cid, Codec, Fact, HashFn};
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use ureq::{
     Agent, Body,
     config::AutoHeaderValue,
@@ -27,6 +33,7 @@ pub struct HttpCas {
     origin: String,
     max_bytes: u64,
     agent: Agent,
+    readers: Option<Arc<ThreadPool>>,
     authorization: Option<HeaderValue>,
 }
 
@@ -38,6 +45,12 @@ pub enum HttpError {
     /// The block endpoint or bearer credential is invalid.
     #[snafu(display("invalid CAS endpoint or bearer credential"))]
     InvalidConfig,
+    /// The batch reader pool could not start.
+    #[snafu(display("HTTP CAS reader pool failed: {source}"))]
+    Pool {
+        /// The thread creation error.
+        source: rayon::ThreadPoolBuildError,
+    },
     /// The bearer route accepts only raw and DRISL blocks.
     #[snafu(display("expected a raw or DRISL CID"))]
     UnsupportedCodec,
@@ -150,22 +163,51 @@ impl HttpCas {
     }
 
     fn client(origin: String, max_bytes: u64, https_only: bool) -> Self {
-        let agent = Agent::config_builder()
+        Self {
+            origin,
+            max_bytes,
+            agent: Self::agent(https_only, None),
+            readers: None,
+            authorization: None,
+        }
+    }
+
+    /// Size the shared worker and idle connection pools for blocking batch reads.
+    ///
+    /// Clones share this limit across concurrent batches. Single GETs and
+    /// write verification run on the calling thread outside the batch pool.
+    pub fn with_read_concurrency(
+        mut self,
+        max_concurrency: NonZeroUsize,
+    ) -> Result<Self, HttpError> {
+        let n = max_concurrency.get();
+        if n > rayon::max_num_threads() {
+            return Err(HttpError::InvalidConfig);
+        }
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .map_err(|source| HttpError::Pool { source })?;
+        self.readers = Some(Arc::new(pool));
+        self.agent = Self::agent(self.agent.config().https_only(), Some(n));
+        Ok(self)
+    }
+
+    fn agent(https_only: bool, concurrency: Option<usize>) -> Agent {
+        let mut config = Agent::config_builder()
             .https_only(https_only)
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(30)))
             .user_agent(AutoHeaderValue::None)
-            .accept_encoding(AutoHeaderValue::None)
-            .build()
-            .new_agent();
-        Self {
-            origin,
-            max_bytes,
-            agent,
-            authorization: None,
+            .accept_encoding(AutoHeaderValue::None);
+        if let Some(n) = concurrency {
+            config = config
+                .max_idle_connections(n)
+                .max_idle_connections_per_host(n);
         }
+        config.build().new_agent()
     }
 
     fn request(
@@ -263,39 +305,77 @@ impl HttpCas {
     fn upload(&self, fact: Fact<Blake3>) -> Result<Cid, Error> {
         let cid = (*fact.claim()).into();
         self.request(Method::PUT, &cid, fact.bytes().as_ref())?;
-        self.fetch(&cid)?.ok_or(HttpError::MissingAfterPut)?;
+        self.fetch(&cid, None)?.ok_or(HttpError::MissingAfterPut)?;
         Ok(cid)
     }
 
-    fn fetch(&self, key: &Cid) -> Result<Option<Fact>, HttpError> {
+    fn fetch(&self, key: &Cid, remaining: Option<&AtomicU64>) -> Result<Option<Fact>, Error> {
         let Some(mut reply) = self.request(Method::GET, key, ())? else {
             return Ok(None);
         };
         let length = self.length(&reply)?;
         let mut bytes = Vec::new();
-        reply
+        let mut body = reply
             .body_mut()
             .as_reader()
-            .take(self.max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|source| HttpError::Body { source })?;
+            .take(length.unwrap_or(self.max_bytes).saturating_add(1));
+        let reserve = |budget: &AtomicU64, n| {
+            budget
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(n)
+                })
+                .map_err(|_| Error::ByteLimit)
+        };
+        if let (Some(budget), None) = (remaining, length) {
+            // A chunked response has no length to reserve before the read.
+            let mut buf = [0; 8192];
+            loop {
+                let n = body
+                    .read(&mut buf)
+                    .map_err(|source| HttpError::Body { source })?;
+                if n == 0 {
+                    break;
+                }
+                reserve(budget, n as u64)?;
+                bytes.extend_from_slice(&buf[..n]);
+            }
+        } else {
+            if let (Some(budget), Some(n)) = (remaining, length) {
+                reserve(budget, n)?;
+            }
+            body.read_to_end(&mut bytes)
+                .map_err(|source| HttpError::Body { source })?;
+        }
         self.check_size(bytes.len() as u64)?;
         if length.is_some_and(|len| len != bytes.len() as u64) {
-            return Err(HttpError::Length);
+            return Err(HttpError::Length.into());
         }
         Fact::new(*key, bytes.into())
             .map(Some)
-            .map_err(|source| HttpError::DigestMismatch { cid: *key, source })
+            .map_err(|source| HttpError::DigestMismatch { cid: *key, source }.into())
     }
 }
 
 impl Get for HttpCas {
     fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
-        Ok(self.fetch(key)?.map(|fact| fact.bytes().clone()))
+        Ok(self.fetch(key, None)?.map(|fact| fact.bytes().clone()))
     }
 
     fn get_fact_unchecked(&self, key: &Cid) -> Result<Option<Fact>, Error> {
-        Ok(self.fetch(key)?)
+        self.fetch(key, None)
+    }
+
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        let remaining = AtomicU64::new(max_bytes);
+        let read = |key: &Cid| self.fetch(key, Some(&remaining));
+        match &self.readers {
+            Some(pool) => pool.install(|| keys.par_iter().map(read).collect()),
+            None => keys.iter().map(read).collect(),
+        }
     }
 
     fn size_unchecked(&self, key: &Cid) -> Result<Option<u64>, Error> {

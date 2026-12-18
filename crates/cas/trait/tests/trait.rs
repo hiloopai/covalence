@@ -553,3 +553,29 @@ fn noncollecting_scopes_forward_and_keep_parent_identity() {
     ));
     assert!(matches!(child.gc(), Err(Error::Unsupported { op: Op::Gc })));
 }
+
+#[test]
+fn batch_checks_provider_keys_count_and_budget() {
+    struct Untrusted;
+    impl Get for Untrusted {
+        fn get_unchecked(&self, _: &Cid) -> Result<Option<Bytes>, Error> {
+            unreachable!()
+        }
+
+        fn get_facts_unchecked(&self, _: &[Cid], _: u64) -> Result<Vec<Option<Fact>>, Error> {
+            Ok(vec![Some(
+                Fact::new(key(b"x"), Bytes::from_static(b"x")).unwrap(),
+            )])
+        }
+    }
+
+    assert!(matches!(Untrusted.get_facts(&[], 1), Err(Error::Mismatch)));
+    assert!(matches!(
+        Untrusted.get_facts(&[key(b"y")], 1),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(
+        Untrusted.get_facts(&[key(b"x")], 0),
+        Err(Error::ByteLimit)
+    ));
+}

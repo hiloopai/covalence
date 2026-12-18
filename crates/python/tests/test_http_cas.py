@@ -1,7 +1,9 @@
 """Exercise the native HTTP block client over loopback."""
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Lock
 
 import pytest
 from covalence import (
@@ -82,6 +84,12 @@ def test_block_transport(
     assert blocks == {path: value.encode()}
     assert client.get(client.put(b"")) == b""
     assert client.put_from(key, [value.encode()], 4) == key.to_raw()
+    pooled = Cas.http(url, bearer="fixture", max_bytes=4, max_concurrency=2)
+    for chunked in (False, True):
+        assert pooled.get_many([key, key], max_bytes=8) == [value.encode()] * 2
+        with pytest.raises(ValueError, match="max_bytes"):
+            pooled.get_many([key, key], max_bytes=7)
+    chunked = False
     requests.clear()
     with pytest.raises(IntegrityError):
         client.put_from(key, [b"oops"], 4)
@@ -105,7 +113,9 @@ def test_block_transport(
         with pytest.raises(error) as exc:
             client.get(key)
         assert "fixture" not in str(exc.value)
-    assert len(requests) == 5
+        with pytest.raises(error):
+            client.get_many([key], max_bytes=4)
+    assert len(requests) == 10
     status = None
     encoding = "gzip"
     with pytest.raises(IntegrityError):
@@ -116,6 +126,8 @@ def test_block_transport(
         with pytest.raises(StoreError, match="limit"):
             client.get(key)
     blocks[path] = b"oops"
+    with pytest.raises(IntegrityError):
+        client.get_many([key], max_bytes=4)
     with pytest.raises(IntegrityError):
         client.get(key)
     with pytest.raises(IntegrityError):
@@ -157,3 +169,60 @@ def test_reject_invalid_configuration(url: str, token: str) -> None:
     with pytest.raises(ValueError) as exc:
         Cas.http(url, bearer=token)
     assert "secret" not in str(exc.value)
+
+
+def test_shared_batch_pool(http_server) -> None:
+    # Require overlap without relying on elapsed time. Both callers use one store.
+    width = 3
+    overlap = Event()
+    lock = Lock()
+    live = peak = 0
+    bodies = [b"a", b"", b"bb", b"a", b"cc", None]
+    keys = [Cid.of(b if b is not None else b"absent") for b in bodies]
+    blocks = dict(zip((f"/{k}" for k in keys), bodies, strict=True))
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            nonlocal live, peak
+            with lock:
+                live += 1
+                peak = max(peak, live)
+                if live == width:
+                    overlap.set()
+            assert overlap.wait(timeout=10)
+            with lock:
+                live -= 1
+            data = blocks[self.path]
+            self.send_response(404 if data is None else 200)
+            self.send_header("Content-Length", str(len(data or b"")))
+            self.end_headers()
+            self.wfile.write(data or b"")
+
+    server = http_server(Handler)
+    url = f"http://127.0.0.1:{server.server_port}"
+    client = Cas.http(url, bearer="fixture", max_concurrency=width)
+    assert client.get_many([], max_bytes=0) == []
+    with ThreadPoolExecutor(2) as pool:
+        tasks = [pool.submit(client.get_many, keys, max_bytes=6) for _ in range(2)]
+        assert [task.result() for task in tasks] == [bodies, bodies]
+    assert peak == width
+
+
+@pytest.mark.parametrize("n", [0, -1, True, 1.5])
+def test_reject_invalid_concurrency(n) -> None:
+    with pytest.raises(ValueError):
+        Cas.http("http://127.0.0.1", bearer="fixture", max_concurrency=n)
+
+
+def test_local_batch(local_cas_factory) -> None:
+    cas = local_cas_factory()
+    key = cas.put(b"abc")
+    assert cas.get_many([key, Cid.of(b"absent"), key], max_bytes=6) == [
+        b"abc",
+        None,
+        b"abc",
+    ]
+    with pytest.raises(ValueError, match="max_bytes"):
+        cas.get_many([key, key], max_bytes=5)

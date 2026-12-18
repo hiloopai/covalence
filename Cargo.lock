@@ -1613,6 +1613,7 @@ dependencies = [
  "covalence-lib-error",
  "data-encoding",
  "qrcodegen",
+ "rayon",
  "serde",
  "serde_json",
  "ureq",
