@@ -3,14 +3,16 @@
 use std::sync::Arc;
 
 use covalence_cas_client::{BlockCache, BlockWalk, StoreCache, VerifiedCas, WalkError};
-use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, Put, ready};
-use covalence_lib_cid::{Bdasl, Cid, Codec, Dasl};
+use covalence_cas_trait::{
+    AsyncGet, AsyncPut, Cas, CasExt, CasFuture, Error, Get, GetExt, Put, ready,
+};
+use covalence_lib_cid::{Bdasl, Cid, Codec, Dasl, Fact};
 use covalence_lib_dasl::DecodeProfile;
 use covalence_lib_data::Bytes;
 use covalence_lib_python::pyo3::{
     prelude::*,
     pybacked::PyBackedBytes,
-    types::{PyBytes, PyDict, PyString},
+    types::{PyBytes, PyDict, PyList, PyString},
 };
 
 use crate::{
@@ -50,19 +52,20 @@ fn cid(key: Cid) -> PyCid {
 
 struct PythonClient(Py<PyAny>);
 
+fn block(value: Bound<'_, PyAny>) -> PyResult<Option<Bytes>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    if !value.is_instance_of::<PyBytes>() {
+        return Err(raise_as(Class::Integrity, "expected an immutable block"));
+    }
+    Ok(Some(Bytes::from_owner(value.extract::<PyBackedBytes>()?)))
+}
+
 impl Get for PythonClient {
     fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
-        Python::attach(|py| {
-            let value = self.0.bind(py).call_method1("get", (cid(*key),))?;
-            if value.is_none() {
-                return Ok(None);
-            }
-            if !value.is_instance_of::<PyBytes>() {
-                return Err(raise_as(Class::Integrity, "expected an immutable block"));
-            }
-            Ok(Some(Bytes::from_owner(value.extract::<PyBackedBytes>()?)))
-        })
-        .map_err(client_error)
+        Python::attach(|py| block(self.0.bind(py).call_method1("get", (cid(*key),))?))
+            .map_err(client_error)
     }
 }
 
@@ -95,7 +98,77 @@ impl AsyncPut for PythonClient {
     }
 }
 
-impl Cas for PythonClient {}
+impl PythonClient {
+    fn singles(&self, keys: &[Cid], mut remaining: u64) -> Result<Vec<Option<Fact>>, Error> {
+        keys.iter()
+            .map(|key| {
+                let fact = self.get_fact(key)?;
+                if let Some(f) = &fact {
+                    remaining = remaining
+                        .checked_sub(f.bytes().len() as u64)
+                        .ok_or(Error::ByteLimit)?;
+                }
+                Ok(fact)
+            })
+            .collect()
+    }
+}
+
+impl Cas for PythonClient {
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        let blocks = Python::attach(|py| -> PyResult<_> {
+            let client = self.0.bind(py);
+            if !client.hasattr("get_many")? {
+                return Ok(None);
+            }
+            let options = PyDict::new(py);
+            options.set_item("max_bytes", max_bytes)?;
+            let cids = keys.iter().copied().map(cid).collect::<Vec<_>>();
+            let response = client.call_method("get_many", (cids,), Some(&options))?;
+            let list = response
+                .cast::<PyList>()
+                .map_err(|_| raise_as(Class::Integrity, "expected a list of blocks"))?;
+            if list.len() != keys.len() {
+                return Err(raise_as(Class::Integrity, "incorrect CAS batch length"));
+            }
+            list.iter()
+                .map(block)
+                .collect::<PyResult<Vec<_>>>()
+                .map(Some)
+        })
+        .map_err(client_error)?;
+        let Some(blocks) = blocks else {
+            return self.singles(keys, max_bytes);
+        };
+        keys.iter()
+            .zip(blocks)
+            .map(|(key, data)| {
+                data.map(|data| Fact::new(*key, data).map_err(Error::from))
+                    .transpose()
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn get_many<'py>(
+    py: Python<'py>,
+    cids: Vec<PyRef<'_, PyCid>>,
+    read: impl FnOnce(&[Cid]) -> Result<Vec<Option<Fact>>, Error> + Send,
+) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
+    let keys = cids
+        .iter()
+        .map(|cid| cid.key())
+        .collect::<PyResult<Vec<_>>>()?;
+    let facts = py.detach(|| read(&keys)).map_err(cas_error)?;
+    Ok(facts
+        .into_iter()
+        .map(|fact| fact.map(|f| PyBytes::new(py, f.bytes())))
+        .collect())
+}
 
 /// Use native handles directly. Honor overrides on Python subclasses.
 pub(crate) fn store(client: Bound<'_, PyAny>) -> Arc<dyn Cas> {
@@ -175,6 +248,26 @@ impl PyVerifiedCas {
         let key = cid.key()?;
         let data = py.detach(|| self.0.get(&key)).map_err(cas_error)?;
         Ok(data.map(|bytes| PyBytes::new(py, &bytes)))
+    }
+    /// Read verified blocks in order, returning None for missing entries.
+    ///
+    /// Send distinct misses together when the upstream supports get_many.
+    /// Each occurrence, including a cache hit, counts against `max_bytes`.
+    /// OverflowError means the batch exceeds that limit. No partial result is
+    /// returned. A client with only get can read a whole block before the check.
+    #[pyo3(signature=(cids, *, max_bytes))]
+    fn get_many<'py>(
+        slf: &Bound<'py, Self>,
+        cids: Vec<PyRef<'_, PyCid>>,
+        #[pyo3(from_py_with = crate::count)] max_bytes: u64,
+    ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
+        if !slf.is_exact_instance_of::<Self>() && !slf.is_exact_instance_of::<PyCachedCas>() {
+            // An inherited batch method must respect a subclass's get implementation.
+            let client = PythonClient(slf.clone().into_any().unbind());
+            return get_many(slf.py(), cids, |keys| client.singles(keys, max_bytes));
+        }
+        let store = &slf.get().0;
+        get_many(slf.py(), cids, |keys| store.get_facts(keys, max_bytes))
     }
 }
 
@@ -329,6 +422,8 @@ fn walk_error(error: WalkError) -> PyErr {
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 struct Blocks {
     walk: BlockWalk,
+    window: std::num::NonZeroUsize,
+    ready: std::vec::IntoIter<(Cid, Bytes)>,
     store: Arc<dyn Cas>,
 }
 
@@ -340,9 +435,18 @@ impl Blocks {
     }
 
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<(PyCid, Bound<'py, PyBytes>)>> {
-        let block = py
-            .detach(|| self.walk.next_block(&self.store))
-            .map_err(walk_error)?;
+        let block = if self.window.get() == 1 {
+            py.detach(|| self.walk.next_block(&self.store))
+                .map_err(walk_error)?
+        } else {
+            if self.ready.len() == 0 {
+                self.ready = py
+                    .detach(|| self.walk.next_batch(&self.store, self.window))
+                    .map_err(walk_error)?
+                    .into_iter();
+            }
+            self.ready.next()
+        };
         Ok(block.map(|(key, bytes)| (cid(key), PyBytes::new(py, &bytes))))
     }
 }
@@ -350,24 +454,31 @@ impl Blocks {
 /// Yield each reachable CID and its verified bytes once, in breadth-first order.
 ///
 /// Only DRISL blocks are decoded for links. Distinct codecs count separately.
-/// The count includes pending links. The byte limit applies after a whole read.
+/// The count includes pending links. A positive window above one batches up to
+/// that many pending reads within the remaining byte budget. The default reads
+/// one block at a time and checks the budget after each read.
 /// Invalid or exceeded limits raise ValueError. Missing blocks raise StoreError.
 /// Corrupt blocks or malformed links raise IntegrityError. Earlier blocks
-/// may already have been yielded.
+/// may already have been yielded. Python provider exceptions propagate unchanged.
 #[pyfunction]
-#[pyo3(crate = "covalence_lib_python::pyo3", signature=(client, roots, *, max_blocks, max_bytes))]
+#[pyo3(crate = "covalence_lib_python::pyo3", signature=(client, roots, *, max_blocks, max_bytes, window=1))]
 fn walk_blocks(
     client: Bound<'_, PyAny>,
     roots: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = crate::count)] max_blocks: usize,
     #[pyo3(from_py_with = crate::count)] max_bytes: u64,
+    #[pyo3(from_py_with = crate::count)] window: usize,
 ) -> PyResult<Blocks> {
+    let window =
+        std::num::NonZeroUsize::new(window).ok_or_else(|| fail("window must be positive"))?;
     let mut walk = BlockWalk::new(max_blocks, max_bytes);
     for root in roots.try_iter()? {
         walk.add_root(key(&root?)?).map_err(walk_error)?;
     }
     Ok(Blocks {
         walk,
+        window,
+        ready: Default::default(),
         store: store(client),
     })
 }

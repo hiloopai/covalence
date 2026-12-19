@@ -17,7 +17,7 @@ from covalence import (
     Value,
 )
 from covalence.cache import MemoryLruCache
-from covalence.cas import CachedCas
+from covalence.cas import CachedCas, VerifiedCas
 
 
 def test_block_transport(
@@ -171,7 +171,8 @@ def test_reject_invalid_configuration(url: str, token: str) -> None:
     assert "secret" not in str(exc.value)
 
 
-def test_shared_batch_pool(http_server) -> None:
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_shared_batch_pool(http_server, wrapped: bool) -> None:
     # Require overlap without relying on elapsed time. Both callers use one store.
     width = 3
     overlap = Event()
@@ -202,7 +203,8 @@ def test_shared_batch_pool(http_server) -> None:
 
     server = http_server(Handler)
     url = f"http://127.0.0.1:{server.server_port}"
-    client = Cas.http(url, bearer="fixture", max_concurrency=width)
+    store = Cas.http(url, bearer="fixture", max_concurrency=width)
+    client = CachedCas(MemoryLruCache[Cid, bytes](64), VerifiedCas(store)) if wrapped else store
     assert client.get_many([], max_bytes=0) == []
     with ThreadPoolExecutor(2) as pool:
         tasks = [pool.submit(client.get_many, keys, max_bytes=6) for _ in range(2)]

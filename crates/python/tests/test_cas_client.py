@@ -2,11 +2,14 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Annotated, Literal, Self
 
 import pytest
 from covalence import Cas, Cid, DeniedError, IntegrityError, SchemaError, Value
-from covalence.cas import CachedCas, VerifiedCas, get_typed, link, put_typed
+from covalence.cache import MemoryLruCache
+from covalence.cas import CachedCas, VerifiedCas, get_typed, link, put_typed, walk_blocks
+from covalence.files import ChunkedFile
 
 
 @dataclass
@@ -102,6 +105,109 @@ def test_wrapping_a_native_subclass_preserves_python_overrides() -> None:
     with pytest.raises(DeniedError) as raised:
         client.get(cid)
     assert raised.value is refusal
+    for wrapped in (Restricted(upstream), client):
+        with pytest.raises(DeniedError) as raised:
+            wrapped.get_many([cid], max_bytes=6)
+        assert raised.value is refusal
+
+
+class Origin:
+    """Count dispatches into a real native provider."""
+
+    def __init__(self) -> None:
+        self.store = Cas.memory()
+        self.batches: list[tuple[list[Cid], int]] = []
+        self.points: list[Cid] = []
+
+    def put(self, data: bytes) -> Cid:
+        return self.store.put(data)
+
+    def get(self, key: Cid) -> bytes | None:
+        self.points.append(key)
+        return self.store.get(key)
+
+    def get_many(self, keys: list[Cid], *, max_bytes: int) -> list[bytes | None]:
+        self.batches.append((keys, max_bytes))
+        return self.store.get_many(keys, max_bytes=max_bytes)
+
+
+def test_wrappers_preserve_one_native_batch() -> None:
+    origin = Origin()
+    values = [bytes([i]) for i in range(32)]
+    keys = [origin.put(value) for value in values]
+    verified = VerifiedCas(origin)
+    cached = CachedCas(MemoryLruCache[Cid, bytes](128), verified)
+    for client in (verified, cached):
+        origin.batches.clear()
+        assert client.get_many(keys, max_bytes=32) == values
+        assert origin.batches == [(keys, 32)]
+        assert not origin.points
+    origin.batches.clear()
+    assert cached.get_many(keys, max_bytes=32) == values
+    assert not origin.batches and not origin.points
+
+
+def test_partial_hits_duplicates_and_overflow() -> None:
+    origin = Origin()
+    cache = MemoryLruCache[Cid, bytes](128)
+    client = CachedCas(cache, origin)
+    a, b = client.put(b"a"), origin.put(b"bb")
+    absent = Cid.of(b"missing")
+    keys = [b, a, absent, b]
+    with pytest.raises(OverflowError):
+        client.get_many(keys, max_bytes=4)
+    assert b not in cache
+    assert client.get_many(keys, max_bytes=5) == [b"bb", b"a", None, b"bb"]
+    assert origin.batches == [([b, absent], 3), ([b, absent], 4)]
+    with pytest.raises(OverflowError):
+        client.get_many([b, b], max_bytes=3)
+    cache.set(b, b"bad")
+    with pytest.raises(IntegrityError):
+        client.get_many([b], max_bytes=3)
+    assert not origin.points
+
+
+@pytest.mark.parametrize("response", [[b"a"], [b"b", b"a"], [b"a", bytearray(b"b")]])
+def test_bad_upstream_batch_does_not_fill_cache(response: object) -> None:
+    class Broken(Store):
+        def get_many(self, keys: list[Cid], *, max_bytes: int) -> object:
+            return response
+
+    cache = MemoryLruCache[Cid, bytes](128)
+    client = CachedCas(cache, Broken([], "origin"))
+    with pytest.raises(IntegrityError):
+        client.get_many([Cid.of(b"a"), Cid.of(b"b")], max_bytes=2)
+    assert not cache
+
+
+def test_windowed_walk_and_file_preserve_order_and_limits() -> None:
+    origin = Origin()
+    keys = [origin.put(bytes([i])) for i in range(4)]
+    root = origin.store.put_value([*keys, keys[0]], profile="bdasl")
+    client = VerifiedCas(origin)
+    expected = list(walk_blocks(origin.store, [root], max_blocks=5, max_bytes=1024))
+    total = sum(len(data) for _, data in expected)
+    assert list(walk_blocks(client, [root], max_blocks=5, max_bytes=total, window=4)) == expected
+    assert [len(batch) for batch, _ in origin.batches] == [1, 4]
+    with pytest.raises(ValueError):
+        list(walk_blocks(origin.store, [root], max_blocks=5, max_bytes=total - 1, window=4))
+    with pytest.raises(OverflowError):  # Preserve the Python provider’s exception.
+        list(walk_blocks(client, [root], max_blocks=5, max_bytes=total - 1, window=4))
+    with pytest.raises(ValueError):
+        list(walk_blocks(client, [root], max_blocks=4, max_bytes=total, window=4))
+    origin.batches.clear()
+    data = bytes(range(4))
+    file = ChunkedFile(len(data), sha256(data).digest(), tuple(keys))
+    assert b"".join(file.iter_bytes(client, window=2)) == data
+    assert [batch for batch, _ in origin.batches] == [keys[:2], keys[2:]]
+    broken = ChunkedFile(len(data), sha256(b"x").digest(), tuple(keys))
+    with pytest.raises(IntegrityError):
+        list(broken.iter_bytes(client, window=2))
+    assert not origin.points
+    assert b"".join(file.iter_bytes(client, window=10)) == data
+    assert origin.points == [keys[-1]]
+    with pytest.raises(ValueError):
+        file.iter_bytes(client, window=0)
 
 
 @dataclass(frozen=True)

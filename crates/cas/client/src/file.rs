@@ -279,6 +279,51 @@ impl FileReader {
         self.accept(cid, client.get_fact(&cid.into())).map(Some)
     }
 
+    /// Check the next window of file blocks in order. An empty window means EOF.
+    ///
+    /// Prefetch at most `window` blocks and never a whole multi-block file.
+    /// Any failure stops the reader and discards this window.
+    #[cfg(feature = "batch")]
+    pub fn next_batch(
+        &mut self,
+        client: &(impl covalence_cas_trait::Cas + ?Sized),
+        window: std::num::NonZeroUsize,
+    ) -> Result<Vec<Bytes>, Error> {
+        use covalence_cas_trait::CasExt;
+
+        let Some(index) = self.next else {
+            return Ok(Vec::new());
+        };
+        let count = window
+            .get()
+            .min(self.blocks.len().saturating_sub(1))
+            .min(self.blocks.len() - index);
+        if count < 2 {
+            return Ok(self.next_block(client)?.into_iter().collect());
+        }
+        let keys: Vec<_> = self.blocks[index..index + count]
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect();
+        let limit = self
+            .check
+            .remaining()
+            .min(count as u64 * ChunkedFile::MAX_BLOCK_SIZE as u64);
+        let facts = client.get_facts(&keys, limit).map_err(|error| {
+            self.next = None;
+            match error {
+                covalence_cas_trait::Error::ByteLimit => Error::Length,
+                e => e.into(),
+            }
+        })?;
+        facts
+            .into_iter()
+            .enumerate()
+            .map(|(i, fact)| self.accept(self.blocks[index + i], Ok(fact)))
+            .collect()
+    }
+
     /// Fetch and check the next block asynchronously, returning `None` at EOF.
     pub async fn anext_block(
         &mut self,

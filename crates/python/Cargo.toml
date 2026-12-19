@@ -29,7 +29,7 @@ covalence-blob-trait.workspace = true
 covalence-blob-verify.workspace = true
 covalence-cas-car.workspace = true
 covalence-cas-checker = { path = "../cas/checker" }
-covalence-cas-client.workspace = true
+covalence-cas-client = { workspace = true, features = ["batch"] }
 covalence-cas-history.workspace = true
 covalence-lib-cache.workspace = true
 covalence-cas-vfs.workspace = true
