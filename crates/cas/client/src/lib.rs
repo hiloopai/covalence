@@ -194,7 +194,52 @@ impl<S: AsyncPut, C: BlockCache> AsyncPut for VerifiedCas<S, C> {
     }
 }
 
-impl<S: Cas, C: BlockCache> Cas for VerifiedCas<S, C> {}
+impl<S: Cas, C: BlockCache> Cas for VerifiedCas<S, C> {
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        mut max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        use covalence_cas_trait::CasExt;
+        use std::collections::HashMap;
+
+        let mut result = vec![None; keys.len()];
+        let mut misses = Vec::new();
+        let mut slots = HashMap::<Cid, Vec<usize>>::new();
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(indices) = slots.get_mut(key) {
+                indices.push(i);
+            } else if let Some(hit) = self.hit(key)? {
+                max_bytes = max_bytes
+                    .checked_sub(hit.bytes().len() as u64)
+                    .ok_or(Error::ByteLimit)?;
+                result[i] = Some(hit);
+            } else {
+                misses.push(*key);
+                slots.insert(*key, vec![i]);
+            }
+        }
+        if !misses.is_empty() {
+            let facts = self.upstream.get_facts(&misses, max_bytes)?;
+            // Check the expanded size before offering any misses to the cache.
+            for (key, fact) in misses.iter().zip(&facts) {
+                if let Some(fact) = fact {
+                    for &i in &slots[key] {
+                        max_bytes = max_bytes
+                            .checked_sub(fact.bytes().len() as u64)
+                            .ok_or(Error::ByteLimit)?;
+                        result[i] = Some(fact.clone());
+                    }
+                }
+            }
+            for fact in facts {
+                self.retain(fact)?;
+            }
+        }
+        Ok(result)
+    }
+}
 
 fn record_key(cid: Cid) -> Result<Cid, Error> {
     let link = cid.cast::<Bdasl>()?;

@@ -117,6 +117,43 @@ impl BlockWalk {
             .map(Some)
     }
 
+    /// Verify up to `window` pending blocks in breadth-first order, including raw leaves.
+    ///
+    /// Enforce the walk's remaining byte budget on the batch. Failure discards
+    /// this window and ends the walk. An empty window means the walk is complete.
+    #[cfg(feature = "batch")]
+    pub fn next_batch(
+        &mut self,
+        client: &(impl covalence_cas_trait::Cas + ?Sized),
+        window: std::num::NonZeroUsize,
+    ) -> Result<Vec<(Cid, Bytes)>, WalkError> {
+        use covalence_cas_trait::CasExt;
+
+        let keys: Vec<_> = self
+            .pending
+            .iter()
+            .take(window.get())
+            .map(|cid| cid.with_codec(Codec::Raw).into())
+            .collect();
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let facts = client.get_facts(&keys, self.remaining).map_err(|error| {
+            self.pending.clear();
+            match error {
+                Error::ByteLimit => WalkError::ByteLimit,
+                e => e.into(),
+            }
+        })?;
+        facts
+            .into_iter()
+            .map(|fact| {
+                self.visit(self.pending[0], Ok(fact))
+                    .inspect_err(|_| self.pending.clear())
+            })
+            .collect()
+    }
+
     /// Read and verify one block asynchronously, or return None at the end.
     pub async fn anext(
         &mut self,

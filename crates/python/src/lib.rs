@@ -1513,17 +1513,7 @@ impl PyCas {
         cids: Vec<PyRef<'_, PyCid>>,
         #[pyo3(from_py_with = count)] max_bytes: u64,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
-        let keys = cids
-            .iter()
-            .map(|cid| cid.key())
-            .collect::<PyResult<Vec<_>>>()?;
-        let facts = py
-            .detach(|| self.inner.get_facts(&keys, max_bytes))
-            .map_err(raise)?;
-        Ok(facts
-            .into_iter()
-            .map(|fact| fact.map(|f| PyBytes::new(py, f.bytes())))
-            .collect())
+        clients::get_many(py, cids, |keys| self.inner.get_facts(keys, max_bytes))
     }
 
     /// Whether the store holds bytes for `cid`, without checking their integrity.

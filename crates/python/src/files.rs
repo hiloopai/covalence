@@ -163,12 +163,21 @@ impl ChunkedFile {
     ///
     /// A missing block raises StoreError. A bad CID, length or digest raises
     /// IntegrityError. Earlier blocks may already have been yielded. Consume
-    /// the entire iterator before accepting the file.
-    fn iter_bytes(&self, client: Bound<'_, PyAny>) -> Blocks {
-        Blocks {
+    /// the entire iterator before accepting the file. A positive window above
+    /// one prefetches at most that many blocks, never a whole multi-block file.
+    #[pyo3(signature = (client, *, window=1))]
+    fn iter_bytes(
+        &self,
+        client: Bound<'_, PyAny>,
+        #[pyo3(from_py_with = count)] window: usize,
+    ) -> PyResult<Blocks> {
+        Ok(Blocks {
             reader: self.0.reader(),
             cas: clients::store(client),
-        }
+            window: std::num::NonZeroUsize::new(window)
+                .ok_or_else(|| fail("window must be positive"))?,
+            ready: Default::default(),
+        })
     }
 }
 
@@ -176,6 +185,8 @@ impl ChunkedFile {
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 struct Blocks {
     reader: file::FileReader,
+    window: std::num::NonZeroUsize,
+    ready: std::vec::IntoIter<covalence_lib_data::Bytes>,
     cas: Arc<dyn Cas>,
 }
 
@@ -187,9 +198,18 @@ impl Blocks {
     }
 
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let block = py
-            .detach(|| self.reader.next_block(self.cas.as_ref()))
-            .map_err(file_error)?;
+        let block = if self.window.get() == 1 {
+            py.detach(|| self.reader.next_block(self.cas.as_ref()))
+                .map_err(file_error)?
+        } else {
+            if self.ready.len() == 0 {
+                self.ready = py
+                    .detach(|| self.reader.next_batch(self.cas.as_ref(), self.window))
+                    .map_err(file_error)?
+                    .into_iter();
+            }
+            self.ready.next()
+        };
         Ok(block.map(|bytes| PyBytes::new(py, &bytes)))
     }
 }

@@ -168,6 +168,14 @@ class VerifiedCas:
         """Store data and require its exact raw BLAKE3 write receipt."""
     def get(self, cid: Cid, /) -> bytes | None:
         """Verify returned bytes against the requested CID, or return None."""
+    def get_many(self, cids: Sequence[Cid], *, max_bytes: int) -> list[bytes | None]:
+        """Read verified blocks in order, returning None for missing entries.
+
+        Send distinct misses together when the upstream supports get_many.
+        Each occurrence, including a cache hit, counts against `max_bytes`.
+        OverflowError means the batch exceeds that limit. No partial result is
+        returned. A client with only get can read a whole block before the check.
+        """
 
 class CachedCas(VerifiedCas):
     """Cache verified reads and writes for one upstream authority.
@@ -185,15 +193,17 @@ def link(value: object, *, profile: Literal["bdasl", "strict"] = "bdasl") -> Cid
     Invalid links or profiles raise ValueError.
     """
 def walk_blocks(
-    client: _CasClient, roots: Iterable[Cid], *, max_blocks: int, max_bytes: int,
+    client: _CasClient, roots: Iterable[Cid], *, max_blocks: int, max_bytes: int, window: int = 1,
 ) -> Iterator[tuple[Cid, bytes]]:
     """Yield each reachable CID and its verified bytes once, in breadth-first order.
 
     Only DRISL blocks are decoded for links. Distinct codecs count separately.
-    The count includes pending links. The byte limit applies after a whole read.
+    The count includes pending links. A positive window above one batches up to
+    that many pending reads within the remaining byte budget. The default reads
+    one block at a time and checks the budget after each read.
     Invalid or exceeded limits raise ValueError. Missing blocks raise StoreError.
     Corrupt blocks or malformed links raise IntegrityError. Earlier blocks
-    may already have been yielded.
+    may already have been yielded. Python provider exceptions propagate unchanged.
     """
 def _put_record(client: _CasClient, value: Value, validated: Value, profile: str) -> Cid: ...
 def _get_record(client: _CasClient, cid: Cid, profile: str) -> Value | None: ...
@@ -1201,12 +1211,13 @@ class ChunkedFile:
         - Failure can leave blocks in the store. Publish the returned manifest
           separately with put_typed or embed its fields in another record.
         """
-    def iter_bytes(self, client: _CasClient) -> Iterator[bytes]:
+    def iter_bytes(self, client: _CasClient, *, window: int = 1) -> Iterator[bytes]:
         """Read one verified block at a time and check the full file by the end.
 
         A missing block raises StoreError. A bad CID, length or digest raises
         IntegrityError. Earlier blocks may already have been yielded. Consume
-        the entire iterator before accepting the file.
+        the entire iterator before accepting the file. A positive window above
+        one prefetches at most that many blocks, never a whole multi-block file.
         """
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...

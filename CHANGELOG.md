@@ -15,6 +15,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Verified and cached clients now forward bounded batch reads. Python exposes
+  `get_many` on both clients and an optional `window` for `walk_blocks` and
+  `ChunkedFile.iter_bytes`. Rust clients enable these reads with the `batch` feature.
+
 ## [0.1.0-dev.17] - 2026-12-18
 
 Python wheels and the source distribution are available on
