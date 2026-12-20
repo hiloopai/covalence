@@ -1033,9 +1033,7 @@ impl PyCas {
     /// Read a checked path in a Prolly map, returning None for an absent key.
     fn map_get(&self, py: Python<'_>, root: &PyCid, key: &[u8]) -> PyResult<Option<PyValue>> {
         let map = covalence_cas_prolly::Map::open(self.inner.clone(), root.dasl()?);
-        py.detach(|| map.get(key))
-            .map(|v| v.map(|inner| PyValue { inner }))
-            .map_err(maps::error)
+        maps::get(py, &map, key)
     }
 
     /// Read all checked history map rows in key order.
@@ -1780,6 +1778,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     files::register(m)?;
     m.add_class::<PyKv>()?;
     m.add_class::<PyCas>()?;
+    m.add_class::<maps::PyProllyMap>()?;
     m.add_class::<vfs::PyVfs>()?;
     m.add_class::<vfs::PyTreeSnapshot>()?;
     #[cfg(unix)]

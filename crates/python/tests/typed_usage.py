@@ -19,6 +19,7 @@ from covalence import (
     Hash,
     IntegrityError,
     Kv,
+    ProllyMap,
     SqliteConnection,
     SqliteCursor,
     SqliteDatabase,
@@ -68,6 +69,19 @@ def use_cids() -> None:
     assert_type(cid.hash, Hash)
     assert_type(cid.digest, bytes)
     assert_type(Hash.from_code(0x12).code, int)
+
+
+def use_map(cas: Cas, event: Cid) -> None:
+    index = ProllyMap(cas)
+    before = assert_type(index.root, Cid)
+    root = assert_type(index.put(b"k", Value(event)), Cid)
+    assert_type(index.get(b"k"), Value | None)
+    assert_type(index.range(end=b"z"), Iterator[tuple[bytes, Value]])
+    assert_type(index.prefix(b"k"), Iterator[tuple[bytes, Value]])
+    assert_type(index.diff(before, root), Iterator[tuple[bytes, Value | None, Value | None]])
+    assert_type(index.apply([(b"a", None), (b"b", Value(None))]), Cid)
+    assert_type(index.delete(b"k"), Cid)
+    ProllyMap(cas, root).verify()
 
 
 def use_values(cid: Cid) -> None:

@@ -1,4 +1,4 @@
-"""The installed type stubs match the runtime, and type-check typical use."""
+"""Check the installed stubs, typical usage and the Python sources."""
 
 import importlib.util
 import os
@@ -13,7 +13,7 @@ import pytest
 TESTS = Path(__file__).resolve().parent
 
 
-def mypy(module, script):
+def mypy(module: str, script: str) -> list[str] | None:
     """A command running mypy's `module`, or None if mypy is not installed.
 
     Uses mypy from this interpreter if it has it, else the `script` on PATH
@@ -26,7 +26,7 @@ def mypy(module, script):
 
 
 class TestStub:
-    def run_mypy(self, cwd: Path, module, script, *args):
+    def run_mypy(self, cwd: Path, module: str, script: str, *args: str) -> None:
         command = mypy(module, script)
         if command is None:
             pytest.skip("mypy is not installed")
@@ -41,15 +41,21 @@ class TestStub:
     def test_stubtest(self, tmp_path: Path) -> None:
         self.run_mypy(tmp_path, "mypy.stubtest", "stubtest", "covalence")
 
-    def test_strict_usage(self, tmp_path: Path) -> None:
+    def check_types(self, cwd: Path, *args: str) -> None:
         self.run_mypy(
-            tmp_path,
+            cwd,
             "mypy",
             "mypy",
-            "--strict",
             "--cache-dir",
             os.devnull,
             "--python-executable",
             sys.executable,
-            str(TESTS / "typed_usage.py"),
+            *args,
         )
+
+    def test_strict_usage(self, tmp_path: Path) -> None:
+        self.check_types(tmp_path, "--strict", str(TESTS / "typed_usage.py"))
+
+    def test_strict_sources(self) -> None:
+        # Keep the installed-wheel checks above independent of the source tree.
+        self.check_types(TESTS.parent, "--config-file", "pyproject.toml")

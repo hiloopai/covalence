@@ -520,6 +520,40 @@ and `ChunkedFile.iter_bytes` call `CasClient.get`, which may fetch a whole
 oversized block before the length check. Set a transport limit if needed.
 Use a client authorized for the entire graph.
 
+### Prolly maps
+
+`ProllyMap` indexes byte keys by the same rules as `Cas.put_map`. The same
+entries give the same root CID regardless of edit order. Each successful
+`put`, `delete` or `apply` advances the handle and returns its root. Batch
+edits must have strictly increasing keys. Use `None` to delete a key and
+`Value(None)` to store null.
+
+```pycon
+>>> from covalence import Cas, ProllyMap, Value
+>>> from covalence.cas import walk_blocks
+>>> store = Cas.memory()
+>>> event = store.put_value({"sequence": 1})
+>>> index = ProllyMap(store)
+>>> before = index.root
+>>> root = index.put(b"events/1", Value(event))
+>>> list(index.diff(before, root)) == [(b"events/1", None, Value(event))]
+True
+>>> fresh = Cas.memory()
+>>> for cid, data in walk_blocks(store, [root], max_blocks=10, max_bytes=4096):
+...     assert fresh.put(data) == cid.to_raw()
+>>> replay = ProllyMap(fresh, root)
+>>> replay.verify()
+>>> next(replay.prefix(b"events/"))[1].to_native() == event
+True
+
+```
+
+Opening a root is lazy. Reads and edits check the nodes they load.
+`verify()` rereads every map node and checks its hash and position in
+the canonical tree. To check linked event payloads as well, exhaust
+`walk_blocks`. The example copies BLAKE3 blocks unchanged and keeps
+the original event link, including its codec.
+
 ### Directory snapshots on Unix
 
 `import_snapshot` and `export_snapshot` work with any synchronous `CasClient`.
@@ -872,7 +906,35 @@ covalence.SqliteError: attempt to write a readonly database (8)
 - `glu build` builds the `covalence` wheel into `target/glu/wheels/`.
 - `glu test` installs it and the test requirements in a fresh venv, then runs
   [pytest boundary tests](https://github.com/hiloopai/covalence/blob/main/crates/python/tests/README.md) and the separate prebuilt SQLite interop lane.
+- With the test requirements installed, run
+  `python -m mypy --config-file crates/python/pyproject.toml` from the repository
+  root. CI runs this strict source check alongside the installed-wheel type
+  checks. It includes new files by default. The configuration lists the
+  older test files still awaiting annotations.
 - Classes are named after the Rust types they wrap.
+
+### Benchmarking Prolly maps
+
+From the repository root, with a virtual environment active, run
+
+```sh
+./bin/glu build --release python
+python -m pip install --force-reinstall target/glu/wheels/covalence-*.whl
+python -I crates/python/benchmarks/prolly.py
+```
+
+The benchmark checks results and reports 11 wall-clock samples per operation
+and their medians in nanoseconds, after one warm-up. It uses 16,384 event
+links, 64 evenly spaced replacements and 256-row scans. Each edit starts
+with the old map in memory. Full builds use prepared sorted rows. The diff
+baseline scans both maps with Python and assumes identical key sets.
+
+Cold runs reopen a read-only SQLite store containing only reachable blocks.
+Setup and copying are untimed. The OS page cache is left alone.
+
+- `cold_verify` checks the tree. `cold_replay` also reads every row.
+- `cold_rebuild` reads every row and bulk-builds the map in fresh memory.
+- `cold_verify_graph` checks the tree and walks all linked event blocks.
 
 ## Documentation
 

@@ -1106,6 +1106,22 @@ fn expand<L: Layout>(items: &mut Vec<Item<L>>, node: Arc<Decoded<L>>, depth: usi
     }
 }
 
+/// The exclusive upper bound for byte keys starting with `prefix`.
+///
+/// Empty prefixes and prefixes of only `0xff` have no upper bound.
+///
+/// ```
+/// use covalence_cas_prolly::prefix_end;
+/// assert_eq!(prefix_end(b"a\xff"), Some(b"b".to_vec()));
+/// assert_eq!(prefix_end(b"\xff"), None);
+/// ```
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&byte| byte != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
 // Native additions stay below the sources used by the CID-pinned WASM verifier.
 #[cfg(all(feature = "live", not(target_arch = "wasm32")))]
 pub mod live;

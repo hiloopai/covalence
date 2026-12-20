@@ -5,7 +5,6 @@ from os import PathLike
 from pathlib import Path
 from types import GenericAlias
 from typing import (
-    Any,
     BinaryIO,
     ClassVar,
     Literal,
@@ -56,6 +55,7 @@ __all__ = [
     "MemoryLruCache",
     "NoopCache",
     "OciChecker",
+    "ProllyMap",
     "SchemaError",
     "SqliteConnection",
     "SqliteCursor",
@@ -217,7 +217,8 @@ _BytesLike: TypeAlias = bytes | bytearray
 _SqlValue: TypeAlias = None | int | float | str | bytes
 _SqlParameters: TypeAlias = Sequence[_SqlValue | bytearray] | Mapping[str, _SqlValue | bytearray]
 _DigestAlgorithms: TypeAlias = Literal["sha256", "blake3", "both"]
-_NativeInput: TypeAlias = None | bool | int | str | _BytesLike | Cid | Value | list[Any] | tuple[Any, ...] | dict[str, Any]
+_Item = TypeVar("_Item")
+_NativeInput: TypeAlias = None | bool | int | str | _BytesLike | Cid | Value | list[_Item] | tuple[_Item, ...] | dict[str, _Item]
 _Native: TypeAlias = None | bool | int | str | bytes | Cid | list[_Native] | dict[str, _Native]
 
 class _BinaryReader(Protocol):
@@ -550,7 +551,7 @@ class Value:
     >>> value.to_json()
     '{"a":[1,{"$bytes":"eA"}]}'
     """
-    def __new__(cls, value: _NativeInput) -> Self: ...
+    def __new__(cls, value: _NativeInput[_Item]) -> Self: ...
     @property
     def kind(self) -> Literal["null", "bool", "integer", "bytes", "string", "list", "map", "link"]:
         """The kind of value, as a string.
@@ -707,7 +708,7 @@ class Blob:
         """
     def __copy__(self) -> Self:
         """A blob of the same class over the same source."""
-    def __deepcopy__(self, memo: dict[int, Any], /) -> Self:
+    def __deepcopy__(self, memo: dict[int, object], /) -> Self:
         """A blob of the same class over the same source: blobs are read-only."""
 
 @final
@@ -740,7 +741,7 @@ class BlobFact(Blob, Fact):
         """
     def __copy__(self) -> Self:
         """A fact over the same source."""
-    def __deepcopy__(self, memo: dict[int, Any], /) -> Self:
+    def __deepcopy__(self, memo: dict[int, object], /) -> Self:
         """A fact over the same source: facts are read-only."""
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
@@ -876,7 +877,7 @@ class Cas:
         them in one transaction; others store them one at a time. On an
         error, some may be stored.
         """
-    def put_value(self, value: _NativeInput, *, profile: Literal["strict", "bdasl"] = "strict") -> Cid:
+    def put_value(self, value: _NativeInput[_Item], *, profile: Literal["strict", "bdasl"] = "strict") -> Cid:
         """Store the DRISL encoding of `value` and return its DRISL CID.
 
         `profile` is `"strict"` by default. Pass `"bdasl"` to allow BLAKE3 links.
@@ -1020,6 +1021,51 @@ class Cas:
         """Whatever the store counts, for debugging: None or a dict."""
 
 @final
+class ProllyMap:
+    """A Prolly map of ordered byte keys and DASL values on a Cas.
+
+    Omit root to store an empty map. Opening a DRISL BLAKE3 root does no I/O.
+    Successful edits advance this handle. Earlier roots and iterators keep
+    their original entries. Missing nodes raise StoreError and invalid nodes
+    raise IntegrityError, including during iteration.
+    """
+    def __new__(cls, cas: Cas, root: Cid | None = None) -> Self: ...
+    @property
+    def root(self) -> Cid:
+        """The CID of the current map root."""
+    def put(self, key: bytes, value: Value) -> Cid:
+        """Insert or replace a value and return the resulting root CID."""
+    def delete(self, key: bytes) -> Cid:
+        """Remove a key if present and return the resulting root CID."""
+    def apply(self, edits: Sequence[tuple[bytes, Value | None]]) -> Cid:
+        """Apply (key, value) edits and return the resulting root CID.
+
+        Keys must strictly increase or ValueError is raised. None removes a
+        key. Value(None) stores null. A failed batch leaves root unchanged.
+        """
+    def get(self, key: bytes) -> Value | None:
+        """Return the value at key, or None if absent."""
+    def range(self, start: bytes | None = None, end: bytes | None = None) -> Iterator[tuple[bytes, Value]]:
+        """Yield (key, value) in byte order from start inclusive to end exclusive.
+
+        Omit either bound to leave that side open.
+        """
+    def prefix(self, prefix: bytes) -> Iterator[tuple[bytes, Value]]:
+        """Yield (key, value) in byte order for keys beginning with prefix."""
+    def diff(self, old_root: Cid, new_root: Cid | None = None) -> Iterator[tuple[bytes, Value | None, Value | None]]:
+        """Yield changed (key, old, new) triples in byte order on this store.
+
+        new_root defaults to the current root. None marks absence on either
+        side. Equal subtrees are skipped without reading their blocks.
+        """
+    def verify(self) -> None:
+        """Reread every map node and check its CID and canonical tree structure.
+
+        Links inside values are preserved. Use covalence.cas.walk_blocks to
+        also check the blocks they name.
+        """
+
+@final
 class Vfs:
     """An immutable filesystem tree in a Cas, using the candidate filesystem profile.
 
@@ -1153,7 +1199,9 @@ class LeanExport:
 def lean_olean_facts(module: str, parts: list[Path]) -> str:
     """Decode local-module facts from the explicitly supplied ordered object-file parts."""
 
-def olean_facts(module: str, path: str | Path) -> dict[str, Any]:
+_Json: TypeAlias = None | bool | int | float | str | list[_Json] | dict[str, _Json]
+
+def olean_facts(module: str, path: str | Path) -> dict[str, _Json]:
     """Read local-module facts, including sibling server and private parts.
 
     Use only trusted compiler artifacts. Semantic decoding has no traversal

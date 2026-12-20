@@ -17,6 +17,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Python `ProllyMap` edits CAS maps incrementally, streams ordered ranges,
+  prefixes and differences between roots, and verifies stored map nodes.
 - Verified and cached clients now forward bounded batch reads. Python exposes
   `get_many` on both clients and an optional `window` for `walk_blocks` and
   `ChunkedFile.iter_bytes`. Rust clients enable these reads with the `batch` feature.

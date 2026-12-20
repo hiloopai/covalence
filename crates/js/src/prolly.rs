@@ -1,5 +1,6 @@
 use std::{ops::Bound, sync::Arc};
 
+pub(crate) use covalence_cas_prolly::prefix_end;
 use covalence_cas_prolly::{Layout, LexiconLayout, LexiconTree, Node};
 use covalence_cas_trait::Get;
 use covalence_lib_cid::{Bdasl, Cid, Format};
@@ -60,13 +61,6 @@ pub(crate) fn entry(key: &[u8], value: &Value) -> JsValue {
         ("value", dasl::to_js(value)),
     ])
     .into()
-}
-
-pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let last = prefix.iter().rposition(|&byte| byte != u8::MAX)?;
-    let mut end = prefix[..=last].to_vec();
-    end[last] += 1;
-    Some(end)
 }
 
 pub(crate) fn bounds<'a>(

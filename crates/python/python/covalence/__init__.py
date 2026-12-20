@@ -18,6 +18,10 @@ from ._native import (
     Hash,
     IntegrityError,
     Kv,
+    LeanExport,
+    LeanGraphDatabase,
+    LeanGraphView,
+    ProllyMap,
     SchemaError,
     SqliteConnection,
     SqliteCursor,
@@ -69,6 +73,10 @@ __all__ = [
     "Hash",
     "IntegrityError",
     "Kv",
+    "LeanExport",
+    "LeanGraphDatabase",
+    "LeanGraphView",
+    "ProllyMap",
     "SchemaError",
     "SqliteConnection",
     "SqliteCursor",
@@ -90,8 +98,3 @@ if _os.name == "posix":
     from ._native import TreeSnapshot as TreeSnapshot
 
     __all__ += ["TreeSnapshot", "tree"]
-from ._native import LeanGraphDatabase, LeanGraphView
-__all__ += ["LeanGraphDatabase", "LeanGraphView"]
-
-from ._native import LeanExport
-__all__ += ["LeanExport"]
