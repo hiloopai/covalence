@@ -5,6 +5,7 @@ mod archives;
 mod atomic;
 mod blobs;
 mod builds;
+mod demand;
 mod dependencies;
 pub mod error;
 mod gc;

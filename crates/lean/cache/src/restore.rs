@@ -461,6 +461,7 @@ pub(crate) fn restore(
                 "Lake cache: built the targets in {:.1} s",
                 phase.elapsed().as_secs_f64()
             );
+            crate::demand::report();
         }
         Ok(())
     })
@@ -565,7 +566,7 @@ fn fetch(store: &Blobs, cid: &Sha256, path: &Path) -> Result<Option<u64>> {
         .parent()
         .ok_or_else(|| invalid("artifact has no parent"))?;
     let mut pending = tempfile::NamedTempFile::new_in(parent).operation("stage Lake artifact")?;
-    let Some(bytes) = store.get_to(cid, &mut pending)? else {
+    let Some(bytes) = crate::demand::body(|| store.get_to(cid, &mut pending))? else {
         eprintln!("{cid} is missing from the pool");
         return Ok(None);
     };

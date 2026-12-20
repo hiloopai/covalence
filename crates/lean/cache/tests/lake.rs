@@ -1477,7 +1477,24 @@ fn any_host_shares_what_its_lake_built_by_input_hash() {
     );
     // Another host takes those outputs through Lake's lookups.
     fixture.reset_local();
-    let restored = log(&checked(fixture.cli("get").args(["--", "Demo"])));
+    let output = checked(fixture.cli("get").args(["--", "Demo"]));
+    let restored = log(&output);
+    let prefix = "Lake cache: demand v1 ";
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(prefix));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut summaries = stderr.lines().filter_map(|s| s.strip_prefix(prefix));
+    let fields = summaries
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap();
+            (key, value.parse::<u64>().unwrap())
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert!(summaries.next().is_none());
+    assert!(fields["gets"] >= fields["hits"] && fields["hits"] > 0);
+    assert!(fields["bytes"] > 0 && fields["peak"] > 0);
     assert!(!restored.contains("Built Demo"), "rebuilt: {restored}");
     let fetched = restored
         .lines()
@@ -1489,6 +1506,7 @@ fn any_host_shares_what_its_lake_built_by_input_hash() {
         })
         .unwrap_or_else(|| panic!("no fetch count: {restored}"));
     assert!(fetched > 0, "{restored}");
+    assert_eq!(fields["records"], fetched as u64);
 }
 
 #[test]

@@ -362,7 +362,10 @@ pub(crate) fn serve(
     artifacts: &Path,
 ) -> Result<bool> {
     let key = key(scope, package, input)?;
-    let Some(bytes) = kv.get(key.as_bytes()).map_err(store_error("read output"))? else {
+    let started = Instant::now();
+    let response = kv.get(key.as_bytes());
+    crate::demand::lookup(started.elapsed());
+    let Some(bytes) = response.map_err(store_error("read output"))? else {
         return Ok(false);
     };
     let entry: Entry = json(&bytes)?;
@@ -388,7 +391,7 @@ pub(crate) fn serve(
                 .parse()
                 .map_err(|_| invalid(format!("output {key} names an invalid CID")))?;
             let mut bytes = Vec::new();
-            if blobs.get_to(&cid, &mut bytes)?.is_none() {
+            if crate::demand::body(|| blobs.get_to(&cid, &mut bytes))?.is_none() {
                 return Ok(false);
             }
             bytes
@@ -396,9 +399,11 @@ pub(crate) fn serve(
         crate::archives::validate_input(&bytes, name, input)?;
         archives.insert(name, bytes);
     }
+    let mut local = 0;
     for (name, cid) in &entry.artifacts {
         let target = artifacts.join(name);
         if target.is_file() {
+            local += 1;
             continue;
         }
         let cid: Sha256 = cid
@@ -409,7 +414,7 @@ pub(crate) fn serve(
             pending
                 .write_all(bytes)
                 .operation("stage checked archive")?;
-        } else if blobs.get_to(&cid, &mut pending)?.is_none() {
+        } else if crate::demand::body(|| blobs.get_to(&cid, &mut pending))?.is_none() {
             // Expired before its entry: a miss, and Lake builds.
             return Ok(false);
         }
@@ -443,6 +448,7 @@ pub(crate) fn serve(
         .persist(path)
         .map_err(|error| error.error)
         .operation("place Lake outputs")?;
+    crate::demand::installed(entry.artifacts.len(), local);
     Ok(true)
 }
 
@@ -513,6 +519,7 @@ impl Service {
             .join("artifacts")
             .canonicalize()
             .operation("locate artifact directory")?;
+        crate::demand::start();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (kv, artifacts) = (kv.clone(), artifacts.clone());
