@@ -15,13 +15,25 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.18] - 2026-12-20
+
+Python wheels and the source distribution are available on
+[GitHub](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.18).
+
 ### Added
 
-- Python `ProllyMap` edits CAS maps incrementally, streams ordered ranges,
-  prefixes and differences between roots, and verifies stored map nodes.
+- Python `ProllyMap` supports incremental edits, ordered range and prefix
+  scans, and streaming diffs between roots. To replay a map in a fresh
+  store, copy its blocks, reopen the root and call `verify()` to check
+  every map node.
 - Verified and cached clients now forward bounded batch reads. Python exposes
   `get_many` on both clients and an optional `window` for `walk_blocks` and
   `ChunkedFile.iter_bytes`. Rust clients enable these reads with the `batch` feature.
+
+### Changed
+
+- The Lean cache reads imports and includes together to avoid rereading
+  most source files when selecting build targets affected by a change.
 
 ## [0.1.0-dev.17] - 2026-12-18
 
@@ -910,7 +922,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.17...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.18...HEAD
+[0.1.0-dev.18]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.17...python-v0.1.0-dev.18
 [0.1.0-dev.17]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.16...python-v0.1.0-dev.17
 [0.1.0-dev.16]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.15...python-v0.1.0-dev.16
 [0.1.0-dev.15]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.14...python-v0.1.0-dev.15

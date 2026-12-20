@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-memory"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-prolly"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-trait",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-trait"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-dasl",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cid"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "blake3",
  "covalence-lib-data",
@@ -307,14 +307,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cli"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "covalence-lib-dasl"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-data",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-data"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-error"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "miette",
  "snafu",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-rand"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "getrandom",
  "rand",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-sqlite"
-version = "0.1.0-dev.17"
+version = "0.1.0-dev.18"
 dependencies = [
  "covalence-lib-data",
  "covalence-lib-error",
