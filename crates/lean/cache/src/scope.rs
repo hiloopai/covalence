@@ -120,15 +120,19 @@ struct Package {
     config: String,
 }
 
-/// The modules reachable from the targets, with their files and imports.
+/// The modules reachable from the targets and their imports.
 #[derive(Default)]
 struct Graph {
-    files: BTreeMap<String, PathBuf>,
     imports: BTreeMap<String, Vec<String>>,
 }
 
 impl Graph {
-    fn add(&mut self, sources: &Sources, start: impl IntoIterator<Item = String>) -> Result<()> {
+    fn add(
+        &mut self,
+        sources: &Sources,
+        start: impl IntoIterator<Item = String>,
+        mut on_source: impl FnMut(&str, &Path, &str),
+    ) -> Result<()> {
         let mut queue: VecDeque<String> = start.into_iter().collect();
         while let Some(module) = queue.pop_front() {
             if self.imports.contains_key(&module) {
@@ -141,8 +145,8 @@ impl Graph {
             let source = fs::read_to_string(&path).operation(format!("read {}", path.display()))?;
             let found = imports(&source);
             queue.extend(found.iter().cloned());
-            self.imports.insert(module.clone(), found);
-            self.files.insert(module, normal(&path));
+            on_source(&module, &path, &source);
+            self.imports.insert(module, found);
         }
         Ok(())
     }
@@ -224,13 +228,6 @@ fn narrow(
             }
         })
         .collect();
-    let mut graph = Graph::default();
-    for kind in &kinds {
-        if let Target::Library(modules) | Target::Modules(modules) = kind {
-            graph.add(&sources, modules.iter().cloned())?;
-        }
-    }
-
     let mut seeds = BTreeSet::new();
     let mut attributed = BTreeSet::new();
     for path in changed {
@@ -249,15 +246,33 @@ fn narrow(
             }
         }
     }
-    for (module, file) in &graph.files {
-        let source = fs::read_to_string(file).operation(format!("read {}", file.display()))?;
+    let mut track_includes = |module: &str, file: &Path, source: &str| {
         let dir = file.parent().unwrap_or(file);
-        for included in includes(&source) {
+        for included in includes(source) {
             if let Some(path) = changed.get(&normal(&dir.join(included))) {
-                seeds.insert(module.clone());
+                seeds.insert(module.to_owned());
                 attributed.insert(path);
             }
         }
+    };
+    let mut graph = Graph::default();
+    let mut reread = BTreeMap::new();
+    for kind in &kinds {
+        if let Target::Library(modules) | Target::Modules(modules) = kind {
+            graph.add(&sources, modules.iter().cloned(), |module, path, source| {
+                // Removing .. across a symlink can name a different file. Preserve
+                // the normalized include read and its error order for those paths.
+                if path.components().any(|part| part == Component::ParentDir) {
+                    reread.insert(module.to_owned(), normal(path));
+                } else {
+                    track_includes(module, path, source);
+                }
+            })?;
+        }
+    }
+    for (module, file) in reread {
+        let source = fs::read_to_string(&file).operation(format!("read {}", file.display()))?;
+        track_includes(&module, &file, &source);
     }
     for package in &packages {
         for (library, needs) in needs(&package.config, &package.dir) {
@@ -272,7 +287,8 @@ fn narrow(
             if !reached.is_empty() {
                 attributed.extend(reached);
                 let modules = sources.target_modules(&package.config, &package.dir, &library);
-                graph.add(&sources, modules.iter().cloned())?;
+                // Only the original target graph can attribute included files.
+                graph.add(&sources, modules.iter().cloned(), |_, _, _| {})?;
                 seeds.extend(modules);
             }
         }
@@ -316,7 +332,9 @@ fn narrow(
                 let hit: BTreeSet<&str> = modules
                     .iter()
                     .map(String::as_str)
-                    .filter(|module| affected.contains(module) && graph.files.contains_key(*module))
+                    .filter(|module| {
+                        affected.contains(module) && graph.imports.contains_key(*module)
+                    })
                     .collect();
                 let implied: BTreeSet<&str> = hit
                     .iter()
@@ -453,15 +471,19 @@ mod tests {
         dir
     }
 
-    fn run(dir: &tempfile::TempDir, excludes: &[&str]) -> Vec<String> {
+    fn project(dir: &tempfile::TempDir) -> Project {
         let root = dir.path().canonicalize().unwrap();
-        let project = Project {
+        Project {
             record: root.join("build/lake-cache"),
             root,
             repository: "example/demo".into(),
             workspace: String::new(),
             lean: Default::default(),
-        };
+        }
+    }
+
+    fn run(dir: &tempfile::TempDir, excludes: &[&str]) -> Vec<String> {
+        let project = project(dir);
         let excludes: Vec<String> = excludes.iter().map(|e| (*e).to_owned()).collect();
         let targets: Vec<String> = ["Demo", "Self", "tool"].map(String::from).into();
         let (narrowed, _) = narrow(
@@ -506,6 +528,51 @@ mod tests {
     }
 
     #[test]
+    fn only_an_original_reader_can_attribute_an_include() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        let reader = r#"def x := include_bytes "../docs/guide.md""#;
+        write(root, "self/Self.lean", reader);
+        let mut changed = BTreeSet::from([root.join("docs/guide.md")]);
+        let (targets, _) = narrow(&project, &changed, &ALL.map(String::from)).unwrap();
+        assert_eq!(targets, ["+Self"]);
+
+        // Self now enters only through needs. The guide must still cause full scope.
+        changed.insert(root.join("records/a.toml"));
+        let (targets, reason) = narrow(&project, &changed, &["Demo".into()]).unwrap();
+        assert_eq!(targets, ["Demo"]);
+        assert!(reason.unwrap().contains("guide.md is no module"));
+    }
+
+    #[test]
+    fn includes_use_normalized_paths_and_report_errors_in_module_order() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        let config = "name = \"demo\"\nsrcDir = \"link/../src\"\n";
+        write(root, "lakefile.toml", config);
+        fs::create_dir_all(root.join("deep/inner")).unwrap();
+        std::os::unix::fs::symlink("deep/inner", root.join("link")).unwrap();
+        let reader = r#"def x := include_str "../data/table.txt""#;
+        write(root, "deep/src/A.lean", "");
+        write(root, "deep/src/Z.lean", reader);
+        write(root, "src/A.lean", reader);
+        write(root, "src/Z.lean", "");
+        let changed = BTreeSet::from([root.join("data/table.txt")]);
+        let select = || narrow(&project, &changed, &["+Z".into(), "+A".into()]);
+        assert_eq!(select().unwrap().0, ["+A"]);
+
+        fs::remove_dir_all(root.join("src")).unwrap();
+        let Error::Io { operation, source } = select().unwrap_err() else {
+            panic!("expected a normalized source read error");
+        };
+        let first = root.join("src/A.lean");
+        assert_eq!(operation, format!("read {}", first.display()));
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn a_needs_input_reaches_its_library() {
         let dir = workspace();
         write(dir.path(), "records/b.toml", "y = 2\n");
@@ -538,14 +605,7 @@ mod tests {
     #[test]
     fn options_are_rejected() {
         let dir = workspace();
-        let root = dir.path().canonicalize().unwrap();
-        let project = Project {
-            record: root.join("build/lake-cache"),
-            root,
-            repository: "example/demo".into(),
-            workspace: String::new(),
-            lean: Default::default(),
-        };
+        let project = project(&dir);
         assert!(scope(&project, "HEAD", &[], &["--wfail".into()]).is_err());
         assert!(scope(&project, "HEAD", &[], &[]).is_err());
     }
