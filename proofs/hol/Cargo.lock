@@ -132,7 +132,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "covalence-lib-cid"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "bao-tree",
  "blake3",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-dasl"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-data",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-data"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-error"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "miette",
  "snafu",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-num"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "covalence-lib-error",
  "num-bigint",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-rand"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "getrandom",
  "rand",
@@ -199,21 +199,21 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-serde"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "covalence-lib-term"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "covalence-lib-dasl",
 ]
 
 [[package]]
 name = "covalence-math-hol"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-dasl",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-math-list"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "covalence-math-hol",
  "covalence-math-nat",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-math-nat"
-version = "0.1.0-dev.18"
+version = "0.1.0-dev.19"
 dependencies = [
  "base64",
  "covalence-lib-cid",

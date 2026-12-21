@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.19] - 2026-12-21
+
+Python wheels and the source distribution are available on
+[GitHub](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.19).
+
 ### Added
 
 - Rust `covalence-cas-client` and Python `covalence.cas` can exchange
@@ -28,6 +33,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   `covalence-cas-history` and Python's `covalence.events.EventIndex` track
   ordered events and the latest link per subject. Append a page, compare
   pinned roots or replay verified records.
+- The Rust `cov-lake-cache` tool can use a local directory as an offline
+  pool. `put --outputs-only` publishes complete outputs and reports each
+  outcome in `outputs.json`. Targeted restores can report cache hits and
+  bytes read.
 
 ## [0.1.0-dev.18] - 2026-12-20
 
@@ -936,7 +945,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.18...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.19...HEAD
+[0.1.0-dev.19]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.18...python-v0.1.0-dev.19
 [0.1.0-dev.18]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.17...python-v0.1.0-dev.18
 [0.1.0-dev.17]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.16...python-v0.1.0-dev.17
 [0.1.0-dev.16]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.15...python-v0.1.0-dev.16
