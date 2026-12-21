@@ -17,6 +17,7 @@ use covalence_lib_serde::{Deserialize, Serialize};
 
 pub mod commoncrawl;
 mod delta;
+pub mod events;
 pub mod osm;
 pub mod wikipedia;
 

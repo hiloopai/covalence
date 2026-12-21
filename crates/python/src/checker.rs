@@ -10,7 +10,7 @@ use covalence_lib_python::pyo3::{
     types::{PyDict, PyInt, PyMapping, PyMappingProxy, PyTuple, PyType},
 };
 
-use crate::{PyCid, PyValue, fail, to_native};
+use crate::{PyCid, PyValue, fail, mapping, to_native};
 
 type Links = BTreeMap<String, Cid<Bdasl>>;
 
@@ -22,23 +22,6 @@ fn integer(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
 
 fn link(obj: &Bound<'_, PyAny>) -> PyResult<Cid<Bdasl>> {
     obj.extract::<PyRef<'_, PyCid>>()?.dasl()
-}
-
-fn mapping<'py, T>(
-    items: Option<&Bound<'py, PyMapping>>,
-    extract: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
-) -> PyResult<BTreeMap<String, T>> {
-    let Some(items) = items else {
-        return Ok(BTreeMap::new());
-    };
-    items
-        .items()?
-        .iter()
-        .map(|pair| {
-            let (name, value) = pair.extract::<(String, Bound<'py, PyAny>)>()?;
-            Ok((name, extract(&value)?))
-        })
-        .collect()
 }
 
 fn links<'py>(py: Python<'py>, items: &Links) -> PyResult<Bound<'py, PyMappingProxy>> {

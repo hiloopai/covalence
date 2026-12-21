@@ -6,6 +6,7 @@ mod config;
 mod digest;
 mod directory;
 mod errors;
+mod events;
 mod files;
 mod history;
 mod lean;
@@ -20,7 +21,7 @@ mod tree;
 mod vfs;
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     fs::{File, Permissions},
     hash::{Hash, Hasher},
     io::{self, BufReader, Seek},
@@ -45,7 +46,9 @@ use pyo3::{
     intern,
     prelude::*,
     pybacked::{PyBackedBytes, PyBackedStr},
-    types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyString, PyTuple},
+    types::{
+        PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
+    },
 };
 
 use crate::errors::{Class, raise, raise_as};
@@ -459,6 +462,23 @@ fn feed(builder: &mut Builder, obj: &Bound<'_, PyAny>) -> PyResult<()> {
         PyTypeError::new_err(format!("{name} cannot be a DASL value"))
     })?;
     push(Event::Bytes(&bytes))
+}
+
+fn mapping<'py, T>(
+    items: Option<&Bound<'py, PyMapping>>,
+    extract: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<BTreeMap<String, T>> {
+    let Some(items) = items else {
+        return Ok(BTreeMap::new());
+    };
+    items
+        .items()?
+        .iter()
+        .map(|pair| {
+            let (name, value) = pair.extract::<(String, Bound<'py, PyAny>)>()?;
+            Ok((name, extract(&value)?))
+        })
+        .collect()
 }
 
 fn to_native(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
@@ -1774,6 +1794,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCid>()?;
     m.add_class::<PyValue>()?;
     checker::add(m)?;
+    events::add(m)?;
     cache::register(m)?;
     clients::register(m)?;
     files::register(m)?;

@@ -21,6 +21,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   a host filesystem. It uses the Rust codec and checks CAS writes and reads.
   Rust `Directory::block` and `Directory::from_block` expose the encoded
   block and recognize directories among verified blocks.
+- Rust's `EventIndex` trait and `ProllyEventIndex` implementation in
+  `covalence-cas-history` and Python's `covalence.events.EventIndex` track
+  ordered events and the latest link per subject. Append a page, compare
+  pinned roots or replay verified records.
 
 ## [0.1.0-dev.18] - 2026-12-20
 

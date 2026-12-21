@@ -554,6 +554,62 @@ the canonical tree. To check linked event payloads as well, exhaust
 `walk_blocks`. The example copies BLAKE3 blocks unchanged and keeps
 the original event link, including its codec.
 
+### Ordered events and subject heads
+
+`covalence.events.EventIndex` binds the Rust Prolly implementation of the
+`EventIndex` trait. It pins a map on a native `Cas`. Each
+page of consecutive `(position, cid)` pairs produces a new root. The
+original handle stays pinned. A callback receives the position, CID and
+verified DRISL value and returns a subject and a result for replay.
+
+```pycon
+>>> from covalence import Cas, ProllyMap
+>>> from covalence.events import EventIndex
+>>> store = Cas.memory()
+>>> def project(position, cid, value):
+...     event = value.to_native()
+...     return event["sensor"], (position, event["reading"])
+>>> a = store.put_value({"sensor": "east", "reading": 21})
+>>> b = store.put_value({"sensor": "east", "reading": 22})
+>>> empty = EventIndex(store, metadata={"log": "temperatures"})
+>>> first = EventIndex(store, empty.append([(1, a)], project))
+>>> first.check_anchor((1, a))
+>>> root = first.append([(2, b)], project)
+>>> ProllyMap(store, root).verify()
+>>> head = EventIndex(store, root, metadata={"log": "temperatures"})
+>>> list(head.range(1, 2)) == [(1, a)]
+True
+>>> list(head.prefix("ea")) == [("east", b)]
+True
+>>> head.replay(project)
+[(1, 21), (2, 22)]
+
+```
+
+The wire layout uses three kinds of keys.
+
+- The empty key holds a DASL map with the last `position` (zero when
+  empty) alongside the caller's metadata fields.
+- `event_key(position)` is `b"e/"` followed by eight big-endian bytes.
+  Positions run from one to `2**63 - 1` to fit the cursor’s DASL integer.
+  Each value is a DRISL BLAKE3 event link.
+- `subject_key(subject)` is `b"s/"` followed by the exact UTF-8 subject.
+  Its value is the last event link for that subject.
+
+Reads are lazy. `head.diff(previous_root)` yields native
+`(key, old, new)` changes and requires matching metadata. To extend a
+trusted index from a journal, compare its last row with `check_anchor`
+and supply only new events. Append checks the page before applying one
+sorted batch. Use `ProllyMap(store, root).verify()` after the last page
+to check reused map nodes before publishing the CID.
+
+For cold replay, copy reachable blocks as in the preceding example.
+`replay` verifies the map, reads each event, rejects gaps and duplicate
+CIDs, and compares every subject head with the history. It returns a
+list only after all checks pass. The callback decides how to validate
+the schema, compare journal records and check application identities or
+required payloads. Use `VerifiedCas.get` to check a payload by CID.
+
 ### Directory snapshots on Unix
 
 `import_snapshot` and `export_snapshot` work with any synchronous `CasClient`.

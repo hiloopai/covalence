@@ -46,6 +46,7 @@ __all__ = [
     "DigestAccumulator",
     "DigestResult",
     "Error",
+    "EventIndex",
     "Hash",
     "IntegrityError",
     "Kv",
@@ -53,6 +54,7 @@ __all__ = [
     "LeanGraphDatabase",
     "LeanGraphView",
     "MemoryLruCache",
+    "MissingEventError",
     "NoopCache",
     "OciChecker",
     "ProllyMap",
@@ -73,12 +75,14 @@ __all__ = [
     "__version__",
     "config",
     "digest_fileobj",
+    "event_key",
     "get_export",
     "lean_graph_extract",
     "lean_olean_facts",
     "link",
     "olean_facts",
     "put_export",
+    "subject_key",
     "walk_blocks",
 ]
 
@@ -294,6 +298,8 @@ class SqliteError(Error):
     """SQLite refused a statement or a database."""
 class StoreError(Error, OSError):
     """The storage under a store failed."""
+class MissingEventError(StoreError):
+    """The store returned no block for an event link."""
 class DeniedError(StoreError, PermissionError):
     """The store lacks credentials or refused access."""
 class UnavailableError(StoreError, ConnectionError):
@@ -1079,6 +1085,58 @@ class Cas:
         """What the store says about itself, for debugging: None or a dict."""
     def stats(self) -> _Native:
         """Whatever the store counts, for debugging: None or a dict."""
+
+def event_key(position: int) -> bytes:
+    """Encode an unsigned 64-bit position as e/ and eight big-endian bytes."""
+def subject_key(subject: str) -> bytes:
+    """Encode a subject or subject prefix as s/ and its exact UTF-8 bytes."""
+
+_Project: TypeAlias = Callable[[int, Cid, Value], tuple[str, _Item]]
+
+@final
+class EventIndex:
+    """Read a pinned event index or create an empty one on a native Cas.
+
+    Supply metadata when opening a root to require an exact match.
+    Only the field "position" is reserved. Positions start at one.
+
+    Append and replay raise MissingEventError on an absent event block.
+    Corrupt records or inconsistent subject heads raise IntegrityError.
+    Callback exceptions propagate unchanged.
+    """
+    def __new__(cls, cas: Cas, root: Cid | None = None, *, metadata: Mapping[str, object] | None = None) -> Self: ...
+    @property
+    def root(self) -> Cid:
+        """The immutable Prolly map root."""
+    @property
+    def position(self) -> int:
+        """The last indexed position, or zero for an empty history."""
+    @property
+    def metadata(self) -> Value:
+        """The cursor fields other than position, as a DASL map."""
+    def check_anchor(self, anchor: tuple[int, Cid] | None) -> None:
+        """Require a matching last (position, CID), or None for an empty history."""
+    def append(self, rows: Iterable[tuple[int, Cid]], project: _Project[object]) -> Cid:
+        """Check a contiguous page and return a new root, leaving this one pinned.
+
+        For each verified record, project(position, cid, value) returns
+        (subject, result). Only the subject is indexed. The last link for
+        each subject wins. Earlier history is trusted. Supply new event CIDs.
+        """
+    def range(self, start: int = 1, end: int | None = None) -> Iterator[tuple[int, Cid]]:
+        """Yield event links in [start, end) in append order."""
+    def prefix(self, subject: str = "") -> Iterator[tuple[str, Cid]]:
+        """Yield the latest links for matching subjects in UTF-8 byte order."""
+    def diff(self, previous: Cid) -> Iterator[tuple[bytes, Value | None, Value | None]]:
+        """Stream changes from a root with the same metadata, skipping equal subtrees."""
+    def replay(self, project: _Project[_Item]) -> list[_Item]:
+        """Check the entire index and return projected results in append order.
+
+        Checks every map node, event block, position and subject head.
+        Duplicate event CIDs are rejected. Use project to check the event
+        schema, application identities and any required linked payloads.
+        Keep callback effects local until replay succeeds.
+        """
 
 @final
 class ProllyMap:

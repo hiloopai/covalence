@@ -11,3 +11,7 @@ replays a trusted adapter in a scratch store and checks that the original
 store has the complete derived graph. Readers assume the caller has checked
 the manifest. The [format guide](../../python/history.md) describes the
 Wikipedia, Common Crawl and OpenStreetMap profiles.
+
+For ordered event logs, the [`events`] module indexes verified records and
+the latest link per subject under one immutable root. The caller supplies
+the event schema in a callback.
