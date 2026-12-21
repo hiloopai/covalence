@@ -72,6 +72,11 @@ Rust callers can also open a separate block endpoint with
 to the configured base URL. Each PUT requires a 201 response and a verified
 GET. The CLI never derives an authenticated endpoint from a tag.
 
+Batches run serially by default. `HttpCas::with_read_concurrency` configures
+a shared pool for both read and write batches. Each write waits for its
+verified GET on the same worker. Receipts follow input order. If a batch
+fails, some blocks may have been stored.
+
 The library accepts a borrowed store, including an in-memory store. It checks
 BLAKE3 facts and validates DRISL with the BDASL decoding profile, the
 BLAKE3-linked variant. Object resolution checks the commit header or snapshot,

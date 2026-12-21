@@ -33,7 +33,7 @@ pub struct HttpCas {
     origin: String,
     max_bytes: u64,
     agent: Agent,
-    readers: Option<Arc<ThreadPool>>,
+    workers: Option<Arc<ThreadPool>>,
     authorization: Option<HeaderValue>,
 }
 
@@ -45,8 +45,8 @@ pub enum HttpError {
     /// The block endpoint or bearer credential is invalid.
     #[snafu(display("invalid CAS endpoint or bearer credential"))]
     InvalidConfig,
-    /// The batch reader pool could not start.
-    #[snafu(display("HTTP CAS reader pool failed: {source}"))]
+    /// The batch worker pool could not start.
+    #[snafu(display("HTTP CAS worker pool failed: {source}"))]
     Pool {
         /// The thread creation error.
         source: rayon::ThreadPoolBuildError,
@@ -167,15 +167,16 @@ impl HttpCas {
             origin,
             max_bytes,
             agent: Self::agent(https_only, None),
-            readers: None,
+            workers: None,
             authorization: None,
         }
     }
 
-    /// Size the shared worker and idle connection pools for blocking batch reads.
+    /// Size the shared worker and idle connection pools for blocking batches.
     ///
-    /// Clones share this limit across concurrent batches. Single GETs and
-    /// write verification run on the calling thread outside the batch pool.
+    /// Clones share this limit across read and write batches. Each write
+    /// occupies one worker through its verified GET. Single reads and
+    /// writes run outside the pool.
     pub fn with_read_concurrency(
         mut self,
         max_concurrency: NonZeroUsize,
@@ -188,7 +189,7 @@ impl HttpCas {
             .num_threads(n)
             .build()
             .map_err(|source| HttpError::Pool { source })?;
-        self.readers = Some(Arc::new(pool));
+        self.workers = Some(Arc::new(pool));
         self.agent = Self::agent(self.agent.config().https_only(), Some(n));
         Ok(self)
     }
@@ -390,6 +391,14 @@ impl Put for HttpCas {
         self.check_upload(bytes.len() as u64)?;
         self.upload(Fact::of(bytes))
     }
+
+    fn put_many(&self, values: Vec<Bytes>) -> Result<Vec<Cid>, Error> {
+        let write = |bytes| self.put(bytes);
+        match &self.workers {
+            Some(pool) => pool.install(|| values.into_par_iter().map(write).collect()),
+            None => values.into_iter().map(write).collect(),
+        }
+    }
 }
 
 impl AsyncPut for HttpCas {
@@ -406,7 +415,7 @@ impl Cas for HttpCas {
     ) -> Result<Vec<Option<Fact>>, Error> {
         let remaining = AtomicU64::new(max_bytes);
         let read = |key: &Cid| self.fetch(key, Some(&remaining));
-        match &self.readers {
+        match &self.workers {
             Some(pool) => pool.install(|| keys.par_iter().map(read).collect()),
             None => keys.iter().map(read).collect(),
         }

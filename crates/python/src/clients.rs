@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use covalence_cas_client::{BlockCache, BlockWalk, StoreCache, VerifiedCas, WalkError};
+use covalence_cas_client::{BlockCache, BlockWalk, StoreCache, VerifiedCas, WalkError, WriteBatch};
 use covalence_cas_trait::{
     AsyncGet, AsyncPut, Cas, CasExt, CasFuture, Error, Get, GetExt, Put, ready,
 };
@@ -351,6 +351,50 @@ impl PyCachedCas {
     }
 }
 
+/// Buffer writes privately while building a graph of content-addressed blocks.
+///
+/// Use one batch per publication. The store sees its own writes and reads
+/// other blocks through upstream. Put a shared cache on upstream so it only
+/// retains acknowledged writes. Publish links only after flush succeeds.
+///
+/// Each distinct pending block costs its length plus 32 bytes. Writes
+/// that do not fit go straight to upstream. Dropping a batch discards any
+/// unflushed blocks. Failed operations may leave unreferenced blocks upstream.
+#[pyclass(frozen, name = "WriteBatch", module = "covalence.cas")]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+struct PyWriteBatch(Arc<WriteBatch>);
+
+#[pymethods]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+impl PyWriteBatch {
+    #[new]
+    #[pyo3(signature = (upstream, *, max_bytes))]
+    fn new(
+        upstream: Bound<'_, PyAny>,
+        #[pyo3(from_py_with = crate::count)] max_bytes: usize,
+    ) -> Self {
+        Self(Arc::new(WriteBatch::new(store(upstream), max_bytes)))
+    }
+
+    /// A native store whose buffered write receipts are provisional until flush.
+    #[getter]
+    fn store(&self) -> PyCas {
+        PyCas {
+            inner: self.0.clone(),
+            #[cfg(unix)]
+            sqlite_path: None,
+        }
+    }
+
+    /// Store pending blocks, check every receipt and return the number flushed.
+    ///
+    /// Finish writing before calling flush. A failed flush retains the pending
+    /// blocks and does not authorize publication.
+    fn flush(&self, py: Python<'_>) -> PyResult<usize> {
+        py.detach(|| self.0.flush()).map_err(cas_error)
+    }
+}
+
 pub(super) fn profile_for(name: &str) -> PyResult<DecodeProfile> {
     match name {
         "bdasl" => Ok(DecodeProfile::Bdasl),
@@ -533,6 +577,7 @@ fn walk_blocks(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVerifiedCas>()?;
     m.add_class::<PyCachedCas>()?;
+    m.add_class::<PyWriteBatch>()?;
     for f in [
         wrap_pyfunction!(link, m)?,
         wrap_pyfunction!(walk_blocks, m)?,

@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 from covalence import Cas, Cid, IntegrityError, Kv, ProllyMap, StoreError, UnsupportedError, Value
-from covalence.cas import VerifiedCas, walk_blocks
+from covalence.cache import MemoryLruCache
+from covalence.cas import CachedCas, VerifiedCas, WriteBatch, walk_blocks
 from covalence.events import EventIndex, MissingEventError, event_key, subject_key
 
 
@@ -62,6 +63,41 @@ def test_pages_match_existing_layout_and_keep_pinned_reads() -> None:
     assert str(after.root) == "bafyr4ib37qcfnrsee555rx5kvz57lgl6tncfdpfsfuhlkxj6miwmr2w36q"
     assert after.replay(project) == [a, b, c]
     assert list(after.diff(after.root)) == []
+
+
+def test_cached_index_flushes_only_new_blocks_before_publication() -> None:
+    class Origin:
+        store = Cas.memory()
+        reads = 0
+        writes = 0
+
+        def get(self, cid: Cid) -> bytes | None:
+            self.reads += 1
+            return self.store.get(cid)
+
+        def put(self, data: bytes) -> Cid:
+            raise AssertionError("expected a batch")
+
+        def put_many(self, data: list[bytes]) -> list[Cid]:
+            self.writes += 1
+            return self.store.put_many(data)
+
+    origin = Origin()
+    cached = CachedCas(MemoryLruCache[Cid, bytes](1 << 20), origin)
+    root = None
+    expected = []
+    for n in range(1, 21):
+        batch = WriteBatch(cached, max_bytes=1 << 20)
+        store = batch.store
+        cid = store.put_value({"item": str(n % 3), "n": n})
+        expected.append(cid)
+        root = EventIndex(store, root).append([(n, cid)], project)
+        ProllyMap(store, root).verify()
+        assert origin.store.get(root) is None
+        assert batch.flush() >= 2
+        assert origin.writes == n
+    assert origin.reads == 0
+    assert EventIndex(origin.store, root).replay(project) == expected
 
 
 def test_cursor_preserves_and_compares_all_metadata_as_dasl() -> None:

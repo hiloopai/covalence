@@ -42,6 +42,8 @@ assert!(graph.next_block(&client)?.is_none());
 ## Checks and limits
 
 - [`VerifiedCas`] checks each read and each raw BLAKE3 write receipt.
+  It forwards a batch of writes together and verifies the complete list
+  of receipts in input order before filling the cache.
   Give each upstream authority its own cache. A hit bypasses fresh
   upstream access and availability checks. Use [`StoreCache`] for
   a writable local store such as SQLite.

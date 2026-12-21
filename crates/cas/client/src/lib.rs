@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 
+mod batch;
 pub mod exchange;
 pub mod file;
 mod walk;
 
+pub use batch::WriteBatch;
 pub use file::ChunkedFile;
 pub use walk::{BlockWalk, WalkError};
 
@@ -154,6 +156,23 @@ impl<S: Put, C: BlockCache> Put for VerifiedCas<S, C> {
         let actual = self.upstream.put_fact(raw.clone().widen())?;
         self.written(raw, actual)
     }
+
+    fn put_many(&self, values: Vec<Bytes>) -> Result<Vec<Cid>, Error> {
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.upstream.put_many(values.clone())?;
+        if keys.len() != values.len() {
+            return Err(Error::Mismatch);
+        }
+        for (&key, bytes) in keys.iter().zip(&values) {
+            receipt(Blake3::of(bytes), key)?;
+        }
+        for (key, bytes) in keys.iter().zip(values) {
+            self.cache.fill(key, bytes)?;
+        }
+        Ok(keys)
+    }
 }
 
 fn raw_fact(fact: Fact) -> Fact<Blake3> {
@@ -282,4 +301,52 @@ pub async fn aget_drisl(
         .await?
         .map(|fact| decode(fact, profile))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use covalence_lib_cache::MemoryLruCache;
+
+    struct Receipts(Vec<Cid>);
+
+    impl Put for Receipts {
+        fn put(&self, _: Bytes) -> Result<Cid, Error> {
+            panic!("batch split into single writes")
+        }
+
+        fn put_many(&self, values: Vec<Bytes>) -> Result<Vec<Cid>, Error> {
+            assert_eq!(values, ["a", "b", "a"]);
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn validate_all_batch_receipts_before_caching() {
+        let a: Cid = Blake3::of(b"a").into();
+        let b: Cid = Blake3::of(b"b").into();
+        let wrong_codec = a.cast::<Bdasl>().unwrap().with_codec(Codec::Drisl).into();
+        let values = vec!["a".into(), "b".into(), "a".into()];
+        let client =
+            |keys| VerifiedCas::new(Receipts(keys)).with_cache(MemoryLruCache::new(2, None));
+        for keys in [
+            vec![a, b],
+            vec![a, b, a, b],
+            vec![a, a, b],
+            vec![a, b, wrong_codec],
+        ] {
+            let store = client(keys);
+            assert!(matches!(
+                store.put_many(values.clone()),
+                Err(Error::Mismatch)
+            ));
+            assert!(store.hit(&a).unwrap().is_none());
+            assert!(store.hit(&b).unwrap().is_none());
+        }
+        let store = client(vec![a, b, a]);
+        assert!(store.put_many(vec![]).unwrap().is_empty());
+        assert_eq!(store.put_many(values).unwrap(), [a, b, a]);
+        assert_eq!(store.hit(&a).unwrap().unwrap().bytes(), "a");
+        assert_eq!(store.hit(&b).unwrap().unwrap().bytes(), "b");
+    }
 }

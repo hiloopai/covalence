@@ -1088,9 +1088,9 @@ impl PyCas {
     /// Raw and DRISL BLAKE3 CIDs use the same raw CID path under the base.
     /// Each PUT requires a 201 response and a verified GET of the block.
     /// Blocks larger than `max_bytes` (default 32 MiB) raise StoreError.
-    /// Set a positive `max_concurrency` to share that many HTTP readers and
-    /// idle connections across `get_many` calls. By default batches read
-    /// serially. Single reads and writes do not use the batch workers.
+    /// Set a positive `max_concurrency` to share that many workers and idle
+    /// connections across `get_many` and `put_many`. Batches run serially by
+    /// default. Single reads and writes run outside the batch pool.
     #[staticmethod]
     #[pyo3(signature = (url, *, bearer, max_bytes = covalence_cas_qr::DEFAULT_BODY_LIMIT, max_concurrency = None))]
     fn http(
@@ -1294,9 +1294,9 @@ impl PyCas {
 
     /// Store each of `values` and return their raw BLAKE3 CIDs, in order.
     ///
-    /// Checks that the store keeps each under its CID. A SQLite store writes
-    /// them in one transaction; others store them one at a time. On an
-    /// error, some may be stored.
+    /// Checks that the store keeps each under its CID. SQLite writes the
+    /// batch in one transaction. HTTP can store blocks concurrently. On
+    /// error, some blocks may be stored.
     fn put_many(&self, py: Python<'_>, values: Vec<PyBackedBytes>) -> PyResult<Vec<PyCid>> {
         let values: Vec<Bytes> = values.into_iter().map(Bytes::from_owner).collect();
         let claims: Vec<Blake3> = py.detach(|| {

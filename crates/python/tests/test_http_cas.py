@@ -139,6 +139,8 @@ def test_block_transport(
     corrupt = True
     with pytest.raises(IntegrityError):
         client.put(b"new")
+    with pytest.raises(IntegrityError):
+        pooled.put_many([b"new", b"abc"])
 
     cache = MemoryLruCache[Cid, bytes](4)
     cached = CachedCas(cache, client)
@@ -171,23 +173,25 @@ def test_reject_invalid_configuration(url: str, token: str) -> None:
     assert "secret" not in str(exc.value)
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_shared_batch_pool(http_server, wrapped: bool) -> None:
+@pytest.mark.parametrize("mode", ["raw", "cached", "mixed"])
+def test_shared_batch_pool(http_server, mode: str) -> None:
     # Require overlap without relying on elapsed time. Both callers use one store.
     width = 3
     overlap = Event()
     lock = Lock()
-    live = peak = 0
-    bodies = [b"a", b"", b"bb", b"a", b"cc", None]
+    live = peak = requests = 0
+    values = [b"a", b"", b"bb", b"a", b"cc"]
+    bodies = [*values, None]
     keys = [Cid.of(b if b is not None else b"absent") for b in bodies]
     blocks = dict(zip((f"/{k}" for k in keys), bodies, strict=True))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def do_GET(self):
-            nonlocal live, peak
+        def serve(self):
+            nonlocal live, peak, requests
             with lock:
+                requests += 1
                 live += 1
                 peak = max(peak, live)
                 if live == width:
@@ -196,19 +200,39 @@ def test_shared_batch_pool(http_server, wrapped: bool) -> None:
             with lock:
                 live -= 1
             data = blocks[self.path]
+            if self.command == "PUT":
+                assert self.rfile.read(int(self.headers["Content-Length"])) == data
+                self.send_response(201)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(404 if data is None else 200)
             self.send_header("Content-Length", str(len(data or b"")))
             self.end_headers()
             self.wfile.write(data or b"")
 
+        do_GET = do_PUT = serve
+
     server = http_server(Handler)
     url = f"http://127.0.0.1:{server.server_port}"
     store = Cas.http(url, bearer="fixture", max_concurrency=width)
-    client = CachedCas(MemoryLruCache[Cid, bytes](64), VerifiedCas(store)) if wrapped else store
+    client = (
+        CachedCas(MemoryLruCache[Cid, bytes](64), VerifiedCas(store))
+        if mode == "cached"
+        else store
+    )
     assert client.get_many([], max_bytes=0) == []
     with ThreadPoolExecutor(2) as pool:
-        tasks = [pool.submit(client.get_many, keys, max_bytes=6) for _ in range(2)]
-        assert [task.result() for task in tasks] == [bodies, bodies]
+        if mode == "mixed":
+            # One GET alone cannot reach the barrier without overlapping PUTs.
+            read = pool.submit(store.get_many, [keys[-1]], max_bytes=0)
+            write = pool.submit(store.put_many, values)
+            assert read.result() == [None]
+            assert write.result() == keys[:-1]
+            assert requests == 1 + 2 * len(values)
+        else:
+            tasks = [pool.submit(client.get_many, keys, max_bytes=6) for _ in range(2)]
+            assert [task.result() for task in tasks] == [bodies, bodies]
     assert peak == width
 
 

@@ -15,6 +15,18 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust and Python `WriteBatch` let graph builders read their own pending
+  blocks and flush them together. Buffering is byte-limited. Publish a
+  root only after all writes and the flush succeed.
+
+### Changed
+
+- Verified clients forward batch writes and check all ordered receipts
+  before caching any block. HTTP batches can write concurrently using
+  the same pool as batch reads. Each PUT still requires a verified GET.
+
 ## [0.1.0-dev.19] - 2026-12-21
 
 Python wheels and the source distribution are available on

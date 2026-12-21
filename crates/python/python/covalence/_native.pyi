@@ -73,6 +73,7 @@ __all__ = [
     "Verdict",
     "VerifiedCas",
     "Vfs",
+    "WriteBatch",
     "__version__",
     "config",
     "digest_fileobj",
@@ -282,6 +283,29 @@ def read_path(
     bounds raise OverflowError, absent blocks raise StoreError and invalid
     paths or blocks raise IntegrityError.
     """
+
+@final
+class WriteBatch:
+    """Buffer writes privately while building a graph of content-addressed blocks.
+
+    Use one batch per publication. The store sees its own writes and reads
+    other blocks through upstream. Put a shared cache on upstream so it only
+    retains acknowledged writes. Publish links only after flush succeeds.
+
+    Each distinct pending block costs its length plus 32 bytes. Writes
+    that do not fit go straight to upstream. Dropping a batch discards any
+    unflushed blocks. Failed operations may leave unreferenced blocks upstream.
+    """
+    def __new__(cls, upstream: _CasClient, *, max_bytes: int) -> Self: ...
+    @property
+    def store(self) -> Cas:
+        """A native store whose buffered write receipts are provisional until flush."""
+    def flush(self) -> int:
+        """Store pending blocks, check every receipt and return the number flushed.
+
+        Finish writing before calling flush. A failed flush retains the pending
+        blocks and does not authorize publication.
+        """
 
 @disjoint_base
 class VerifiedCas:
@@ -901,9 +925,9 @@ class Cas:
         Raw and DRISL BLAKE3 CIDs use the same raw CID path under the base.
         Each PUT requires a 201 response and a verified GET of the block.
         Blocks larger than `max_bytes` (default 32 MiB) raise StoreError.
-        Set a positive `max_concurrency` to share that many HTTP readers and
-        idle connections across `get_many` calls. By default batches read
-        serially. Single reads and writes do not use the batch workers.
+        Set a positive `max_concurrency` to share that many workers and idle
+        connections across `get_many` and `put_many`. Batches run serially by
+        default. Single reads and writes run outside the batch pool.
         """
     @staticmethod
     def memory() -> Cas:
@@ -998,9 +1022,9 @@ class Cas:
     def put_many(self, values: Sequence[_BytesLike]) -> list[Cid]:
         """Store each of `values` and return their raw BLAKE3 CIDs, in order.
 
-        Checks that the store keeps each under its CID. A SQLite store writes
-        them in one transaction; others store them one at a time. On an
-        error, some may be stored.
+        Checks that the store keeps each under its CID. SQLite writes the
+        batch in one transaction. HTTP can store blocks concurrently. On
+        error, some blocks may be stored.
         """
     def put_value(self, value: _NativeInput[_Item], *, profile: Literal["strict", "bdasl"] = "strict") -> Cid:
         """Store the DRISL encoding of `value` and return its DRISL CID.
