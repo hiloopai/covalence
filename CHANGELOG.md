@@ -15,11 +15,17 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.20] - 2026-12-21
+
+See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.20)
+for Python wheels and the source distribution.
+
 ### Added
 
 - Rust and Python `WriteBatch` let graph builders read their own pending
   blocks and flush them together. Buffering is byte-limited. Publish a
   root only after all writes and the flush succeed.
+- The Lean cache tool can sample active cache demand during targeted restores.
 
 ### Changed
 
@@ -957,7 +963,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.19...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.20...HEAD
+[0.1.0-dev.20]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.19...python-v0.1.0-dev.20
 [0.1.0-dev.19]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.18...python-v0.1.0-dev.19
 [0.1.0-dev.18]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.17...python-v0.1.0-dev.18
 [0.1.0-dev.17]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.16...python-v0.1.0-dev.17
