@@ -46,7 +46,7 @@ pub(crate) fn cas_error(error: Error) -> PyErr {
     }
 }
 
-fn cid(key: Cid) -> PyCid {
+pub(super) fn cid(key: Cid) -> PyCid {
     PyCid { inner: key.into() }
 }
 
@@ -60,6 +60,19 @@ fn block(value: Bound<'_, PyAny>) -> PyResult<Option<Bytes>> {
         return Err(raise_as(Class::Integrity, "expected an immutable block"));
     }
     Ok(Some(Bytes::from_owner(value.extract::<PyBackedBytes>()?)))
+}
+
+fn batch_ids(response: Bound<'_, PyAny>, max: usize) -> PyResult<Vec<Cid>> {
+    let ids = response
+        .cast::<PyList>()
+        .map_err(|_| raise_as(Class::Integrity, "expected a list of CIDs"))?;
+    if ids.len() > max {
+        return Err(raise_as(
+            Class::Integrity,
+            "too many CIDs in batch response",
+        ));
+    }
+    ids.iter().map(|id| key(&id)).collect()
 }
 
 impl Get for PythonClient {
@@ -83,6 +96,20 @@ impl Put for PythonClient {
                 .ok_or_else(|| raise_as(Class::Integrity, "invalid CAS write receipt"))
         })
         .map_err(client_error)
+    }
+
+    fn put_many(&self, values: Vec<Bytes>) -> Result<Vec<Cid>, Error> {
+        Python::attach(|py| {
+            let client = self.0.bind(py);
+            if !client.hasattr("put_many").map_err(client_error)? {
+                return values.into_iter().map(|data| self.put(data)).collect();
+            }
+            let blocks: Vec<_> = values.iter().map(|data| PyBytes::new(py, data)).collect();
+            let response = client
+                .call_method1("put_many", (blocks,))
+                .map_err(client_error)?;
+            batch_ids(response, values.len()).map_err(client_error)
+        })
     }
 }
 
@@ -115,6 +142,26 @@ impl PythonClient {
 }
 
 impl Cas for PythonClient {
+    fn missing(&self, keys: &[Cid]) -> Result<Vec<Cid>, Error> {
+        Python::attach(|py| {
+            let client = self.0.bind(py);
+            if !client.hasattr("missing").map_err(client_error)? {
+                let mut missing = Vec::new();
+                for key in keys {
+                    if !self.has(key)? {
+                        missing.push(*key);
+                    }
+                }
+                return Ok(missing);
+            }
+            let ids: Vec<_> = keys.iter().copied().map(cid).collect();
+            let response = client
+                .call_method1("missing", (ids,))
+                .map_err(client_error)?;
+            batch_ids(response, keys.len()).map_err(client_error)
+        })
+    }
+
     fn get_facts_unchecked(
         &self,
         keys: &[Cid],
@@ -337,7 +384,7 @@ fn link<'py>(value: Bound<'py, PyAny>, profile: &str) -> PyResult<Bound<'py, PyC
     Ok(cid)
 }
 
-fn key(obj: &Bound<'_, PyAny>) -> PyResult<Cid> {
+pub(super) fn key(obj: &Bound<'_, PyAny>) -> PyResult<Cid> {
     obj.cast::<PyCid>()
         .ok()
         .and_then(|cid| cid.get().key().ok())
@@ -409,7 +456,7 @@ fn _decode_record(
     Ok(PyValue { inner })
 }
 
-fn walk_error(error: WalkError) -> PyErr {
+pub(super) fn walk_error(error: WalkError) -> PyErr {
     match error {
         WalkError::Cas { source } => cas_error(source),
         WalkError::Missing { .. } => raise_as(Class::Store, error),

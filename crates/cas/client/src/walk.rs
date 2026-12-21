@@ -42,6 +42,18 @@ pub enum WalkError {
     },
 }
 
+/// Decode a verified block for its native links, treating raw data as a leaf.
+pub(crate) fn record(cid: Cid<Bdasl>, bytes: &[u8]) -> Result<Option<Value>, WalkError> {
+    if cid.codec() == Codec::Drisl.code() {
+        Ok(Some(Value::decode_with_profile(
+            bytes,
+            DecodeProfile::Bdasl,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// A breadth-first walk over native DRISL links and raw leaves.
 ///
 /// Each full CID counts once, including its codec. Add roots before reading
@@ -95,8 +107,8 @@ impl BlockWalk {
             .remaining
             .checked_sub(data.len() as u64)
             .ok_or(WalkError::ByteLimit)?;
-        if cid.codec() == Codec::Drisl.code() {
-            for child in Value::decode_with_profile(data, DecodeProfile::Bdasl)?.links() {
+        if let Some(value) = record(cid, data)? {
+            for child in value.links() {
                 self.enqueue(child)?;
             }
         }

@@ -5,9 +5,18 @@ import os
 import typing
 
 from . import Cid, IntegrityError, SchemaError, UnsupportedError, Value, _native
-from ._native import CachedCas, VerifiedCas, link, walk_blocks
+from ._native import (
+    BlockTransfer,
+    CachedCas,
+    VerifiedCas,
+    link,
+    read_path,
+    verify_closure,
+    walk_blocks,
+)
 
 __all__ = [
+    "BlockTransfer",
     "CachedCas",
     "CasClient",
     "DrislModel",
@@ -18,6 +27,8 @@ __all__ = [
     "import_snapshot",
     "link",
     "put_typed",
+    "read_path",
+    "verify_closure",
     "walk_blocks",
 ]
 

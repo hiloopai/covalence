@@ -32,6 +32,7 @@ __all__ = [
     "ArchiveCodec",
     "Blob",
     "BlobFact",
+    "BlockTransfer",
     "CacheStats",
     "CachedCas",
     "Cas",
@@ -82,7 +83,9 @@ __all__ = [
     "link",
     "olean_facts",
     "put_export",
+    "read_path",
     "subject_key",
+    "verify_closure",
     "walk_blocks",
 ]
 
@@ -223,6 +226,62 @@ def _tree_snapshot(source: _TreeSource, require: str, quiescent: bool) -> TreeSn
 def _tree_hash(path: _TreePath, require: str, quiescent: bool, layout: bool) -> tuple[Literal["file-bytes", "tree-root", "layout-manifest"], Cid, str]: ...
 def _tree_copy(cas: Cas, source: _TreeSource, request_id: str, require: str, quiescent: bool) -> tuple[Cid, str, int, int]: ...
 def _tree_restore(source: Vfs | TreeSnapshot, path: _TreePath) -> None: ...
+
+@final
+class BlockTransfer:
+    """Exchange missing blocks with a cumulative count and byte limit.
+
+    Keep one instance per endpoint across batches. Bounds are inclusive and
+    count payload bytes only. Exceeded limits raise OverflowError. Invalid
+    selections, blocks or receipts raise IntegrityError. Missing source
+    blocks raise StoreError. Providers receive full CIDs on reads.
+    """
+    def __new__(
+        cls, *, max_offer: int, max_batch_bytes: int, max_blocks: int, max_bytes: int,
+        max_block_bytes: int,
+    ) -> Self: ...
+    def missing(self, client: _CasClient, offered: Iterable[Cid]) -> list[Cid]:
+        """Probe distinct CIDs in order. Pass only keys already permitted for lookup."""
+    def send(
+        self, source: _CasClient | Mapping[Cid, bytes], offered: Iterable[Cid], missing: Iterable[Cid],
+    ) -> list[bytes]:
+        """Check the ordered subset before fetching and verifying its payload.
+
+        The source can be a client or a mapping from full CIDs to bytes.
+        A nonempty send requires a receipt before the next batch.
+        """
+    def acknowledge(self, receipt: Iterable[Cid]) -> None:
+        """Require the previous send's exact full CIDs in order."""
+    def receive(self, client: _CasClient, requested: Iterable[Cid], blocks: list[bytes]) -> list[Cid]:
+        """Check every block against the local request before writing any of them.
+
+        Return the full requested CIDs after checking every raw write receipt.
+        A store failure can leave partial writes and consumes the batch budget.
+        """
+
+def verify_closure(
+    client: _CasClient, roots: Iterable[Cid], *, max_blocks: int, max_bytes: int,
+    max_block_bytes: int, max_depth: int,
+) -> list[Cid]:
+    """Verify the entire graph from trusted roots and return child-first CIDs.
+
+    Count each full CID once. max_depth bounds edges on every path, including
+    shared subtrees. max_blocks also bounds the input root count. Providers
+    receive full CIDs. Exceeded bounds raise OverflowError, absent blocks
+    raise StoreError and invalid blocks raise IntegrityError.
+    """
+
+def read_path(
+    client: _CasClient, root: Cid, path: Iterable[Cid], *, max_blocks: int,
+    max_bytes: int, max_block_bytes: int,
+) -> bytes:
+    """Return verified bytes at the end of a path starting at a trusted root.
+
+    Include the root in the path. Check each full CID against its parent's
+    native links before reading it. Limits count the whole path. Exceeded
+    bounds raise OverflowError, absent blocks raise StoreError and invalid
+    paths or blocks raise IntegrityError.
+    """
 
 @disjoint_base
 class VerifiedCas:

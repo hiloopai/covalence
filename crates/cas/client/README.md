@@ -58,3 +58,54 @@ assert!(graph.next_block(&client)?.is_none());
   file-wide checks and access decisions belong to the caller.
 - The file reader and graph walker check size limits after each whole
   block is fetched. Bound incoming transfers at the provider if needed.
+
+## Exchange missing blocks
+
+Use [`exchange::BlockTransfer`] at each endpoint. Keep the same instances
+across batches to limit the whole transfer. The graph and the transfer can
+have different budgets.
+
+```rust
+use covalence_cas_client::exchange::{BlockTransfer, Limits, read_path, verify_closure};
+use covalence_cas_memory::MemoryCas;
+use covalence_cas_trait::{Cas, Put, PutDrisl};
+use covalence_lib_dasl::Value;
+
+let source = MemoryCas::default().into_dyn();
+let target = MemoryCas::default().into_dyn();
+let leaf = source.put("hello".into())?;
+let record = Value::List(vec![Value::Link(leaf.cast()?)]);
+let root = source.put_bdasl(record.encode()?.into())?.into();
+target.put("hello".into())?;
+
+let limits = Limits { max_blocks: 16, max_bytes: 4096, max_block_bytes: 512 };
+let mut sender = BlockTransfer::new(2, 1024, limits);
+let mut receiver = BlockTransfer::new(2, 1024, limits);
+let inventory = verify_closure(&source, &[root], limits, 1)?;
+for offer in inventory.chunks(sender.max_offer()) {
+    let wanted = receiver.missing(&target, offer)?;
+    assert_eq!(wanted, [root]);
+    let blocks = sender.send(&source, offer, &wanted)?;
+    let receipt = receiver.receive(&target, &wanted, blocks)?;
+    sender.acknowledge(&receipt)?;
+}
+assert_eq!(verify_closure(&target, &[root], limits, 1)?, inventory);
+assert_eq!(read_path(&target, root, &[root, leaf], limits)?, "hello");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- Establish the expected roots and permission to use each full CID before
+  probing shared storage. Give the verifier a store restricted to the
+  permitted reads. Probes and reads use full CIDs.
+- CIDs within an offer must be distinct. The missing list preserves order.
+  When receiving, supply the locally requested CIDs. All digests and DRISL
+  encodings must pass before the first write. Store receipts must match the
+  raw keys in order, including the hash function. A BLAKE3-only writer
+  cannot accept SHA-256 blocks.
+- A receipt acknowledges a batch. Verify the destination closure before
+  publishing a root. The caller handles retention and any partial writes
+  from a failed store operation.
+- Limits count payload bytes. Bound messages separately at the transport.
+  Verified reads use retained facts or request a range with one extra byte
+  to detect overflow. Providers without native ranges can fetch the whole
+  block first.

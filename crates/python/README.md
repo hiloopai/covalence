@@ -520,6 +520,51 @@ and `ChunkedFile.iter_bytes` call `CasClient.get`, which may fetch a whole
 oversized block before the length check. Set a transport limit if needed.
 Use a client authorized for the entire graph.
 
+### Exchanging missing blocks
+
+Keep one `BlockTransfer` per endpoint across batches. Choose the roots
+independently and use clients permitted to read each full CID. Filter
+the offer before probing a shared store.
+
+```pycon
+>>> from covalence import Cas
+>>> from covalence.cas import BlockTransfer, read_path, verify_closure
+>>> src, dst = Cas.memory(), Cas.memory()
+>>> leaf = src.put(b"hello")
+>>> root = src.put_value([leaf], profile="bdasl")
+>>> dst.put(b"hello") == leaf
+True
+>>> graph = dict(max_blocks=16, max_bytes=4096, max_block_bytes=512)
+>>> bounds = dict(graph, max_offer=2, max_batch_bytes=1024)
+>>> tx, rx = BlockTransfer(**bounds), BlockTransfer(**bounds)
+>>> offer = verify_closure(src, [root], max_depth=1, **graph)
+>>> wanted = rx.missing(dst, offer)
+>>> wanted == [root]
+True
+>>> payload = tx.send(src, offer, wanted)
+>>> tx.acknowledge(rx.receive(dst, wanted, payload))
+>>> verify_closure(dst, [root], max_depth=1, **graph) == offer
+True
+>>> read_path(dst, root, [root, leaf], **graph)
+b'hello'
+
+```
+
+For larger graphs, split the inventory into offers within the count and
+payload limits. A bounded dictionary of blocks from `walk_blocks` can
+also serve as the source for `send`. Pass the local request to `receive`.
+The whole batch must match before any write. Providers may implement
+`missing` and `put_many` with ordered lists of CIDs as replies. The
+fallback uses `get` and `put`. Reads use full CIDs and write receipts
+must match the raw CIDs. A BLAKE3-only writer cannot accept SHA-256 blocks.
+
+Verify the destination closure before publishing a root. This checks even
+pre-existing blocks and bounds the length of every path in edges. A batch
+receipt alone cannot establish completeness or retention. A failed store
+write can leave partial data. Limit encoded messages and incoming reads
+at the transport. A provider with only `get` can fetch an oversized block
+before the byte check.
+
 ### Prolly maps
 
 `ProllyMap` indexes byte keys by the same rules as `Cas.put_map`. The same

@@ -7,6 +7,7 @@ mod digest;
 mod directory;
 mod errors;
 mod events;
+mod exchange;
 mod files;
 mod history;
 mod lean;
@@ -1797,6 +1798,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     events::add(m)?;
     cache::register(m)?;
     clients::register(m)?;
+    exchange::register(m)?;
     files::register(m)?;
     m.add_class::<PyKv>()?;
     m.add_class::<PyCas>()?;

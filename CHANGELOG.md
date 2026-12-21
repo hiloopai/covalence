@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust `covalence-cas-client` and Python `covalence.cas` can exchange
+  only missing blocks within count and byte limits, check batch receipts,
+  verify a complete linked graph and read a verified path from a trusted root.
 - Python `Tree` builds, reads and traverses immutable v1 directories without
   a host filesystem. It uses the Rust codec and checks CAS writes and reads.
   Rust `Directory::block` and `Directory::from_block` expose the encoded
