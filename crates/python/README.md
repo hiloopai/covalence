@@ -604,6 +604,48 @@ different root CIDs and supports symbolic links and executable files.
   raises `IntegrityError`. A missing block during export raises `StoreError`.
   Exceptions from the client propagate.
 
+### Immutable v1 directories
+
+`Tree` builds one directory from child links without a host filesystem.
+It uses the same [Rust v1 codec](https://github.com/hiloopai/covalence/blob/main/crates/cas/fs/README.md#directory-format-v1)
+as directory snapshots. Build from the leaves up.
+
+```pycon
+>>> from covalence import Cas, Tree
+>>> store = Cas.memory()
+>>> file = store.put(b"hello")
+>>> sub = Tree([(b"message", "leaf", file)]).store(store)
+>>> top = Tree([(b"docs", "directory", sub)])
+>>> root = top.store(store)
+>>> root == top.cid() and Tree.load(store, root) == top
+True
+>>> Tree.decode(top.encode()).child(b"docs") == (b"docs", "directory", sub)
+True
+>>> [path for path, kind, cid in top.walk(store, max_entries=10)]
+[b'docs', b'docs/message']
+
+```
+
+- `children` is a tuple in unsigned byte order. Names must be unique and
+  nonempty. They cannot be `.` or `..`, or contain a slash or NUL.
+  The codec preserves every other byte. Snapshot export has the stricter
+  host rules described above.
+- `mode="bytes"` takes raw leaf links. `mode="dasl"` takes DRISL leaf
+  links. Both accept BLAKE3 or SHA-256. Each subdirectory chooses its
+  own mode and has a DRISL BLAKE3 CID.
+- `Tree.from_block(cid, data)` checks bytes already in memory and
+  recognizes v1 directories among other blocks. Raw blocks and unrelated
+  DRISL values return `None`. Corrupt blocks and malformed v1 directories
+  raise `IntegrityError`.
+- `store` checks the raw receipt and reads back one directory. `load`
+  checks that directory's CID and encoding. Missing roots return `None`.
+  Neither operation reads children.
+- `walk` visits each path in depth-first order, including repeated links
+  and empty subdirectories. It verifies subdirectory blocks as it descends
+  and yields leaf links without fetching them. `max_entries` limits the
+  number of paths. Each directory is read whole. To verify all reachable
+  blocks, including leaf contents, also exhaust `covalence.cas.walk_blocks`.
+
 ### Content-addressed checks
 
 `covalence.checker` exposes the [Rust checker contract](https://github.com/hiloopai/covalence/blob/main/crates/cas/checker/README.md).

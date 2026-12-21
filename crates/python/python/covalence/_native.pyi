@@ -62,6 +62,7 @@ __all__ = [
     "SqliteDatabase",
     "SqliteError",
     "StoreError",
+    "Tree",
     "TreeSnapshot",
     "UnavailableError",
     "UnsupportedError",
@@ -141,6 +142,65 @@ def _wiki_open(cas: Cas, cid: Cid) -> _ReleaseFields:
 def _wiki_ingest(cas: Cas, pin: _history.Source, data: bytes, previous: Cid | None, interval: int | None) -> _ReleaseFields:
     """Build a release from pinned bytes, optionally reusing earlier revisions."""
 
+
+_Child: TypeAlias = tuple[bytes, Literal["leaf", "directory"], Cid]
+
+@final
+class Tree:
+    """One immutable v1 directory of (name, kind, CID) tuples.
+
+    Names are unique byte components. Kind is "leaf" or "directory".
+    Construction sorts by name and checks link formats without fetching
+    children. Invalid names, modes, kinds or links raise ValueError.
+    """
+    def __new__(cls, children: Iterable[_Child], *, mode: Literal["bytes", "dasl"] = "bytes") -> Self: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    @property
+    def mode(self) -> Literal["bytes", "dasl"]:
+        """The leaf mode of this directory, "bytes" for raw blocks or "dasl" for DRISL values."""
+    @property
+    def children(self) -> tuple[_Child, ...]:
+        """The immediate children in bytewise name order."""
+    def child(self, name: bytes) -> _Child | None:
+        """Return the child tuple for an exact byte name, or None if absent."""
+    def cid(self) -> Cid:
+        """Compute this directory's DRISL BLAKE3 CID without store access."""
+    def encode(self) -> bytes:
+        """Encode this directory as one canonical DRISL block."""
+    @staticmethod
+    def decode(data: bytes) -> Tree:
+        """Decode canonical v1 directory bytes without an expected CID.
+
+        Invalid encodings and unsorted children raise IntegrityError.
+        """
+    @staticmethod
+    def from_block(cid: Cid, data: bytes) -> Tree | None:
+        """Check bytes against a BDASL CID and recognize a v1 directory.
+
+        Raw blocks and DRISL values without the v1 tag return None.
+        Bad CIDs, invalid DRISL and malformed directories raise IntegrityError.
+        """
+    def store(self, client: _CasClient) -> Cid:
+        """Write one directory and return its DRISL BLAKE3 CID after checked readback.
+
+        A wrong raw receipt or missing or corrupt readback raises IntegrityError.
+        No children are fetched. Failure can leave a block in the store.
+        """
+    @staticmethod
+    def load(client: _CasClient, cid: Cid) -> Tree | None:
+        """Read and verify one directory by its DRISL BLAKE3 CID, or return None on a miss.
+
+        The client reads the corresponding raw key. A bad CID, corrupt
+        block or invalid directory raises IntegrityError.
+        """
+    def walk(self, client: _CasClient, *, max_entries: int) -> Iterator[_Child]:
+        """Yield (relative byte path, kind, CID) for each descendant in depth-first order.
+
+        Directory blocks are read and verified before yielding their paths.
+        Leaf blocks are never fetched. Paths use slash separators. Each
+        path counts toward max_entries, even when links repeat. Exceeding
+        the limit raises ValueError. A missing directory raises StoreError.
+        """
 
 @final
 class TreeSnapshot:

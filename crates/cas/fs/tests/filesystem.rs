@@ -161,6 +161,13 @@ fn canonical_bytes_and_cid_are_fixed() {
     let cas = Arc::new(MemoryCas::default());
     let trees = Trees::new(cas.clone());
     assert_eq!(Directory::decode(WIRE).unwrap(), forward);
+    let block = forward.block().unwrap();
+    assert_eq!(block.bytes().as_ref(), WIRE);
+    assert_eq!(*block.claim(), expected);
+    assert_eq!(
+        Directory::from_block(&block).unwrap(),
+        Some(reverse.clone())
+    );
     assert_eq!(forward.cid().unwrap(), expected);
     assert_eq!(trees.store(&reverse).unwrap(), expected);
     assert_eq!(
@@ -168,6 +175,28 @@ fn canonical_bytes_and_cid_are_fixed() {
         WIRE
     );
     assert_eq!(trees.load(expected).unwrap(), Some(forward));
+}
+
+#[test]
+fn recognition_distinguishes_other_blocks_from_malformed_directories() {
+    let block = |bytes: &'static [u8], codec, hash| {
+        let cid = Cid::<Bdasl>::of(codec, hash, bytes);
+        Fact::new(cid, Bytes::from_static(bytes)).unwrap()
+    };
+    let wire = b"\x83\x73covalence.fs.dir.v1\x00\x80";
+    let raw = block(wire, Codec::Raw, HashFn::Blake3);
+    assert_eq!(Directory::from_block(&raw).unwrap(), None);
+    let sha = block(wire, Codec::Drisl, HashFn::Sha256);
+    assert!(matches!(
+        Directory::from_block(&sha),
+        Err(Error::DirectoryCid { .. })
+    ));
+
+    let read = |bytes| Directory::from_block(&block(bytes, Codec::Drisl, HashFn::Blake3));
+    assert_eq!(read(b"\xa0").unwrap(), None);
+    assert_eq!(read(b"\x81\x73covalence.fs.dir.v2").unwrap(), None);
+    assert!(read(b"\x81\x73covalence.fs.dir.v1").is_err());
+    assert!(read(b"\x98\x03\x73covalence.fs.dir.v1\x00\x80").is_err());
 }
 
 #[test]

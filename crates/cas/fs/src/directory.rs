@@ -124,7 +124,8 @@ impl Directory {
         Ok(Self { mode, children })
     }
 
-    pub(crate) fn block(&self) -> Result<Fact<Cid<Bdasl>>, Error> {
+    /// Encode this directory as canonical DRISL bytes and their BLAKE3 CID.
+    pub fn block(&self) -> Result<Fact<Cid<Bdasl>>, Error> {
         let children = self.children.iter().map(|entry| {
             Value::List(vec![
                 Value::Bytes(entry.name.clone()),
@@ -153,6 +154,33 @@ impl Directory {
         let Value::List(fields) = Value::decode(bytes)? else {
             return malformed("expected a directory tuple");
         };
+        Self::from_fields(fields)
+    }
+
+    /// Recognize a v1 directory in a verified block.
+    ///
+    /// Returns `None` for raw blocks and DRISL values without the v1 tag.
+    /// Invalid DRISL and tagged values with an invalid layout or a hash
+    /// other than BLAKE3 return an error.
+    pub fn from_block(block: &Fact<Cid<Bdasl>>) -> Result<Option<Self>, Error> {
+        let cid = *block.claim();
+        if cid.codec() == Codec::Raw.code() {
+            return Ok(None);
+        }
+        let Value::List(fields) = Value::decode(block.bytes())? else {
+            return Ok(None);
+        };
+        if !matches!(fields.first(), Some(Value::String(tag)) if tag == TAG) {
+            return Ok(None);
+        }
+        ensure!(
+            cid.format() == Format::DRISL_BLAKE3,
+            crate::DirectoryCidSnafu { cid }
+        );
+        Self::from_fields(fields).map(Some)
+    }
+
+    fn from_fields(fields: Vec<Value>) -> Result<Self, Error> {
         let Ok(
             [
                 Value::String(tag),

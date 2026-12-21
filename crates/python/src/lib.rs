@@ -4,6 +4,7 @@ mod checker;
 mod clients;
 mod config;
 mod digest;
+mod directory;
 mod errors;
 mod files;
 mod history;
@@ -1779,6 +1780,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKv>()?;
     m.add_class::<PyCas>()?;
     m.add_class::<maps::PyProllyMap>()?;
+    m.add_class::<directory::PyTree>()?;
     m.add_class::<vfs::PyVfs>()?;
     m.add_class::<vfs::PyTreeSnapshot>()?;
     #[cfg(unix)]

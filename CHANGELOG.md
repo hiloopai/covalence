@@ -15,6 +15,13 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Python `Tree` builds, reads and traverses immutable v1 directories without
+  a host filesystem. It uses the Rust codec and checks CAS writes and reads.
+  Rust `Directory::block` and `Directory::from_block` expose the encoded
+  block and recognize directories among verified blocks.
+
 ## [0.1.0-dev.18] - 2026-12-20
 
 Python wheels and the source distribution are available on

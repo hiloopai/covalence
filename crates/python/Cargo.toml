@@ -30,6 +30,7 @@ covalence-blob-verify.workspace = true
 covalence-cas-car.workspace = true
 covalence-cas-checker = { path = "../cas/checker" }
 covalence-cas-client = { workspace = true, features = ["batch"] }
+covalence-cas-fs = { path = "../cas/fs" }
 covalence-cas-history.workspace = true
 covalence-lib-cache.workspace = true
 covalence-cas-vfs.workspace = true
@@ -54,7 +55,6 @@ tempfile = "3"
 toml = "1.1"
 
 [target.'cfg(unix)'.dependencies]
-covalence-cas-fs = { path = "../cas/fs" }
 covalence-cas-vfs = { workspace = true, features = ["sqlite-copy"] }
 
 [lints]
