@@ -4,6 +4,9 @@
 //! `put` publishes each output Lake built itself, committed or not; `get`
 //! and `build` point the bundled overlay's Lake at this executable, which
 //! answers each lookup of an input its cache lacks (stock Lake never asks).
+//! The process that ran Lake answers for a bucket, over a socket
+//! ([`Service`]); Lake's stand-in answers for a local pool itself
+//! ([`respond`]).
 //!
 //! Layout, under `lake/<os>-<arch>/<toolchain scope>/`:
 //!
@@ -17,10 +20,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -34,6 +34,7 @@ use crate::{
     mapping,
     project::Project,
     restore::Request,
+    storage,
 };
 
 mod normalized;
@@ -220,9 +221,11 @@ fn names_an_archive(data: &serde_json::Value) -> bool {
 pub(crate) enum Published {
     /// The pool took this host's output.
     Created,
-    /// The pool held equal content, or this host lacks an artifact another
-    /// build supplies.
+    /// The pool held equal content.
     Held,
+    /// This host lacks an artifact the output names, which another build
+    /// supplies: nothing of it is published.
+    Incomplete,
     /// The pool holds other bytes for this input, which it keeps: Lean writes
     /// a module's server and private data differently from build to build.
     Conflict(String),
@@ -248,7 +251,7 @@ pub(crate) fn publish(
             if !path.is_file() {
                 // Lake keeps only what it restored or built; another build
                 // supplies this input.
-                return Ok(Published::Held);
+                return Ok(Published::Incomplete);
             }
             let (cid, _) = crate::blobs::hash_artifact(&name, &path)?;
             if !blobs.has(&cid)? {
@@ -290,6 +293,70 @@ pub(crate) fn publish(
         );
     }
     Ok(published)
+}
+
+/// What `put` did with one output, in its [`report`].
+#[derive(Serialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct Reported<'a> {
+    package: &'a str,
+    input: &'a str,
+    /// The pool key of the output's entry.
+    key: String,
+    outcome: &'static str,
+}
+
+/// Where `put` writes what it did with each output it found.
+fn report_path(project: &Project) -> PathBuf {
+    project.record.join("outputs.json")
+}
+
+/// Forget the last `put`'s [`report`], so that a `put` that fails leaves
+/// none.
+pub(crate) fn forget_report(project: &Project) -> Result<()> {
+    match fs::remove_file(report_path(project)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).operation("remove the last outputs report")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Write what [`publish`] did with each output of `found`, in their order,
+/// to the build record's `outputs.json`: `{"outputs": [{"package", "input",
+/// "key", "outcome"}]}`, where `outcome` is `created`, `held`, `conflict` or
+/// `incomplete` ([`Published`]). The pool holds a complete output under
+/// `key` for every outcome but `incomplete`; after `conflict` it is another
+/// build's.
+pub(crate) fn report(
+    project: &Project,
+    scope: &str,
+    found: &Built,
+    published: &[Published],
+) -> Result<()> {
+    let outputs = found
+        .iter()
+        .zip(published)
+        .map(|((package, input, _), published)| {
+            Ok(Reported {
+                package,
+                input,
+                key: key(scope, package, input)?,
+                outcome: match published {
+                    Published::Created => "created",
+                    Published::Held => "held",
+                    Published::Incomplete => "incomplete",
+                    Published::Conflict(_) => "conflict",
+                },
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    fs::create_dir_all(&project.record).operation("create build record folder")?;
+    crate::atomic::write(
+        &report_path(project),
+        encode(&serde_json::json!({ "outputs": outputs }))?,
+        "write outputs report",
+    )
 }
 
 /// Atomically retain the first output. A losing publisher resolves actual
@@ -464,17 +531,20 @@ pub(crate) fn installed(file: &fs::File) -> Result<()> {
 /// runs.
 const SOCKET: &str = "COVALENCE_LAKE_OUTPUTS_SOCKET";
 
-/// Answers every request of this process's Lake runs that the pool serves,
+/// This checkout's [`served_list`], for the `curl` stand-ins that answer
+/// from a local pool themselves.
+const SERVED: &str = "COVALENCE_LAKE_SERVED";
+
+/// Answers every request of this process's Lake runs that a bucket serves,
 /// outputs lookups and artifact downloads, from one warm store, in this
 /// process: Lake and the lakefiles it runs hold no AWS credentials. Lake asks
 /// through a `curl` stand-in process each time, which hands its arguments
-/// here ([`forward`]). A module's lookup waits for its imports' builds, so
+/// here ([`respond`]). A module's lookup waits for its imports' builds, so
 /// lookups add up along the build's longest chain: a stand-in that opened its
 /// own store paid a client start, credential load and TLS handshake every
 /// time. Each one now costs a local socket round trip and one pooled request.
 struct Service {
     socket: PathBuf,
-    fetched: AtomicUsize,
     /// This checkout's [`served_list`].
     served: PathBuf,
     // Holds the socket's folder for the process's life.
@@ -509,7 +579,6 @@ impl Service {
         let listener = UnixListener::bind(&socket).operation("open outputs service socket")?;
         let started: &'static Service = Box::leak(Box::new(Service {
             socket,
-            fetched: AtomicUsize::new(0),
             served: served_list(project),
             _folder: folder,
         }));
@@ -533,61 +602,62 @@ impl Service {
     /// One [`Request`] in as a JSON line, its [`Answer`] out.
     fn answer(&self, mut stream: UnixStream, kv: Arc<dyn Kv>, artifacts: &Path) {
         let mut line = String::new();
-        let mut stderr = Vec::new();
-        let code = BufReader::new(&stream)
+        let answer = BufReader::new(&stream)
             .read_line(&mut line)
             .operation("read a Lake request")
             .and_then(|_| json::<Request>(line.as_bytes()))
-            .and_then(|request| match request.outputs() {
-                Some((rest, path)) => self.lookup(kv, rest, path, artifacts),
-                None => crate::restore::serve(&kv, &request, artifacts, &mut stderr),
-            })
+            .and_then(|request| answer(&kv, &request, artifacts, &self.served))
             .unwrap_or_else(|error| {
                 // Lake takes any failure as a miss and says nothing.
                 eprintln!("Lake cache: a Lake request failed: {error}");
-                1
+                Answer {
+                    code: 1,
+                    stderr: String::new(),
+                }
             });
-        let answer = Answer {
-            code,
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        };
         // Lake's stand-in gone means Lake no longer waits for the answer.
         if let Ok(mut answer) = encode(&answer) {
             answer.push(b'\n');
             let _ = stream.write_all(&answer);
         }
     }
-
-    /// An outputs lookup's exit status: 0 served, 22 a miss.
-    fn lookup(&self, kv: Arc<dyn Kv>, rest: &str, path: &Path, artifacts: &Path) -> Result<u8> {
-        match lookup(kv, rest, path, artifacts)? {
-            Some(served) => {
-                self.note(&served)?;
-                self.fetched.fetch_add(1, Ordering::Relaxed);
-                Ok(0)
-            }
-            None => Ok(22),
-        }
-    }
-
-    /// Add a served `(package, input)` to this checkout's list. One short
-    /// appended line is one write, so concurrent lookups never interleave.
-    fn note(&self, (package, input): &(String, String)) -> Result<()> {
-        if let Some(folder) = self.served.parent() {
-            fs::create_dir_all(folder).operation("create build record folder")?;
-        }
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.served)
-            .and_then(|mut list| list.write_all(format!("{package}\t{input}\n").as_bytes()))
-            .operation("note a served output")
-    }
 }
 
-/// Point Lake's lookups of the outputs its cache lacks at the pool, through
-/// this process's [`Service`]; the overlay's Lake asks
-/// `LAKE_OUTPUTS_ENDPOINT`, and stock Lake never does.
+/// Answer one request of Lake's from the pool `kv`: an outputs lookup, 0
+/// served and 22 a miss, or an artifact download. A served lookup's
+/// `(package, input)` goes on the checkout's `served` list: one short
+/// appended line is one write, so concurrent lookups never interleave.
+fn answer(kv: &Arc<dyn Kv>, request: &Request, artifacts: &Path, served: &Path) -> Result<Answer> {
+    let mut stderr = Vec::new();
+    let code = match request.outputs() {
+        Some((rest, path)) => match lookup(kv.clone(), rest, path, artifacts)? {
+            Some((package, input)) => {
+                if let Some(folder) = served.parent() {
+                    fs::create_dir_all(folder).operation("create build record folder")?;
+                }
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(served)
+                    .and_then(|mut list| list.write_all(format!("{package}\t{input}\n").as_bytes()))
+                    .operation("note a served output")?;
+                0
+            }
+            None => 22,
+        },
+        None => crate::restore::serve(kv, request, artifacts, &mut stderr)?,
+    };
+    Ok(Answer {
+        code,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Point Lake's lookups of the outputs its cache lacks at the pool; the
+/// overlay's Lake asks `LAKE_OUTPUTS_ENDPOINT`, and stock Lake never does.
+/// Lake's `curl` stand-in answers from a local pool itself, which needs no
+/// credentials to keep from Lake, and asks this process's [`Service`] for a
+/// bucket ([`respond`]).
 pub(crate) fn lookups(
     command: &mut std::process::Command,
     project: &Project,
@@ -602,24 +672,43 @@ pub(crate) fn lookups(
         .env(
             "LAKE_OUTPUTS_ENDPOINT",
             format!("{}/o/{scope}", crate::restore::BASE),
-        )
-        .env(SOCKET, &Service::get(project)?.socket);
+        );
+    match storage::local_pool()? {
+        // Lake runs in the project's folder, not this process's.
+        Some(pool) => command
+            .env(storage::POOL_DIR, pool)
+            .env(SERVED, served_list(project)),
+        None => command.env(SOCKET, &Service::get(project)?.socket),
+    };
     Ok(())
 }
 
-/// Hand Lake's `curl` `request` to the [`Service`] of the process that ran
-/// Lake, write what it answers to stderr, and exit with its status.
-pub(crate) fn forward(request: &Request) -> Result<std::process::ExitCode> {
-    let socket = std::env::var_os(SOCKET).ok_or_else(|| invalid("no outputs service"))?;
-    let mut stream = UnixStream::connect(socket).operation("reach the outputs service")?;
-    let mut line = encode(request)?;
-    line.push(b'\n');
-    stream.write_all(&line).operation("send a Lake request")?;
-    let mut answer = Vec::new();
-    stream
-        .read_to_end(&mut answer)
-        .operation("read the outputs service's answer")?;
-    let answer: Answer = json(&answer)?;
+/// Answer Lake's `curl` `request` as its stand-in: from a local pool in this
+/// process, which opens no socket, else by handing it to the [`Service`] of
+/// the process that ran Lake. Writes what curl would to stderr, and exits
+/// with its status.
+pub(crate) fn respond(request: &Request) -> Result<std::process::ExitCode> {
+    let answer = if let Some(pool) = storage::local_pool()? {
+        let served = std::env::var_os(SERVED).ok_or_else(|| invalid("no served list"))?;
+        let artifacts = crate::project::host_cache_dir()
+            .ok_or_else(|| invalid("Lake has no cache directory"))?
+            .join("artifacts")
+            .canonicalize()
+            .operation("locate artifact directory")?;
+        let pool = storage::directory_pool(pool);
+        answer(&pool, request, &artifacts, Path::new(&served))?
+    } else {
+        let socket = std::env::var_os(SOCKET).ok_or_else(|| invalid("no outputs service"))?;
+        let mut stream = UnixStream::connect(socket).operation("reach the outputs service")?;
+        let mut line = encode(request)?;
+        line.push(b'\n');
+        stream.write_all(&line).operation("send a Lake request")?;
+        let mut answer = Vec::new();
+        stream
+            .read_to_end(&mut answer)
+            .operation("read the outputs service's answer")?;
+        json(&answer)?
+    };
     std::io::stderr()
         .write_all(answer.stderr.as_bytes())
         .operation("write Lake transfer status")?;
@@ -677,8 +766,9 @@ fn started_marker(project: &Project) -> PathBuf {
 }
 
 /// Mark where the outputs the next `put` publishes start, unless an earlier
-/// run left them unpublished.
-pub(crate) fn start(project: &Project) -> Result<()> {
+/// run left them unpublished, and count the outputs this run's Lake takes
+/// by input hash from here.
+pub(crate) fn start(project: &Project) -> Result<Fetches> {
     fs::create_dir_all(&project.record).operation("create build record folder")?;
     match fs::OpenOptions::new()
         .write(true)
@@ -686,9 +776,40 @@ pub(crate) fn start(project: &Project) -> Result<()> {
         .open(started_marker(project))
     {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-            Err(error).operation("mark the run's start")
+            return Err(error).operation("mark the run's start");
         }
-        _ => Ok(()),
+        _ => {}
+    }
+    let served = served_list(project);
+    Ok(Fetches {
+        before: served_lines(&served)?,
+        served,
+    })
+}
+
+/// How many lookups the checkout's [`served_list`] at `path` holds.
+fn served_lines(path: &Path) -> Result<usize> {
+    match fs::read(path) {
+        Ok(list) => Ok(list.iter().filter(|byte| **byte == b'\n').count()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error).operation(format!("read {}", path.display())),
+    }
+}
+
+/// The lookups the pool served one run's Lake: what its [`served_list`]
+/// gained since the run's [`start`]. Whichever process answers a lookup
+/// notes it there.
+pub(crate) struct Fetches {
+    served: PathBuf,
+    before: usize,
+}
+
+impl Fetches {
+    /// Say how many outputs this run's Lake fetched by input hash.
+    pub fn report(&self) -> Result<()> {
+        let fetched = served_lines(&self.served)?.saturating_sub(self.before);
+        println!("Lake cache: fetched {fetched} outputs by input hash");
+        Ok(())
     }
 }
 
@@ -707,18 +828,10 @@ pub(crate) fn published(project: &Project, read: std::time::SystemTime) -> Resul
     }
 }
 
-/// Say how many outputs this run's Lake fetched by input hash.
-pub(crate) fn report_fetches() {
-    let fetched = SERVICE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .map_or(0, |service| service.fetched.load(Ordering::Relaxed));
-    println!("Lake cache: fetched {fetched} outputs by input hash");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::files;
     use covalence_kv_memory::MemoryKv;
 
     /// A checkout whose `demo` package traced `inputs` under its build
@@ -896,6 +1009,197 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A host whose Lake built `inputs` in a checkout of `demo`: its cache,
+    /// its checkout and what `put` finds there. The artifact of each input
+    /// in `lost` is gone from the cache.
+    fn built_on_a_host(inputs: &[&str], lost: &[&str]) -> (tempfile::TempDir, Project, Built) {
+        let host = tempfile::tempdir().unwrap();
+        let cache = host.path().join("cache");
+        let package = cache.join("outputs/demo");
+        fs::create_dir_all(cache.join("artifacts")).unwrap();
+        fs::create_dir_all(&package).unwrap();
+        let root = host.path().join("checkout");
+        let lib = root.join(".lake/build/lib/lean/Demo");
+        fs::create_dir_all(&lib).unwrap();
+        for input in inputs {
+            let bytes = format!("built {input}").into_bytes();
+            let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+            if !lost.contains(input) {
+                fs::write(cache.join("artifacts").join(&name), &bytes).unwrap();
+            }
+            let record = serde_json::json!({"service": null, "data": name});
+            fs::write(package.join(format!("{input}.json")), record.to_string()).unwrap();
+            fs::write(
+                lib.join(format!("{input}.trace")),
+                format!(r#"{{"depHash": "{input}"}}"#),
+            )
+            .unwrap();
+        }
+        let builds = vec![("demo".to_owned(), root.join(".lake/build"))];
+        let found = records(&cache.join("outputs"), &builds, None, &BTreeSet::new()).unwrap();
+        let project = Project {
+            record: root.join("record"),
+            root,
+            repository: "o/r".into(),
+            workspace: String::new(),
+            lean: crate::toolchain::Lean::default(),
+        };
+        (host, project, found)
+    }
+
+    #[test]
+    fn a_local_pool_takes_only_complete_outputs_and_serves_them_without_a_map() {
+        const SCOPE: &str = "linux-x86_64/s";
+        let inputs = ["00000000000000aa", "00000000000000bb", "00000000000000cc"];
+        let (host, project, found) = built_on_a_host(&inputs, &["00000000000000bb"]);
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::storage::directory_pool(directory.path().to_owned());
+        let cache = host.path().join("cache");
+        let outcomes = publish(&cache, pool.clone(), SCOPE, &found).unwrap();
+        assert_eq!(
+            outcomes,
+            [
+                Published::Created,
+                Published::Incomplete,
+                Published::Created
+            ]
+        );
+        report(&project, SCOPE, &found, &outcomes).unwrap();
+        let key = |input: &str| key(SCOPE, "demo", input).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(report_path(&project)).unwrap())
+                .unwrap(),
+            serde_json::json!({"outputs": [
+                {"package": "demo", "input": inputs[0], "key": key(inputs[0]), "outcome": "created"},
+                {"package": "demo", "input": inputs[1], "key": key(inputs[1]), "outcome": "incomplete"},
+                {"package": "demo", "input": inputs[2], "key": key(inputs[2]), "outcome": "created"},
+            ]})
+        );
+        // The pool holds the two complete outputs and their artifacts, and
+        // nothing else: no part of the incomplete one, and no staged file.
+        let held = files(directory.path());
+        assert_eq!(held.len(), 4, "{:?}", held.keys());
+        for input in [inputs[0], inputs[2]] {
+            assert!(held.contains_key(&key(input)));
+        }
+        assert!(
+            held.keys()
+                .all(|key| key.starts_with("lake/linux-x86_64/s/out/demo/")
+                    || key.starts_with("lake/linux-x86_64/s/cas/sha2-256/")),
+            "{:?}",
+            held.keys()
+        );
+        // Another host's build of the same outputs fills a pool with the
+        // same bytes, and a repeated put changes nothing.
+        let (other, _, other_found) = built_on_a_host(&[inputs[2], inputs[0]], &[]);
+        let second = tempfile::tempdir().unwrap();
+        let second_pool = crate::storage::directory_pool(second.path().to_owned());
+        let other_cache = other.path().join("cache");
+        publish(&other_cache, second_pool, SCOPE, &other_found).unwrap();
+        assert_eq!(files(second.path()), held);
+        assert_eq!(
+            publish(&other_cache, pool.clone(), SCOPE, &other_found).unwrap(),
+            [Published::Held, Published::Held]
+        );
+        assert_eq!(files(directory.path()), held);
+
+        // A fresh host's Lake asks its `curl` stand-in, which answers from
+        // the pool with no map naming the input.
+        let fresh = tempfile::tempdir().unwrap();
+        let artifacts = fresh.path().join("artifacts");
+        let outputs = fresh.path().join("outputs/demo");
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::create_dir_all(&outputs).unwrap();
+        let artifacts = artifacts.canonicalize().unwrap();
+        let served = fresh.path().join("record/served");
+        let ask = |input: &str| Request {
+            scope: SCOPE.to_owned(),
+            index: None,
+            args: ["-s", "-S", "-f", "-o"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain([
+                    outputs
+                        .join(format!("{input}.json"))
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                    "-L".to_owned(),
+                    format!("{}/o/{SCOPE}/demo/{input}.json", crate::restore::BASE),
+                ])
+                .collect(),
+        };
+        let hit = answer(&pool, &ask(inputs[0]), &artifacts, &served).unwrap();
+        assert_eq!((hit.code, hit.stderr.as_str()), (0, ""));
+        let record: serde_json::Value =
+            json(&fs::read(outputs.join(format!("{}.json", inputs[0]))).unwrap()).unwrap();
+        let name = record["data"].as_str().unwrap();
+        assert_eq!(
+            fs::read(artifacts.join(name)).unwrap(),
+            format!("built {}", inputs[0]).into_bytes()
+        );
+        // The incomplete output and an unknown input are misses, which
+        // write nothing.
+        for input in [inputs[1], "00000000000000dd"] {
+            assert_eq!(
+                answer(&pool, &ask(input), &artifacts, &served)
+                    .unwrap()
+                    .code,
+                22
+            );
+            assert!(!outputs.join(format!("{input}.json")).exists());
+        }
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        // The served list says what the next put need not publish.
+        assert_eq!(
+            fs::read_to_string(&served).unwrap(),
+            format!("demo\t{}\n", inputs[0])
+        );
+        assert_eq!(served_lines(&served).unwrap(), 1);
+        assert_eq!(served_lines(&fresh.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_local_pool_rejects_an_artifact_whose_bytes_changed() {
+        const SCOPE: &str = "linux-x86_64/s";
+        let input = "00000000000000aa";
+        let (host, _project, found) = built_on_a_host(&[input], &[]);
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::storage::directory_pool(directory.path().to_owned());
+        publish(&host.path().join("cache"), pool.clone(), SCOPE, &found).unwrap();
+        // Another artifact's frame under this one's content ID.
+        let blob = files(directory.path())
+            .into_keys()
+            .find(|key| key.contains("/cas/sha2-256/"))
+            .unwrap();
+        fs::write(
+            directory.path().join(&blob),
+            zstd::encode_all(&b"other bytes"[..], 1).unwrap(),
+        )
+        .unwrap();
+        let fresh = tempfile::tempdir().unwrap();
+        let artifacts = fresh.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let output = fresh.path().join("outputs/demo/output.json");
+        assert!(serve(pool, SCOPE, "demo", input, &output, &artifacts).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        // Nor does the publisher take a cache file whose bytes are not what
+        // its name says.
+        let cache = host.path().join("cache");
+        let name = fs::read_dir(cache.join("artifacts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(&name, b"torn").unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let empty_pool = crate::storage::directory_pool(empty.path().to_owned());
+        assert!(publish(&cache, empty_pool, SCOPE, &found).is_err());
+        assert!(files(empty.path()).is_empty());
     }
 
     #[test]

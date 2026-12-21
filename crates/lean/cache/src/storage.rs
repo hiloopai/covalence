@@ -2,7 +2,8 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::Path,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -14,7 +15,7 @@ use std::{
 use covalence_cas_prolly::LexiconTree;
 use covalence_cas_trait::Cas;
 use covalence_kv_s3::{AwsOptions, S3Kv, S3Location};
-use covalence_kv_trait::Kv;
+use covalence_kv_trait::{Kv, KvFuture, ready};
 use covalence_lib_cid::{Bdasl, Cid, Sha256};
 use covalence_lib_data::Bytes;
 use covalence_lib_serde::Serialize;
@@ -35,15 +36,23 @@ const WORKERS: usize = 16;
 /// arrive, so more of them run at once than transfers do.
 pub(crate) const ARCHIVE_WORKERS: usize = 64;
 
-/// The bucket holding the pool, from `LAKE_CI_BUCKET`.
+/// Names the directory of a local pool, instead of `LAKE_CI_BUCKET`.
+pub(crate) const POOL_DIR: &str = "LAKE_CI_POOL_DIR";
+
+/// The pool: the directory `LAKE_CI_POOL_DIR` names, else the bucket
+/// `LAKE_CI_BUCKET` names.
 pub(crate) fn store() -> Result<Arc<dyn Kv>> {
     // Sixteen files, each with up to two 8 MiB parts, bound payload buffers
     // to 256 MiB. The transport supplies retries and connection reuse.
     store_with(2)
 }
 
-/// The pool bucket, reading `parts` 8 MiB ranges of one value at once.
+/// The pool, reading `parts` 8 MiB ranges of one value at once from a
+/// bucket.
 pub(crate) fn store_with(parts: usize) -> Result<Arc<dyn Kv>> {
+    if let Some(directory) = local_pool()? {
+        return Ok(directory_pool(directory));
+    }
     Ok(Arc::new(
         s3()?
             .concurrency(parts)
@@ -53,11 +62,170 @@ pub(crate) fn store_with(parts: usize) -> Result<Arc<dyn Kv>> {
     ))
 }
 
+/// The pool in the local directory `directory`.
+pub(crate) fn directory_pool(directory: PathBuf) -> Arc<dyn Kv> {
+    Arc::new(Directory(directory))
+}
+
+/// The directory of a local pool, which must exist, or `None` when the pool
+/// is a bucket. A local pool is offline: the commands reach it with no
+/// credentials, socket or network.
+pub(crate) fn local_pool() -> Result<Option<PathBuf>> {
+    let Some(directory) = env::var_os(POOL_DIR).filter(|directory| !directory.is_empty()) else {
+        return Ok(None);
+    };
+    if env::var_os("LAKE_CI_BUCKET").is_some() {
+        return Err(invalid(format!(
+            "LAKE_CI_BUCKET and {POOL_DIR} both name a pool; set one"
+        )));
+    }
+    let directory = Path::new(&directory)
+        .canonicalize()
+        .operation(format!("locate {POOL_DIR}"))?;
+    if !directory.is_dir() {
+        return Err(invalid(format!("{POOL_DIR} is not a directory")));
+    }
+    Ok(Some(directory))
+}
+
 /// The pool bucket, signing with the AWS credential chain's credentials.
 fn s3() -> Result<S3Kv> {
-    let bucket = env::var("LAKE_CI_BUCKET").map_err(|_| invalid("LAKE_CI_BUCKET is required"))?;
+    let bucket = env::var("LAKE_CI_BUCKET")
+        .map_err(|_| invalid(format!("LAKE_CI_BUCKET or {POOL_DIR} is required")))?;
     let location = S3Location::new(&bucket, "").map_err(|source| Error::S3 { source })?;
     S3Kv::from_aws(location, &AwsOptions::default()).map_err(|source| Error::S3 { source })
+}
+
+/// A pool in a local directory: each key's value is the file at the key's
+/// path below it, so the directory holds the layout a bucket does.
+///
+/// - A value appears whole or not at all: it is staged beside its file, as
+///   one whose name starts with `.tmp`, and renamed into place. A writer
+///   that is killed can leave its staged file behind.
+/// - A key is UTF-8 without an empty, `.` or `..` segment.
+struct Directory(PathBuf);
+
+type KvResult<T> = std::result::Result<T, covalence_kv_trait::Error>;
+
+fn backend(source: io::Error) -> covalence_kv_trait::Error {
+    covalence_kv_trait::Error::Backend {
+        source: Box::new(source),
+    }
+}
+
+impl Directory {
+    fn path(&self, key: &[u8]) -> KvResult<PathBuf> {
+        str::from_utf8(key)
+            .ok()
+            .filter(|key| !key.split('/').any(|s| matches!(s, "" | "." | "..")))
+            .map(|key| self.0.join(key))
+            .ok_or_else(|| {
+                backend(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid pool key {}", key.escape_ascii()),
+                ))
+            })
+    }
+
+    fn open(&self, key: &[u8]) -> KvResult<Option<fs::File>> {
+        match fs::File::open(self.path(key)?) {
+            // A folder of other keys holds no value itself.
+            Ok(file) => Ok(file.metadata().map_err(backend)?.is_file().then_some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(backend(error)),
+        }
+    }
+
+    /// Store the next `len` bytes of `reader` under `key`, and return
+    /// whether it stored. Without `replace`, a key that holds a value keeps
+    /// it.
+    fn write(&self, key: &[u8], reader: &mut dyn Read, len: u64, replace: bool) -> KvResult<bool> {
+        let path = self.path(key)?;
+        let folder = path.parent().unwrap_or(&self.0);
+        fs::create_dir_all(folder).map_err(backend)?;
+        let mut pending = tempfile::NamedTempFile::new_in(folder).map_err(backend)?;
+        let read = io::copy(&mut reader.take(len), &mut pending)
+            .map_err(|source| covalence_kv_trait::Error::Io { source })?;
+        if read != len {
+            return Err(covalence_kv_trait::Error::Io {
+                source: io::ErrorKind::UnexpectedEof.into(),
+            });
+        }
+        // As `fs::write` leaves it, not the staged file's owner-only mode:
+        // another user's commands read a pool this one filled.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            pending
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))
+                .map_err(backend)?;
+        }
+        let placed = if replace {
+            pending.persist(&path)
+        } else {
+            pending.persist_noclobber(&path)
+        };
+        match placed {
+            Ok(_) => Ok(true),
+            Err(error) if !replace && error.error.kind() == io::ErrorKind::AlreadyExists => {
+                Ok(false)
+            }
+            Err(error) => Err(backend(error.error)),
+        }
+    }
+}
+
+impl Kv for Directory {
+    fn get(&self, key: &[u8]) -> KvResult<Option<Bytes>> {
+        let mut value = Vec::new();
+        Ok(self.get_to(key, &mut value)?.map(|_| value.into()))
+    }
+
+    fn size(&self, key: &[u8]) -> KvResult<Option<u64>> {
+        let Some(file) = self.open(key)? else {
+            return Ok(None);
+        };
+        Ok(Some(file.metadata().map_err(backend)?.len()))
+    }
+
+    fn put(&self, key: &[u8], value: Bytes) -> KvResult<()> {
+        self.write(key, &mut &value[..], value.len() as u64, true)
+            .map(drop)
+    }
+
+    fn put_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> KvResult<()> {
+        self.write(key, reader, len, true).map(drop)
+    }
+
+    fn put_new(&self, key: &[u8], value: Bytes) -> KvResult<bool> {
+        self.write(key, &mut &value[..], value.len() as u64, false)
+    }
+
+    fn put_new_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> KvResult<bool> {
+        self.write(key, reader, len, false)
+    }
+
+    fn get_to(&self, key: &[u8], writer: &mut dyn Write) -> KvResult<Option<u64>> {
+        let Some(mut file) = self.open(key)? else {
+            return Ok(None);
+        };
+        io::copy(&mut file, writer)
+            .map(Some)
+            .map_err(|source| covalence_kv_trait::Error::Io { source })
+    }
+
+    fn exists(&self, key: &[u8]) -> KvResult<bool> {
+        Ok(self.open(key)?.is_some())
+    }
+
+    fn aget<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, Option<Bytes>> {
+        ready(self.get(key))
+    }
+
+    fn aput<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, ()> {
+        ready(self.put(key, value))
+    }
 }
 
 /// `work` on every item, sixteen at a time; results keep the items' order.
@@ -508,6 +676,26 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, seed: bool) -> Result
     )
 }
 
+/// Every file below `directory`, by its path from it: the keys and values
+/// of a pool there.
+#[cfg(test)]
+pub(crate) fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![directory.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let key = path.strip_prefix(directory).unwrap();
+                found.insert(key.to_str().unwrap().to_owned(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +728,87 @@ mod tests {
         );
         fs::remove_file(artifacts.join("00000000000000a1.olean")).unwrap();
         assert!(mapped_entries(&mapping, &artifacts, true, &known).is_err());
+    }
+
+    #[test]
+    fn a_directory_pool_holds_each_key_as_a_file_and_never_replaces_a_created_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = directory_pool(directory.path().to_owned());
+        let key = b"lake/linux-x86_64/s/out/demo/0123456789abcdef.json";
+        assert_eq!(pool.get(key).unwrap(), None);
+        assert!(!pool.exists(key).unwrap());
+        assert!(pool.put_new(key, Bytes::from_static(b"first")).unwrap());
+        // The loser of a create leaves the winner's value, whole.
+        assert!(!pool.put_new(key, Bytes::from_static(b"second")).unwrap());
+        assert!(!pool.put_new_from(key, &mut &b"third"[..], 5).unwrap());
+        assert_eq!(pool.get(key).unwrap().unwrap().as_ref(), b"first");
+        assert_eq!(pool.size(key).unwrap(), Some(5));
+        let mut read = Vec::new();
+        assert_eq!(pool.get_to(key, &mut read).unwrap(), Some(5));
+        assert_eq!(read, b"first");
+        // A pointer is replaced, as in a bucket.
+        let pointer = b"lake/linux-x86_64/s/rev/o/r/pointer";
+        pool.put(pointer, Bytes::from_static(b"one")).unwrap();
+        pool.put_from(pointer, &mut &b"two, and more"[..], 3)
+            .unwrap();
+        assert_eq!(pool.get(pointer).unwrap().unwrap().as_ref(), b"two");
+        // The folder of other keys holds no value.
+        assert_eq!(pool.get(b"lake/linux-x86_64/s/out/demo").unwrap(), None);
+        assert!(!pool.exists(b"lake/linux-x86_64").unwrap());
+        // A reader that ends early stores nothing, not even a staged file.
+        let short = b"lake/short";
+        assert!(pool.put_new_from(short, &mut &b"abc"[..], 4).is_err());
+        assert!(pool.put_from(short, &mut &b"abc"[..], 4).is_err());
+        assert_eq!(
+            files(directory.path()),
+            BTreeMap::from([
+                (str::from_utf8(key).unwrap().to_owned(), b"first".to_vec()),
+                (str::from_utf8(pointer).unwrap().to_owned(), b"two".to_vec()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_directory_pool_rejects_keys_that_leave_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = directory_pool(directory.path().join("pool"));
+        for key in [
+            &b"../outside"[..],
+            b"lake/../../outside",
+            b"/absolute",
+            b"lake//out",
+            b"lake/./out",
+            b"lake/out/",
+            b"",
+            b"lake/\xff",
+        ] {
+            assert!(pool.get(key).is_err(), "{}", key.escape_ascii());
+            assert!(pool.put(key, Bytes::from_static(b"x")).is_err());
+            assert!(pool.put_new(key, Bytes::from_static(b"x")).is_err());
+        }
+        assert!(files(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn concurrent_creates_in_a_directory_pool_have_one_winner() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = directory_pool(directory.path().to_owned());
+        let values = (0..32u8).collect::<Vec<_>>();
+        let created = parallel(&values, |_, value| {
+            pool.put_new(b"lake/s/out/p/i.json", Bytes::from(vec![*value; 4096]))
+                .map_err(store_error("create"))
+        })
+        .unwrap();
+        let winners = values
+            .iter()
+            .zip(created)
+            .filter_map(|(value, created)| created.then_some(*value))
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1, "{winners:?}");
+        assert_eq!(
+            files(directory.path()),
+            BTreeMap::from([("lake/s/out/p/i.json".to_owned(), vec![winners[0]; 4096])])
+        );
     }
 
     #[test]

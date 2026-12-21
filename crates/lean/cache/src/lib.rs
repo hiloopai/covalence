@@ -64,6 +64,10 @@ struct Cli {
     /// this build's seed for such hosts.
     #[arg(long)]
     seed: bool,
+    /// With `put`, publish only outputs by input hash: nothing keyed by
+    /// the commit, even with a recorded build of it.
+    #[arg(long)]
+    outputs_only: bool,
     /// With `scope`, the revision the change starts from.
     #[arg(long)]
     base: Option<String>,
@@ -102,6 +106,16 @@ fn execute(cli: Cli) -> Result<()> {
     }
     if cli.seed && !matches!(cli.action, Action::Get | Action::Put) {
         return Err(invalid("--seed applies to get and put"));
+    }
+    if cli.outputs_only && (cli.seed || !matches!(cli.action, Action::Put)) {
+        return Err(invalid("--outputs-only applies to put without --seed"));
+    }
+    // A local pool is offline, and `dependencies` fetches from upstream.
+    if matches!(cli.action, Action::Dependencies) && storage::local_pool()?.is_some() {
+        return Err(invalid(format!(
+            "dependencies fetches upstream snapshots, and a local pool ({}) is offline; get restores the Git dependencies' builds too",
+            storage::POOL_DIR
+        )));
     }
     if matches!(cli.action, Action::Put) && !cli.targets.is_empty() {
         return Err(invalid(
@@ -150,30 +164,37 @@ fn execute(cli: Cli) -> Result<()> {
             }
             Action::Dependencies => dependencies::fetch(&project, &store()?, &cli.targets),
             Action::Build => {
-                outputs::start(&project)?;
+                let fetches = outputs::start(&project)?;
                 project.build(&store()?, &cli.targets)?;
-                outputs::report_fetches();
-                Ok(())
+                fetches.report()
             }
             Action::Put => {
+                outputs::forget_report(&project)?;
                 // Commit-keyed records come only from a build `build`
                 // recorded at this clean commit, or found published already;
                 // a receipt of another tree publishes outputs only, and a
-                // changed one fails.
-                let recorded = project.recorded()?;
+                // changed one fails. `--outputs-only` reads no receipt.
+                let recorded = !cli.outputs_only && project.recorded()?;
                 let read = std::time::SystemTime::now();
                 let built = outputs::built(&project)?;
                 if built.is_empty() && !recorded {
                     println!("Lake cache: nothing built since the last put");
+                    // No output, so no scope to name.
+                    outputs::report(&project, "", &built, &[])?;
                     outputs::published(&project, read)
                 } else {
                     let kv = store()?;
                     let scope = project.identity()?.scope;
-                    outputs::publish(&project.cache_dir()?, kv.clone(), &scope, &built)?;
+                    let published =
+                        outputs::publish(&project.cache_dir()?, kv.clone(), &scope, &built)?;
+                    outputs::report(&project, &scope, &built, &published)?;
                     outputs::published(&project, read)?;
                     if recorded {
                         storage::publish(&project, &kv, cli.seed)?;
                         project.lean.publish(&kv)
+                    } else if cli.outputs_only {
+                        println!("Lake cache: published outputs only, as --outputs-only asks");
+                        Ok(())
                     } else {
                         println!(
                             "Lake cache: no recorded build of this commit; published outputs only"
@@ -184,9 +205,9 @@ fn execute(cli: Cli) -> Result<()> {
             }
             Action::Get => {
                 project.forget_receipt()?;
-                outputs::start(&project)?;
+                let fetches = outputs::start(&project)?;
                 restore::restore(&project, &store()?, &cli.targets, cli.seed, started)?;
-                outputs::report_fetches();
+                fetches.report()?;
                 drop(in_use);
                 gc::after_restore(&cache)
             }
@@ -239,5 +260,8 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.targets, ["--jobs=2", "Demo"]);
+        assert!(!cli.outputs_only);
+        let cli = Cli::try_parse_from(["cov-lake-cache", "put", "--outputs-only"]).unwrap();
+        assert!(cli.outputs_only);
     }
 }

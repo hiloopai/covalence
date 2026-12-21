@@ -3,7 +3,8 @@
 //!
 //! Lake, not this adapter, installs mappings and checks artifact hashes; the
 //! pool store checks each artifact's CID first. Requests for other cache
-//! services go to `curl` unchanged.
+//! services go to `curl` unchanged, except beside a local pool, which is
+//! offline: there they miss, and upstream's snapshots are not fetched.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -283,6 +284,15 @@ pub(crate) fn restore(
     let lazy = !targets.is_empty();
     let local = Local::open(project)?;
     let cache = local.directory().to_owned();
+    // A local pool is offline: its maps of the dependency pins and its seed
+    // stand in for the snapshots upstream would send.
+    let offline = storage::local_pool()?.is_some();
+    let upstream = |local: &Local, covered: &BTreeSet<dependencies::Snapshot>| {
+        if offline {
+            return Ok(());
+        }
+        dependencies::upstream(project, local, true, covered)
+    };
     thread::scope(|threads| {
         // The seed needs only the toolchain and the pool, so it downloads
         // while the dependencies check out.
@@ -383,10 +393,15 @@ pub(crate) fn restore(
                 covered.len()
             );
         }
-        dependencies::upstream(project, &session.local, true, &covered)?;
+        upstream(&session.local, &covered)?;
         let mut installs = dependencies::pins(project, kv, &session)?;
         println!(
-            "Lake cache: upstream snapshots and dependency pins in {:.1} s",
+            "Lake cache: {} in {:.1} s",
+            if offline {
+                "dependency pins, without upstream snapshots as a local pool is offline,"
+            } else {
+                "upstream snapshots and dependency pins"
+            },
             phase.elapsed().as_secs_f64()
         );
         // Upstream installs rewrite their packages' mappings, so the seed's
@@ -403,7 +418,7 @@ pub(crate) fn restore(
             None => {
                 // Without the seed, upstream sends the snapshots it held.
                 if !covered.is_empty() {
-                    dependencies::upstream(project, &session.local, true, &BTreeSet::new())?;
+                    upstream(&session.local, &BTreeSet::new())?;
                 }
                 Seeded::new()
             }
@@ -648,9 +663,10 @@ fn bulk_tail(args: &[String]) -> Option<&str> {
     }
 }
 
-/// One `curl` of Lake's that the pool answers, as its stand-in hands it to
-/// the process that ran Lake: the stand-in holds no AWS credentials, since
-/// Lake and the lakefiles it runs get none ([`Project::lake`]).
+/// One `curl` of Lake's that the pool answers. For a bucket, its stand-in
+/// hands it to the process that ran Lake: the stand-in holds no AWS
+/// credentials, since Lake and the lakefiles it runs get none
+/// ([`Project::lake`]).
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
 pub(crate) struct Request {
@@ -682,13 +698,21 @@ impl Request {
 }
 
 /// Lake's `curl`, run as its `CURL`: a request for another service goes to
-/// `curl`, and one the pool answers to the process that ran Lake.
+/// `curl`, and one the pool answers is answered from a local pool here, else
+/// by the process that ran Lake ([`crate::outputs::respond`]). Beside a
+/// local pool, which is offline, another service's request is a miss.
 pub(crate) fn download(args: &[String]) -> Result<ExitCode> {
     let scope =
         env::var("COVALENCE_LAKE_SCOPE").map_err(|_| invalid("missing Lake transfer scope"))?;
     mapping::segment_path(&scope)?;
     let url = args.last().map(String::as_str).unwrap_or_default();
     if !(bulk_config(args).is_some() || url.starts_with(&format!("{BASE}/"))) {
+        if storage::local_pool()?.is_some() {
+            eprintln!("Lake cache: the local pool is offline; not fetching {url}");
+            // curl's exit status for an HTTP error under `--fail`: Lake
+            // builds what it cannot fetch.
+            return Ok(ExitCode::from(22));
+        }
         // Another service's request, such as a dependency artifact.
         let mut curl = Command::new("curl");
         crate::project::without_aws(curl.args(args), env::vars_os().map(|(name, _)| name));
@@ -703,12 +727,12 @@ pub(crate) fn download(args: &[String]) -> Result<ExitCode> {
         index: env::var_os("COVALENCE_LAKE_INDEX").map(PathBuf::from),
         args: args.to_vec(),
     };
-    crate::outputs::forward(&request)
+    crate::outputs::respond(&request)
 }
 
-/// Serve an artifact download of Lake's in this process, which alone holds
-/// the pool's credentials: one file, or a bulk download whose status rows go
-/// to `log`, as curl writes them to its stderr. Curl's exit status.
+/// Serve an artifact download of Lake's from the pool `kv`, in the process
+/// that holds it: one file, or a bulk download whose status rows go to
+/// `log`, as curl writes them to its stderr. Curl's exit status.
 pub(crate) fn serve(
     kv: &Arc<dyn Kv>,
     request: &Request,

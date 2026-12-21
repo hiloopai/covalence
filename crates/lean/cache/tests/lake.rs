@@ -1820,3 +1820,373 @@ fn a_missing_toolchain_installs_from_its_release_then_from_the_pool() {
     let rebuilt = log(&checked(cli("put").arg("--seed")));
     assert!(!rebuilt.contains("published Lean"), "{rebuilt}");
 }
+
+/// A pool in a local directory beside `fixture`'s checkout, which no test
+/// here gives a bucket: the folder, and where its commands keep temporary
+/// files.
+struct LocalPool {
+    directory: PathBuf,
+    temporary: PathBuf,
+}
+
+impl LocalPool {
+    fn new(fixture: &Fixture) -> Self {
+        let pool = Self {
+            directory: fixture.temporary.path().join("pool"),
+            temporary: fixture.temporary.path().join("tmp"),
+        };
+        fs::create_dir(&pool.directory).unwrap();
+        fs::create_dir(&pool.temporary).unwrap();
+        pool
+    }
+
+    fn cli(&self, fixture: &Fixture, action: &str) -> Command {
+        let mut command = fixture.cli(action);
+        command
+            .env_remove("LAKE_CI_BUCKET")
+            .env("LAKE_CI_POOL_DIR", &self.directory)
+            .env("TMPDIR", &self.temporary);
+        command
+    }
+
+    /// Every key the pool holds.
+    fn keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut folders = vec![self.directory.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let key = path.strip_prefix(&self.directory).unwrap();
+                    keys.push(key.to_str().unwrap().to_owned());
+                }
+            }
+        }
+        keys.sort();
+        keys
+    }
+
+    /// Asserts that no command asked a bucket or opened the socket a
+    /// bucket's requests go through, whose folder outlives its process.
+    fn assert_offline(&self, fixture: &Fixture) {
+        assert!(fixture.server.reads.lock().unwrap().is_empty());
+        assert!(fixture.server.writes.lock().unwrap().is_empty());
+        for entry in fs::read_dir(&self.temporary).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().starts_with("cov-lake-"), "{name:?}");
+        }
+    }
+}
+
+/// What the last `put` reported of each output it found.
+fn outputs_report(fixture: &Fixture) -> Vec<Value> {
+    let report: Value =
+        serde_json::from_slice(&fs::read(fixture.record("outputs.json")).unwrap()).unwrap();
+    report["outputs"].as_array().unwrap().clone()
+}
+
+fn fetched_by_input_hash(log: &str) -> usize {
+    log.lines()
+        .find_map(|line| {
+            line.strip_prefix("Lake cache: fetched ")?
+                .strip_suffix(" outputs by input hash")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no fetch count: {log}"))
+}
+
+#[test]
+fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    // A host builds, with plain Lake, a change no published build holds.
+    let path = fixture.root.join("Demo/A.lean");
+    fs::write(
+        &path,
+        format!(
+            "{}public theorem pooled (n : Nat) : n = n := rfl\n",
+            fs::read_to_string(&path).unwrap()
+        ),
+    )
+    .unwrap();
+    fixture.commit();
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    // A put that fails leaves no report, not even an earlier put's, and
+    // the next one still publishes the build.
+    let report = fixture.record("outputs.json");
+    fs::create_dir_all(report.parent().unwrap()).unwrap();
+    fs::write(&report, r#"{"outputs": []}"#).unwrap();
+    let file = fixture.temporary.path().join("file");
+    fs::write(&file, "").unwrap();
+    let failed = pool
+        .cli(&fixture, "put")
+        .arg("--outputs-only")
+        .env("LAKE_CI_POOL_DIR", &file)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", log(&failed));
+    assert!(
+        log(&failed).contains("is not a directory"),
+        "{}",
+        log(&failed)
+    );
+    assert!(!report.exists());
+    let published = log(&checked(pool.cli(&fixture, "put").arg("--outputs-only")));
+    assert!(published.contains("published outputs only"), "{published}");
+    // The pool holds each output's entry and artifacts, and nothing else.
+    let keys = pool.keys();
+    let entries = keys.iter().filter(|key| key.contains("/out/demo/")).count();
+    assert!(
+        keys.iter().all(|key| key.starts_with("lake/")
+            && (key.contains("/out/demo/") || key.contains("/cas/sha2-256/"))),
+        "{keys:?}"
+    );
+    let outputs = outputs_report(&fixture);
+    assert!(!outputs.is_empty());
+    assert_eq!(outputs.len(), entries, "{outputs:?} {keys:?}");
+    for output in &outputs {
+        assert_eq!(output["package"], "demo");
+        assert_eq!(output["outcome"], "created");
+        assert!(keys.contains(&output["key"].as_str().unwrap().to_owned()));
+    }
+    // A second put finds nothing, says so and leaves the pool as it is.
+    let again = log(&checked(pool.cli(&fixture, "put").arg("--outputs-only")));
+    assert!(
+        again.contains("nothing built since the last put"),
+        "{again}"
+    );
+    assert!(outputs_report(&fixture).is_empty());
+    assert_eq!(pool.keys(), keys);
+    // Another host takes those outputs through Lake's lookups, which no map
+    // names, and writes nothing to the pool.
+    fixture.reset_local();
+    let restored = log(&checked(pool.cli(&fixture, "get").args(["--", "Demo"])));
+    assert!(!restored.contains("Built Demo"), "rebuilt: {restored}");
+    assert_eq!(fetched_by_input_hash(&restored), entries, "{restored}");
+    assert_eq!(pool.keys(), keys);
+    // What it took, it does not publish again.
+    let served = log(&checked(pool.cli(&fixture, "put").arg("--outputs-only")));
+    assert!(
+        served.contains("nothing built since the last put"),
+        "{served}"
+    );
+    pool.assert_offline(&fixture);
+}
+
+#[test]
+fn lakes_curl_answers_from_a_local_pool_itself_and_asks_no_other_service() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    checked(pool.cli(&fixture, "put").arg("--outputs-only"));
+    let output = outputs_report(&fixture).remove(0);
+    // `lake/<os>-<arch>/<toolchain>/out/<package>/<input>.json`
+    let key = output["key"].as_str().unwrap();
+    let parts = key.split('/').collect::<Vec<_>>();
+    let scope = format!("{}/{}", parts[1], parts[2]);
+    fixture.reset_local();
+    let folder = fixture.cache.join("outputs/demo");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(fixture.cache.join("artifacts")).unwrap();
+    // A `curl` that says it ran.
+    let bin = fixture.temporary.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let ran = fixture.temporary.path().join("curl-ran");
+    fs::write(
+        bin.join("curl"),
+        format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(
+        bin.join("curl"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let served = fixture.temporary.path().join("served");
+    // The stand-in as Lake runs it: no process to ask, and no socket.
+    let curl = |destination: &Path, url: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cov-lake-cache"));
+        fixture.env(&mut command);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        command
+            .env("PATH", path)
+            .env_remove("LAKE_CI_BUCKET")
+            .env("LAKE_CI_POOL_DIR", &pool.directory)
+            .env("TMPDIR", &pool.temporary)
+            .env("COVALENCE_LAKE_SCOPE", &scope)
+            .env("COVALENCE_LAKE_SERVED", &served)
+            .args(["-s", "-S", "-f", "-o"])
+            .arg(destination)
+            .args(["-L", url])
+            .output()
+            .unwrap()
+    };
+    let file = parts[5];
+    let record = folder.join(file);
+    let found = curl(
+        &record,
+        &format!("https://covalence-lake.invalid/o/{scope}/demo/{file}"),
+    );
+    assert_eq!(found.status.code(), Some(0), "{}", log(&found));
+    let lake: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(!lake["data"].is_null(), "{lake}");
+    assert!(
+        fs::read_dir(fixture.cache.join("artifacts"))
+            .unwrap()
+            .count()
+            > 0
+    );
+    assert_eq!(
+        fs::read_to_string(&served).unwrap(),
+        format!("demo\t{}\n", output["input"].as_str().unwrap())
+    );
+    // An input the pool lacks is a miss, as curl's 404 under `--fail`.
+    let missing = folder.join("0000000000000001.json");
+    let missed = curl(
+        &missing,
+        &format!("https://covalence-lake.invalid/o/{scope}/demo/0000000000000001.json"),
+    );
+    assert_eq!(missed.status.code(), Some(22), "{}", log(&missed));
+    assert!(!missing.exists());
+    // So is another service's artifact: a local pool is offline.
+    let other = curl(
+        Path::new("/tmp/unused.olean"),
+        "https://dependency.example/a0/scope/0000000000000001.art",
+    );
+    assert_eq!(other.status.code(), Some(22), "{}", log(&other));
+    assert!(log(&other).contains("offline"), "{}", log(&other));
+    assert!(!ran.exists());
+    pool.assert_offline(&fixture);
+}
+
+#[test]
+fn a_local_pool_is_named_alone_and_refuses_what_needs_the_network() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    let refused = |command: &mut Command, reason: &str| {
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{}", log(&output));
+        assert!(log(&output).contains(reason), "{}", log(&output));
+    };
+    // `dependencies` fetches upstream's snapshots.
+    refused(
+        &mut pool.cli(&fixture, "dependencies"),
+        "dependencies fetches upstream snapshots",
+    );
+    // A bucket and a directory cannot both be the pool.
+    refused(
+        pool.cli(&fixture, "get").env("LAKE_CI_BUCKET", "bucket"),
+        "both name a pool",
+    );
+    // A pool that is not there is no empty pool.
+    refused(
+        pool.cli(&fixture, "get")
+            .env("LAKE_CI_POOL_DIR", pool.directory.join("missing")),
+        "locate LAKE_CI_POOL_DIR",
+    );
+    refused(
+        pool.cli(&fixture, "put").args(["--outputs-only", "--seed"]),
+        "--outputs-only applies to put without --seed",
+    );
+    refused(
+        pool.cli(&fixture, "get").arg("--outputs-only"),
+        "--outputs-only applies to put without --seed",
+    );
+    assert!(pool.keys().is_empty());
+    pool.assert_offline(&fixture);
+}
+
+#[test]
+fn a_recorded_build_restores_from_a_local_pool_and_outputs_only_keys_nothing_by_its_commit() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    checked(pool.cli(&fixture, "build").args(["--", "Demo"]));
+    let expected = oleans(&fixture.root);
+    // Even with the build's receipt, `--outputs-only` publishes outputs
+    // alone: no map, module index, build manifest, source tree or seed.
+    let outputs = log(&checked(pool.cli(&fixture, "put").arg("--outputs-only")));
+    assert!(outputs.contains("published outputs only"), "{outputs}");
+    let keys = pool.keys();
+    assert!(!keys.is_empty());
+    assert!(
+        keys.iter()
+            .all(|key| key.contains("/out/") || key.contains("/cas/sha2-256/")),
+        "{keys:?}"
+    );
+    // The receipt stays for a put that publishes the commit, here with its
+    // seed.
+    checked(pool.cli(&fixture, "put").arg("--seed"));
+    let keys = pool.keys();
+    for part in ["/rev/t/p/", "/modules/t/p/", "/builds/t/p/", "/seed/t/p/"] {
+        assert!(keys.iter().any(|key| key.contains(part)), "{part} {keys:?}");
+    }
+    assert!(keys.iter().any(|key| key.starts_with("lake/src/rev/t/p/")));
+    // A fresh host restores the commit's map from the directory.
+    fixture.reset_local();
+    let restored = log(&checked(&mut pool.cli(&fixture, "get")));
+    assert!(
+        restored.contains(&format!("restoring {}", fixture.revision())),
+        "{restored}"
+    );
+    let built = log(&checked(
+        fixture
+            .lake()
+            .env("LAKE_RESTORE_ARTIFACTS", "true")
+            .args(["build", "--wfail", "Demo"]),
+    ));
+    assert!(!built.contains("Built Demo"), "rebuilt: {built}");
+    assert_restored(&fixture, &expected);
+    // Another takes the seed and builds the targets, compiling nothing.
+    fixture.reset_local();
+    let seeded = log(&checked(
+        pool.cli(&fixture, "get").args(["--seed", "--", "Demo"]),
+    ));
+    assert!(!seeded.contains("Built Demo"), "rebuilt: {seeded}");
+    assert_eq!(pool.keys(), keys);
+    pool.assert_offline(&fixture);
+}
+
+#[test]
+fn a_failed_build_leaves_its_completed_outputs_for_the_retry() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    // `Demo.A` checks and `Demo.B` does not, so the build fails with one
+    // module of the two complete.
+    fs::write(
+        fixture.root.join("Demo/B.lean"),
+        "module\npublic theorem b (n : Nat) : 0 + n = n + 1 := by simp\n",
+    )
+    .unwrap();
+    fixture.commit();
+    let failed = pool
+        .cli(&fixture, "get")
+        .args(["--", "Demo"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", log(&failed));
+    assert!(log(&failed).contains("Built Demo.A"), "{}", log(&failed));
+    // The completed module's outputs are published, and nothing of the
+    // failed one.
+    checked(pool.cli(&fixture, "put").arg("--outputs-only"));
+    let outputs = outputs_report(&fixture);
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert_eq!(outputs[0]["outcome"], "created");
+    let keys = pool.keys();
+    // A retry on a fresh host takes them and compiles only what failed.
+    fixture.reset_local();
+    let retried = pool
+        .cli(&fixture, "get")
+        .args(["--", "Demo"])
+        .output()
+        .unwrap();
+    assert!(!retried.status.success(), "{}", log(&retried));
+    assert!(!log(&retried).contains("Built Demo.A"), "{}", log(&retried));
+    // The retry's own put finds nothing new.
+    checked(pool.cli(&fixture, "put").arg("--outputs-only"));
+    assert!(outputs_report(&fixture).is_empty());
+    assert_eq!(pool.keys(), keys);
+    pool.assert_offline(&fixture);
+}

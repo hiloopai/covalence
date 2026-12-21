@@ -51,7 +51,8 @@ cache lacks (stock Lake never asks). Lake reaches the pool only through the
 `cov-lake-cache` process that ran it: each request of Lake's for an output or
 an artifact goes, by the `curl` stand-in Lake runs, over a local socket to
 that process, which alone reads the pool. Lake and the lakefiles it runs get
-none of the process's `AWS_*` variables. `COVALENCE_LAKE_COMMITS` names the commits `get` searches for a
+none of the process's `AWS_*` variables. A [local pool](#local-pool) needs
+no socket: the stand-in reads it itself. `COVALENCE_LAKE_COMMITS` names the commits `get` searches for a
 published build, nearest first, instead of `HEAD` and its ancestors.
 `COVALENCE_LAKE_COMMIT` names the commit `build` records and `put` publishes
 under instead of `HEAD`, for a remote build of a client's tree; where the
@@ -154,6 +155,10 @@ runs.
   first-parent ancestor's tree holds are not checked again.
 - `put --seed` then publishes the commit's seed (below), unless one of the
   repository's two seed slots already holds it.
+- `put --outputs-only` publishes only outputs by input hash (below). It reads
+  no receipt, so it writes nothing keyed by the commit: no revision map,
+  module index, build manifest, source tree, Git pack, seed or toolchain
+  archive. It cannot be combined with `--seed`.
 - `get` restores this repository's packages from `HEAD`, else from the
   newest of its 64 ancestors, over every parent, with a published build, and
   prints which commit it used. `COVALENCE_LAKE_COMMITS` (full revisions,
@@ -272,6 +277,87 @@ the outputs of each input its cache lacks through the bundled overlay, which
 reads `LAKE_OUTPUTS_ENDPOINT`; stock Lake never asks, and builds. Each prints
 how many outputs it fetched that way.
 
+Every `put` writes what it did with each output it found to `outputs.json` in
+the record directory (`--record`, else `build/lake-cache` under the root),
+ordered by package, then input. A put that finds nothing writes an empty
+list. Read the file after a `put` that succeeds: each `put` removes the last
+report before it looks for outputs, so one that fails from there on leaves
+none.
+
+```json
+{"outputs": [{"package": "demo", "input": "0123456789abcdef",
+  "key": "lake/<scope>/out/demo/0123456789abcdef.json", "outcome": "created"}]}
+```
+
+- `created`: the pool took this host's output.
+- `held`: the pool already held equal content.
+- `conflict`: the pool holds another build's output for the input, and keeps
+  it.
+- `incomplete`: Lake's cache lacks an artifact the output names, so nothing
+  of the output was published.
+
+The pool holds a complete output under `key` for every outcome but
+`incomplete`. That entry is the JSON object `{"record": ..., "artifacts":
+{"<file name>": "<CID>"}}`: Lake's output record, and the SHA-256 content ID
+of each artifact it names.
+
+A build that fails or is stopped still leaves the outputs of the modules it
+finished. `put` publishes those and no part of the others: a record Lake was
+still writing is left out, and an output with a missing artifact is
+`incomplete`. An artifact whose bytes are not what its name says fails the
+`put`.
+
+## Local pool
+
+`LAKE_CI_POOL_DIR` names a directory to use as the pool instead of a bucket,
+for a host without a network or credentials, such as a sandboxed checker.
+
+```sh
+export LAKE_CI_POOL_DIR=/cache/pool
+# Restore what the directory holds, then build the targets:
+cov-lake-cache get --repository example/proofs -- MyLibrary
+# Share what this host's Lake built, whether or not the build passed:
+LAKE_CI_POOL_DIR=/cache/built cov-lake-cache put --outputs-only --repository example/proofs
+```
+
+The directory holds each key of the [pool](#pool) as the file at that path,
+such as `lake/<scope>/out/<package>/<input>.json`, so a bucket's objects
+copied into a directory are a local pool. Every command reads and writes it
+as it does a bucket, with the same checks:
+
+- Each read checks an artifact's bytes against its content ID and against the
+  Lake hash in its name, and an archive's retained input hash against the
+  input asked for.
+- Each write creates a file whole or not at all, and never replaces an output
+  or an artifact, so several `put`s may fill one directory at once. A killed
+  `put` can leave a file named `.tmp` and six random characters beside the
+  key it was writing; nothing reads it.
+- As with a bucket, the checks say what the bytes are, not which build made
+  them. Use only directories whose writers you trust.
+
+A directory that only `put --outputs-only` filled holds outputs and their
+artifacts, and no revision map. `get` with targets still takes each output
+its build needs from it, by input hash.
+
+A local pool is offline:
+
+- No command opens a socket or asks a bucket. Lake's `curl` stand-in reads
+  the directory itself to answer each outputs lookup and artifact download.
+- `get` and `build` only read the directory, so it can be read-only.
+- `get` fetches no upstream Mathlib/CSLib snapshot. The pool's maps of the
+  Git dependency pins and its seed supply what they hold, and Lake builds the
+  rest.
+- A request of Lake's for another cache service is a miss, curl's exit status
+  22, and `curl` is not run.
+- `dependencies` fails, since it fetches upstream snapshots. `get` restores
+  the Git dependencies' builds too.
+- The directory must exist, and setting `LAKE_CI_BUCKET` as well is an error.
+
+Install the Lean toolchain and check out the Git dependencies before running
+without a network. A missing toolchain is downloaded from its release, never
+taken from a local pool. A missing Git dependency comes from the pool's pack
+of its pin, else from its Git host.
+
 ## Toolchain
 
 A `lean-toolchain` naming a Lean release or nightly
@@ -356,7 +442,8 @@ the cache's file system has less than `COVALENCE_LAKE_GC_FREE_PERCENT` percent
 free (10 unless set; 0 turns this off). A scope that a host used before these
 records existed counts as used at its first `gc`.
 
-Set `LAKE_CI_BUCKET`. Credentials, region and endpoint follow the AWS
+Set `LAKE_CI_BUCKET`, or `LAKE_CI_POOL_DIR` for a [local pool](#local-pool).
+For a bucket, credentials, region and endpoint follow the AWS
 credential chain (`AWS_REGION`, `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, web identity, profiles or machine
 roles), in the `cov-lake-cache` process only. Do not pass credentials on the
@@ -367,7 +454,8 @@ writes.
 
 While Lake runs under this command, it stands in for `curl`. It serves pool
 artifacts named by the maps it installed and passes requests for other
-services, such as Mathlib's cache, to `curl` unchanged.
+services, such as Mathlib's cache, to `curl` unchanged, except beside a local
+pool.
 
 Sixteen file transfers run at once, with at most two 8 MiB parts each. Upload
 payload buffers are limited to 256 MiB. Native Lake can use additional memory
