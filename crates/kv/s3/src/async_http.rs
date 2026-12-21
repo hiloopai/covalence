@@ -9,6 +9,7 @@ use covalence_kv_object_store::object_store::{
     },
 };
 use futures_util::StreamExt;
+use tracing::{Instrument, Span, field::Empty};
 
 use crate::{Error, MAX_ERROR, error::object_failure};
 
@@ -26,6 +27,11 @@ struct CheckedService(HttpClient);
 
 fn failure(status: u16, code: Option<String>) -> HttpError {
     HttpError::new(HttpErrorKind::Decode, Error::Status { status, code })
+}
+
+fn failed(span: &Span, cause: impl tracing::Value) {
+    span.record("otel.status_code", "ERROR");
+    span.record("error.type", cause);
 }
 
 tokio::task_local! {
@@ -54,15 +60,52 @@ impl HttpService for CheckedService {
             .get("if-none-match")
             .is_some_and(|value| value == "*");
         let mut attempt = 0;
-        let response = loop {
-            let response = self.0.execute(request.clone()).await?;
-            let retry = response.status().as_u16() == 429 || response.status().is_server_error();
+        loop {
+            let span = tracing::info_span!(
+                "s3.http.request",
+                otel.kind = "client",
+                http.request.method = method.as_str(),
+                http.request.resend_count = attempt,
+                http.response.status_code = Empty,
+                otel.status_code = Empty,
+                error.type = Empty,
+            );
+            let response = self
+                .0
+                .execute(request.clone())
+                .instrument(span.clone())
+                .await
+                .inspect_err(|error| failed(&span, tracing::field::debug(error.kind())))?;
+            let status = response.status();
+            span.record("http.response.status_code", status.as_u16());
+            let retry = status.as_u16() == 429 || status.is_server_error();
             if !retry || attempt == crate::RETRIES {
-                break response;
+                return Self::checked(response, method.as_str(), complete, abort, conditional)
+                    .await
+                    .inspect_err(|error| {
+                        if status.is_success() {
+                            failed(&span, tracing::field::debug(error.kind()));
+                        } else {
+                            failed(&span, status.as_str());
+                        }
+                    });
             }
+            failed(&span, status.as_str());
+            drop(span);
             tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
             attempt += 1;
-        };
+        }
+    }
+}
+
+impl CheckedService {
+    async fn checked(
+        response: HttpResponse,
+        method: &str,
+        complete: bool,
+        abort: bool,
+        conditional: bool,
+    ) -> Result<HttpResponse, HttpError> {
         let status = response.status().as_u16();
         if response.status().is_success() && !(complete || abort) {
             return Ok(response);
@@ -192,7 +235,10 @@ pub(crate) fn store(
     let config_error = |source: &dyn std::error::Error| Error::Runtime {
         message: source.to_string(),
     };
-    let client = client(tls)?;
+    let client = builder(tls)?
+        .connector_layer(tower::util::MapFutureLayer::new(connect))
+        .build()
+        .map_err(|error| config_error(&error))?;
     let store = aws::AmazonS3Builder::new()
         .with_region(region)
         .with_bucket_name(location.bucket())
@@ -216,6 +262,14 @@ pub(crate) fn store(
     let prefix = Path::parse(location.prefix().trim_end_matches('/'))
         .map_err(|error| config_error(&error))?;
     Ok(ObjectStoreKv::new(PrefixStore::new(store, prefix)))
+}
+
+// Only a new connection enters this future. Its time includes name resolution and TLS.
+#[tracing::instrument(name = "s3.connect", skip_all, fields(otel.status_code, error.type))]
+async fn connect<T, E>(future: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+    future
+        .await
+        .inspect_err(|_| failed(&Span::current(), "connect"))
 }
 
 /// The HTTP client for S3 requests: no redirects, no response decompression,
@@ -382,10 +436,31 @@ impl crate::S3Kv {
             } else {
                 PutMode::Overwrite
             };
-            return match store.put_opts(&path, payload, mode.into()).await {
+            let span = tracing::info_span!(
+                "s3.put_object",
+                s3.size = len,
+                s3.create = create,
+                otel.status_code = Empty,
+                error.type = Empty,
+            );
+            return match store
+                .put_opts(&path, payload, mode.into())
+                .instrument(span.clone())
+                .await
+            {
                 Ok(_) => Ok(true),
                 Err(object_store::Error::AlreadyExists { .. }) if create => Ok(false),
-                Err(error) => Err(backend(error)),
+                Err(error) => {
+                    failed(
+                        &span,
+                        match crate::FailureKind::of(&error) {
+                            Some(crate::FailureKind::Denied) => "denied",
+                            Some(crate::FailureKind::Unavailable) => "unavailable",
+                            None => "backend",
+                        },
+                    );
+                    Err(backend(error))
+                }
             };
         }
 

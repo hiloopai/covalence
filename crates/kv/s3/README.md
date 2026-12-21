@@ -50,6 +50,14 @@ assert!(matches!(source.downcast_ref(), Some(Error::Key { .. })));
 - Configure S3 lifecycle cleanup for multipart uploads interrupted by
   cancellation or process termination.
 
+The async key-value transport emits `tracing` spans without object names,
+URLs, credentials or bodies. For a single PUT, `s3.put_object` starts when
+the input stream is complete, before signing and computing the S3 checksum.
+Each `s3.http.request` covers one attempt and ends at headers for successful
+GETs and PUTs. Error responses and multipart completion can require reading
+the response body. A nested `s3.connect` covers a new connection attempt,
+including name resolution and TLS. Pooled requests usually skip this step.
+
 ## Versioned S3 requests
 
 `VersionedS3` sends async requests to one bucket for callers that manage

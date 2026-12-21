@@ -24,6 +24,9 @@ use s3s::{auth::SimpleAuth, service::S3ServiceBuilder};
 use s3s_fs::FileSystem;
 use tokio::sync::oneshot;
 
+#[path = "support/child.rs"]
+mod child;
+
 const KEY: &str = "test-key";
 const SECRET: &str = "test-secret";
 
@@ -264,6 +267,92 @@ fn read_request(stream: &mut impl Read) -> String {
 fn response(status: &str, body: &str) -> String {
     let length = body.len();
     format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+}
+
+#[test]
+fn async_spans_separate_uploads_connections_and_retries_without_request_data() {
+    use tracing_subscriber::fmt::format::FmtSpan;
+
+    // Tracing callsite registration is shared with all other threads in the process.
+    if std::env::var_os(child::CHILD).is_none() {
+        return child::in_child(
+            "async_spans_separate_uploads_connections_and_retries_without_request_data",
+        );
+    }
+    let root = tempfile::tempdir().unwrap();
+    let server = serve(root.path());
+    let store = kv(&server.endpoint, "s3://test", SECRET);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_span_events(FmtSpan::CLOSE)
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let object = b"private-object";
+    let value = "private-value";
+    assert!(block_on(store.aput_new(object, value.into())).unwrap());
+    let (_, stream) = block_on(store.aget_stream(object)).unwrap().unwrap();
+    // GET stops at headers, even with the body still live.
+    let spans = fs::read_to_string(log.path()).unwrap();
+    assert!(
+        spans
+            .lines()
+            .any(|line| line.contains("http.request.method=\"GET\"")
+                && line.contains("http.response.status_code=200"))
+    );
+    drop(stream);
+    for _ in 0..5 {
+        assert_eq!(block_on(store.aget(object)).unwrap().unwrap(), value);
+    }
+    let spans = fs::read_to_string(log.path()).unwrap();
+    let connects: Vec<_> = spans
+        .lines()
+        .filter(|line| line.contains("s3.connect"))
+        .collect();
+    assert_eq!(connects.len(), server.accepted.load(Ordering::Relaxed));
+    assert!(connects.len() < server.answered.lock().unwrap().len());
+    assert!(connects[0].contains("s3.put_object"));
+    assert!(connects.iter().all(|line| line.contains("s3.http.request")));
+
+    let (endpoint, replies) = fake(vec![
+        response("412 Precondition Failed", ""),
+        response("503 Service Unavailable", ""),
+        response("403 Forbidden", "<Error><Code>PrivateCode</Code></Error>"),
+    ]);
+    let store = kv(&endpoint, "s3://test", SECRET);
+    assert!(!block_on(store.aput_new(object, value.into())).unwrap());
+    let result = block_on(store.aput_new(object, value.into()));
+    assert_eq!(
+        FailureKind::of(&result.unwrap_err()),
+        Some(FailureKind::Denied)
+    );
+    assert_eq!(replies.join().unwrap().len(), 3);
+    let output = fs::read_to_string(log.path()).unwrap();
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains("http.response.status_code=412")
+                && !line.contains("otel.status_code=\"ERROR\""))
+    );
+    for (attempt, status) in [(0, 503), (1, 403)] {
+        assert!(output.lines().any(|line| line.contains("s3.http.request")
+            && line.contains(&format!("http.request.resend_count={attempt}"))
+            && line.contains(&format!("http.response.status_code={status}"))
+            && line.contains(&format!("error.type=\"{status}\""))
+            && line.contains("otel.status_code=\"ERROR\"")));
+    }
+    for private in [
+        "private-object",
+        value,
+        KEY,
+        SECRET,
+        "127.0.0.1",
+        "PrivateCode",
+        "Authorization",
+    ] {
+        assert!(!output.contains(private));
+    }
 }
 
 #[test]

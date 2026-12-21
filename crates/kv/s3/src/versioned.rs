@@ -297,7 +297,7 @@ enum Style {
 /// - A failed request is [`Error::Status`] with the S3 error code, or
 ///   [`Error::Transport`]. Arguments and malformed replies are refused
 ///   with the other variants each method names. Errors never hold a URL,
-///   query, header or response body. This crate logs nothing.
+///   query, header or response body. Versioned requests log nothing.
 ///
 /// Its methods must run inside a Tokio runtime with I/O and time enabled.
 /// Clones share credentials and connections.
