@@ -419,9 +419,9 @@ fn store_error(
 /// Serve Lake's request for the outputs of `input`: from the pool, with each
 /// artifact the entry names placed in Lake's `artifacts` folder first,
 /// written to `path`, Lake's own outputs file for it. `false` on a miss,
-/// which writes nothing.
-pub(crate) fn serve(
-    kv: Arc<dyn Kv>,
+/// which can leave verified artifacts but does not write the record.
+fn serve(
+    pool: Pool<'_>,
     scope: &str,
     package: &str,
     input: &str,
@@ -430,6 +430,7 @@ pub(crate) fn serve(
 ) -> Result<bool> {
     let key = key(scope, package, input)?;
     let started = Instant::now();
+    let kv = pool.store();
     let response = kv.get(key.as_bytes());
     crate::demand::lookup(started.elapsed());
     let Some(bytes) = response.map_err(store_error("read output"))? else {
@@ -466,13 +467,7 @@ pub(crate) fn serve(
         crate::archives::validate_input(&bytes, name, input)?;
         archives.insert(name, bytes);
     }
-    let mut local = 0;
-    for (name, cid) in &entry.artifacts {
-        let target = artifacts.join(name);
-        if target.is_file() {
-            local += 1;
-            continue;
-        }
+    let stage = |(name, cid): (&String, &String), pair: Option<(&_, &_)>| -> Result<_> {
         let cid: Sha256 = cid
             .parse()
             .map_err(|_| invalid(format!("output {key} names an invalid CID")))?;
@@ -481,9 +476,9 @@ pub(crate) fn serve(
             pending
                 .write_all(bytes)
                 .operation("stage checked archive")?;
-        } else if crate::demand::body(|| blobs.get_to(&cid, &mut pending))?.is_none() {
+        } else if crate::demand::body(|| blobs.read_to(&cid, &mut pending, pair))?.is_none() {
             // Expired before its entry: a miss, and Lake builds.
-            return Ok(false);
+            return Ok(None);
         }
         let mut permissions = pending
             .as_file()
@@ -496,10 +491,54 @@ pub(crate) fn serve(
             .set_permissions(permissions)
             .operation("mark artifact read-only")?;
         crate::lake_hash::check_file(name, pending.path())?;
-        if let Err(error) = pending.persist_noclobber(&target)
+        Ok(Some(pending))
+    };
+    let install = |name: &str, staged: Option<tempfile::NamedTempFile>| -> Result<bool> {
+        let Some(pending) = staged else {
+            return Ok(false);
+        };
+        if let Err(error) = pending.persist_noclobber(artifacts.join(name))
             && error.error.kind() != std::io::ErrorKind::AlreadyExists
         {
             return Err(error.error).operation("place artifact");
+        }
+        Ok(true)
+    };
+
+    let serial = |file: (&String, &String)| install(file.0, stage(file, None)?);
+    let mut local = 0;
+    let mut missing = entry.artifacts.iter().filter(|(name, _)| {
+        let present = artifacts.join(name).is_file();
+        local += usize::from(present);
+        !present
+    });
+    while let Some(first) = missing.next() {
+        // Only overlap missing plain constituents when few socket requests
+        // are active. Stage at most one ahead, place in the original order,
+        // and join even on expiry or failure. Archives stay entirely serial.
+        if archives.is_empty()
+            && let Pool::Socket(socket) = pool
+            && Arc::strong_count(socket) <= 1 + storage::WORKERS / 2
+            && let Some(second) = missing.next()
+        {
+            // Split this request's two-range budget; never nest parallel reads.
+            let shared = std::sync::atomic::AtomicBool::new(true);
+            let pair = Some((socket.kv.as_ref(), &shared));
+            let complete = std::thread::scope(|scope| -> Result<bool> {
+                let Ok(next) =
+                    std::thread::Builder::new().spawn_scoped(scope, || stage(second, pair))
+                else {
+                    return Ok(serial(first)? && serial(second)?);
+                };
+                let head = install(first.0, stage(first, pair)?)?;
+                let tail = next.join().unwrap_or(Err(Error::Worker));
+                Ok(head && install(second.0, tail?)?)
+            })?;
+            if !complete {
+                return Ok(false);
+            }
+        } else if !serial(first)? {
+            return Ok(false);
         }
     }
     let parent = path
@@ -545,6 +584,7 @@ const SERVED: &str = "COVALENCE_LAKE_SERVED";
 /// time. Each one now costs a local socket round trip and one pooled request.
 struct Service {
     socket: PathBuf,
+    requests: Arc<Socket>,
     /// This checkout's [`served_list`].
     served: PathBuf,
     // Holds the socket's folder for the process's life.
@@ -562,6 +602,29 @@ struct Answer {
 
 static SERVICE: Mutex<Option<&'static Service>> = Mutex::new(None);
 
+// One reference for the service and one for each live request through its
+// scoped join. The last of any overlapping helpers counts all earlier
+// holders, so even across bursts there are at most WORKERS / 2 helpers.
+struct Socket {
+    kv: Arc<covalence_kv_s3::S3Kv>,
+    artifacts: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum Pool<'a> {
+    Local(&'a Arc<dyn Kv>),
+    Socket(&'a Arc<Socket>),
+}
+
+impl Pool<'_> {
+    fn store(self) -> Arc<dyn Kv> {
+        match self {
+            Self::Local(kv) => kv.clone(),
+            Self::Socket(socket) => socket.kv.clone(),
+        }
+    }
+}
+
 impl Service {
     /// This process's service, started on first use.
     fn get(project: &Project) -> Result<&'static Service> {
@@ -577,22 +640,23 @@ impl Service {
             .operation("create outputs service folder")?;
         let socket = folder.path().join("outputs.sock");
         let listener = UnixListener::bind(&socket).operation("open outputs service socket")?;
-        let started: &'static Service = Box::leak(Box::new(Service {
-            socket,
-            served: served_list(project),
-            _folder: folder,
-        }));
-        let kv = crate::storage::store()?;
+        let kv = storage::bucket(storage::PARTS)?;
         let artifacts = project
             .cache_dir()?
             .join("artifacts")
             .canonicalize()
             .operation("locate artifact directory")?;
+        let started: &'static Service = Box::leak(Box::new(Service {
+            socket,
+            requests: Arc::new(Socket { kv, artifacts }),
+            served: served_list(project),
+            _folder: folder,
+        }));
         crate::demand::start();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (kv, artifacts) = (kv.clone(), artifacts.clone());
-                std::thread::spawn(move || started.answer(stream, kv, &artifacts));
+                let socket = started.requests.clone();
+                std::thread::spawn(move || started.answer(stream, &socket));
             }
         });
         *service = Some(started);
@@ -600,13 +664,20 @@ impl Service {
     }
 
     /// One [`Request`] in as a JSON line, its [`Answer`] out.
-    fn answer(&self, mut stream: UnixStream, kv: Arc<dyn Kv>, artifacts: &Path) {
+    fn answer(&self, mut stream: UnixStream, socket: &Arc<Socket>) {
         let mut line = String::new();
         let answer = BufReader::new(&stream)
             .read_line(&mut line)
             .operation("read a Lake request")
             .and_then(|_| json::<Request>(line.as_bytes()))
-            .and_then(|request| answer(&kv, &request, artifacts, &self.served))
+            .and_then(|request| {
+                answer(
+                    Pool::Socket(socket),
+                    &request,
+                    &socket.artifacts,
+                    &self.served,
+                )
+            })
             .unwrap_or_else(|error| {
                 // Lake takes any failure as a miss and says nothing.
                 eprintln!("Lake cache: a Lake request failed: {error}");
@@ -623,14 +694,14 @@ impl Service {
     }
 }
 
-/// Answer one request of Lake's from the pool `kv`: an outputs lookup, 0
+/// Answer one request of Lake's from the pool: an outputs lookup, 0
 /// served and 22 a miss, or an artifact download. A served lookup's
 /// `(package, input)` goes on the checkout's `served` list: one short
 /// appended line is one write, so concurrent lookups never interleave.
-fn answer(kv: &Arc<dyn Kv>, request: &Request, artifacts: &Path, served: &Path) -> Result<Answer> {
+fn answer(pool: Pool<'_>, request: &Request, artifacts: &Path, served: &Path) -> Result<Answer> {
     let mut stderr = Vec::new();
     let code = match request.outputs() {
-        Some((rest, path)) => match lookup(kv.clone(), rest, path, artifacts)? {
+        Some((rest, path)) => match lookup(pool, rest, path, artifacts)? {
             Some((package, input)) => {
                 if let Some(folder) = served.parent() {
                     fs::create_dir_all(folder).operation("create build record folder")?;
@@ -645,7 +716,7 @@ fn answer(kv: &Arc<dyn Kv>, request: &Request, artifacts: &Path, served: &Path) 
             }
             None => 22,
         },
-        None => crate::restore::serve(kv, request, artifacts, &mut stderr)?,
+        None => crate::restore::serve(&pool.store(), request, artifacts, &mut stderr)?,
     };
     Ok(Answer {
         code,
@@ -696,7 +767,7 @@ pub(crate) fn respond(request: &Request) -> Result<std::process::ExitCode> {
             .canonicalize()
             .operation("locate artifact directory")?;
         let pool = storage::directory_pool(pool);
-        answer(&pool, request, &artifacts, Path::new(&served))?
+        answer(Pool::Local(&pool), request, &artifacts, Path::new(&served))?
     } else {
         let socket = std::env::var_os(SOCKET).ok_or_else(|| invalid("no outputs service"))?;
         let mut stream = UnixStream::connect(socket).operation("reach the outputs service")?;
@@ -720,7 +791,7 @@ pub(crate) fn respond(request: &Request) -> Result<std::process::ExitCode> {
 /// `artifacts`. Whether it found the outputs.
 /// The `(package, input)` served, or `None` on a miss.
 fn lookup(
-    kv: Arc<dyn Kv>,
+    pool: Pool<'_>,
     rest: &str,
     path: &Path,
     artifacts: &Path,
@@ -753,7 +824,7 @@ fn lookup(
     {
         return Err(invalid("unsafe Lake outputs destination"));
     }
-    Ok(serve(kv, &scope, package, input, path, artifacts)?
+    Ok(serve(pool, &scope, package, input, path, artifacts)?
         .then(|| (package.to_owned(), input.to_owned())))
 }
 
@@ -827,6 +898,10 @@ pub(crate) fn published(project: &Project, read: std::time::SystemTime) -> Resul
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 #[cfg(test)]
 mod tests {
@@ -1131,7 +1206,7 @@ mod tests {
                 ])
                 .collect(),
         };
-        let hit = answer(&pool, &ask(inputs[0]), &artifacts, &served).unwrap();
+        let hit = answer(Pool::Local(&pool), &ask(inputs[0]), &artifacts, &served).unwrap();
         assert_eq!((hit.code, hit.stderr.as_str()), (0, ""));
         let record: serde_json::Value =
             json(&fs::read(outputs.join(format!("{}.json", inputs[0]))).unwrap()).unwrap();
@@ -1144,7 +1219,7 @@ mod tests {
         // write nothing.
         for input in [inputs[1], "00000000000000dd"] {
             assert_eq!(
-                answer(&pool, &ask(input), &artifacts, &served)
+                answer(Pool::Local(&pool), &ask(input), &artifacts, &served)
                     .unwrap()
                     .code,
                 22
@@ -1183,6 +1258,7 @@ mod tests {
         let artifacts = fresh.path().join("artifacts");
         fs::create_dir_all(&artifacts).unwrap();
         let output = fresh.path().join("outputs/demo/output.json");
+        let pool = Pool::Local(&pool);
         assert!(serve(pool, SCOPE, "demo", input, &output, &artifacts).is_err());
         assert!(!output.exists());
         assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
@@ -1229,6 +1305,89 @@ mod tests {
     }
 
     #[test]
+    fn socket_pairs_install_in_order_and_only_complete_records() {
+        use covalence_kv_s3::{Credentials, S3Kv};
+        let bucket = tempfile::tempdir().unwrap();
+        let server = support::Server::new(bucket.path());
+        let kv = Arc::new(
+            S3Kv::new(
+                &server.endpoint,
+                "us-east-1",
+                "s3://bucket".parse().unwrap(),
+                Credentials::new("test-key", "test-secret"),
+            )
+            .unwrap()
+            .concurrency(storage::PARTS),
+        );
+        let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.json");
+        let input = "0123456789abcdef";
+        let key = key("test", "demo", input).unwrap();
+        let mut files = BTreeMap::new();
+        for bytes in [b"a", b"b", b"c"] {
+            let name = format!("{:016x}.art", crate::lake_hash::of(bytes));
+            let path = dir.path().join(&name);
+            fs::write(&path, bytes).unwrap();
+            let (cid, _) = crate::blobs::hash_file(&path).unwrap();
+            blobs.put_file(&cid, &path).unwrap();
+            files.insert(name, cid.to_string());
+        }
+        let names = files.keys().cloned().collect::<Vec<_>>();
+        let record = serde_json::json!({"data": names, "log": ["keep diagnostics"]});
+        let socket = Arc::new(Socket {
+            kv: kv.clone(),
+            artifacts: artifacts.path().into(),
+        });
+        let read = || {
+            let request = socket.clone();
+            let pool = Pool::Socket(&request);
+            serve(pool, "test", "demo", input, &output, artifacts.path())
+        };
+        let take = |files: BTreeMap<String, String>| {
+            let entry = Entry {
+                record: record.clone(),
+                artifacts: files,
+            };
+            kv.put(key.as_bytes(), Bytes::from(encode(&entry).unwrap()))
+                .unwrap();
+            read()
+        };
+        let mut expired = files.clone();
+        let missing = crate::blobs::cid(&[0; 32]).unwrap();
+        expired.insert(names[0].clone(), missing.to_string());
+        // With all spare slots occupied, an early miss reads no second file.
+        let busy = vec![socket.clone(); storage::WORKERS / 2];
+        assert!(!take(expired).unwrap());
+        let reads = || server.reads.lock().unwrap().len();
+        assert_eq!(reads(), 2);
+        drop(busy);
+        assert!(!read().unwrap());
+        assert_eq!(reads(), 2 + 3); // record and both bodies
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 0);
+        // Valid CID, wrong Lake filename on the helper. Only the verified
+        // first constituent may remain. No staged files or record survive.
+        let mut wrong = files.clone();
+        wrong.insert(names[1].clone(), files[&names[2]].clone());
+        assert!(take(wrong).unwrap_err().to_string().contains("Lake hash"));
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 1);
+        assert!(artifacts.path().join(&names[0]).is_file());
+        assert!(take(files).unwrap());
+        assert_eq!(fs::read(&output).unwrap(), encode(&record).unwrap());
+        assert_eq!(server.conditional_writes.lock().unwrap().len(), names.len());
+        server
+            .deny
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let before = (reads(), server.writes.lock().unwrap().len());
+        assert!(read().unwrap());
+        assert_eq!(reads(), before.0 + 1); // warm files need only the record
+        assert_eq!(server.writes.lock().unwrap().len(), before.1);
+    }
+
+    #[test]
     fn lazy_lookup_rejects_wrong_header_before_any_install_including_local_hits() {
         let kv = MemoryKv::default().into_dyn();
         let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
@@ -1267,7 +1426,8 @@ mod tests {
         .unwrap();
         let artifacts = tempfile::tempdir().unwrap();
         let output = staging.path().join("output.json");
-        let result = serve(kv.clone(), "test", "demo", input, &output, artifacts.path());
+        let pool = Pool::Local(&kv);
+        let result = serve(pool, "test", "demo", input, &output, artifacts.path());
         assert!(
             result
                 .unwrap_err()
@@ -1279,7 +1439,7 @@ mod tests {
         // A warm local archive must not bypass the guard, even if its remote
         // payload expires or differs. Other output files still stay absent.
         fs::write(artifacts.path().join("1111111111111111.ltar"), &retained).unwrap();
-        assert!(serve(kv.clone(), "test", "demo", input, &output, artifacts.path()).is_err());
+        assert!(serve(pool, "test", "demo", input, &output, artifacts.path()).is_err());
         assert!(!output.exists());
         assert!(!artifacts.path().join(&art).exists());
         let matching = "0123456789abcdef";
@@ -1288,7 +1448,7 @@ mod tests {
             Bytes::from(encode(&entry).unwrap()),
         )
         .unwrap();
-        assert!(serve(kv, "test", "demo", matching, &output, artifacts.path()).unwrap());
+        assert!(serve(pool, "test", "demo", matching, &output, artifacts.path()).unwrap());
         assert!(output.is_file());
         assert!(artifacts.path().join(&art).is_file());
     }

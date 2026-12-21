@@ -2061,6 +2061,25 @@ fn reads_are_of_one_value() {
             &format!("ETag: {etag}\r\nConnection: close"),
         )
     };
+    // Return to configured concurrency after an inline range. The next
+    // range must still match the ETag observed at the start.
+    let (endpoint, server) = fake(vec![
+        part("bytes 0-3/10", "0123", "v1"),
+        part("bytes 4-7/10", "4567", "v1"),
+        part("bytes 8-9/10", "89", "v2"),
+    ]);
+    let mut prefix = Vec::new();
+    let store = kv(&endpoint, "s3://test", SECRET)
+        .part_size(4)
+        .concurrency(2);
+    let paired = std::cell::Cell::new(true);
+    assert!(matches!(
+        store.get_to_serial_while(b"a", &mut prefix, || paired.replace(false)),
+        Err(Error::Changed)
+    ));
+    assert_eq!(prefix, b"01234567");
+    assert_eq!(server.join().unwrap().len(), 3);
+
     let (endpoint, server) = fake(vec![
         part("bytes 0-3/10", "0123", "\"a\""),
         part("bytes 4-7/10", "4567", "\"a\""),

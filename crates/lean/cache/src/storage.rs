@@ -31,7 +31,8 @@ use crate::{
     seed, sources, sources_tree,
 };
 
-const WORKERS: usize = 16;
+pub(crate) const WORKERS: usize = 16;
+pub(crate) const PARTS: usize = 2;
 /// Archive downloads are single small GETs that a restore decodes as they
 /// arrive, so more of them run at once than transfers do.
 pub(crate) const ARCHIVE_WORKERS: usize = 64;
@@ -44,7 +45,7 @@ pub(crate) const POOL_DIR: &str = "LAKE_CI_POOL_DIR";
 pub(crate) fn store() -> Result<Arc<dyn Kv>> {
     // Sixteen files, each with up to two 8 MiB parts, bound payload buffers
     // to 256 MiB. The transport supplies retries and connection reuse.
-    store_with(2)
+    store_with(PARTS)
 }
 
 /// The pool, reading `parts` 8 MiB ranges of one value at once from a
@@ -53,6 +54,10 @@ pub(crate) fn store_with(parts: usize) -> Result<Arc<dyn Kv>> {
     if let Some(directory) = local_pool()? {
         return Ok(directory_pool(directory));
     }
+    Ok(bucket(parts)?)
+}
+
+pub(crate) fn bucket(parts: usize) -> Result<Arc<S3Kv>> {
     Ok(Arc::new(
         s3()?
             .concurrency(parts)

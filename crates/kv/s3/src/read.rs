@@ -77,29 +77,28 @@ impl S3Kv {
     /// The value under `key`, or `None` if missing.
     pub(crate) fn read(&self, key: &[u8]) -> Result<Option<Bytes>, Error> {
         let mut value = Vec::new();
-        let size = self.read_parts(key, |part| {
-            value.extend_from_slice(part);
-            Ok(())
-        })?;
+        let size = self.read_to(key, &mut value)?;
         Ok(size.map(|_| value.into()))
     }
 
     /// Write the value under `key` to `writer`, returning its size, or
     /// `None` if missing.
     pub(crate) fn read_to(&self, key: &[u8], writer: &mut dyn Write) -> Result<Option<u64>, Error> {
-        self.read_parts(key, |part| writer.write_all(part).context(IoSnafu))
+        self.get_to_serial_while(key, writer, || false)
     }
 
-    /// Read the value under `key` with ranged GETs of the part size, passing
-    /// each part to `sink` in order, and return the value's size, or `None`
-    /// if missing. The first range gives the size; the rest are fetched
-    /// concurrently. Every part must come from the same value: one with the
-    /// same size and ETag, which a value of more than one part must have.
-    fn read_parts(
+    /// Stream a value one range at a time until `serial` first returns false.
+    ///
+    /// Then use the store's configured concurrency for the remaining ranges.
+    /// Each range must have the same size and ETag for the whole value.
+    /// Returns `None` if the first range is missing.
+    pub fn get_to_serial_while(
         &self,
         key: &[u8],
-        mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
+        writer: &mut dyn Write,
+        serial: impl Fn() -> bool,
     ) -> Result<Option<u64>, Error> {
+        let mut sink = |part: &[u8]| writer.write_all(part).context(IoSnafu);
         let object = self.object(key)?;
         let part = self.part;
         let (size, etag) = match self.fetch(&object, (0, part - 1), part, Vec::new())? {
@@ -126,7 +125,7 @@ impl S3Kv {
         // Buffers come from this thread, which frees them once written: had
         // the part threads allocate them, glibc would keep up to twice the
         // ranges in flight in their arenas.
-        let ranges = (1..=count).map(|index| {
+        let mut ranges = (1..=count).map(|index| {
             let start = index * part;
             let len = part.min(size - start);
             Ok((start, Vec::with_capacity(usize::try_from(len).unwrap_or(0))))
@@ -142,7 +141,15 @@ impl S3Kv {
                 _ => ChangedSnafu.fail(),
             }
         };
-        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let mut remaining = count;
+        while serial() {
+            let Some(job) = ranges.next() else {
+                return Ok(Some(size));
+            };
+            sink(&range(job?)?)?;
+            remaining -= 1;
+        }
+        let count = usize::try_from(remaining).unwrap_or(usize::MAX);
         // Ranges wait their turn in memory, so take no more than run at once.
         self.in_order(count, self.concurrency, ranges, range, |body| sink(&body))?;
         Ok(Some(size))

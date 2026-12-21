@@ -182,10 +182,30 @@ impl Blobs {
     /// `None` if missing. Fails if they do not hash to `cid`; after a failure
     /// `writer` holds unchecked bytes, so discard them.
     pub fn get_to(&self, cid: &Sha256, writer: &mut dyn Write) -> Result<Option<u64>> {
+        self.read_to(cid, writer, None)
+    }
+
+    /// A pair splits the socket's range budget until either transfer finishes.
+    pub fn read_to(
+        &self,
+        cid: &Sha256,
+        writer: &mut dyn Write,
+        pair: Option<(&covalence_kv_s3::S3Kv, &std::sync::atomic::AtomicBool)>,
+    ) -> Result<Option<u64>> {
+        let key = self.key(cid);
         decode_checked(cid, writer, |stored| {
-            self.kv
-                .get_to(self.key(cid).as_bytes(), stored)
-                .map_err(store_error(format!("download {cid}")))
+            match pair {
+                Some((kv, shared)) => {
+                    use std::sync::atomic::Ordering;
+                    let result = kv.get_to_serial_while(key.as_bytes(), stored, || {
+                        shared.load(Ordering::Acquire)
+                    });
+                    shared.store(false, Ordering::Release);
+                    result.map_err(Into::into)
+                }
+                None => self.kv.get_to(key.as_bytes(), stored),
+            }
+            .map_err(store_error(format!("download {cid}")))
         })
     }
 
