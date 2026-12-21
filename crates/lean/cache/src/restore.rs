@@ -471,7 +471,7 @@ pub(crate) fn restore(
         if lazy {
             let phase = Instant::now();
             builds::forget(project)?;
-            session.build(project, targets)?;
+            crate::demand::during_build(!offline, || session.build(project, targets))?;
             println!(
                 "Lake cache: built the targets in {:.1} s",
                 phase.elapsed().as_secs_f64()

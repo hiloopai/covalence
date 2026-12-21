@@ -1477,9 +1477,15 @@ fn any_host_shares_what_its_lake_built_by_input_hash() {
     );
     // Another host takes those outputs through Lake's lookups.
     fixture.reset_local();
-    let output = checked(fixture.cli("get").args(["--", "Demo"]));
+    let output = checked(
+        fixture
+            .cli("get")
+            .env("COVALENCE_LAKE_DEMAND_PROGRESS", "1")
+            .args(["--", "Demo"]),
+    );
     let restored = log(&output);
     let prefix = "Lake cache: demand v1 ";
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Lake cache: partial demand"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains(prefix));
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut summaries = stderr.lines().filter_map(|s| s.strip_prefix(prefix));
@@ -1963,7 +1969,12 @@ fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
     // Another host takes those outputs through Lake's lookups, which no map
     // names, and writes nothing to the pool.
     fixture.reset_local();
-    let restored = log(&checked(pool.cli(&fixture, "get").args(["--", "Demo"])));
+    let restored = log(&checked(
+        pool.cli(&fixture, "get")
+            .env("COVALENCE_LAKE_DEMAND_PROGRESS", "1")
+            .args(["--", "Demo"]),
+    ));
+    assert!(!restored.contains("demand v1"), "{restored}");
     assert!(!restored.contains("Built Demo"), "rebuilt: {restored}");
     assert_eq!(fetched_by_input_hash(&restored), entries, "{restored}");
     assert_eq!(pool.keys(), keys);

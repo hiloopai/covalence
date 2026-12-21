@@ -58,6 +58,15 @@ published build, nearest first, instead of `HEAD` and its ancestors.
 under instead of `HEAD`, for a remote build of a client's tree; where the
 checkout has that commit, its tree must be `HEAD`'s.
 
+Set `COVALENCE_LAKE_DEMAND_PROGRESS=1` to sample socket activity during a
+targeted `get` on stderr every 60 seconds. Idle samples are omitted.
+Each `Lake cache: partial demand v1` replaces the previous sample. Counts,
+decoded bytes and summed request times cover completed operations. `active`
+counts open body reads and `busy_ms` counts their overlapping wall time once,
+including reads still open. `elapsed_ms` starts at socket server startup.
+Only `Lake cache: demand v1` is a final summary. Neither line covers seed
+downloads, upstream transfers or silent local hits.
+
 A repository can hold several Lake workspaces. One below the repository's
 root, such as `projects/smt-axioms`, keeps its revision maps, module indexes
 and seeds under `<owner>/<repo>/<folder>` instead of `<owner>/<repo>`, so a
