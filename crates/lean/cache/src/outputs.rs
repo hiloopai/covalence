@@ -20,7 +20,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -513,12 +516,12 @@ fn serve(
         !present
     });
     while let Some(first) = missing.next() {
-        // Only overlap missing plain constituents when few socket requests
-        // are active. Stage at most one ahead, place in the original order,
+        // Use a spare reader without waiting. Stage at most one missing
+        // plain constituent ahead, place in the original order,
         // and join even on expiry or failure. Archives stay entirely serial.
         if archives.is_empty()
             && let Pool::Socket(socket) = pool
-            && Arc::strong_count(socket) <= 1 + storage::WORKERS / 2
+            && let Some(_slot) = PairSlot::try_acquire()
             && let Some(second) = missing.next()
         {
             // Split this request's two-range budget; never nest parallel reads.
@@ -602,9 +605,28 @@ struct Answer {
 
 static SERVICE: Mutex<Option<&'static Service>> = Mutex::new(None);
 
-// One reference for the service and one for each live request through its
-// scoped join. The last of any overlapping helpers counts all earlier
-// holders, so even across bursts there are at most WORKERS / 2 helpers.
+// Held until the scoped reader joins, including on failure.
+static PAIRS: AtomicUsize = AtomicUsize::new(0);
+
+struct PairSlot;
+
+impl PairSlot {
+    fn try_acquire() -> Option<Self> {
+        PAIRS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < storage::WORKERS / 2).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for PairSlot {
+    fn drop(&mut self) {
+        PAIRS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Socket {
     kv: Arc<covalence_kv_s3::S3Kv>,
     artifacts: PathBuf,
@@ -1357,14 +1379,28 @@ mod tests {
         let mut expired = files.clone();
         let missing = crate::blobs::cid(&[0; 32]).unwrap();
         expired.insert(names[0].clone(), missing.to_string());
-        // With all spare slots occupied, an early miss reads no second file.
-        let busy = vec![socket.clone(); storage::WORKERS / 2];
+        // Retain every successful claim until all competing callers return.
+        let attempts: Vec<_> = (0..storage::WORKERS)
+            .map(|_| std::thread::spawn(PairSlot::try_acquire))
+            .collect();
+        let mut busy: Vec<_> = attempts
+            .into_iter()
+            .filter_map(|attempt| attempt.join().unwrap())
+            .collect();
+        assert_eq!(busy.len(), storage::WORKERS / 2);
+        let requests = vec![socket.clone(); storage::WORKERS / 2];
+        // No spare slot: an early miss must still read no second file.
         assert!(!take(expired).unwrap());
         let reads = || server.reads.lock().unwrap().len();
         assert_eq!(reads(), 2);
-        drop(busy);
+        // Free just one slot while the socket stays busy.
+        drop(busy.pop());
         assert!(!read().unwrap());
         assert_eq!(reads(), 2 + 3); // record and both bodies
+        // The miss released the slot. A quiet socket can pair again.
+        drop(requests);
+        assert!(!read().unwrap());
+        assert_eq!(reads(), 2 + 3 + 3);
         assert!(!output.exists());
         assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 0);
         // Valid CID, wrong Lake filename on the helper. Only the verified
@@ -1375,7 +1411,9 @@ mod tests {
         assert!(!output.exists());
         assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 1);
         assert!(artifacts.path().join(&names[0]).is_file());
+        assert!(PairSlot::try_acquire().is_some());
         assert!(take(files).unwrap());
+        assert!(PairSlot::try_acquire().is_some());
         assert_eq!(fs::read(&output).unwrap(), encode(&record).unwrap());
         assert_eq!(server.conditional_writes.lock().unwrap().len(), names.len());
         server
