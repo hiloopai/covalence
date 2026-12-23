@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 repository.workspace = true
-publish.workspace = true
+publish = true
+documentation = "https://docs.rs/covalence-cas-client"
 
 [features]
 batch = ["covalence-cas-trait/batch"]
+records = ["dep:covalence-lib-serde", "dep:serde_ipld_dagcbor", "dep:cid", "dep:derive-where"]
 
 [dependencies]
+covalence-lib-serde = { workspace = true, optional = true }
+serde_ipld_dagcbor = { version = "0.6.4", optional = true }
+cid = { version = "0.11", features = ["serde"], optional = true }
+derive-where = { version = "1.6", optional = true }
 covalence-blob-verify.workspace = true
 covalence-cas-trait.workspace = true
 covalence-lib-cache.workspace = true

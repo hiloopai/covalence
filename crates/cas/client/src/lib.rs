@@ -4,6 +4,8 @@
 mod batch;
 pub mod exchange;
 pub mod file;
+#[cfg(feature = "records")]
+pub mod record;
 mod walk;
 
 pub use batch::WriteBatch;

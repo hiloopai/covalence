@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/lib/webtransport",
+    "crates/lib/process",
+    "crates/app/sandbox",
     "crates/lib/error",
     "crates/lib/object",
     "crates/lib/cli",
@@ -119,6 +121,7 @@ repository = "https://github.com/hiloopai/covalence"
 publish = false
 
 [workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 lean-graph-model = { package = "covalence-lean-graph-model", path = "crates/lean/graph/model" }
 lean-graph-store = { package = "covalence-lean-graph-store", path = "crates/lean/graph/store" }
@@ -146,6 +149,10 @@ snafu = "0.9.2"
 zstd = "0.13"
 # Published crates, at the workspace version so the set moves together.
 covalence-lib-webtransport = { path = "crates/lib/webtransport", version = "=0.1.0-dev.20", default-features = false }
+covalence-lib-process = { path = "crates/lib/process", version = "=0.1.0-dev.20", default-features = false }
+covalence-lib-cache = { path = "crates/lib/cache", version = "=0.1.0-dev.20" }
+covalence-cas-client = { path = "crates/cas/client", version = "=0.1.0-dev.20" }
+covalence-app-sandbox = { path = "crates/app/sandbox", version = "=0.1.0-dev.20", default-features = false }
 covalence-blob-trait = { path = "crates/blob/trait", version = "=0.1.0-dev.20" }
 covalence-blob-verify = { path = "crates/blob/verify", version = "=0.1.0-dev.20", default-features = false }
 covalence-cas-kv = { path = "crates/cas/kv", version = "=0.1.0-dev.20" }
@@ -170,9 +177,7 @@ covalence-sqlite-cas = { path = "crates/sqlite/cas", version = "=0.1.0-dev.20" }
 # Unpublished crates.
 covalence-app-lit = { path = "crates/app/lit" }
 covalence-cas-car = { path = "crates/cas/car" }
-covalence-cas-client = { path = "crates/cas/client" }
 covalence-cas-history = { path = "crates/cas/history" }
-covalence-lib-cache = { path = "crates/lib/cache" }
 covalence-cas-redb = { path = "crates/cas/redb" }
 covalence-cas-profile = { path = "crates/cas/profile" }
 covalence-cas-vfs = { path = "crates/cas/vfs" }

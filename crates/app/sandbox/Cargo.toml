@@ -1,0 +1,42 @@
+[package]
+name = "covalence-app-sandbox"
+description = "Portable sandbox capabilities, records and Docker execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+documentation = "https://docs.rs/covalence-app-sandbox"
+
+[features]
+default = ["host"]
+host = ["covalence-lib-process/host", "dep:tokio", "dep:tempfile"]
+
+[dependencies]
+covalence-lib-process.workspace = true
+chrono.workspace = true
+covalence-lib-serde.workspace = true
+covalence-lib-webtransport.workspace = true
+covalence-cas-client = { workspace = true, features = ["records"] }
+serde_bytes = "0.11"
+rustls-pki-types = "1"
+futures-io = "0.3"
+futures-core = "0.3"
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-rand.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+tempfile = { workspace = true, optional = true }
+tokio = { optional = true, version = "1.53", features = ["macros", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+tokio = { version = "1.53", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

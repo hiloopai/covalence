@@ -180,6 +180,8 @@ Formats:
 Agent infrastructure
 
 - [`crates/lib/webtransport`](crates/lib/webtransport/README.md) frames bounded text streams and selects WebTransport or WebSocket before data is sent.
+- [`crates/lib/process`](crates/lib/process/README.md) supervises process groups and provides portable commands and pipes.
+- [`crates/app/sandbox`](crates/app/sandbox/README.md) defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
 
 Bindings:
 

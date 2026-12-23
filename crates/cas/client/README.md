@@ -111,3 +111,11 @@ assert_eq!(read_path(&target, root, &[root, leaf], limits)?, "hello");
   Verified reads use retained facts or request a range with one extra byte
   to detect overflow. Providers without native ranges can fetch the whole
   block first.
+
+## Typed records
+
+Enable `records` to project Serde structs into checked DRISL blocks.
+`record::Record` verifies a block against its link before decoding and
+requires the decoded fields to reproduce the original value.
+`record::Reference` retains native links in the block and uses CID text
+in human-readable Serde formats.
