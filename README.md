@@ -183,6 +183,7 @@ Agent infrastructure
 - [`crates/lib/process`](crates/lib/process/README.md) supervises process groups and provides portable commands and pipes.
 - [`crates/app/sandbox`](crates/app/sandbox/README.md) defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
 - [`crates/app/tasks`](crates/app/tasks/README.md) tracks task lifecycles and turns using the verified event index.
+- [`crates/app/relay`](crates/app/relay/README.md) relays agent streams to processes, sandbox providers and authenticated tunnels.
 
 Bindings:
 

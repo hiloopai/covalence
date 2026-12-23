@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 keywords = ["cli", "clap"]
 categories = ["command-line-interface"]
-publish = false
+publish = true
+documentation = "https://docs.rs/covalence-lib-cli"
 
 [dependencies]
 clap.workspace = true

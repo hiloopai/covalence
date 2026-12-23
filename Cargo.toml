@@ -4,6 +4,7 @@ members = [
     "crates/lib/process",
     "crates/app/sandbox",
     "crates/app/tasks",
+    "crates/app/relay",
     "crates/lib/error",
     "crates/lib/object",
     "crates/lib/cli",
@@ -157,6 +158,7 @@ covalence-app-sandbox = { path = "crates/app/sandbox", version = "=0.1.0-dev.20"
 covalence-cas-prolly = { path = "crates/cas/prolly", version = "=0.1.0-dev.20" }
 covalence-cas-history = { path = "crates/cas/history", version = "=0.1.0-dev.20" }
 covalence-app-tasks = { path = "crates/app/tasks", version = "=0.1.0-dev.20", default-features = false }
+covalence-app-relay = { path = "crates/app/relay", version = "=0.1.0-dev.20" }
 covalence-blob-trait = { path = "crates/blob/trait", version = "=0.1.0-dev.20" }
 covalence-blob-verify = { path = "crates/blob/verify", version = "=0.1.0-dev.20", default-features = false }
 covalence-cas-kv = { path = "crates/cas/kv", version = "=0.1.0-dev.20" }
