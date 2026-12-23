@@ -3,6 +3,7 @@ members = [
     "crates/lib/webtransport",
     "crates/lib/process",
     "crates/app/sandbox",
+    "crates/app/tasks",
     "crates/lib/error",
     "crates/lib/object",
     "crates/lib/cli",
@@ -153,6 +154,9 @@ covalence-lib-process = { path = "crates/lib/process", version = "=0.1.0-dev.20"
 covalence-lib-cache = { path = "crates/lib/cache", version = "=0.1.0-dev.20" }
 covalence-cas-client = { path = "crates/cas/client", version = "=0.1.0-dev.20" }
 covalence-app-sandbox = { path = "crates/app/sandbox", version = "=0.1.0-dev.20", default-features = false }
+covalence-cas-prolly = { path = "crates/cas/prolly", version = "=0.1.0-dev.20" }
+covalence-cas-history = { path = "crates/cas/history", version = "=0.1.0-dev.20" }
+covalence-app-tasks = { path = "crates/app/tasks", version = "=0.1.0-dev.20", default-features = false }
 covalence-blob-trait = { path = "crates/blob/trait", version = "=0.1.0-dev.20" }
 covalence-blob-verify = { path = "crates/blob/verify", version = "=0.1.0-dev.20", default-features = false }
 covalence-cas-kv = { path = "crates/cas/kv", version = "=0.1.0-dev.20" }
@@ -177,7 +181,6 @@ covalence-sqlite-cas = { path = "crates/sqlite/cas", version = "=0.1.0-dev.20" }
 # Unpublished crates.
 covalence-app-lit = { path = "crates/app/lit" }
 covalence-cas-car = { path = "crates/cas/car" }
-covalence-cas-history = { path = "crates/cas/history" }
 covalence-cas-redb = { path = "crates/cas/redb" }
 covalence-cas-profile = { path = "crates/cas/profile" }
 covalence-cas-vfs = { path = "crates/cas/vfs" }

@@ -20,6 +20,7 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Rust `covalence-lib-webtransport` frames bounded text streams and selects WebTransport or WebSocket before data is sent.
 - Rust `covalence-lib-process` supervises process groups and provides portable commands and pipes.
 - Rust `covalence-app-sandbox` defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
+- Rust `covalence-app-tasks` tracks task lifecycles and turns using the verified event index.
 
 ## [0.1.0-dev.20] - 2026-12-21
 

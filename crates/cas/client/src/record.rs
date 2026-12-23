@@ -14,6 +14,7 @@ use covalence_lib_serde::{
     serde::{Deserializer, Serializer, de::DeserializeOwned},
 };
 use derive_where::derive_where;
+use ipld_core::{cid, ipld::Ipld};
 
 /// A native link that can occur inside a DRISL record.
 pub type Link = Cid<Bdasl>;
@@ -207,10 +208,13 @@ impl<T, const R: bool> Serialize for Reference<T, R> {
 impl<'de, T, const R: bool> Deserialize<'de> for Reference<T, R> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use covalence_lib_serde::serde::de::Error as _;
-        if d.is_human_readable() {
-            return String::deserialize(d)?.parse().map_err(D::Error::custom);
-        }
-        let link = cid::Cid::deserialize(d)?;
+        // Internally tagged Serde enums buffer fields, which erases
+        // is_human_readable but preserves the IPLD newtype for native links.
+        let link = match Ipld::deserialize(d)? {
+            Ipld::String(text) => return text.parse().map_err(D::Error::custom),
+            Ipld::Link(link) => link,
+            _ => return Err(D::Error::custom("expected a link")),
+        };
         Self::new(Link::from_bytes(&link.to_bytes()).map_err(D::Error::custom)?)
             .map_err(D::Error::custom)
     }

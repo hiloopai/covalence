@@ -141,7 +141,7 @@ Stores:
   stores, with read-only access to Fossil repositories.
 - [`crates/cas/redb`](crates/cas/redb/README.md): a local persistent cache.
 - `crates/cas/kv`: a content-addressed store over a key-value store.
-- `crates/cas/prolly`: Prolly maps on a CAS (not published yet). The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
+- `crates/cas/prolly`: Prolly maps on a CAS. The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
 - [`crates/cas/fs`](crates/cas/fs/README.md): immutable filesystem trees by
   CID. Unpublished.
 - [`crates/cas/vfs`](crates/cas/vfs/README.md): filesystem trees, chunked files
@@ -182,6 +182,7 @@ Agent infrastructure
 - [`crates/lib/webtransport`](crates/lib/webtransport/README.md) frames bounded text streams and selects WebTransport or WebSocket before data is sent.
 - [`crates/lib/process`](crates/lib/process/README.md) supervises process groups and provides portable commands and pipes.
 - [`crates/app/sandbox`](crates/app/sandbox/README.md) defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
+- [`crates/app/tasks`](crates/app/tasks/README.md) tracks task lifecycles and turns using the verified event index.
 
 Bindings:
 

@@ -1,0 +1,36 @@
+[package]
+name = "covalence-app-tasks"
+description = "Content-addressed tasks and turns on verified event histories"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+documentation = "https://docs.rs/covalence-app-tasks"
+
+[features]
+default = ["history"]
+history = ["dep:covalence-cas-history"]
+
+[dependencies]
+covalence-app-sandbox.workspace = true
+covalence-cas-history = { workspace = true, optional = true }
+covalence-lib-webtransport.workspace = true
+serde_bytes = "0.11"
+strum = { version = "0.28", features = ["derive"] }
+covalence-cas-client.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-rand.workspace = true
+covalence-lib-serde.workspace = true
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+covalence-lib-dasl = { workspace = true, features = ["json"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

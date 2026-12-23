@@ -11,12 +11,12 @@ documentation = "https://docs.rs/covalence-cas-client"
 
 [features]
 batch = ["covalence-cas-trait/batch"]
-records = ["dep:covalence-lib-serde", "dep:serde_ipld_dagcbor", "dep:cid", "dep:derive-where"]
+records = ["dep:covalence-lib-serde", "dep:serde_ipld_dagcbor", "dep:ipld-core", "dep:derive-where"]
 
 [dependencies]
 covalence-lib-serde = { workspace = true, optional = true }
 serde_ipld_dagcbor = { version = "0.6.4", optional = true }
-cid = { version = "0.11", features = ["serde"], optional = true }
+ipld-core = { version = "0.4", features = ["serde"], optional = true }
 derive-where = { version = "1.6", optional = true }
 covalence-blob-verify.workspace = true
 covalence-cas-trait.workspace = true
