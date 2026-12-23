@@ -1905,6 +1905,35 @@ fn fetched_by_input_hash(log: &str) -> usize {
 }
 
 #[test]
+fn an_empty_local_pool_disables_input_lookups_and_keeps_the_offline_transport() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    fs::write(
+        fixture.root.join("Demo/A.lean"),
+        r#"module
+#eval show IO Unit from do
+  if (← IO.getEnv "LAKE_OUTPUTS_ENDPOINT").isSome then
+    throw (IO.userError "unexpected output lookup endpoint")
+  if (← IO.getEnv "CURL").isNone then
+    throw (IO.userError "missing offline transport")
+"#,
+    )
+    .unwrap();
+    fixture.commit();
+    for action in ["get", "build"] {
+        fixture.reset_local();
+        let run = log(&checked(
+            pool.cli(&fixture, action)
+                .env("LAKE_OUTPUTS_ENDPOINT", "inherited")
+                .args(["--", "Demo"]),
+        ));
+        assert_eq!(fetched_by_input_hash(&run), 0);
+    }
+    assert!(pool.keys().is_empty());
+    pool.assert_offline(&fixture);
+}
+
+#[test]
 fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
     let fixture = Fixture::new();
     let pool = LocalPool::new(&fixture);

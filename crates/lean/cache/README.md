@@ -45,15 +45,17 @@ layout's version (`cov-lake/v1`), `lean --version` and the toolchain's
 repository's root. A Git dependency's `rev/` and `modules/` entries use its
 own repository and pinned commit.
 
-Every Lake run of `get` and `build` sets `LAKE_OUTPUTS_ENDPOINT`: the bundled
-overlay's Lake asks it for `out/<package>/<input>.json` of each input its
-cache lacks (stock Lake never asks). Lake reaches the pool only through the
-`cov-lake-cache` process that ran it: each request of Lake's for an output or
-an artifact goes, by the `curl` stand-in Lake runs, over a local socket to
-that process, which alone reads the pool. Lake and the lakefiles it runs get
-none of the process's `AWS_*` variables. A [local pool](#local-pool) needs
-no socket: the stand-in reads it itself. `COVALENCE_LAKE_COMMITS` names the commits `get` searches for a
-published build, nearest first, instead of `HEAD` and its ancestors.
+`get` and `build` set `LAKE_OUTPUTS_ENDPOINT` unless the local pool directory
+is empty when Lake starts. In that case, outputs added concurrently become
+available on the next Lake invocation. The bundled overlay asks the endpoint
+for `out/<package>/<input>.json` for each input its cache lacks. Stock Lake
+never asks. Lake's `curl` stand-in reads a [local pool](#local-pool) directly.
+For S3 it sends each output or artifact request over a local socket to the
+`cov-lake-cache` process that started Lake. Lake and its lakefiles inherit
+none of that process's `AWS_*` variables.
+
+`COVALENCE_LAKE_COMMITS` names the commits `get` searches for a published
+build, nearest first, instead of `HEAD` and its ancestors.
 `COVALENCE_LAKE_COMMIT` names the commit `build` records and `put` publishes
 under instead of `HEAD`, for a remote build of a client's tree; where the
 checkout has that commit, its tree must be `HEAD`'s.
@@ -281,10 +283,8 @@ cov-lake-cache get -- Demo      # elsewhere: Lake takes them instead of building
 `put` writes `lake/<scope>/out/<package>/<input>.json`, Lake's output record
 and each artifact's content ID, for every output Lake built itself, committed
 or not, and the artifacts the pool lacks. Only a clean commit's recorded
-build gets commit-keyed records. Every Lake run of `get` and `build` asks for
-the outputs of each input its cache lacks through the bundled overlay, which
-reads `LAKE_OUTPUTS_ENDPOINT`; stock Lake never asks, and builds. Each prints
-how many outputs it fetched that way.
+build gets commit-keyed records. `get` and `build` print how many outputs
+the bundled overlay fetched by input hash.
 
 Every `put` writes what it did with each output it found to `outputs.json` in
 the record directory (`--record`, else `build/lake-cache` under the root),
@@ -352,7 +352,7 @@ A local pool is offline:
 
 - No command opens a socket or asks a bucket. Lake's `curl` stand-in reads
   the directory itself to answer each outputs lookup and artifact download.
-- `get` and `build` only read the directory, so it can be read-only.
+- `get` and `build` need permission to list and read the directory. It can be read-only.
 - `get` fetches no upstream Mathlib/CSLib snapshot. The pool's maps of the
   Git dependency pins and its seed supply what they hold, and Lake builds the
   rest.

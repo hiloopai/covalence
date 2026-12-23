@@ -761,18 +761,33 @@ pub(crate) fn lookups(
             "CURL",
             std::env::current_exe().operation("locate cache executable")?,
         )
-        .env("COVALENCE_LAKE_SCOPE", scope)
-        .env(
-            "LAKE_OUTPUTS_ENDPOINT",
-            format!("{}/o/{scope}", crate::restore::BASE),
-        );
+        .env("COVALENCE_LAKE_SCOPE", scope);
     match storage::local_pool()? {
         // Lake runs in the project's folder, not this process's.
-        Some(pool) => command
-            .env(storage::POOL_DIR, pool)
-            .env(SERVED, served_list(project)),
-        None => command.env(SOCKET, &Service::get(project)?.socket),
-    };
+        Some(pool) => {
+            command
+                .env(storage::POOL_DIR, &pool)
+                .env(SERVED, served_list(project));
+            // Lake spawns the curl stand-in on every missing input. Keep it
+            // for artifact requests, even when there are no outputs to fetch.
+            if pool
+                .read_dir()
+                .and_then(|mut entries| entries.next().transpose())
+                .operation("inspect local Lake pool")?
+                .is_none()
+            {
+                command.env_remove("LAKE_OUTPUTS_ENDPOINT");
+                return Ok(());
+            }
+        }
+        None => {
+            command.env(SOCKET, &Service::get(project)?.socket);
+        }
+    }
+    command.env(
+        "LAKE_OUTPUTS_ENDPOINT",
+        format!("{}/o/{scope}", crate::restore::BASE),
+    );
     Ok(())
 }
 
