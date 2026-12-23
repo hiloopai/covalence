@@ -8,17 +8,14 @@ from typing import Protocol, Self, TypedDict
 import pytest
 from covalence import Cas, Cid, IntegrityError, StoreError, Value
 from covalence.cas import DrislModel, get_typed, put_typed
+from covalence.sandbox import Environment, Policy, SandboxRoot, Startup
 from covalence.tasks import (
     ConflictError,
-    Environment,
     Event,
     Harness,
     Item,
     Lifecycle,
-    Policy,
     ResolvedTask,
-    SandboxRoot,
-    Startup,
     TaskRoot,
     TaskSpec,
     View,

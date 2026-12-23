@@ -25,6 +25,7 @@ lean-graph-session.workspace = true
 lean-graph-analyze.workspace = true
 serde_json.workspace = true
 blake3.workspace = true
+covalence-app-sandbox = { workspace = true, features = ["gateway", "host"] }
 covalence-app-tasks = { workspace = true, features = ["history"] }
 covalence-blob-trait.workspace = true
 covalence-blob-verify.workspace = true
@@ -53,6 +54,7 @@ covalence-lib-sqlite.workspace = true
 covalence-sqlite-cas.workspace = true
 pep440_rs = { version = "0.7.3", default-features = false }
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "net", "time"] }
 toml = "1.1"
 
 [target.'cfg(unix)'.dependencies]

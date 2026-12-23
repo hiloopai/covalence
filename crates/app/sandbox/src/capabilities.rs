@@ -1,4 +1,6 @@
-//! Independent guarantees a host can require of a sandbox provider.
+//! What a policy can require, and what a provider can do beyond the contract.
+//!
+//! Each trait here is optional. [`SandboxProvider`] is what every provider has.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +14,9 @@ use futures_core::Stream;
 use futures_io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    ContentRef, EnvironmentRef, RelativeName, SandboxId, Timestamp, invalid,
+    ContentRef, EnvironmentRef, RelativeName, Timestamp, invalid,
+    launch::{Name, SandboxSpec},
+    provider::{Error, SandboxProvider},
     sandbox::{AbsolutePath, Child, Command},
 };
 
@@ -91,11 +95,7 @@ impl Requirements {
         {
             return Err(invalid("gpu", "expected a model"));
         }
-        let owned = |name: &String| {
-            name.split_once('/')
-                .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty())
-        };
-        if !self.extensions.keys().all(owned) {
+        if !self.extensions.keys().all(|name| is_extension(name)) {
             return Err(invalid("extension", "expected an owner and a name"));
         }
         let mut targets = BTreeSet::new();
@@ -120,38 +120,10 @@ impl Requirements {
     }
 }
 
-/// Provider observation. An observation failure is an error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Health {
-    /// Waiting for capacity or setup.
-    Starting,
-    /// Accepting work.
-    Up,
-    /// Saving state.
-    Suspending,
-    /// Asleep.
-    Suspended,
-    /// Stopped unexpectedly or completed.
-    Ended,
-    /// No such sandbox.
-    Missing,
-}
-
-/// Minimum contract. Authorize each ID and its resources before calling.
-pub trait SandboxProvider: Send + Sync {
-    /// Provider-specific failure.
-    type Error: std::error::Error + Send + Sync + 'static;
-    /// Create once by identity. Refuse requirements that cannot be enforced.
-    /// The host must arrange cleanup by the deadline.
-    fn create(
-        &self,
-        id: SandboxId,
-        until: Timestamp,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    /// Observe the sandbox without waking it.
-    fn health(&self, id: SandboxId) -> impl Future<Output = Result<Health, Self::Error>> + Send;
-    /// Remove the sandbox, retaining independent volumes. Absence is success.
-    fn destroy(&self, id: SandboxId) -> impl Future<Output = Result<(), Self::Error>> + Send;
+/// Whether a name has an owner, as in `example.com/region`.
+pub(crate) fn is_extension(name: &str) -> bool {
+    name.split_once('/')
+        .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty())
 }
 
 /// Run commands with separate input, output and diagnostic streams.
@@ -161,9 +133,9 @@ pub trait Exec: SandboxProvider {
     /// Launch with explicit arguments and environment.
     fn spawn(
         &self,
-        id: SandboxId,
+        name: &Name,
         command: Command,
-    ) -> impl Future<Output = Result<Self::Child, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Self::Child, Error>> + Send;
 }
 
 /// An interactive terminal. Output includes diagnostics.
@@ -183,11 +155,11 @@ pub trait Pty: SandboxProvider {
     /// Start with the given terminal size.
     fn open(
         &self,
-        id: SandboxId,
+        name: &Name,
         command: Command,
         rows: NonZeroU16,
         columns: NonZeroU16,
-    ) -> impl Future<Output = Result<Self::Terminal, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Self::Terminal, Error>> + Send;
 }
 
 /// State guaranteed to survive a successful operation. Excludes mounts.
@@ -204,9 +176,9 @@ pub trait Suspend: SandboxProvider {
     /// Minimum continuity. Fail if the guarantee cannot be met.
     fn continuity(&self) -> Continuity;
     /// Save and stop.
-    fn suspend(&self, id: SandboxId) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn suspend(&self, name: &Name) -> impl Future<Output = Result<(), Error>> + Send;
     /// Wake a sleeping sandbox.
-    fn resume(&self, id: SandboxId) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn resume(&self, name: &Name) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Capture and restore a private filesystem independently of live suspension.
@@ -214,22 +186,16 @@ pub trait Snapshots: SandboxProvider {
     /// Opaque snapshot handle, including retention details when applicable.
     type Snapshot: Send + Sync;
     /// Capture the writable filesystem, excluding external mounts.
-    fn snapshot(
-        &self,
-        id: SandboxId,
-    ) -> impl Future<Output = Result<Self::Snapshot, Self::Error>> + Send;
+    fn snapshot(&self, name: &Name) -> impl Future<Output = Result<Self::Snapshot, Error>> + Send;
     /// Start a new authorized sandbox from a compatible snapshot.
     fn restore(
         &self,
-        id: SandboxId,
+        name: &Name,
+        spec: &SandboxSpec,
         snapshot: &Self::Snapshot,
-        until: Timestamp,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Release a snapshot.
-    fn discard(
-        &self,
-        snapshot: &Self::Snapshot,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn discard(&self, snapshot: &Self::Snapshot) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Cache setup by immutable environment identity before adding private inputs.
@@ -238,9 +204,9 @@ pub trait Preparation: SandboxProvider {
     fn prepare(
         &self,
         env: EnvironmentRef,
-    ) -> impl Future<Output = Result<Continuity, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Continuity, Error>> + Send;
     /// Evict prepared state without disrupting running sandboxes.
-    fn evict(&self, env: EnvironmentRef) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn evict(&self, env: EnvironmentRef) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Extend an absolute deadline, possibly replacing the guest.
@@ -248,10 +214,10 @@ pub trait Renew: SandboxProvider {
     /// Renew with at least the requested continuity or fail.
     fn renew(
         &self,
-        id: SandboxId,
+        name: &Name,
         until: Timestamp,
         keep: Continuity,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Stream files relative to the workspace. Providers must confine symlink resolution.
@@ -259,33 +225,30 @@ pub trait Files: SandboxProvider {
     /// Write a file from the supplied stream.
     fn upload(
         &self,
-        id: SandboxId,
+        name: &Name,
         path: &RelativeName,
         source: impl AsyncRead + Unpin + Send,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Stream a file to the destination.
     fn download(
         &self,
-        id: SandboxId,
+        name: &Name,
         path: &RelativeName,
         destination: impl AsyncWrite + Unpin + Send,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Synchronize a workspace using immutable content-addressed tree roots.
 pub trait SyncTree: SandboxProvider {
     /// Capture the current tree.
-    fn capture(
-        &self,
-        id: SandboxId,
-    ) -> impl Future<Output = Result<ContentRef, Self::Error>> + Send;
+    fn capture(&self, name: &Name) -> impl Future<Output = Result<ContentRef, Error>> + Send;
     /// Replace the tree only if it still matches the supplied base.
     fn apply(
         &self,
-        id: SandboxId,
+        name: &Name,
         base: ContentRef,
         next: ContentRef,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// A private route to a guest port.
@@ -304,15 +267,15 @@ pub trait Ports: SandboxProvider {
     /// Open a route scoped to the caller and sandbox.
     fn forward(
         &self,
-        id: SandboxId,
+        name: &Name,
         port: NonZeroU16,
-    ) -> impl Future<Output = Result<Endpoint, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Endpoint, Error>> + Send;
     /// Revoke a route.
     fn revoke(
         &self,
-        id: SandboxId,
+        name: &Name,
         port: NonZeroU16,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Live measurements. Missing values mean unknown.
@@ -335,7 +298,7 @@ pub trait Telemetry: SandboxProvider {
     /// Stream measurements until the subscriber drops the stream.
     fn watch(
         &self,
-        id: SandboxId,
+        name: &Name,
         interval: Duration,
-    ) -> impl Stream<Item = Result<Sample, Self::Error>> + Send;
+    ) -> impl Stream<Item = Result<Sample, Error>> + Send;
 }

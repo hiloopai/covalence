@@ -655,17 +655,102 @@ list only after all checks pass. The callback decides how to validate
 the schema, compare journal records and check application identities or
 required payloads. Use `VerifiedCas.get` to check a payload by CID.
 
-### Sandboxes and tasks
+### Launching a sandbox
 
-`covalence.tasks` has the records that name a sandbox, or a task that runs
-in a sandbox of its own, and the lifecycle both share. Each record checks
-its fields and works with `put_typed` and `get_typed`.
+`covalence.sandbox` runs a command in a sandbox. The caller says what it needs
+and never branches on which provider it has. `Providers` holds the ones an
+operator installed, best first:
+
+```pycon
+>>> from covalence import Value
+>>> from covalence.sandbox import Gateway, Gpu, Policy, Providers, SandboxSpec, sandbox_name
+>>> providers = Providers({"hosted": Gateway("https://sandboxes.example", "token")})
+>>> spec = SandboxSpec(
+...     "registry.example/agent@sha256:" + "0" * 64,
+...     ["agent", "--serve"],
+...     policy=Policy(cpu_millis=2000, memory_mib=4096, internet=True, gpu=Gpu("H100")),
+...     lifetime_seconds=3600,
+...     env={"AGENT_TOKEN": "secret"},
+... )
+>>> sorted(spec.options)
+['gpu', 'internet']
+>>> list(providers.supporting(spec))
+['hosted']
+>>> name = sandbox_name("run", Value("the first run").cid())
+
+```
+
+- `Docker(...)` runs containers on this host (Unix only). `Gateway(url, token)`
+  uses an
+  [HTTP sandbox gateway](https://github.com/hiloopai/covalence/blob/main/crates/app/sandbox/README.md#http-gateway),
+  which can stand in front of any hosted service.
+- `provider.launch(name, spec)` and `provider.status(name)` return a `Status`
+  with the `health` and the `endpoints` of exposed ports.
+  `provider.stop(name)` removes the sandbox.
+- Derive a name from the record a sandbox works for. A repeated launch then
+  finds the first sandbox instead of starting another.
+- Only `SandboxRefusedError` is final. After `SandboxUnavailableError` the
+  call may have taken effect, so repeat it with the same name. Nothing is
+  retried for you.
+- Calls block and release the GIL. In async code, use `asyncio.to_thread`.
+
+Every provider enforces the CPU and memory limits, the variables and the
+lifetime. Anything else is an
+[option](https://github.com/hiloopai/covalence/blob/main/crates/app/sandbox/README.md#provider-contract),
+named after the field that asks for it. A provider lists those it can enforce in
+`capabilities()` and refuses any other with `UnsupportedOptionsError`:
+
+```pycon
+>>> from covalence.sandbox import Docker, UnsupportedOptionsError
+>>> sorted(Docker().capabilities())
+['cwd', 'deny_egress', 'labels']
+>>> try:
+...     Docker().launch(name, spec)
+... except UnsupportedOptionsError as error:
+...     sorted(error.options)
+['gpu', 'internet']
+
+```
+
+Any object with the four methods of `SandboxProvider` is a provider. This one
+only records what it was asked:
+
+```pycon
+>>> from covalence.sandbox import Status
+>>> class Recorder:
+...     def __init__(self):
+...         self.running = {}
+...     def capabilities(self):
+...         return frozenset({"gpu", "internet"})
+...     def launch(self, name, spec, /):
+...         spec.check(self.capabilities())
+...         self.running.setdefault(name, spec)
+...         return Status("up")
+...     def status(self, name, /):
+...         return Status("up" if name in self.running else "missing")
+...     def stop(self, name, /):
+...         self.running.pop(name, None)
+>>> provider = Providers({"recorder": Recorder()}).select("recorder")
+>>> provider.launch(name, spec)
+Status('up')
+>>> provider.stop(name)
+>>> provider.status(name)
+Status('missing')
+
+```
+
+### Sandbox and task records
+
+`covalence.sandbox` also has the records that name a sandbox and what it
+starts from. `covalence.tasks` has those of a task that runs in a sandbox of
+its own, and the lifecycle both share. Each record checks its fields and
+works with `put_typed` and `get_typed`.
 
 ```pycon
 >>> from covalence import Cas
 >>> from covalence.cas import put_typed
->>> from covalence.tasks import Environment, Event, Harness, Lifecycle
->>> from covalence.tasks import Policy, ResolvedTask, Startup, TaskRoot, TaskSpec
+>>> from covalence.sandbox import Environment, Policy, Startup
+>>> from covalence.tasks import Event, Harness, Lifecycle, ResolvedTask, TaskRoot, TaskSpec
 >>> from datetime import UTC, datetime
 >>> store = Cas.memory()
 >>> startup = put_typed(store, Startup("/workspace", setup=["make", "deps"]))
@@ -697,8 +782,6 @@ False
 - `TaskHistory(store, id)` appends events. Open its returned head with
   `TaskHistory(store, id, head)` to replay or with
   `covalence.events.EventIndex(store, head)` to inspect the ordered links.
-- Use `Policy.model_validate` for extended launch requirements such as a
-  GPU or persistent mount.
 - A CID is a name, not a permission. Check that a caller can use a sandbox
   or task before looking it up.
 
@@ -1085,6 +1168,10 @@ covalence.SqliteError: attempt to write a readonly database (8)
     validation or cannot round-trip through DRISL on write.
   - `covalence.tasks.ConflictError` when a sandbox's or task's state does not
     allow a request or event.
+  - `covalence.sandbox.SandboxRefusedError` when a sandbox can never be
+    launched as described, its subclass `UnsupportedOptionsError` when the
+    provider lacks an option, and `SandboxUnavailableError` when the outcome
+    of a call is unknown.
   - `StoreError` (also an `OSError`) when a store's storage fails;
   - `DeniedError` and `UnavailableError` specialize `StoreError` for access
     failures and outages. They also inherit `PermissionError` and

@@ -1,6 +1,6 @@
 [package]
 name = "covalence-app-sandbox"
-description = "Portable sandbox capabilities, records and Docker execution"
+description = "Portable sandboxes: records, a provider contract, Docker and an HTTP gateway"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,10 @@ documentation = "https://docs.rs/covalence-app-sandbox"
 typescript = ["dep:tsify", "dep:wasm-bindgen"]
 default = ["host"]
 host = ["covalence-lib-process/host", "dep:tokio", "dep:tempfile"]
+gateway = ["dep:reqwest", "dep:serde_json"]
 
 [dependencies]
+async-trait = "0.1"
 covalence-lib-process.workspace = true
 tsify = { workspace = true, optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
@@ -23,7 +25,9 @@ covalence-lib-serde.workspace = true
 covalence-lib-webtransport.workspace = true
 covalence-cas-client = { workspace = true, features = ["records"] }
 serde_bytes = "0.11"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true }
 rustls-pki-types = "1"
+serde_json = { workspace = true, optional = true }
 futures-io = "0.3"
 futures-core = "0.3"
 covalence-cas-trait.workspace = true
@@ -38,8 +42,13 @@ tempfile = { workspace = true, optional = true }
 tokio = { optional = true, version = "1.53", features = ["macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 covalence-cas-memory.workspace = true
-tokio = { version = "1.53", features = ["rt-multi-thread"] }
+serde_json.workspace = true
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread"] }
+
+[package.metadata.docs.rs]
+features = ["gateway"]
 
 [lints]
 workspace = true

@@ -1,26 +1,19 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     io::{self, Write as _},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use crate::{
-    ImageRef, Item, ItemRef, Link, Record, SandboxId, Timestamp,
-    capabilities::{Continuity, Exec, Health, Requirements, SandboxProvider, Suspend},
-    sandbox::{Child, Command, Exit, Pipes, SandboxRoot, Workspace},
-};
-use covalence_cas_client::{
-    ChunkedFile,
-    file::{self, FileReader},
-    get_drisl,
-};
+use async_trait::async_trait;
+use covalence_cas_client::{ChunkedFile, file::FileReader, get_drisl};
 use covalence_cas_trait::{Get, GetExt as _};
 use covalence_lib_cid::Codec;
 use covalence_lib_dasl::DecodeProfile;
 use covalence_lib_data::Bytes;
-use covalence_lib_error::snafu::{self, OptionExt as _, ResultExt as _, Snafu};
+use covalence_lib_process::{Limits, local::LocalChild, run};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{
     process,
@@ -29,9 +22,15 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use covalence_lib_process::{Limits, local::LocalChild, run};
+use crate::{
+    Item, ItemRef, Link, Record, Timestamp,
+    capabilities::{Continuity, Exec, Suspend},
+    launch::{LaunchOption, Name, SandboxSpec},
+    provider::{Error, Health, SandboxProvider, Status},
+    sandbox::{Child, Command, Exit, Pipes, Startup},
+};
 
-/// The label that holds a sandbox's ID.
+/// The label that holds a sandbox's name.
 const SANDBOX: &str = "covalence.sandbox";
 /// The label that holds when a sandbox expires, in Unix seconds.
 const UNTIL: &str = "covalence.until";
@@ -56,133 +55,84 @@ while [ "$found" ]; do
     done
 done"#;
 
-/// Why a Docker sandbox could not do what was asked.
-#[derive(Debug, Snafu)]
-#[snafu(crate_root(covalence_lib_error::snafu))]
-#[non_exhaustive]
-pub enum Error {
-    /// A record of the sandbox is invalid or could not be read.
-    #[snafu(context(false), display("{source}"))]
-    Record {
-        /// The record failure.
-        source: crate::Error,
-    },
-    /// The contents of an input could not be read.
-    #[snafu(display("could not read input {name}: {source}"))]
-    Input {
-        /// The name of the input.
-        name: String,
-        /// The failed read or check.
-        source: file::Error,
-    },
-    /// The sandbox needs something that this provider cannot do or enforce.
-    #[snafu(display("unsupported: {reason}"))]
-    Unsupported {
-        /// What it needs.
-        reason: &'static str,
-    },
-    /// No local image was configured for the image link.
-    #[snafu(display("no image is configured for {image}"))]
-    Image {
-        /// The image link.
-        image: ImageRef,
-    },
-    /// The setup command failed.
-    #[snafu(display("setup ended with {exit:?}: {stderr}"))]
-    Setup {
-        /// How it ended.
-        exit: Exit,
-        /// The start of its diagnostics.
-        stderr: String,
-    },
-    /// A `docker` command failed.
-    #[snafu(display("docker {action} failed: {stderr}"))]
-    Docker {
-        /// The Docker subcommand.
-        action: String,
-        /// What it reported.
-        stderr: String,
-    },
-    /// A process could not be run, or ran out of time.
-    #[snafu(context(false), display("{source}"))]
-    Io {
-        /// The underlying failure.
-        source: io::Error,
-    },
-}
+/// The main process, held until the file `$1` exists and ended at `$2` in Unix
+/// seconds. The kernel spares the init process, which then stops the container.
+const MAIN: &str = r#"while [ ! -e "$1" ]; do sleep 0.1 || sleep 1; done
+(
+    left=$(($2 - $(date +%s)))
+    [ "$left" -le 0 ] || sleep "$left"
+    kill -9 -1
+) >/dev/null 2>&1 &
+shift 2
+exec "$@""#;
+/// The file that lets the main process start.
+const GATE: &str = "/tmp/.covalence-ready";
 
 /// Runs each sandbox as a Docker container.
 ///
-/// It reads records and inputs from `S`. The front page lists what a
-/// container can do and what its image needs. Use one `Docker` per Docker
-/// daemon: it does not guard against another one creating the same sandbox at
-/// the same time.
-pub struct Docker<S> {
-    store: Arc<S>,
-    images: BTreeMap<ImageRef, String>,
-    setup: Duration,
-    creating: Mutex<()>,
+/// The front page lists what a container can do and what its image needs. Use
+/// one `Docker` per Docker daemon: it does not guard against another one
+/// launching the same sandbox at the same time.
+#[derive(Default)]
+pub struct Docker {
+    inputs: Option<(Arc<dyn Get + Send + Sync>, Duration)>,
+    network: Option<String>,
     volumes: BTreeMap<String, String>,
+    secrets: BTreeMap<String, String>,
+    launching: Mutex<()>,
 }
 
-impl<S: Get + Send + Sync + 'static> Docker<S> {
-    /// Use these local images, each named as for `docker run`.
+impl Docker {
+    /// Launch isolated containers from local images. Nothing is pulled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allow startup plans, whose inputs come from `store`. A setup command
+    /// can run for at most `setup`.
+    pub fn with_store(mut self, store: impl Get + Send + Sync + 'static, setup: Duration) -> Self {
+        self.inputs = Some((Arc::new(store), setup));
+        self
+    }
+
+    /// Allow internet access and exposed ports through this Docker network,
+    /// such as `bridge`.
     ///
-    /// Nothing is pulled. A setup command can run for at most `setup`.
-    pub fn new(store: S, images: BTreeMap<ImageRef, String>, setup: Duration) -> Self {
-        Self {
-            store: Arc::new(store),
-            images,
-            setup,
-            creating: Mutex::new(()),
-            volumes: BTreeMap::new(),
+    /// The network can also reach this host and its neighbours, so set up one
+    /// that suits the code you run. The networks `host` and `none` are errors.
+    pub fn with_network(mut self, name: &str) -> Result<Self, Error> {
+        docker_name(name)?;
+        if ["host", "none"].contains(&name) {
+            return Err(Error::Config {
+                reason: "expected a network that isolates and connects containers",
+            });
         }
+        self.network = Some(name.to_owned());
+        Ok(self)
     }
 
     /// Allow an alias to mount a named Docker volume. Grant only volumes the
     /// caller may write. Named volumes survive container destruction.
-    pub fn grant_volume(&mut self, alias: String, name: String) -> Result<(), Error> {
-        if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        {
-            return Err(Error::Unsupported {
-                reason: "expected a named Docker volume",
-            });
-        }
-        self.volumes.insert(alias, name);
-        Ok(())
+    pub fn grant_volume(mut self, alias: &str, name: &str) -> Result<Self, Error> {
+        docker_name(name)?;
+        self.volumes.insert(alias.to_owned(), name.to_owned());
+        Ok(self)
     }
 
-    /// Destroy the sandboxes that expired before `now`, whoever created them,
-    /// and return their IDs.
-    pub async fn remove_expired(&self, now: Timestamp) -> Result<Vec<SandboxId>, Error> {
-        let format = format!(r#"{{{{.ID}}}} {{{{.Label "{SANDBOX}"}}}} {{{{.Label "{UNTIL}"}}}}"#);
-        let filter = format!("label={UNTIL}");
-        let listed = docker([
-            "ps",
-            "-a",
-            "--no-trunc",
-            "--filter",
-            &filter,
-            "--format",
-            &format,
-        ]);
+    /// Allow a spec to set a variable to this value by naming the secret.
+    pub fn grant_secret(mut self, name: &str, value: &str) -> Self {
+        self.secrets.insert(name.to_owned(), value.to_owned());
+        self
+    }
+
+    /// Remove the sandboxes that expired before `now`, whoever launched them,
+    /// and return their names.
+    pub async fn remove_expired(&self, now: Timestamp) -> Result<Vec<Name>, Error> {
         let mut removed = Vec::new();
-        for line in listed.await?.lines() {
-            let mut fields = line.split(' ');
-            let (Some(container), Some(id), Some(until)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let expired = until
-                .parse()
-                .is_ok_and(|until: i64| until < now.timestamp());
-            if let (true, Ok(id)) = (expired, id.parse()) {
-                docker(["rm", "-f", "-v", container]).await?;
-                removed.push(id);
+        for container in list(&format!("label={UNTIL}")).await? {
+            if container.until < now.timestamp() {
+                docker(["rm", "-f", "-v", &container.id]).await?;
+                removed.push(container.sandbox);
             }
         }
         Ok(removed)
@@ -190,103 +140,129 @@ impl<S: Get + Send + Sync + 'static> Docker<S> {
 
     async fn read<T: Send + 'static>(
         &self,
-        read: impl FnOnce(&S) -> Result<T, Error> + Send + 'static,
+        read: impl FnOnce(&dyn Get) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let store = self.store.clone();
-        let read = task::spawn_blocking(move || read(&store)).await;
-        read.map_err(io::Error::other)?
+        let Some((store, _)) = &self.inputs else {
+            return Err(Error::refused("no store was granted"));
+        };
+        let store = store.clone();
+        let read = task::spawn_blocking(move || read(&*store)).await;
+        read.map_err(Error::unavailable)?
     }
 
-    /// Start the container, stage its inputs and run its setup command.
-    async fn prepare(
+    /// The arguments that create the container of a sandbox.
+    fn create_args(
         &self,
         container: &str,
-        id: SandboxId,
-        until: Timestamp,
-        workspace: &Workspace,
-    ) -> Result<(), Error> {
-        let image = workspace.environment.image;
-        let image = self.images.get(&image).context(ImageSnafu { image })?;
-        let policy = &workspace.policy;
-        snafu::ensure!(
-            policy.https_hosts.is_empty(),
-            UnsupportedSnafu {
-                reason: "Docker cannot limit network access to some hosts"
-            }
-        );
-        let cpu = policy.cpu_millis.get();
-        let cwd = workspace.startup.cwd.as_str();
-        let mut required = policy.requirements.clone();
-        let mounts = std::mem::take(&mut required.mounts);
-        snafu::ensure!(
-            required == Requirements::default(),
-            UnsupportedSnafu {
-                reason: "Docker cannot enforce the requested sandbox features"
-            }
-        );
+        name: &Name,
+        spec: &SandboxSpec,
+    ) -> Result<Vec<String>, Error> {
+        let policy = &spec.policy;
         let mut args = vec!["create".to_owned()];
-        for mount in mounts {
-            let source = self.volumes.get(&mount.volume).ok_or(Error::Unsupported {
-                reason: "volume was not granted",
-            })?;
-            snafu::ensure!(
-                !mount.target.as_str().contains([',', '"']),
-                UnsupportedSnafu {
-                    reason: "invalid Docker mount target"
-                }
-            );
+        for mount in &policy.requirements.mounts {
+            let source = self.volumes.get(&mount.volume);
+            let source = source.ok_or_else(|| Error::refused("a volume was not granted"))?;
+            if mount.target.as_str().contains([',', '"']) {
+                return Err(Error::refused("invalid Docker mount target"));
+            }
             let mode = if mount.read_only { ",readonly" } else { "" };
             args.push(format!(
                 "--mount=type=volume,src={source},dst={},volume-nocopy{mode}",
                 mount.target
             ));
         }
-        args.extend(
-            [
-                "--pull=never",
-                "--init",
-                "--network=none",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--pids-limit=4096",
-                &format!("--cpus={}.{:03}", cpu / 1000, cpu % 1000),
-                &format!("--memory={}m", policy.memory_mib),
-                &format!("--memory-swap={}m", policy.memory_mib),
-                &format!("--label={SANDBOX}={id}"),
-                &format!("--label={UNTIL}={}", until.timestamp()),
-                &format!("--name={container}"),
-                &format!("--workdir={cwd}"),
-                "--entrypoint=tail",
-                image,
-                "-f",
-                "/dev/null",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        docker_with(
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            Bytes::new(),
-        )
-        .await?;
+        for (key, value) in &spec.labels {
+            if key.starts_with("covalence.") {
+                return Err(Error::refused("a label is reserved"));
+            }
+            args.push(format!("--label={key}={value}"));
+        }
+        let network = if policy.requirements.internet {
+            self.network.as_deref().unwrap_or("none")
+        } else {
+            "none"
+        };
+        if network == "none" && !spec.ports.is_empty() {
+            return Err(Error::refused("exposed ports need internet access"));
+        }
+        for port in &spec.ports {
+            args.push(format!("--publish=127.0.0.1::{port}"));
+        }
+        if let Some(cwd) = spec.cwd() {
+            args.push(format!("--workdir={cwd}"));
+        }
+        let now = Timestamp::from(SystemTime::now()).timestamp();
+        let until = now.saturating_add(spec.lifetime_seconds.get().into());
+        let cpu = policy.cpu_millis.get();
+        args.extend([
+            "--pull=never".into(),
+            "--init".into(),
+            format!("--network={network}"),
+            "--cap-drop=ALL".into(),
+            "--security-opt=no-new-privileges".into(),
+            "--pids-limit=4096".into(),
+            format!("--cpus={}.{:03}", cpu / 1000, cpu % 1000),
+            format!("--memory={}m", policy.memory_mib),
+            format!("--memory-swap={}m", policy.memory_mib),
+            format!("--label={SANDBOX}={name}"),
+            format!("--label={UNTIL}={until}"),
+            format!("--name={container}"),
+            "--entrypoint=sh".into(),
+            spec.image.clone(),
+            "-c".into(),
+            MAIN.into(),
+            "sh".into(),
+            GATE.into(),
+            until.to_string(),
+            spec.command.argv.program().to_owned(),
+        ]);
+        args.extend_from_slice(spec.command.argv.args());
+        Ok(args)
+    }
+
+    /// Start the container and do everything that comes before the main process.
+    async fn prepare(&self, container: &str, name: &Name, spec: &SandboxSpec) -> Result<(), Error> {
+        let mut args = self.create_args(container, name, spec)?;
+        let mut env = spec.command.env.clone();
+        for (key, secret) in &spec.secrets {
+            let value = self.secrets.get(secret);
+            let value = value.ok_or_else(|| Error::refused("a secret was not granted"))?;
+            env.insert(key.clone(), value.clone());
+        }
+        let env = env_file(&env)?;
+        args.insert(1, format!("--env-file={}", env.display()));
+        let created = docker_with(args, Bytes::new()).await;
+        created.map_err(|error| match error {
+            Error::Unavailable { source } if source.to_string().contains("No such image") => {
+                Error::refused("the image is not on this host")
+            }
+            error => error,
+        })?;
         docker(["start", container]).await?;
-        for (name, item) in workspace.startup.inputs.iter() {
+        let Some(Startup { setup, inputs, .. }) = &spec.startup else {
+            return Ok(());
+        };
+        for (name, item) in inputs.iter() {
             self.stage(container, name.as_str(), item).await?;
         }
-        if let Some(argv) = &workspace.startup.setup {
+        if let (Some(argv), Some((_, time))) = (setup, &self.inputs) {
             let child = exec(container, &Command::new(argv.clone()))?;
             let limits = Limits {
-                time: self.setup,
+                time: *time,
                 output: 1 << 16,
             };
-            let output = run(child, b"", limits).await?;
-            snafu::ensure!(
-                output.exit == Exit::Code(0),
-                SetupSnafu {
-                    exit: output.exit,
-                    stderr: text(&output.stderr)
-                }
-            );
+            let output = run(child, b"", limits).await;
+            let output = output.map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => Error::refused("the setup command ran out of time"),
+                _ => Error::unavailable(error),
+            })?;
+            if output.exit != Exit::Code(0) {
+                let stderr = text(&output.stderr);
+                return Err(Error::refused(format!(
+                    "the setup command ended with {:?}: {stderr}",
+                    output.exit
+                )));
+            }
         }
         Ok(())
     }
@@ -304,9 +280,9 @@ impl<S: Get + Send + Sync + 'static> Docker<S> {
         shell(create, Bytes::new()).await?;
         let mut contents = self.read(move |store| Contents::open(store, item)).await?;
         loop {
-            let read = move |store: &S| Ok((contents.next(store), contents));
+            let read = move |store: &dyn Get| Ok((contents.next(store)?, contents));
             let (block, rest) = self.read(read).await?;
-            let Some(block) = block.context(InputSnafu { name })? else {
+            let Some(block) = block else {
                 return Ok(());
             };
             contents = rest;
@@ -322,7 +298,7 @@ enum Contents {
 }
 
 impl Contents {
-    fn open(store: &impl Get, item: ItemRef) -> Result<Self, Error> {
+    fn open(store: &dyn Get, item: ItemRef) -> Result<Self, Error> {
         let link: Link = Item::load(store, item)?.data.into();
         if link.codec() == Codec::Raw.code() {
             let block = store.get_fact(&link.into()).map_err(crate::Error::from)?;
@@ -335,83 +311,111 @@ impl Contents {
         let value =
             get_drisl(store, link.into(), DecodeProfile::Bdasl).map_err(crate::Error::from)?;
         let file = value.and_then(|value| ChunkedFile::from_value(value).ok());
-        let file = file.context(UnsupportedSnafu {
-            reason: "an input that is not a file",
-        })?;
+        let file = file.ok_or_else(|| Error::refused("an input is not a file"))?;
         Ok(Self::File(file.reader()))
     }
 
-    fn next(&mut self, store: &impl Get) -> Result<Option<Bytes>, file::Error> {
+    fn next(&mut self, store: &dyn Get) -> Result<Option<Bytes>, Error> {
         match self {
             Self::Block(block) => Ok(block.take()),
-            Self::File(reader) => reader.next_block(store),
+            Self::File(reader) => reader.next_block(store).map_err(Error::unavailable),
         }
     }
 }
 
-impl<S: Get + Send + Sync + 'static> SandboxProvider for Docker<S> {
-    type Error = Error;
+#[async_trait]
+impl SandboxProvider for Docker {
+    fn capabilities(&self) -> BTreeSet<LaunchOption> {
+        use LaunchOption::*;
+        let mut options = BTreeSet::from([Cwd, DenyEgress, Labels]);
+        if !self.volumes.is_empty() {
+            options.insert(Mounts);
+        }
+        if !self.secrets.is_empty() {
+            options.insert(Secrets);
+        }
+        if self.inputs.is_some() {
+            options.insert(Startup);
+        }
+        if self.network.is_some() {
+            options.extend([Internet, Ports]);
+        }
+        options
+    }
 
-    async fn create(&self, id: SandboxId, until: Timestamp) -> Result<(), Error> {
+    async fn launch(&self, name: &Name, spec: &SandboxSpec) -> Result<Status, Error> {
+        spec.check(&self.capabilities())?;
         // The container gets its final name once it is ready. One that is
         // left from an interrupted attempt is not, so it is made again.
-        let _creating = self.creating.lock().await;
-        let ready = name(id);
-        if state(&ready).await?.is_some() {
-            return Ok(());
+        let _launching = self.launching.lock().await;
+        let ready = Phase::Ready.container(name);
+        match find(name).await? {
+            None => {}
+            Some(found) if found.phase == Phase::Draft => remove(&found.id).await?,
+            Some(found) => {
+                // An interrupted launch may have left the main process waiting.
+                if found.health() == Health::Up {
+                    docker(["exec", &ready, "touch", GATE]).await?;
+                }
+                return found.status().await;
+            }
         }
-        let load = move |store: &S| {
-            let root = SandboxRoot::load(store, id)?;
-            Ok(Workspace::load(store, root.environment)?)
-        };
-        let workspace = self.read(load).await?;
-        let draft = format!("{ready}-draft");
-        remove(&draft).await?;
+        let draft = Phase::Draft.container(name);
         let prepared = async {
-            self.prepare(&draft, id, until, &workspace).await?;
+            self.prepare(&draft, name, spec).await?;
             docker(["rename", &draft, &ready]).await
         };
         if let Err(error) = prepared.await {
-            // Report why it failed, whether or not this works. `destroy` and
-            // the next `create` remove it too.
+            // Report why it failed, whether or not this works. `stop` and the
+            // next `launch` remove it too.
             let _ = remove(&draft).await;
             return Err(error);
         }
-        Ok(())
+        docker(["exec", &ready, "touch", GATE]).await?;
+        self.status(name).await
     }
 
-    async fn health(&self, id: SandboxId) -> Result<Health, Error> {
-        Ok(match state(&name(id)).await?.as_deref() {
-            None => Health::Missing,
-            Some("running") => Health::Up,
-            Some(_) => Health::Suspended,
-        })
+    async fn status(&self, name: &Name) -> Result<Status, Error> {
+        match find(name).await? {
+            Some(found) => found.status().await,
+            None => Ok(Health::Missing.into()),
+        }
     }
 
-    async fn destroy(&self, id: SandboxId) -> Result<(), Error> {
-        let _creating = self.creating.lock().await;
-        remove(&format!("{}-draft", name(id))).await?;
-        remove(&name(id)).await
+    async fn stop(&self, name: &Name) -> Result<(), Error> {
+        let _launching = self.launching.lock().await;
+        match find(name).await? {
+            Some(found) => remove(&found.id).await,
+            None => Ok(()),
+        }
     }
 }
 
-impl<S: Get + Send + Sync + 'static> Exec for Docker<S> {
+impl Exec for Docker {
     type Child = DockerChild;
-    async fn spawn(&self, id: SandboxId, command: Command) -> Result<DockerChild, Error> {
-        exec(&name(id), &command)
+    async fn spawn(&self, name: &Name, command: Command) -> Result<DockerChild, Error> {
+        exec(&Phase::Ready.container(name), &command)
     }
 }
 
-impl<S: Get + Send + Sync + 'static> Suspend for Docker<S> {
+impl Suspend for Docker {
     fn continuity(&self) -> Continuity {
         Continuity::Files
     }
-    async fn suspend(&self, id: SandboxId) -> Result<(), Error> {
-        docker(["stop", "--time=5", &name(id)]).await.map(drop)
+
+    async fn suspend(&self, name: &Name) -> Result<(), Error> {
+        // The new name tells a suspended container from one that ended.
+        let suspended = Phase::Suspended.container(name);
+        docker(["rename", &Phase::Ready.container(name), &suspended]).await?;
+        docker(["stop", "--time=5", &suspended]).await.map(drop)
     }
 
-    async fn resume(&self, id: SandboxId) -> Result<(), Error> {
-        docker(["start", &name(id)]).await.map(drop)
+    async fn resume(&self, name: &Name) -> Result<(), Error> {
+        let suspended = Phase::Suspended.container(name);
+        docker(["start", &suspended]).await?;
+        docker(["rename", &suspended, &Phase::Ready.container(name)])
+            .await
+            .map(drop)
     }
 }
 
@@ -506,24 +510,29 @@ impl Drop for DockerChild {
     }
 }
 
+/// Write variables where only this user can read them.
+///
+/// They can be secret, and other users can read the arguments of a process.
+fn env_file(env: &BTreeMap<String, String>) -> Result<TempPath, Error> {
+    let mut file = NamedTempFile::new().map_err(Error::unavailable)?;
+    for (key, value) in env {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if key.is_empty() || !key.chars().all(plain) || value.contains(['\n', '\r', '\0']) {
+            return Err(Error::refused(
+                "a variable has an unusual name or a line break",
+            ));
+        }
+        writeln!(file, "{key}={value}").map_err(Error::unavailable)?;
+    }
+    Ok(file.into_temp_path())
+}
+
 /// Start a process in a container.
 fn exec(container: &str, command: &Command) -> Result<DockerChild, Error> {
-    let marker = format!("{PROCESS}={:032x}", covalence_lib_rand::random::<u128>());
-    // Variables can be secret, so they go in a private file instead of the
-    // arguments, which other users can read.
-    let mut env = NamedTempFile::new()?;
-    writeln!(env, "{marker}")?;
-    for (key, value) in &command.env {
-        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        snafu::ensure!(
-            !key.is_empty() && key.chars().all(plain) && !value.contains(['\n', '\r', '\0']),
-            UnsupportedSnafu {
-                reason: "a variable with an unusual name or a line break"
-            }
-        );
-        writeln!(env, "{key}={value}")?;
-    }
-    let env = env.into_temp_path();
+    let id = format!("{:032x}", covalence_lib_rand::random::<u128>());
+    let mut env = command.env.clone();
+    env.insert(PROCESS.into(), id.clone());
+    let env = env_file(&env)?;
     let mut client = process::Command::new("docker");
     client
         .args(["exec", "--interactive", "--env-file"])
@@ -536,30 +545,127 @@ fn exec(container: &str, command: &Command) -> Result<DockerChild, Error> {
         .arg(command.argv.program())
         .args(command.argv.args());
     Ok(DockerChild {
-        client: LocalChild::spawn_host(client)?,
+        client: LocalChild::spawn_host(client).map_err(Error::unavailable)?,
         container: container.to_owned(),
-        marker,
+        marker: format!("{PROCESS}={id}"),
         ended: false,
         _env: env,
     })
 }
 
-fn name(id: SandboxId) -> String {
-    format!("covalence-{id}")
-}
-
-/// Docker's word for the state of a container, or `None` if there is none.
-async fn state(container: &str) -> Result<Option<String>, Error> {
-    let filter = format!("name=^/{container}$");
-    let state = docker(["ps", "-a", "--filter", &filter, "--format", "{{.State}}"]).await?;
-    Ok(state.lines().next().map(str::to_owned))
-}
-
-async fn remove(container: &str) -> Result<(), Error> {
-    if state(container).await?.is_some() {
-        docker(["rm", "-f", "-v", container]).await?;
+fn docker_name(name: &str) -> Result<(), Error> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_.-".contains(&b);
+    if name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.bytes().all(plain) {
+        Ok(())
+    } else {
+        Err(Error::Config {
+            reason: "expected the name of a Docker volume or network",
+        })
     }
-    Ok(())
+}
+
+/// How far a container has come, kept in its name. A sandbox's name has no
+/// dot, so the names of two sandboxes never meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Being prepared.
+    Draft,
+    /// Prepared once.
+    Ready,
+    /// Asleep, or on its way there or back.
+    Suspended,
+}
+
+impl Phase {
+    const ALL: [Self; 3] = [Self::Draft, Self::Ready, Self::Suspended];
+
+    fn container(self, name: &Name) -> String {
+        match self {
+            Self::Draft => format!("covalence.draft-{name}"),
+            Self::Ready => format!("covalence-{name}"),
+            Self::Suspended => format!("covalence.suspended-{name}"),
+        }
+    }
+}
+
+/// A sandbox's container, as Docker lists it.
+struct Container {
+    id: String,
+    sandbox: Name,
+    phase: Phase,
+    state: String,
+    until: i64,
+}
+
+impl Container {
+    fn health(&self) -> Health {
+        match (self.phase, self.state.as_str()) {
+            (Phase::Draft, _) | (Phase::Ready, "created" | "restarting") => Health::Starting,
+            (Phase::Ready, "running") => Health::Up,
+            (Phase::Ready, "paused") => Health::Suspended,
+            (Phase::Ready, _) => Health::Ended,
+            (Phase::Suspended, "running") => Health::Suspending,
+            (Phase::Suspended, _) => Health::Suspended,
+        }
+    }
+
+    async fn status(&self) -> Result<Status, Error> {
+        let mut status = Status::from(self.health());
+        if status.health == Health::Up {
+            // One line for each port, as in `8080/tcp -> 127.0.0.1:49153`.
+            for line in docker(["port", &self.id]).await?.lines() {
+                if let Some((port, address)) = line.split_once("/tcp -> ")
+                    && let Ok(port) = port.parse()
+                {
+                    status.endpoints.insert(port, format!("tcp://{address}"));
+                }
+            }
+        }
+        Ok(status)
+    }
+}
+
+async fn find(name: &Name) -> Result<Option<Container>, Error> {
+    let found = list(&format!("label={SANDBOX}={name}")).await?;
+    Ok(found.into_iter().next())
+}
+
+/// The containers of sandboxes that match a filter.
+async fn list(filter: &str) -> Result<Vec<Container>, Error> {
+    let format = format!(
+        r#"{{{{.ID}}}} {{{{.Names}}}} {{{{.State}}}} {{{{.Label "{SANDBOX}"}}}} {{{{.Label "{UNTIL}"}}}}"#
+    );
+    let args = [
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        filter,
+        "--format",
+        &format,
+    ];
+    let listed = docker(args).await?;
+    let container = |line: &str| {
+        let mut fields = line.split(' ');
+        let (id, name, state) = (fields.next()?, fields.next()?, fields.next()?);
+        let sandbox: Name = fields.next()?.parse().ok()?;
+        let phase = Phase::ALL
+            .into_iter()
+            .find(|phase| phase.container(&sandbox) == name)?;
+        Some(Container {
+            id: id.to_owned(),
+            sandbox,
+            phase,
+            state: state.to_owned(),
+            until: fields.next()?.parse().ok()?,
+        })
+    };
+    Ok(listed.lines().filter_map(container).collect())
+}
+
+/// Remove a container and its unnamed volumes. Absence is success.
+async fn remove(container: &str) -> Result<(), Error> {
+    docker(["rm", "-f", "-v", container]).await.map(drop)
 }
 
 async fn docker<const N: usize>(args: [&str; N]) -> Result<String, Error> {
@@ -567,19 +673,18 @@ async fn docker<const N: usize>(args: [&str; N]) -> Result<String, Error> {
 }
 
 /// Run a `docker` command and return its output.
-async fn docker_with<'a>(args: impl AsRef<[&'a str]>, input: Bytes) -> Result<String, Error> {
-    let args = args.as_ref();
+async fn docker_with(
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    input: Bytes,
+) -> Result<String, Error> {
     let mut command = process::Command::new("docker");
     command.args(args);
-    let output = run(LocalChild::spawn_host(command)?, &input, CONTROL).await?;
-    let action = args[0];
-    snafu::ensure!(
-        output.exit == Exit::Code(0),
-        DockerSnafu {
-            action,
-            stderr: text(&output.stderr)
-        }
-    );
+    let child = LocalChild::spawn_host(command).map_err(Error::unavailable)?;
+    let output = run(child, &input, CONTROL).await;
+    let output = output.map_err(Error::unavailable)?;
+    if output.exit != Exit::Code(0) {
+        return Err(Error::unavailable(text(&output.stderr)));
+    }
     Ok(text(&output.stdout))
 }
 

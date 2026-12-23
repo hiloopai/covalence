@@ -1,16 +1,12 @@
-"""Records for sandboxes and the tasks that run in them, and their lifecycle."""
+"""Records for tasks, and the lifecycle that tasks and sandboxes share."""
 
 from ._native import (
     ConflictError,
-    Environment,
     Event,
     Harness,
     Item,
     Lifecycle,
-    Policy,
     ResolvedTask,
-    SandboxRoot,
-    Startup,
     TaskHistory,
     TaskRoot,
     TaskSpec,
@@ -19,15 +15,11 @@ from ._native import (
 
 __all__ = [
     "ConflictError",
-    "Environment",
     "Event",
     "Harness",
     "Item",
     "Lifecycle",
-    "Policy",
     "ResolvedTask",
-    "SandboxRoot",
-    "Startup",
     "TaskHistory",
     "TaskRoot",
     "TaskSpec",

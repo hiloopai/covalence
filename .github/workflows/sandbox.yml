@@ -1,0 +1,49 @@
+name: Sandbox providers
+
+# The Docker provider needs a daemon, so its tests are ignored elsewhere. They
+# hold it to the suite that every other provider passes in the CI workflow.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sandbox.yml'
+      - 'crates/app/sandbox/**'
+      - 'crates/lib/process/**'
+      - 'crates/python/python/covalence/sandbox.py'
+      - 'crates/python/src/sandbox.rs'
+      - 'crates/python/tests/test_sandbox_conformance.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      COVALENCE_TEST_IMAGE: alpine:3.22
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: docker pull "$COVALENCE_TEST_IMAGE"
+      - name: Test the Docker provider and the gateway in front of it
+        run: |
+          cargo test --locked --package covalence-app-sandbox \
+            --features gateway --tests -- --include-ignored
+      - name: Hold the Python providers to the same suite
+        env:
+          COVALENCE_TEST_DOCKER: '1'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install 'pytest>=9,<10' ./crates/python \
+            --config-settings=build-args='--profile dev'
+          python -I -m pytest -c crates/python/pyproject.toml \
+            crates/python/tests/test_sandbox_conformance.py

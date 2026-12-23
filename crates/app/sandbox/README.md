@@ -1,88 +1,145 @@
-# Sandbox capabilities and Docker execution
+# Portable sandboxes
 
-Describe a sandbox by its image, setup, inputs and policy. A [content identifier
-(CID)](https://dasl.ing/cid.html) names each record in a content-addressed
-store (CAS). The records use [DASL](https://dasl.ing/) values encoded as
-[DRISL](https://dasl.ing/drisl.html), a deterministic CBOR profile.
+Launch a sandbox from one [`launch::SandboxSpec`] with any provider: a Docker
+daemon, an HTTP gateway or your own. A caller asks for what it needs and never
+branches on which provider it has.
+
+```rust
+use covalence_app_sandbox::{
+    launch::{Name, SandboxSpec},
+    provider::{Error, Providers, Status},
+};
+
+/// Run the spec on the first provider that has all it asks for.
+async fn run(providers: &Providers, name: &Name, spec: &SandboxSpec) -> Result<Status, Error> {
+    let (_, provider) = providers.supporting(spec).next().expect("a provider");
+    provider.launch(name, spec).await
+}
+```
+
+A sandbox can also be recorded: its image, setup, inputs and policy. A [content
+identifier (CID)](https://dasl.ing/cid.html) names each record in a
+content-addressed store (CAS). The records use [DASL](https://dasl.ing/) values
+encoded as [DRISL](https://dasl.ing/drisl.html), a deterministic CBOR profile.
+`SandboxSpec::from_workspace` turns loaded records into a spec.
 
 ## Provider contract
 
-Only create, observe and destroy are required. An operation that needs more
-bounds its provider by the corresponding trait in `capabilities`.
+[`provider::SandboxProvider`] has four calls: `capabilities`, `launch`,
+`status` and `stop`. Each can be repeated with the same [`launch::Name`].
+Derive the name from the record a sandbox works for. A repeated launch then
+finds the first sandbox instead of starting another.
 
-| Need | Contract |
+Every provider enforces the CPU and memory limits, sets the variables, and
+ends the sandbox with its main process or at its lifetime. Anything else is a
+[`launch::LaunchOption`]. A provider lists those it can enforce, and
+**refuses a spec that uses another** with `Error::Unsupported`, which names
+each one:
+
+| Option | Asks for | Docker | Gateway |
+| --- | --- | --- | --- |
+| `caches` | Start from a saved cache | no | default |
+| `cwd` | A directory for the main process | yes | can enable |
+| `deny_egress` | No outbound traffic | yes | can enable |
+| `disk_gib` | A disk of this size | no | default |
+| `gpu` | GPUs of a model and count | no | default |
+| `https_hosts` | Outbound traffic only to these hosts | no | can enable |
+| `idle_seconds` | An end once idle | no | can enable |
+| `internet` | Outbound traffic | with a network | default |
+| `labels` | Labels for the operator's tools | yes | can enable |
+| `mounts` | Named persistent volumes, also read-only | with a grant | can enable |
+| `nested_docker` | A Docker daemon in the guest | no | can enable |
+| `ports` | TCP ports, reached through `Status::endpoints` | with a network | can enable |
+| `secrets` | Variables whose values the provider holds | with a grant | can enable |
+| `startup` | Staged files and a setup command | with a store | no |
+| `example.com/region` | Your own requirement, named by its owner | no | can enable |
+
+A policy that allows neither internet access nor any hosts asks for
+`deny_egress`, so no provider can quietly leave the network open.
+
+A spec can hold secrets, and anyone who can read a store can read its records,
+so a spec is not a record.
+
+## More than launching
+
+Some providers can do more with a running sandbox. An operation that needs it
+bounds its provider by the trait in `capabilities`:
+
+| Need | Trait |
 | --- | --- |
-| CPU and RAM limits, GPU model and count, disk capacity, Docker in the guest | `Policy` and `Requirements` |
-| Deny outbound traffic, allow named HTTPS hosts or request internet access | `Policy` and `Requirements` |
-| Storage that survives deletion, including read-only access | Named `Mount` grants |
-| Private filesystem restore or fork | `Snapshots` |
-| Sleep and wake with files or with live processes | `Suspend` and `Continuity` |
-| Fresh setup or a prepared environment | `reuse_setup` and `Preparation` |
-| Absolute deadline, extension, idle timeout | `create`, `Renew` and `idle_seconds` |
 | Process pipes, interactive terminals and resize | `Exec`, `Pty` and `Terminal` |
+| Sleep and wake with files or with live processes | `Suspend` and `Continuity` |
+| Private filesystem restore or fork | `Snapshots` |
+| A prepared environment | `Preparation` |
+| A later deadline | `Renew` |
 | Uploads, downloads and tree synchronization | `Files` and `SyncTree` |
 | TCP forwarding, HTTP previews and tunnels | `Ports` |
 | Live CPU, memory, disk and GPU samples | `Telemetry` |
-| Anything else a provider offers | `Requirements::extensions` |
 
-The distinction matters on hosted providers. See
-[Modal snapshots](https://modal.com/docs/guide/sandbox-snapshots),
-[Cloudflare snapshots](https://developers.cloudflare.com/containers/guides/snapshots/),
-[E2B persistence](https://e2b.dev/docs/sandbox/persistence),
-[Daytona volumes](https://www.daytona.io/docs/en/volumes/) and
-[Sprites checkpoints](https://docs.fly.io/sprites/concepts/checkpoints).
 Check mount coverage, retention and process continuity separately.
 A resource reservation does not imply a hard limit.
 
 ## Adding a provider
 
-Implement `SandboxProvider`, then each capability the provider has. Nothing
+Implement `SandboxProvider`, then each further trait the provider has. Nothing
 in this crate lists providers, so yours can live in any crate. This one runs
 commands on the host without isolation, which can be useful in tests:
 
 ```rust
 # #[cfg(all(feature = "host", unix))] {
-use std::{collections::BTreeSet, io, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use covalence_app_sandbox::{
-    SandboxId, Timestamp,
-    capabilities::{Exec, Health, SandboxProvider},
-    sandbox::Command,
+    launch::{LaunchOption, Name, SandboxSpec},
+    provider::{Error, Health, SandboxProvider, Status, async_trait},
+    sandbox::Child as _,
 };
 use covalence_lib_process::local::{self, LocalChild};
 
 #[derive(Default)]
-struct Unisolated(Mutex<BTreeSet<SandboxId>>);
+struct Unisolated(Mutex<BTreeMap<Name, LocalChild>>);
 
-impl SandboxProvider for Unisolated {
-    type Error = io::Error;
-
-    async fn create(&self, id: SandboxId, _until: Timestamp) -> io::Result<()> {
-        // A real provider loads the policy and refuses what it cannot enforce.
-        self.0.lock().unwrap().insert(id);
-        Ok(())
-    }
-
-    async fn health(&self, id: SandboxId) -> io::Result<Health> {
-        let up = self.0.lock().unwrap().contains(&id);
-        Ok(if up { Health::Up } else { Health::Missing })
-    }
-
-    async fn destroy(&self, id: SandboxId) -> io::Result<()> {
-        self.0.lock().unwrap().remove(&id);
-        Ok(())
-    }
+fn lost(error: std::io::Error) -> Error {
+    Error::Unavailable { source: error.into() }
 }
 
-impl Exec for Unisolated {
-    type Child = LocalChild;
+#[async_trait]
+impl SandboxProvider for Unisolated {
+    fn capabilities(&self) -> BTreeSet<LaunchOption> {
+        [LaunchOption::Cwd, LaunchOption::Internet].into()
+    }
 
-    async fn spawn(&self, _id: SandboxId, command: Command) -> io::Result<LocalChild> {
-        local::spawn(&command)
+    async fn launch(&self, name: &Name, spec: &SandboxSpec) -> Result<Status, Error> {
+        spec.check(&self.capabilities())?;
+        // A real provider also enforces the limits and the lifetime.
+        let mut running = self.0.lock().unwrap();
+        if !running.contains_key(name) {
+            running.insert(name.clone(), local::spawn(&spec.command).map_err(lost)?);
+        }
+        Ok(Health::Up.into())
+    }
+
+    async fn status(&self, name: &Name) -> Result<Status, Error> {
+        let up = self.0.lock().unwrap().contains_key(name);
+        Ok(if up { Health::Up } else { Health::Missing }.into())
+    }
+
+    async fn stop(&self, name: &Name) -> Result<(), Error> {
+        let child = self.0.lock().unwrap().remove(name);
+        match child {
+            Some(mut child) => child.kill().await.map_err(lost),
+            None => Ok(()),
+        }
     }
 }
 # }
 ```
+
+`tests/conformance.rs` holds every provider to the same suite. Copy it to
+check your own.
 
 ## Running commands
 
@@ -94,26 +151,81 @@ it for portable records and capabilities.
 bounded output with `covalence_lib_process::run`. The same interface
 works with ordinary Unix processes. Those run as the host user.
 
+## HTTP gateway
+
+The `gateway` feature adds `gateway::Gateway`, a client for an HTTP service
+that launches sandboxes. The service keeps the provider's credentials and
+client library, so a host can use any provider without linking it.
+
+Each request is a `POST` of JSON with a bearer token:
+
+| Path | Body | Success |
+| --- | --- | --- |
+| `/sandboxes/launch` | `name`, `spec` | 200 with a sandbox, new or existing |
+| `/sandboxes/get` | `name` | 200 with a sandbox, or `null` if there is none |
+| `/sandboxes/stop` | `name` | 204, also if there is none |
+
+```json
+{
+  "name": "run-1",
+  "spec": {
+    "image": "registry.example/agent@sha256:...",
+    "command": ["agent", "--serve"],
+    "env": {"AGENT_TOKEN": "..."},
+    "resources": {"cpu": 2.0, "memoryMiB": 4096, "gpu": {"type": "H100", "count": 1}, "diskGiB": 100},
+    "lifetimeS": 3600,
+    "caches": []
+  }
+}
+```
+
+`gpu` is `null` and `caches` is empty if the spec does not use them. Any other
+option adds its own field to `spec`, and only when it is used:
+
+| Option | Field |
+| --- | --- |
+| `cwd` | `"cwd": "/work"` |
+| `deny_egress`, `https_hosts` | `"egress": []`, or the hosts. Without it, internet access is allowed |
+| `disk_gib` | `"diskGiB"` in `resources` |
+| `idle_seconds` | `"idleS": 600` |
+| `labels` | `"labels": {"team": "tools"}` |
+| `mounts` | `"mounts": [{"volume": "data", "target": "/data", "readOnly": false}]` |
+| `nested_docker` | `"docker": true` |
+| `ports` | `"ports": [8080]` |
+| `secrets` | `"secrets": {"API_TOKEN": "name-of-the-secret"}` |
+| Your own | `"extensions": {"example.com/region": "eu"}` |
+
+- `Gateway::with_options` says which options the service enforces. Any other is
+  refused before a request. **A service must refuse a field it does not know.**
+- A sandbox has its `name` and a `state`: `pending`, `starting`, `running`,
+  `suspending`, `suspended` or `ended`. Its `endpoints` give the URL of each
+  exposed port, as in `{"8080": "https://..."}`. Other fields are ignored.
+- **A launch answered with 422 is refused for good.** After any other failure
+  the call may have taken effect. Every call can be repeated with the same
+  name, and the caller decides when.
+
 ## Docker
 
-`Docker` uses the `docker` command. You choose which local image stands for
-each image link, so a record cannot name an image to pull.
+`Docker` uses the `docker` command and local images. It never pulls one.
 
-- The container has no network, no Linux capabilities and the CPU, memory and
-  process limits of its policy. A policy that lists HTTPS hosts is refused,
-  because Docker alone cannot enforce it.
-- The image needs `sh`, `cat`, `grep`, `mkdir` and `tail`.
-- An input is staged from a raw block or a `ChunkedFile` of
-  `covalence-cas-client`. Directory trees are refused.
-- Suspending stops the container and keeps its files. Processes end.
-- Only explicitly granted named volumes may be mounted. Docker retains
-  them after destruction. The operator owns volume cleanup and access control.
-- Other additional launch requirements are refused. Setup runs on first
-  creation. A retry uses the prepared container with the same identity.
-- Docker does not expire containers. Call `Docker::remove_expired` regularly.
+- The container has no Linux capabilities, and the CPU, memory and process
+  limits of its policy. It has no network unless you name one with
+  `with_network` and the policy asks for internet access.
+- The image needs `sh`, `cat`, `date`, `grep`, `mkdir`, `sleep`, `tail` and
+  `touch`, and a writable `/tmp`.
+- A named volume or a secret is refused unless you granted it. Docker keeps
+  the volumes when a sandbox is removed, and you own their cleanup.
+- Setup runs once. The main process starts after it. An input is staged from
+  a raw block or a `ChunkedFile` of `covalence-cas-client`. Directory trees
+  are refused.
+- Suspending stops the container and keeps its files. Resuming starts the
+  main process again.
+- An exposed port is published on `127.0.0.1` of the Docker host.
+- The container ends itself at its deadline, but stays visible. Processes in
+  it could prevent that, so also call `Docker::remove_expired` regularly.
 
 A container shares the host's kernel. Use a stronger boundary for code you do
 not trust.
 
 Docker tests are ignored by default. With Docker running, use
-`cargo test -p covalence-app-sandbox -- --ignored`.
+`cargo test -p covalence-app-sandbox --features gateway -- --ignored`.

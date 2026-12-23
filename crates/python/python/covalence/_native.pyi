@@ -1,6 +1,6 @@
 import builtins
 import enum
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from datetime import datetime
 from os import PathLike
 from pathlib import Path
@@ -48,10 +48,13 @@ __all__ = [
     "DeniedError",
     "DigestAccumulator",
     "DigestResult",
+    "Docker",
     "Environment",
     "Error",
     "Event",
     "EventIndex",
+    "Gateway",
+    "Gpu",
     "Harness",
     "Hash",
     "IntegrityError",
@@ -63,18 +66,24 @@ __all__ = [
     "Lifecycle",
     "MemoryLruCache",
     "MissingEventError",
+    "Mount",
+    "NativeProvider",
     "NoopCache",
     "OciChecker",
     "Policy",
     "ProllyMap",
     "ResolvedTask",
+    "SandboxRefusedError",
     "SandboxRoot",
+    "SandboxSpec",
+    "SandboxUnavailableError",
     "SchemaError",
     "SqliteConnection",
     "SqliteCursor",
     "SqliteDatabase",
     "SqliteError",
     "Startup",
+    "Status",
     "StoreError",
     "TaskHistory",
     "TaskRoot",
@@ -83,6 +92,7 @@ __all__ = [
     "TreeSnapshot",
     "UnavailableError",
     "UnsupportedError",
+    "UnsupportedOptionsError",
     "Value",
     "Verdict",
     "VerifiedCas",
@@ -100,6 +110,7 @@ __all__ = [
     "olean_facts",
     "put_export",
     "read_path",
+    "sandbox_name",
     "subject_key",
     "verify_closure",
     "walk_blocks",
@@ -381,6 +392,7 @@ _SqlParameters: TypeAlias = Sequence[_SqlValue | bytearray] | Mapping[str, _SqlV
 _DigestAlgorithms: TypeAlias = Literal["sha256", "blake3", "both"]
 _Item = TypeVar("_Item")
 _NativeInput: TypeAlias = None | bool | int | str | _BytesLike | Cid | Value | list[_Item] | tuple[_Item, ...] | dict[str, _Item]
+_Health: TypeAlias = Literal["starting", "up", "suspending", "suspended", "ended", "missing"]
 _Native: TypeAlias = None | bool | int | str | bytes | Cid | list[_Native] | dict[str, _Native]
 
 class _BinaryReader(Protocol):
@@ -1294,13 +1306,72 @@ class Startup:
     def __hash__(self) -> int: ...
 
 @final
-class Policy:
-    """Ask for resources and network access. A host can grant less.
+class Gpu:
+    """Name an accelerator model and how many to attach.
 
-    Both limits are positive. Hosts are lowercase DNS names. Use
-    model_validate for additional launch requirements.
+    The model is the provider's own word for it, such as "H100".
     """
-    def __new__(cls, *, cpu_millis: int, memory_mib: int, https_hosts: Sequence[str] = ...) -> Self: ...
+    def __new__(cls, model: str, count: int = 1) -> Self: ...
+    @property
+    def model(self) -> str:
+        """The model."""
+    @property
+    def count(self) -> int:
+        """The number of devices."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Mount:
+    """Place a persistent volume at an absolute path of the guest.
+
+    The volume is a name that the operator grants, never a path on the host.
+    """
+    def __new__(cls, volume: str, target: str, *, read_only: bool = False) -> Self: ...
+    @property
+    def volume(self) -> str:
+        """The granted name."""
+    @property
+    def target(self) -> str:
+        """The path in the guest."""
+    @property
+    def read_only(self) -> bool:
+        """Whether writes fail."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Policy:
+    """Ask for resources and network access. A provider refuses what it
+    cannot enforce.
+
+    Limits and sizes are positive. Hosts are lowercase DNS names. Ask for
+    either some hosts or general internet access. Without either, all
+    outbound traffic is denied.
+
+    - gpu, disk_gib and nested_docker shape the machine. nested_docker asks
+      for a Docker daemon in the guest.
+    - mounts name persistent volumes that the operator grants.
+    - idle_seconds ends the sandbox once it is idle for that long.
+    - reuse_setup allows a prepared environment instead of a fresh setup.
+    - extensions are your own requirements. Prefix each name with its owner,
+      as in example.com/region.
+    """
+    def __new__(
+        cls,
+        *,
+        cpu_millis: int,
+        memory_mib: int,
+        https_hosts: Sequence[str] = ...,
+        internet: bool = False,
+        gpu: Gpu | None = None,
+        disk_gib: int | None = None,
+        nested_docker: bool = False,
+        mounts: Sequence[Mount] = ...,
+        idle_seconds: int | None = None,
+        reuse_setup: bool = False,
+        extensions: Mapping[str, str] | None = None,
+    ) -> Self: ...
     def cid(self) -> Cid:
         """The CID of this record's canonical encoding."""
     def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
@@ -1317,6 +1388,30 @@ class Policy:
     @property
     def https_hosts(self) -> tuple[str, ...]:
         """The hosts reachable over HTTPS, in byte order."""
+    @property
+    def internet(self) -> bool:
+        """Whether it asks for general outbound internet access."""
+    @property
+    def gpu(self) -> Gpu | None:
+        """The accelerators, or None."""
+    @property
+    def disk_gib(self) -> int | None:
+        """The writable disk size in GiB, without mounts, or None."""
+    @property
+    def nested_docker(self) -> bool:
+        """Whether it asks for a Docker daemon in the guest."""
+    @property
+    def mounts(self) -> tuple[Mount, ...]:
+        """The persistent volumes."""
+    @property
+    def idle_seconds(self) -> int | None:
+        """How long the sandbox can be idle, or None."""
+    @property
+    def reuse_setup(self) -> bool:
+        """Whether a prepared environment can replace a fresh setup."""
+    @property
+    def extensions(self) -> dict[str, str]:
+        """The requirements that have an owner, by name."""
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
 
@@ -1346,6 +1441,190 @@ class SandboxRoot:
         """The 16 bytes that tell sandboxes of one environment apart."""
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
+
+class SandboxRefusedError(Error):
+    """The provider will never launch this sandbox as described.
+
+    reason has the provider's words. They can repeat the spec, so do not log them.
+    """
+    reason: str
+
+class UnsupportedOptionsError(SandboxRefusedError):
+    """The spec uses options that this provider does not have.
+
+    options names each one. Nothing was started.
+    """
+    options: frozenset[str]
+
+class SandboxUnavailableError(Error):
+    """The outcome of the call is unknown. Repeat it with the same name."""
+
+def sandbox_name(prefix: str, cid: Cid) -> str:
+    """Return the name of the one sandbox of a record, as prefix-cid.
+
+    The same record always gives the same name, so a repeated launch finds the
+    first sandbox. The prefix has at most three lowercase letters or digits.
+    """
+
+@final
+class Status:
+    """Report on one sandbox.
+
+    - health is "starting", "up", "suspending", "suspended", "ended" or
+      "missing". Only a sandbox that is "up" accepts work.
+    - endpoints has the URL that reaches each exposed port. It is empty until
+      the sandbox is up.
+    """
+    def __new__(cls, health: _Health, *, endpoints: Mapping[int, str] | None = None) -> Self: ...
+    @property
+    def health(self) -> _Health:
+        """Whether the sandbox runs."""
+    @property
+    def endpoints(self) -> dict[int, str]:
+        """The URL of each exposed port."""
+    def __eq__(self, other: object, /) -> bool: ...
+
+@final
+class SandboxSpec:
+    """Hold everything a provider needs to start a sandbox and its main process.
+
+    It is not a record: env can hold secrets, so never store or log it.
+
+    - image is a reference the provider can resolve. Pin a digest.
+    - command runs without a shell, in cwd or else the image's directory.
+    - The provider ends the sandbox lifetime_seconds after it starts.
+    - secrets maps variables to the names of secrets that the provider holds.
+    - ports are the TCP ports to expose. Status.endpoints has their URLs.
+    - labels are for the operator's own tools. Never put a secret there.
+    - caches names saved environments to start from, best first, if the
+      policy allows reuse_setup.
+    - startup stages files and runs a setup command before the main process.
+
+    Every provider enforces the CPU and memory limits, env and the lifetime.
+    options names everything else that the spec asks for.
+    """
+    def __new__(
+        cls,
+        image: str,
+        command: Sequence[str],
+        *,
+        policy: Policy,
+        lifetime_seconds: int,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        ports: Sequence[int] | None = None,
+        labels: Mapping[str, str] | None = None,
+        caches: Sequence[str] = ...,
+        startup: Startup | None = None,
+    ) -> Self: ...
+    @property
+    def options(self) -> frozenset[str]:
+        """The options that the spec uses, by the name of the field that asks for
+        each, such as "gpu" or "deny_egress".
+        """
+    def check(self, capabilities: Set[str]) -> None:
+        """Raise UnsupportedOptionsError unless capabilities has every option.
+
+        Call this first when you write a provider, so that an option is refused
+        rather than ignored.
+        """
+    @property
+    def image(self) -> str:
+        """The image reference."""
+    @property
+    def command(self) -> tuple[str, ...]:
+        """The main program and its arguments."""
+    @property
+    def cwd(self) -> str | None:
+        """The directory of the main process, or None for the image's."""
+    @property
+    def env(self) -> dict[str, str]:
+        """The variables of the main process. They can be secret."""
+    @property
+    def secrets(self) -> dict[str, str]:
+        """The names of the secrets to set variables to, by variable."""
+    @property
+    def policy(self) -> Policy:
+        """The resources and network access."""
+    @property
+    def lifetime_seconds(self) -> int:
+        """How long the sandbox can run."""
+    @property
+    def ports(self) -> tuple[int, ...]:
+        """The TCP ports to expose, in order."""
+    @property
+    def labels(self) -> dict[str, str]:
+        """The labels for the operator's own tools."""
+    @property
+    def caches(self) -> tuple[str, ...]:
+        """The saved environments to start from, best first."""
+    @property
+    def startup(self) -> Startup | None:
+        """The startup plan, or None."""
+    def __eq__(self, other: object, /) -> bool: ...
+
+@disjoint_base
+class NativeProvider:
+    """A sandbox provider built into Covalence, such as Gateway or Docker.
+
+    Calls block and release the GIL. Threads can share a provider.
+    """
+    def capabilities(self) -> frozenset[str]:
+        """Return the options this provider can enforce."""
+    def launch(self, name: str, spec: SandboxSpec) -> Status:
+        """Start a sandbox, unless one of this name exists, and report on it.
+
+        An existing one is returned as it is, whatever the spec says. Only
+        SandboxRefusedError is final. After SandboxUnavailableError, repeat the
+        call with the same name.
+        """
+    def status(self, name: str) -> Status:
+        """Report on the sandbox of this name without waking it."""
+    def stop(self, name: str) -> None:
+        """End and remove the sandbox of this name. Absence is success."""
+
+@final
+class Gateway(NativeProvider):
+    """Run sandboxes through an HTTP sandbox gateway.
+
+    The url needs HTTPS, except on a loopback IP address. Each call is one
+    request that takes at most timeout seconds.
+
+    options names what the service enforces: by default "caches", "disk_gib",
+    "gpu" and "internet". It can have any option but "startup". A spec that
+    uses another raises UnsupportedOptionsError before any request.
+    """
+    def __new__(cls, url: str, token: str, *, options: Set[str] | None = None, timeout: float = 30.0) -> Self: ...
+
+@final
+class Docker(NativeProvider):
+    """Run sandboxes as containers of the local Docker daemon.
+
+    It uses the docker command and local images, and never pulls one. Every
+    container can have labels, a cwd and no network. Grant more here:
+
+    - network is a Docker network, such as "bridge". It allows internet access
+      and ports, which are published on 127.0.0.1.
+    - volumes maps the names that a policy can mount to named Docker volumes.
+    - secrets maps the names that a spec can use to their values.
+    - store is any CasClient. It allows startup plans, whose inputs it holds. A
+      setup command can run for at most setup_timeout seconds.
+
+    Use one Docker for each daemon. A container ends at its deadline, but its
+    processes could prevent that. Call remove_expired regularly.
+    """
+    def __new__(
+        cls,
+        *,
+        network: str | None = None,
+        volumes: Mapping[str, str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        store: _CasClient | None = None,
+        setup_timeout: float = 600.0,
+    ) -> Self: ...
+    def remove_expired(self) -> list[str]:
+        """Remove the sandboxes whose lifetime has ended and return their names."""
 
 @final
 class Harness:

@@ -181,7 +181,7 @@ Agent infrastructure
 
 - [`crates/lib/webtransport`](crates/lib/webtransport/README.md) frames bounded text streams and selects WebTransport or WebSocket before data is sent.
 - [`crates/lib/process`](crates/lib/process/README.md) supervises process groups and provides portable commands and pipes.
-- [`crates/app/sandbox`](crates/app/sandbox/README.md) defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
+- [`crates/app/sandbox`](crates/app/sandbox/README.md) launches one portable sandbox spec with Docker, an HTTP gateway or your own provider.
 - [`crates/app/tasks`](crates/app/tasks/README.md) tracks task lifecycles and turns using the verified event index.
 - [`crates/app/relay`](crates/app/relay/README.md) relays agent streams to processes, sandbox providers and authenticated tunnels.
 - [`crates/app/acp`](crates/app/acp/README.md) connects Agent Client Protocol clients to supervised processes, WebTransport and WebSocket. Its session helpers start and restore any agent that implements `Harness`, with presets for Codex, Claude Code, Pi and OpenCode.

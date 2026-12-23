@@ -13,6 +13,7 @@ mod history;
 mod lean;
 mod lean_graph;
 mod maps;
+mod sandbox;
 #[cfg(unix)]
 mod snapshot;
 mod sqlite;
@@ -1814,6 +1815,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlob>()?;
     m.add_class::<PyBlobFact>()?;
     sqlite::add(m)?;
+    sandbox::add(m)?;
     tasks::add(m)?;
     config::add(m)?;
     digest::add(m)?;

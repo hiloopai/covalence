@@ -2,13 +2,17 @@
 #![deny(missing_docs)]
 
 pub mod capabilities;
+#[cfg(feature = "gateway")]
+pub mod gateway;
 pub mod item;
+pub mod launch;
+pub mod provider;
 pub mod sandbox;
 
 #[cfg(all(feature = "host", unix))]
 mod docker;
 #[cfg(all(feature = "host", unix))]
-pub use docker::{Docker, DockerChild, Error as DockerError};
+pub use docker::{Docker, DockerChild};
 
 pub use covalence_cas_client::record::{Error, Link, Record, Reference};
 pub use item::{Attachments, Item, RelativeName};

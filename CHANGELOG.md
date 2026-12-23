@@ -19,7 +19,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 - Rust `covalence-lib-webtransport` frames bounded text streams and selects WebTransport or WebSocket before data is sent.
 - Rust `covalence-lib-process` supervises process groups and provides portable commands and pipes.
-- Rust `covalence-app-sandbox` defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
+- Rust `covalence-app-sandbox` launches one portable `SandboxSpec` with Docker, an HTTP gateway or your own `SandboxProvider`. A provider lists the options it can enforce and refuses any other by name.
+- Python `covalence.sandbox` has the same providers and lets a request choose one by name or by what it can do. Any object with the same four methods is a provider too.
 - Rust `covalence-app-tasks` tracks task lifecycles and turns using the verified event index.
 - Rust `covalence-app-relay` relays agent streams to processes, sandbox providers and authenticated tunnels.
 - Rust `covalence-app-acp` connects Agent Client Protocol clients to supervised processes, WebTransport and WebSocket. Its session helpers start and restore any agent that implements `Harness`, with presets for Codex, Claude Code, Pi and OpenCode.

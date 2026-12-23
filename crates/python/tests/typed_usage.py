@@ -43,6 +43,7 @@ from covalence.cas import (
     walk_blocks,
 )
 from covalence.files import ChunkedFile
+from covalence.sandbox import Gateway, Providers, SandboxProvider, SandboxSpec
 from covalence.tasks import Event, Lifecycle, TaskRoot
 
 
@@ -247,3 +248,16 @@ def use_tasks(store: CasClient, spec: Cid) -> None:
     state = Lifecycle(root.cid())
     assert_type(state.admit("ready"), bool)
     state.apply(Event.requested(root.cid(), "ready"))
+
+
+def use_sandboxes(gateway: Gateway, spec: SandboxSpec) -> None:
+    provider = Providers({"hosted": gateway}).select("hosted")
+    assert_type(provider, SandboxProvider)
+    assert_type(Providers({"hosted": gateway}).supporting(spec), Providers)
+    if provider.launch("run-1", spec).health != "up":
+        assert_type(provider.stop("run-1"), None)
+    status = gateway.status("run-1")
+    down: bool = status.health in ("ended", "missing")
+    assert_type(down, bool)
+    assert_type(status.endpoints.get(8080), str | None)
+    assert_type(spec.options <= provider.capabilities(), bool)

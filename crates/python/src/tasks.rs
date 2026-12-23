@@ -1,31 +1,27 @@
-//! Python views of the Rust sandbox and task records and their lifecycle.
+//! Python views of the Rust task records and the lifecycle of sandboxes and tasks.
 
-use std::{collections::BTreeSet, time::SystemTime};
+use std::time::SystemTime;
 
 use covalence_app_tasks::{
-    self as tasks, Attachments, Link, Record, RootRef,
+    self as tasks, Record, RootRef,
     event::{self, Admission, Service, Transport},
-    sandbox::{self, Argv},
     task,
 };
 use covalence_lib_python::pyo3::{
     create_exception,
     prelude::*,
     pybacked::PyBackedBytes,
-    types::{PyBytes, PyDict, PyMapping, PyMappingProxy, PyTuple, PyType},
+    types::{PyBytes, PyMapping, PyMappingProxy, PyTuple, PyType},
 };
 
 use crate::{
-    Class, PyCas, PyCid, PyValue, clients, count, errors, fail, mapping, raise_as, to_native,
+    Class, PyCas, PyCid, PyValue, count, errors, fail, raise_as,
+    sandbox::{
+        Environment, Policy, SandboxRoot, Startup, attachments, cid, error, items, link, nonce,
+        record,
+    },
+    to_native,
 };
-
-fn error(error: tasks::Error) -> PyErr {
-    match error {
-        tasks::Error::Store { source } => clients::cas_error(source),
-        tasks::Error::Missing { .. } => raise_as(Class::Store, error),
-        error => fail(error),
-    }
-}
 
 /// Read a stored record: what the store holds is wrong, not the argument.
 fn stored(error: tasks::Error) -> PyErr {
@@ -48,219 +44,8 @@ fn conflict(conflict: event::Conflict) -> PyErr {
     ConflictError::new_err(conflict.to_string())
 }
 
-fn link<T: TryFrom<Link, Error = tasks::Error>>(cid: &PyCid) -> PyResult<T> {
-    cid.dasl()?.try_into().map_err(error)
-}
-
-fn cid(link: impl Into<Link>) -> PyCid {
-    link.into().into()
-}
-
-fn attachments(items: Option<&Bound<'_, PyMapping>>) -> PyResult<Attachments> {
-    let items = mapping(items, |item| link(&*item.extract::<PyRef<'_, PyCid>>()?))?;
-    let items = items
-        .into_iter()
-        .map(|(name, item)| name.parse().map(|name| (name, item)));
-    let items: Vec<_> = items.collect::<Result<_, _>>().map_err(fail)?;
-    Attachments::new(items).map_err(error)
-}
-
-fn items<'py>(py: Python<'py>, items: &Attachments) -> PyResult<Bound<'py, PyMappingProxy>> {
-    let dict = PyDict::new(py);
-    for (name, item) in items.iter() {
-        dict.set_item(name.as_str(), cid(item))?;
-    }
-    Ok(PyMappingProxy::new(py, dict.as_mapping()))
-}
-
-fn nonce(bytes: Option<PyBackedBytes>, random: [u8; 16]) -> PyResult<[u8; 16]> {
-    let given = bytes.map(|bytes| bytes[..].try_into());
-    given
-        .unwrap_or(Ok(random))
-        .map_err(|_| fail("a nonce has 16 bytes"))
-}
-
-// Each wrapper converts Python arguments and exposes read-only fields. The
-// DrislModel methods use the same Rust schema as native callers.
-macro_rules! record {
-    ($(#[$doc:meta])* $name:ident($inner:ty) { $($method:item)* }) => {
-        $(#[$doc])*
-        #[pyclass(frozen, eq, hash, module = "covalence.tasks")]
-        #[pyo3(crate = "covalence_lib_python::pyo3")]
-        #[derive(PartialEq, Eq, Hash)]
-        struct $name($inner);
-
-        #[pymethods]
-        #[pyo3(crate = "covalence_lib_python::pyo3")]
-        impl $name {
-            /// The CID of this record's canonical encoding.
-            fn cid(&self) -> PyResult<PyCid> {
-                self.0.link().map(cid).map_err(error)
-            }
-
-            /// Return the complete DRISL map with native CID links.
-            #[pyo3(signature = (*, mode="python"))]
-            fn model_dump(&self, py: Python<'_>, mode: &str) -> PyResult<Py<PyAny>> {
-                if mode != "python" {
-                    return Err(fail("expected python mode"));
-                }
-                to_native(py, &self.0.to_value().map_err(error)?)
-            }
-
-            /// Validate a complete DRISL map. Unknown fields are errors.
-            #[classmethod]
-            #[pyo3(signature = (obj, /, *, strict=true))]
-            fn model_validate(_cls: &Bound<'_, PyType>, obj: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
-                if !strict {
-                    return Err(fail("task records require strict validation"));
-                }
-                <$inner>::from_value(PyValue::new(obj)?.inner).map(Self).map_err(error)
-            }
-
-            $($method)*
-        }
-    };
-}
-
 record! {
-    /// Name everything a sandbox starts from.
-    Environment(sandbox::Environment) {
-        #[new]
-        fn new(image: &PyCid, startup: &PyCid, policy: &PyCid) -> PyResult<Self> {
-            Ok(Self(sandbox::Environment {
-                image: link(image)?,
-                startup: link(startup)?,
-                policy: link(policy)?,
-            }))
-        }
-
-        /// The container image record.
-        #[getter]
-        fn image(&self) -> PyCid { cid(self.0.image) }
-
-        /// The startup plan.
-        #[getter]
-        fn startup(&self) -> PyCid { cid(self.0.startup) }
-
-        /// The resource and network policy.
-        #[getter]
-        fn policy(&self) -> PyCid { cid(self.0.policy) }
-    }
-}
-
-record! {
-    /// Describe how a workspace is prepared before a sandbox is ready.
-    ///
-    /// Inputs map relative paths to items. They are staged in cwd, then setup
-    /// runs there without a shell. No path repeats or contains another.
-    Startup(sandbox::Startup) {
-        #[new]
-        #[pyo3(signature = (cwd, *, setup=None, inputs=None))]
-        fn new(
-            cwd: &str,
-            setup: Option<Vec<String>>,
-            inputs: Option<&Bound<'_, PyMapping>>,
-        ) -> PyResult<Self> {
-            Ok(Self(sandbox::Startup {
-                cwd: cwd.parse().map_err(fail)?,
-                setup: setup.map(Argv::new).transpose().map_err(fail)?,
-                inputs: attachments(inputs)?,
-            }))
-        }
-
-        /// The absolute working directory.
-        #[getter]
-        fn cwd(&self) -> &str { self.0.cwd.as_str() }
-
-        /// The setup program and its arguments, or None.
-        #[getter]
-        fn setup<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-            let argv = |argv: &Argv| {
-                PyTuple::new(py, std::iter::once(argv.program()).chain(argv.args().iter().map(String::as_str)).collect::<Vec<_>>())
-            };
-            self.0.setup.as_ref().map(argv).transpose()
-        }
-
-        /// The input items by relative path.
-        #[getter]
-        fn inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMappingProxy>> {
-            items(py, &self.0.inputs)
-        }
-    }
-}
-
-record! {
-    /// Ask for resources and network access. A host can grant less.
-    ///
-    /// Both limits are positive. Hosts are lowercase DNS names. Use
-    /// model_validate for additional launch requirements.
-    Policy(sandbox::Policy) {
-        #[new]
-        #[pyo3(signature = (*, cpu_millis, memory_mib, https_hosts=vec![]))]
-        fn new(
-            #[pyo3(from_py_with = count)] cpu_millis: u32,
-            #[pyo3(from_py_with = count)] memory_mib: u32,
-            https_hosts: Vec<String>,
-        ) -> PyResult<Self> {
-            let hosts = https_hosts.iter().map(|host| host.parse());
-            Ok(Self(sandbox::Policy {
-                requirements: Default::default(),
-                cpu_millis: cpu_millis.try_into().map_err(fail)?,
-                memory_mib: memory_mib.try_into().map_err(fail)?,
-                https_hosts: hosts.collect::<Result<BTreeSet<_>, _>>().map_err(error)?,
-            }))
-        }
-
-        /// The CPU limit in thousandths of one core.
-        #[getter]
-        fn cpu_millis(&self) -> u32 { self.0.cpu_millis.get() }
-
-        /// The memory limit in MiB.
-        #[getter]
-        fn memory_mib(&self) -> u32 { self.0.memory_mib.get() }
-
-        /// The hosts reachable over HTTPS, in byte order.
-        #[getter]
-        fn https_hosts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-            PyTuple::new(py, self.0.https_hosts.iter().map(|host| host.as_str()).collect::<Vec<_>>())
-        }
-    }
-}
-
-record! {
-    /// Name one sandbox. Its CID is the sandbox ID.
-    ///
-    /// Without a nonce, a random one makes a new sandbox. Keep the record and
-    /// use it again to retry.
-    SandboxRoot(sandbox::SandboxRoot) {
-        #[new]
-        #[pyo3(signature = (environment, *, task=None, nonce=None))]
-        fn new(environment: &PyCid, task: Option<&PyCid>, nonce: Option<PyBackedBytes>) -> PyResult<Self> {
-            let root = sandbox::SandboxRoot::new(link(environment)?);
-            Ok(Self(sandbox::SandboxRoot {
-                task: task.map(link).transpose()?,
-                nonce: self::nonce(nonce, root.nonce)?,
-                ..root
-            }))
-        }
-
-        /// The environment the sandbox starts from.
-        #[getter]
-        fn environment(&self) -> PyCid { cid(self.0.environment) }
-
-        /// The task that controls the sandbox, or None.
-        #[getter]
-        fn task(&self) -> Option<PyCid> { self.0.task.map(cid) }
-
-        /// The 16 bytes that tell sandboxes of one environment apart.
-        #[getter]
-        fn nonce<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-            PyBytes::new(py, &self.0.nonce)
-        }
-    }
-}
-
-record! {
+    "covalence.tasks"
     /// Link a program that does a task's work and its public configuration.
     ///
     /// Never link a secret. Anyone who can read the task can read these.
@@ -281,6 +66,7 @@ record! {
 }
 
 record! {
+    "covalence.tasks"
     /// Describe a task's inputs. Any number of tasks can share one spec.
     TaskSpec(task::TaskSpec) {
         #[new]
@@ -314,6 +100,7 @@ record! {
 }
 
 record! {
+    "covalence.tasks"
     /// Name one run of a spec. Its CID is the task ID.
     ///
     /// Without a nonce, a random one makes a new run. Keep the record and use
@@ -346,6 +133,7 @@ record! {
 }
 
 record! {
+    "covalence.tasks"
     /// Link data to the schema that says how to read it.
     Item(tasks::Item) {
         #[new]
@@ -364,6 +152,7 @@ record! {
 }
 
 record! {
+    "covalence.tasks"
     /// Record one change to a sandbox or task.
     ///
     /// Fields that the kind of event does not have are None.
@@ -745,10 +534,6 @@ impl ResolvedTask {
 
 pub(super) fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
-    m.add_class::<Environment>()?;
-    m.add_class::<Startup>()?;
-    m.add_class::<Policy>()?;
-    m.add_class::<SandboxRoot>()?;
     m.add_class::<Harness>()?;
     m.add_class::<TaskSpec>()?;
     m.add_class::<TaskRoot>()?;

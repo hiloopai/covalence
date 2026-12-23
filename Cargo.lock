@@ -723,6 +723,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
  "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
@@ -1461,6 +1463,8 @@ dependencies = [
 name = "covalence-app-sandbox"
 version = "0.1.0-dev.20"
 dependencies = [
+ "async-trait",
+ "axum",
  "chrono",
  "covalence-cas-client",
  "covalence-cas-memory",
@@ -1475,8 +1479,10 @@ dependencies = [
  "covalence-lib-webtransport",
  "futures-core",
  "futures-io",
+ "reqwest",
  "rustls-pki-types",
  "serde_bytes",
+ "serde_json",
  "tempfile",
  "tokio",
  "tsify",
@@ -2915,6 +2921,7 @@ name = "covalence-python"
 version = "0.1.0-dev.20"
 dependencies = [
  "blake3",
+ "covalence-app-sandbox",
  "covalence-app-tasks",
  "covalence-blob-trait",
  "covalence-blob-verify",
@@ -2951,6 +2958,7 @@ dependencies = [
  "pep440_rs",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml",
 ]
 
@@ -6963,6 +6971,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

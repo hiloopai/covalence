@@ -1,4 +1,4 @@
-//! The Docker provider against a real daemon.
+//! What only the Docker provider does. `conformance.rs` has the rest.
 //!
 //! Set `COVALENCE_TEST_IMAGE` to use a local image other than `alpine:3.22`.
 #![cfg(all(unix, feature = "host"))]
@@ -6,12 +6,11 @@
 use std::{io::Cursor, time::Duration};
 
 use covalence_app_sandbox::{
-    Attachments, ContentRef, ImageRef, Item, ItemRef, Record, SandboxId, SchemaRef, Timestamp,
-    sandbox::{Argv, Child as _, Command, Environment, Exit, Policy, SandboxRoot, Startup},
-};
-use covalence_app_sandbox::{
-    Docker, DockerError as Error,
-    capabilities::{Exec as _, Health, Mount, Requirements, SandboxProvider as _, Suspend as _},
+    Attachments, ContentRef, Docker, Item, ItemRef, Record, SchemaRef, Timestamp,
+    capabilities::{Exec as _, Mount, Requirements, Suspend as _},
+    launch::{Name, SandboxSpec},
+    provider::{Error, Health, SandboxProvider as _},
+    sandbox::{Argv, Child as _, Command, Exit, Policy, Startup},
 };
 use covalence_cas_client::ChunkedFile;
 use covalence_cas_memory::MemoryCas;
@@ -30,162 +29,145 @@ fn sh(script: &str) -> Command {
     Command::new(Argv::new(["sh", "-c", script]).unwrap())
 }
 
-fn put(store: &MemoryCas, record: Vec<u8>) -> covalence_app_sandbox::Link {
-    store.put_bdasl(record.into()).unwrap()
+fn name() -> Name {
+    let name = format!("test-{:016x}", covalence_lib_rand::random::<u64>());
+    name.parse().unwrap()
 }
 
-struct Setup {
-    store: MemoryCas,
-    image: ImageRef,
-    file: ItemRef,
-    chunked: ItemRef,
+fn spec(command: Command) -> SandboxSpec {
+    let image = std::env::var("COVALENCE_TEST_IMAGE").unwrap_or("alpine:3.22".into());
+    let policy = Policy {
+        requirements: Requirements::default(),
+        cpu_millis: 500.try_into().unwrap(),
+        memory_mib: 64.try_into().unwrap(),
+        https_hosts: Default::default(),
+    };
+    SandboxSpec::new(image, command, policy, 600.try_into().unwrap())
 }
 
-impl Setup {
-    fn new() -> Self {
-        let store = MemoryCas::default();
-        let text = |text: &str| Value::String(text.into()).encode().unwrap();
-        let image = ImageRef::new(put(&store, text("image"))).unwrap();
-        let schema = SchemaRef::new(put(&store, text("schema"))).unwrap();
-        let item = |data| {
-            put(&store, Item { schema, data }.encode().unwrap())
-                .try_into()
-                .unwrap()
-        };
-        let cid: Cid = store.put(b"notes".as_slice().into()).unwrap();
-        let file = item(ContentRef::new(cid.cast().unwrap()).unwrap());
-        let sha256 = Sha256::of(b"in three blocks");
-        let sha256: Cid = sha256.into();
-        let sha256 = *sha256.digest().first_chunk().unwrap();
-        let mut source = Cursor::new(b"in three blocks");
-        let chunked = ChunkedFile::store(&store, &mut source, 15, sha256, 6).unwrap();
-        let manifest = put(&store, chunked.to_value().encode().unwrap());
-        let chunked = item(ContentRef::new(manifest).unwrap());
-        Self {
-            store,
-            image,
-            file,
-            chunked,
-        }
-    }
-
-    fn sandbox(&self, setup: &str, hosts: &[&str]) -> SandboxId {
-        self.with_requirements(setup, hosts, Default::default())
-    }
-
-    fn with_requirements(
-        &self,
-        setup: &str,
-        hosts: &[&str],
-        requirements: Requirements,
-    ) -> SandboxId {
-        let inputs = [("a/b/notes", self.file), ("big file", self.chunked)];
-        let inputs = inputs.map(|(name, item)| (name.parse().unwrap(), item));
-        let startup = Startup {
-            cwd: "/work/tree".parse().unwrap(),
-            setup: Some(Argv::new(["sh", "-c", setup]).unwrap()),
-            inputs: Attachments::new(inputs).unwrap(),
-        };
-        let policy = Policy {
-            requirements,
-            cpu_millis: 500.try_into().unwrap(),
-            memory_mib: 64.try_into().unwrap(),
-            https_hosts: hosts.iter().map(|host| host.parse().unwrap()).collect(),
-        };
-        let environment = Environment {
-            image: self.image,
-            startup: put(&self.store, startup.encode().unwrap())
-                .try_into()
-                .unwrap(),
-            policy: put(&self.store, policy.encode().unwrap())
-                .try_into()
-                .unwrap(),
-        };
-        let environment = put(&self.store, environment.encode().unwrap());
-        let root = SandboxRoot::new(environment.try_into().unwrap());
-        put(&self.store, root.encode().unwrap()).try_into().unwrap()
-    }
-
-    fn docker(self) -> Docker<MemoryCas> {
-        let image = std::env::var("COVALENCE_TEST_IMAGE").unwrap_or("alpine:3.22".into());
-        Docker::new(self.store, [(self.image, image)].into(), LIMITS.time)
-    }
+/// A sandbox that only waits for more commands.
+fn idle() -> SandboxSpec {
+    spec(sh("while :; do sleep 1; done"))
 }
 
-fn at(seconds: u64) -> Timestamp {
-    Timestamp::from_timestamp(seconds as i64, 0).unwrap()
+/// A plan with two inputs and a setup command, and a store that has them.
+fn startup(setup: &str) -> (MemoryCas, Startup) {
+    let store = MemoryCas::default();
+    let put = |record: Vec<u8>| store.put_bdasl(record.into()).unwrap();
+    let schema = Value::String("schema".into()).encode().unwrap();
+    let schema = SchemaRef::new(put(schema)).unwrap();
+    let item = |data| -> ItemRef {
+        let item = Item { schema, data }.encode().unwrap();
+        put(item).try_into().unwrap()
+    };
+    let cid: Cid = store.put(b"notes".as_slice().into()).unwrap();
+    let file = item(ContentRef::new(cid.cast().unwrap()).unwrap());
+    let sha256: Cid = Sha256::of(b"in three blocks").into();
+    let sha256 = *sha256.digest().first_chunk().unwrap();
+    let mut source = Cursor::new(b"in three blocks");
+    let chunked = ChunkedFile::store(&store, &mut source, 15, sha256, 6).unwrap();
+    let manifest = put(chunked.to_value().encode().unwrap());
+    let chunked = item(ContentRef::new(manifest).unwrap());
+    let inputs = [("a/b/notes", file), ("big file", chunked)];
+    let inputs = inputs.map(|(name, item)| (name.parse().unwrap(), item));
+    let startup = Startup {
+        cwd: "/work/tree".parse().unwrap(),
+        setup: Some(Argv::new(["sh", "-c", setup]).unwrap()),
+        inputs: Attachments::new(inputs).unwrap(),
+    };
+    (store, startup)
 }
 
-async fn stdout(docker: &Docker<MemoryCas>, id: SandboxId, command: Command) -> String {
-    let output = run(docker.spawn(id, command).await.unwrap(), b"", LIMITS)
-        .await
-        .unwrap();
-    assert_eq!(
-        output.exit,
-        Exit::Code(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+async fn stdout(docker: &Docker, name: &Name, command: Command) -> String {
+    let child = docker.spawn(name, command).await.unwrap();
+    let output = run(child, b"", LIMITS).await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.exit, Exit::Code(0), "{stderr}");
     String::from_utf8(output.stdout).unwrap()
+}
+
+async fn ends(docker: &Docker, name: &Name) {
+    let ended = async {
+        while docker.status(name).await.unwrap().health != Health::Ended {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(LIMITS.time, ended).await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn a_sandbox_lives_from_create_to_destroy() {
-    let setup = Setup::new();
-    let id = setup.sandbox("cat a/b/notes 'big file' > made; echo once >> count", &[]);
-    let docker = setup.docker();
-    assert_eq!(docker.health(id).await.unwrap(), Health::Missing);
-    // Overlapping and repeated requests make one sandbox and prepare it once.
-    let (first, second) = tokio::join!(
-        docker.create(id, at(1 << 32)),
-        docker.create(id, at(1 << 32))
-    );
+async fn setup_runs_once_before_the_main_process() {
+    let (store, startup) = startup("sleep 1; cat a/b/notes 'big file' > made; echo once >> count");
+    let docker = Docker::new().with_store(store, LIMITS.time);
+    let name = name();
+    let mut spec = spec(sh(
+        "pwd > seen; cat made count >> seen; while :; do sleep 1; done",
+    ));
+    spec.startup = Some(startup);
+    // Overlapping requests prepare it once.
+    let (first, second) = tokio::join!(docker.launch(&name, &spec), docker.launch(&name, &spec));
     first.and(second).unwrap();
-    docker.create(id, at(1 << 32)).await.unwrap();
-    assert!(matches!(docker.health(id).await.unwrap(), Health::Up));
-    assert_eq!(
-        stdout(&docker, id, sh("cat made count")).await,
-        "notesin three blocksonce\n"
-    );
+    let mut seen = sh("until grep -q once seen; do sleep 0.1; done; cat seen");
+    seen.cwd = Some("/work/tree".parse().unwrap());
+    let expected = "/work/tree\nnotesin three blocksonce\n";
+    assert_eq!(stdout(&docker, &name, seen).await, expected);
 
-    let mut command = sh("pwd; echo \"$SECRET\"; test -z \"$OUTSIDE\"");
-    command.cwd = Some("/tmp".parse().unwrap());
+    // Suspending keeps files and does not repeat the setup.
+    docker.suspend(&name).await.unwrap();
+    let health = docker.status(&name).await.unwrap().health;
+    assert_eq!(health, Health::Suspended);
+    docker.resume(&name).await.unwrap();
+    assert_eq!(docker.status(&name).await.unwrap().health, Health::Up);
+    let count = stdout(&docker, &name, sh("cat /work/tree/count")).await;
+    assert_eq!(count, "once\n");
+    docker.stop(&name).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_main_process_gets_its_options_and_no_more() {
+    let docker = Docker::new().grant_secret("token", " # a=b ");
+    let name = name();
+    let mut spec = spec(sh(
+        r#"[ "$TOKEN" = " # a=b " ] && [ "$PLAIN" = 'x"y' ] && [ "$(pwd)" = /tmp ] &&
+        [ "$1" = "two words" ] && [ "$#" = 1 ] && [ "$(grep -c : /proc/net/dev)" = 1 ] && touch /tmp/ok;
+        while :; do sleep 1; done"#,
+    ));
+    spec.command.argv = Argv::new(
+        std::iter::once(spec.command.argv.program())
+            .chain(spec.command.argv.args().iter().map(String::as_str))
+            .chain(["sh", "two words"]),
+    )
+    .unwrap();
+    spec.command.cwd = Some("/tmp".parse().unwrap());
+    spec.command.env.insert("PLAIN".into(), "x\"y".into());
+    spec.secrets.insert("TOKEN".into(), "token".into());
+    docker.launch(&name, &spec).await.unwrap();
+    let ok = "for i in 1 2 3 4 5 6 7 8 9; do [ -e /tmp/ok ] && exit; sleep 1; done; exit 1";
+    stdout(&docker, &name, sh(ok)).await;
+
+    let mut command = sh("pwd; echo \"$SECRET\"");
+    command.cwd = Some("/etc".parse().unwrap());
     command.env.insert("SECRET".into(), " # a=b ".into());
-    assert_eq!(stdout(&docker, id, command).await, "/tmp\n # a=b \n");
-    let echoed = run(
-        docker.spawn(id, sh("cat; exit 7")).await.unwrap(),
-        b"in",
-        LIMITS,
-    );
-    let echoed = echoed.await.unwrap();
-    assert_eq!(
-        (echoed.exit, echoed.stdout),
-        (Exit::Code(7), b"in".to_vec())
-    );
-
-    docker.suspend(id).await.unwrap();
-    assert_eq!(docker.health(id).await.unwrap(), Health::Suspended);
-    docker.resume(id).await.unwrap();
-    assert_eq!(stdout(&docker, id, sh("cat count")).await, "once\n");
-
-    docker.destroy(id).await.unwrap();
-    docker.destroy(id).await.unwrap();
-    assert_eq!(docker.health(id).await.unwrap(), Health::Missing);
+    assert_eq!(stdout(&docker, &name, command).await, "/etc\n # a=b \n");
+    let child = docker.spawn(&name, sh("cat; exit 7")).await.unwrap();
+    let echoed = run(child, b"in", LIMITS).await.unwrap();
+    assert_eq!(echoed.exit, Exit::Code(7));
+    assert_eq!(echoed.stdout, b"in");
+    docker.stop(&name).await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn ending_a_process_ends_what_it_started() {
-    let setup = Setup::new();
-    let id = setup.sandbox("true", &[]);
-    let docker = setup.docker();
-    docker.create(id, at(1 << 32)).await.unwrap();
+    let (docker, name) = (Docker::new(), name());
+    docker.launch(&name, &idle()).await.unwrap();
     let count = || async {
         let script = r#"n=0; for p in /proc/[0-9]*; do
             [ "$(tr '\0' ' ' < $p/cmdline 2>/dev/null)" = "sleep 300 " ] && n=$((n + 1))
         done; echo $n"#;
-        stdout(&docker, id, sh(script))
+        stdout(&docker, &name, sh(script))
             .await
             .trim()
             .parse::<u32>()
@@ -193,7 +175,7 @@ async fn ending_a_process_ends_what_it_started() {
     };
     let busy = "sleep 300 & setsid sleep 300 & sleep 300";
 
-    let mut child = docker.spawn(id, sh(busy)).await.unwrap();
+    let mut child = docker.spawn(&name, sh(busy)).await.unwrap();
     sleep(Duration::from_secs(1)).await;
     assert!(count().await >= 3);
     child.kill().await.unwrap();
@@ -201,7 +183,7 @@ async fn ending_a_process_ends_what_it_started() {
 
     // Before the process has had time to start.
     docker
-        .spawn(id, sh(busy))
+        .spawn(&name, sh(busy))
         .await
         .unwrap()
         .kill()
@@ -210,7 +192,7 @@ async fn ending_a_process_ends_what_it_started() {
     sleep(Duration::from_secs(1)).await;
     assert_eq!(count().await, 0);
 
-    let child = docker.spawn(id, sh(busy)).await.unwrap();
+    let child = docker.spawn(&name, sh(busy)).await.unwrap();
     sleep(Duration::from_secs(1)).await;
     drop(child);
     let ended = async {
@@ -221,114 +203,109 @@ async fn ending_a_process_ends_what_it_started() {
     timeout(LIMITS.time, ended)
         .await
         .expect("dropped processes survived");
-    docker.destroy(id).await.unwrap();
+    docker.stop(&name).await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn what_cannot_be_enforced_or_prepared_leaves_nothing() {
-    let setup = Setup::new();
-    let networked = setup.sandbox("true", &["example.com"]);
-    let foreign = Requirements {
-        extensions: [("example.com/region".into(), "eu".into())].into(),
-        ..Default::default()
+async fn what_was_not_granted_or_fails_to_prepare_leaves_nothing() {
+    let (store, startup) = startup("echo sorry >&2; exit 4");
+    let docker = Docker::new()
+        .with_store(store, LIMITS.time)
+        .grant_volume("data", "covalence-test-unused")
+        .unwrap()
+        .grant_secret("token", "hidden");
+    let name = name();
+    let refused = async |change: &dyn Fn(&mut SandboxSpec)| {
+        let mut spec = idle();
+        change(&mut spec);
+        let refused = docker.launch(&name, &spec).await;
+        let health = docker.status(&name).await.unwrap().health;
+        assert_eq!(health, Health::Missing);
+        match refused {
+            Err(Error::Refused { reason }) => reason,
+            other => panic!("{other:?}"),
+        }
     };
-    let foreign = setup.with_requirements("true", &[], foreign);
-    let broken = setup.sandbox("echo sorry >&2; exit 4", &[]);
-    let docker = setup.docker();
-    for id in [networked, foreign] {
-        let refused = docker.create(id, at(1 << 32)).await;
-        assert!(
-            matches!(refused, Err(Error::Unsupported { .. })),
-            "{refused:?}"
-        );
-    }
-    match docker.create(broken, at(1 << 32)).await {
-        Err(Error::Setup {
-            exit: Exit::Code(4),
-            stderr,
-        }) => assert_eq!(stderr, "sorry"),
-        other => panic!("{other:?}"),
-    }
-    for id in [networked, foreign, broken] {
-        assert_eq!(docker.health(id).await.unwrap(), Health::Missing);
-    }
+    let setup = refused(&|spec| spec.startup = Some(startup.clone())).await;
+    assert!(setup.contains("sorry"), "{setup}");
+    refused(&|spec| spec.image = "covalence.invalid/none".into()).await;
+    refused(&|spec| {
+        spec.secrets.insert("TOKEN".into(), "other".into());
+    })
+    .await;
+    refused(&|spec| {
+        spec.labels.insert("covalence.until".into(), "0".into());
+    })
+    .await;
+    refused(&|spec| {
+        spec.command.env.insert("KEY".into(), "two\nlines".into());
+    })
+    .await;
+    refused(&|spec| {
+        spec.policy.requirements.mounts.push(Mount {
+            volume: "other".into(),
+            target: "/data".parse().unwrap(),
+            read_only: true,
+        });
+    })
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn only_expired_sandboxes_are_removed() {
-    let setup = Setup::new();
-    let (old, new) = (setup.sandbox("true", &[]), setup.sandbox("true", &[]));
-    let docker = setup.docker();
-    docker.create(old, at(1000)).await.unwrap();
-    docker.create(new, at(3000)).await.unwrap();
-    assert!(
-        docker
-            .remove_expired(at(2000))
-            .await
-            .unwrap()
-            .contains(&old)
-    );
-    assert_eq!(docker.health(old).await.unwrap(), Health::Missing);
-    assert!(matches!(docker.health(new).await.unwrap(), Health::Up));
-    docker.destroy(new).await.unwrap();
+    let (docker, old, new) = (Docker::new(), name(), name());
+    let mut brief = idle();
+    brief.lifetime_seconds = 1.try_into().unwrap();
+    docker.launch(&old, &brief).await.unwrap();
+    docker.launch(&new, &idle()).await.unwrap();
+    ends(&docker, &old).await;
+    // Other tests share the daemon, so only look for these two.
+    sleep(Duration::from_secs(2)).await;
+    let now = Timestamp::from(std::time::SystemTime::now());
+    let removed = docker.remove_expired(now).await.unwrap();
+    assert!(removed.contains(&old) && !removed.contains(&new));
+    let health = async |name| docker.status(name).await.unwrap().health;
+    assert_eq!(health(&old).await, Health::Missing);
+    assert_eq!(health(&new).await, Health::Up);
+    docker.stop(&new).await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn only_granted_volumes_survive_recreation() {
-    let setup = Setup::new();
-    let mount = Mount {
-        volume: "data".into(),
-        target: "/persist".parse().unwrap(),
-        read_only: false,
+async fn volumes_survive_and_can_be_read_only() {
+    let (writer, reader) = (name(), name());
+    let volume = format!("covalence-{writer}");
+    let docker = Docker::new().grant_volume("data", &volume).unwrap();
+    let mounting = |script, read_only| {
+        let mut spec = spec(sh(script));
+        spec.policy.requirements.mounts = vec![Mount {
+            volume: "data".into(),
+            target: "/persist".parse().unwrap(),
+            read_only,
+        }];
+        spec
     };
-    let writer = setup.with_requirements(
-        "echo saved > /persist/file",
-        &[],
-        Requirements {
-            mounts: vec![mount.clone()],
-            ..Default::default()
-        },
-    );
-    let reader = setup.with_requirements(
-        "true",
-        &[],
-        Requirements {
-            mounts: vec![Mount {
-                read_only: true,
-                ..mount
-            }],
-            ..Default::default()
-        },
-    );
-    let mut docker = setup.docker();
-    assert!(matches!(
-        docker.create(writer, at(3000)).await,
-        Err(Error::Unsupported { .. })
-    ));
-    let volume = format!("test-{writer}");
-    docker.grant_volume("data".into(), volume.clone()).unwrap();
-    docker.create(writer, at(3000)).await.unwrap();
-    docker.destroy(writer).await.unwrap();
-    docker.create(reader, at(3000)).await.unwrap();
-    assert_eq!(
-        stdout(
-            &docker,
-            reader,
-            sh("! touch /persist/other && cat /persist/file")
-        )
-        .await,
-        "saved\n"
-    );
-    docker.destroy(reader).await.unwrap();
-    assert!(
-        std::process::Command::new("docker")
-            .args(["volume", "rm", &volume])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let write = mounting("echo saved > /persist/file", false);
+    docker.launch(&writer, &write).await.unwrap();
+    ends(&docker, &writer).await;
+    docker.stop(&writer).await.unwrap();
+    let read = mounting("while :; do sleep 1; done", true);
+    docker.launch(&reader, &read).await.unwrap();
+    let script = sh("! touch /persist/other 2>/dev/null && cat /persist/file");
+    assert_eq!(stdout(&docker, &reader, script).await, "saved\n");
+    docker.stop(&reader).await.unwrap();
+    let removed = std::process::Command::new("docker")
+        .args(["volume", "rm", &volume])
+        .output();
+    assert!(removed.unwrap().status.success());
+}
+
+#[test]
+fn a_network_must_isolate_containers() {
+    for name in ["host", "none", "container:other", ""] {
+        let refused = Docker::new().with_network(name);
+        assert!(matches!(refused, Err(Error::Config { .. })), "{name}");
+    }
 }
