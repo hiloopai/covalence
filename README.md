@@ -184,6 +184,7 @@ Agent infrastructure
 - [`crates/app/sandbox`](crates/app/sandbox/README.md) defines independent sandbox capabilities and runs Docker guests with persistent volume grants.
 - [`crates/app/tasks`](crates/app/tasks/README.md) tracks task lifecycles and turns using the verified event index.
 - [`crates/app/relay`](crates/app/relay/README.md) relays agent streams to processes, sandbox providers and authenticated tunnels.
+- [`crates/app/acp`](crates/app/acp/README.md) connects Agent Client Protocol clients to supervised processes, WebTransport and WebSocket.
 
 Bindings:
 
