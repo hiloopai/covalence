@@ -3,6 +3,7 @@
 
 pub use agent_client_protocol as protocol;
 
+pub mod harness;
 mod process;
 pub use process::Process;
 

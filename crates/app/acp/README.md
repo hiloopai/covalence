@@ -71,3 +71,102 @@ QUIC's idle timeout. Credentials for the WebSocket go in
 ACP does not define a WebTransport mapping. This one is one bidirectional
 stream opened by the client. Like ACP over stdio, it carries one JSON-RPC
 message per line.
+
+## Coding-agent sessions
+
+An agent is anything that implements [`harness::Harness`]: a stable name and a
+launch command. Use it with [`harness::open`], which starts or restores
+exactly one session. Nothing here lists the agents that can be used.
+
+- Describe a program that speaks ACP with [`harness::Installed`], in code or in
+  a settings file. The [ACP registry](https://agentclientprotocol.com/get-started/registry)
+  lists agents with the ID and arguments to use.
+- Implement the trait for an agent whose command needs more logic.
+
+```rust
+use std::collections::BTreeMap;
+
+use covalence_app_acp::harness::{Harness, Installed};
+use covalence_lib_process::{AbsolutePath, Argv, Command, Error};
+
+/// An agent that takes its working directory as an argument.
+struct InHouse;
+
+impl Harness for InHouse {
+    fn id(&self) -> &str {
+        "example.com/in-house"
+    }
+
+    fn command(&self, cwd: AbsolutePath) -> Result<Command, Error> {
+        Ok(Command::new(Argv::new(["in-house", "--root", cwd.as_str()])?))
+    }
+}
+
+let offered: [Box<dyn Harness>; 3] = [
+    Box::new(Installed::codex()),
+    Box::new(Installed::new("goose", "goose", ["acp"])),
+    Box::new(InHouse),
+];
+// Look an agent up by the name in a saved session.
+let offered: BTreeMap<_, _> = offered.iter().map(|h| (h.id(), h)).collect();
+assert_eq!(offered["goose"].command("/work".parse()?)?.argv.program(), "goose");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`Installed` has presets for four agents. This library never downloads an
+agent or grants tools permission.
+
+| Preset | Registry ID | Program in the guest |
+| --- | --- | --- |
+| `codex` | `codex-acp` | [codex-acp](https://github.com/agentclientprotocol/codex-acp) |
+| `claude` | `claude-acp` | [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) |
+| `pi` | `pi-acp` | [pi-acp](https://github.com/svkozak/pi-acp#prerequisites) and the separate `pi` executable |
+| `opencode` | `opencode` | [opencode acp](https://opencode.ai/docs/acp/) |
+
+Add only the authorized environment to the command and run it with the
+provider's piped execution interface. Wrap that child in [`Process`] or use a
+remote ACP connection. Replace the process when its grants change. A
+replacement needs the agent's conversation files as well as the saved session
+ID.
+
+Persist the returned [`harness::Saved`] within the task. Treat corrupt or
+missing saved state as an error when resuming. The SDK owns the handshake,
+authentication, prompts, cancellation, tool and usage notifications,
+permission requests and the terminal response. Support for optional features
+depends on the agent. Loaded history can arrive before a new prompt. Handle it
+separately.
+
+For a local session, enable `host` on `covalence-lib-process`. Supply a
+trusted executable search path and a private home directory.
+
+```rust,no_run
+# #[cfg(unix)]
+# async fn example(path: String, home: String) -> Result<(), Box<dyn std::error::Error>> {
+use covalence_app_acp::{
+    Process,
+    harness::{Harness, Installed, open},
+    protocol::{
+        Client,
+        schema::ProtocolVersion,
+        v1::schema::{Implementation, InitializeRequest, NewSessionRequest},
+    },
+};
+use covalence_lib_process::local;
+
+let harness = Installed::opencode();
+let mut command = harness.command("/work".parse()?)?;
+command.env.insert("PATH".into(), path);
+command.env.insert("HOME".into(), home);
+let process = Process(local::spawn(&command)?);
+Client.v1().connect_with(process, async move |cx| {
+    let hello = InitializeRequest::new(ProtocolVersion::V1)
+        .client_info(Implementation::new("my-client", "1.0"));
+    let agent = cx.send_request(hello).block_task().await?;
+    let opened = open(&harness, &cx, &agent, NewSessionRequest::new("/work"), None).await?;
+    // Persist opened.saved with the task before sending a prompt.
+    assert_eq!(&opened.saved.id, opened.session.session_id());
+    Ok(())
+}).await?;
+# Ok(())
+# }
+```

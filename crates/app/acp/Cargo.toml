@@ -15,6 +15,7 @@ remote = ["dep:agent-client-protocol-http", "dep:covalence-lib-webtransport", "d
 
 [dependencies]
 covalence-lib-process.workspace = true
+covalence-lib-serde.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["io", "std"] }
 tokio = { version = "1.53", features = ["macros", "time"] }
 agent-client-protocol = "5.10.0"
@@ -23,6 +24,7 @@ covalence-lib-webtransport = { workspace = true, optional = true, features = ["w
 tokio-util = { version = "0.7.19", optional = true, features = ["compat"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 covalence-app-relay.workspace = true
