@@ -655,6 +655,53 @@ list only after all checks pass. The callback decides how to validate
 the schema, compare journal records and check application identities or
 required payloads. Use `VerifiedCas.get` to check a payload by CID.
 
+### Sandboxes and tasks
+
+`covalence.tasks` has the records that name a sandbox, or a task that runs
+in a sandbox of its own, and the lifecycle both share. Each record checks
+its fields and works with `put_typed` and `get_typed`.
+
+```pycon
+>>> from covalence import Cas
+>>> from covalence.cas import put_typed
+>>> from covalence.tasks import Environment, Event, Harness, Lifecycle
+>>> from covalence.tasks import Policy, ResolvedTask, Startup, TaskRoot, TaskSpec
+>>> from datetime import UTC, datetime
+>>> store = Cas.memory()
+>>> startup = put_typed(store, Startup("/workspace", setup=["make", "deps"]))
+>>> policy = put_typed(store, Policy(cpu_millis=2000, memory_mib=4096))
+>>> image = store.put_value("an image record")
+>>> environment = put_typed(store, Environment(image, startup, policy))
+>>> harness = put_typed(store, Harness(store.put(b"program"), store.put(b"{}")))
+>>> spec = put_typed(store, TaskSpec(environment, harness))
+>>> run = TaskRoot(spec)  # A random nonce: keep the root to retry this run.
+>>> run.cid() == TaskRoot(spec).cid()
+False
+>>> task = ResolvedTask.load(store, put_typed(store, run))
+>>> task.startup.setup
+('make', 'deps')
+>>> state = Lifecycle(run.cid())
+>>> expiry = datetime(2026, 1, 31, tzinfo=UTC)
+>>> state.apply(Event.requested(run.cid(), "ready", expires_at=expiry))
+>>> state.state
+'queued'
+>>> state.apply(Event.settled("ready"))
+>>> state.state
+'ready'
+
+```
+
+- `Lifecycle.admit` says whether a request is new or repeats the last one,
+  and raises `ConflictError` if the state does not allow it.
+- `View` is the current state as JSON for clients.
+- `TaskHistory(store, id)` appends events. Open its returned head with
+  `TaskHistory(store, id, head)` to replay or with
+  `covalence.events.EventIndex(store, head)` to inspect the ordered links.
+- Use `Policy.model_validate` for extended launch requirements such as a
+  GPU or persistent mount.
+- A CID is a name, not a permission. Check that a caller can use a sandbox
+  or task before looking it up.
+
 ### Directory snapshots on Unix
 
 `import_snapshot` and `export_snapshot` work with any synchronous `CasClient`.
@@ -1036,6 +1083,8 @@ covalence.SqliteError: attempt to write a readonly database (8)
     encoding fails an integrity check.
   - `SchemaError` (also a `ValueError`) when a typed record fails schema
     validation or cannot round-trip through DRISL on write.
+  - `covalence.tasks.ConflictError` when a sandbox's or task's state does not
+    allow a request or event.
   - `StoreError` (also an `OSError`) when a store's storage fails;
   - `DeniedError` and `UnavailableError` specialize `StoreError` for access
     failures and outages. They also inherit `PermissionError` and

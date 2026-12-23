@@ -13,6 +13,7 @@ mod object_index;
 mod prolly;
 mod records;
 mod stream;
+mod tasks;
 
 use std::sync::Arc;
 
@@ -33,6 +34,10 @@ pub use host::HostStorage;
 pub use object_index::ObjectIndex;
 pub use prolly::ProllyMap;
 pub use records::{inspect_cas_record, read_git_repo_projection, read_sqlite_graph};
+pub use tasks::{
+    Lifecycle, decode_task_record, encode_task_record, new_sandbox_root, new_task_root, parse_view,
+    task_sandbox_root,
+};
 
 /// The largest whole number JavaScript numbers hold exactly: 2^53 - 1.
 const MAX_LEN: u64 = (1 << 53) - 1;

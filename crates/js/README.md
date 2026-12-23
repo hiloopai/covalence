@@ -47,7 +47,7 @@ empty.
   the CID of some bytes.
 
 Objects of the `Cas`, `MemoryLruCache`, `Hasher`, `Verifier`, `DigestAccumulator`,
-`ProllyMap` and `ObjectIndex` classes hold WebAssembly memory. Call
+`ProllyMap`, `ObjectIndex` and `TaskLifecycle` classes hold WebAssembly memory. Call
 `free()` when done with one.
 
 ## Caching
@@ -145,6 +145,37 @@ try {
   pages per index and 32 levels below the root. Supply entry limits when
   browsing large collections.
 
+## Sandboxes and tasks
+
+The records that name a sandbox, or a task that runs in a sandbox of its
+own, are plain objects with `{ "/": "<cid>" }` links.
+
+```js
+const run = newTaskRoot(specCid); // Keep it to retry this run.
+const { cid, bytes } = encodeTaskRecord("task", run);
+const state = new TaskLifecycle(cid);
+try {
+  if (state.admit("ready")) {
+    const expiresAt = "2026-01-31T00:00:00Z";
+    state.apply({ kind: "requested", root: { "/": cid }, state: "ready", expiresAt });
+  }
+  state.state; // "queued"
+} finally {
+  state.free();
+}
+```
+
+- `encodeTaskRecord` and `decodeTaskRecord` check every field of the kind of
+  record you name. The bytes and CIDs are those of the Rust library.
+- `taskSandboxRoot` gives the root of a task's own sandbox. `newSandboxRoot`
+  names a standalone one.
+- `TaskLifecycle` computes the state from events in order. It throws a
+  `"conflict"` error for a request or event the state does not allow.
+- `parseTaskView` checks a JSON view and rejects positions outside the
+  JavaScript safe integer range. Use the event index's position and link
+  for streaming.
+- Authorize access before using a CID.
+
 ## Measuring a Stream
 
 After initializing the package, feed `Uint8Array` chunks to the accumulator
@@ -196,6 +227,7 @@ what it is about. Match on `code`; messages may change.
 | `"unsupported"` | `UnsupportedError` | The CID's hash or digest length is not supported |
 | `"store"` | `StoreError` | The host storage threw, or gave an answer of the wrong type or size |
 | `"io"` | `IoError` | A body errored, had too few or too many bytes, or a chunk that is not a `Uint8Array` |
+| `"conflict"` | `ConflictError` | A `TaskLifecycle` does not allow the request or event in its current state |
 
 Where the host or a body threw, the error's `cause` is the value it threw.
 A `getStream` body that fails its check errors with `"integrity"` (another

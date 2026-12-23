@@ -23,10 +23,12 @@ const ERRORS: &str = r#"
  * - `"store"`: the host storage failed or gave an answer it should not
  *   have. `"StoreError"`.
  * - `"io"`: a body failed, or had too few or too many bytes. `"IoError"`.
+ * - `"conflict"`: a lifecycle does not allow the change in its current state.
+ *   `"ConflictError"`.
  *
  * Where the host or a body threw, `cause` is the value it threw.
  */
-export type ErrorCode = "invalid" | "integrity" | "unsupported" | "store" | "io";
+export type ErrorCode = "invalid" | "integrity" | "unsupported" | "store" | "io" | "conflict";
 "#;
 
 /// What an error is about: its JavaScript `code` and `name`.
@@ -42,6 +44,8 @@ pub(crate) enum Code {
     Store,
     /// A body failed or had the wrong length.
     Io,
+    /// The current state does not allow the change.
+    Conflict,
 }
 
 impl Code {
@@ -52,6 +56,7 @@ impl Code {
             Code::Unsupported => "unsupported",
             Code::Store => "store",
             Code::Io => "io",
+            Code::Conflict => "conflict",
         }
     }
 
@@ -62,6 +67,7 @@ impl Code {
             Code::Unsupported => "UnsupportedError",
             Code::Store => "StoreError",
             Code::Io => "IoError",
+            Code::Conflict => "ConflictError",
         }
     }
 }

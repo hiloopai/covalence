@@ -32,6 +32,12 @@ pub mod websocket;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", transparent)]
+// `string & {}` accepts any name while editors still suggest the known ones.
+#[cfg_attr(
+    feature = "typescript",
+    derive(tsify::Tsify),
+    tsify(type = "\"wt\" | \"ws\" | (string & {})")
+)]
 pub struct Transport(Cow<'static, str>);
 
 impl Transport {
@@ -60,6 +66,7 @@ impl From<String> for Transport {
 /// A service that a ready sandbox or task offers, such as its agent.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Service {
     /// The name to connect to.
     pub name: String,

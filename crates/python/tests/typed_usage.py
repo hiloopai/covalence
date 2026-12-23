@@ -43,6 +43,7 @@ from covalence.cas import (
     walk_blocks,
 )
 from covalence.files import ChunkedFile
+from covalence.tasks import Event, Lifecycle, TaskRoot
 
 
 def use_config(path: Path) -> None:
@@ -238,3 +239,11 @@ def use_chunked_files(store: CasClient, budget: int) -> None:
         assert_type(decode_typed(cid, encoded, ChunkedFile), ChunkedFile)
     graph = walk_blocks(client, [cid], max_blocks=4, max_bytes=1024)
     assert_type(graph, Iterator[tuple[Cid, bytes]])
+
+
+def use_tasks(store: CasClient, spec: Cid) -> None:
+    root = TaskRoot(spec)
+    assert_type(get_typed(store, put_typed(store, root), TaskRoot), TaskRoot | None)
+    state = Lifecycle(root.cid())
+    assert_type(state.admit("ready"), bool)
+    state.apply(Event.requested(root.cid(), "ready"))

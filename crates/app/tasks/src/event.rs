@@ -24,6 +24,7 @@ use crate::{Error, EventRef, ItemRef, Record, RootId, Timestamp, invalid};
 )]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub enum Goal {
     /// Running and able to accept work.
     Ready,
@@ -49,6 +50,7 @@ pub enum Goal {
 )]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub enum Reason {
     /// A caller stopped it.
     Stopped,
@@ -76,6 +78,7 @@ pub enum Reason {
 )]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub enum State {
     /// A start, wake or suspend is pending.
     Queued,
@@ -99,6 +102,7 @@ pub enum State {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub enum Event<Id> {
     /// A caller asked for a state.
     Requested {
@@ -114,6 +118,7 @@ pub enum Event<Id> {
         reason: Option<Reason>,
         /// When it expires. Only the first request has one.
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", tsify(type = "string"))]
         expires_at: Option<Timestamp>,
     },
     /// The provider confirmed a requested state.
@@ -127,26 +132,32 @@ pub enum Event<Id> {
     /// The provider confirmed an extended lease.
     Renewed {
         /// New deadline, strictly later than the previous one.
+        #[cfg_attr(feature = "typescript", tsify(type = "string"))]
         expires_at: Timestamp,
     },
     /// One turn started in a ready task.
     Began {
         /// Consecutive turn number, starting at one.
+        #[cfg_attr(feature = "typescript", tsify(type = "number"))]
         turn: NonZeroU32,
         /// The prompt or input.
+        #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
         input: ItemRef,
     },
     /// A running turn ended.
     Finished {
         /// Turn being completed.
+        #[cfg_attr(feature = "typescript", tsify(type = "number"))]
         turn: NonZeroU32,
         /// Final answer, absent for an interrupted or failed turn.
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
         output: Option<ItemRef>,
     },
     /// An item was attached.
     Linked {
         /// The item.
+        #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
         item: ItemRef,
     },
 }
@@ -466,19 +477,23 @@ impl<Id: RootId> Lifecycle<Id> {
     deny_unknown_fields,
     bound(serialize = "Id: Serialize", deserialize = "Id: Deserialize<'de>")
 )]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct View<Id> {
     /// The sandbox or task.
     pub id: Id,
     /// The current state.
     pub state: State,
     /// When it expires.
+    #[cfg_attr(feature = "typescript", tsify(type = "string"))]
     pub expires_at: Timestamp,
     /// Whether it can be suspended.
     pub can_suspend: bool,
     /// The services it offers.
     pub services: Vec<Service>,
     /// The latest stored event.
+    #[cfg_attr(feature = "typescript", tsify(type = "string"))]
     pub head: EventRef,
     /// The place of that event in the log.
+    #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub position: std::num::NonZeroU64,
 }

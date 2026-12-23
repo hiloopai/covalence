@@ -17,6 +17,7 @@ mod maps;
 mod snapshot;
 mod sqlite;
 mod streams;
+mod tasks;
 #[cfg(unix)]
 mod tree;
 mod vfs;
@@ -1813,6 +1814,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlob>()?;
     m.add_class::<PyBlobFact>()?;
     sqlite::add(m)?;
+    tasks::add(m)?;
     config::add(m)?;
     digest::add(m)?;
     history::add(m)?;

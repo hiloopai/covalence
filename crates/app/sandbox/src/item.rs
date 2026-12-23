@@ -14,10 +14,13 @@ use crate::{ContentRef, Error, ItemRef, Record, SchemaRef, invalid};
 /// Files, reports and links to other systems all have this shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Item {
     /// The schema of the data.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub schema: SchemaRef,
     /// The data.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub data: ContentRef,
 }
 
@@ -72,8 +75,11 @@ impl Attachments {
 
 #[derive(Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 struct Attachment {
+    #[cfg_attr(feature = "typescript", tsify(type = "string"))]
     name: RelativeName,
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     item: ItemRef,
 }
 

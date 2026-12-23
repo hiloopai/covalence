@@ -25,6 +25,7 @@ lean-graph-session.workspace = true
 lean-graph-analyze.workspace = true
 serde_json.workspace = true
 blake3.workspace = true
+covalence-app-tasks = { workspace = true, features = ["history"] }
 covalence-blob-trait.workspace = true
 covalence-blob-verify.workspace = true
 covalence-cas-car.workspace = true

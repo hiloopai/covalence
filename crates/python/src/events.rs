@@ -27,7 +27,7 @@ fn missing_event(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     Ok(class.bind(py).clone())
 }
 
-fn error(e: Error) -> PyErr {
+pub(super) fn error(e: Error) -> PyErr {
     match e {
         Error::Record { source } => clients::cas_error(source),
         Error::Map { source } => maps::error(source),

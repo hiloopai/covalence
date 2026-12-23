@@ -12,8 +12,11 @@ documentation = "https://docs.rs/covalence-app-tasks"
 [features]
 default = ["history"]
 history = ["dep:covalence-cas-history"]
+typescript = ["dep:tsify", "dep:wasm-bindgen", "covalence-app-sandbox/typescript", "covalence-lib-webtransport/typescript"]
 
 [dependencies]
+tsify = { workspace = true, optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 covalence-app-sandbox.workspace = true
 covalence-cas-history = { workspace = true, optional = true }
 covalence-lib-webtransport.workspace = true

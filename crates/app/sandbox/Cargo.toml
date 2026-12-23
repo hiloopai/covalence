@@ -10,11 +10,14 @@ publish = true
 documentation = "https://docs.rs/covalence-app-sandbox"
 
 [features]
+typescript = ["dep:tsify", "dep:wasm-bindgen"]
 default = ["host"]
 host = ["covalence-lib-process/host", "dep:tokio", "dep:tempfile"]
 
 [dependencies]
 covalence-lib-process.workspace = true
+tsify = { workspace = true, optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 chrono.workspace = true
 covalence-lib-serde.workspace = true
 covalence-lib-webtransport.workspace = true

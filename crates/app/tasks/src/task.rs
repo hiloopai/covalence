@@ -13,11 +13,14 @@ use crate::{
 /// The program that does a task's work, usually an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Harness {
     /// The files of the program.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub package: ContentRef,
     /// Its public configuration. Never link a secret: anyone who can read the
     /// task can read this.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub config: ContentRef,
 }
 
@@ -29,12 +32,16 @@ impl Record for Harness {
 /// The inputs of a task. Any number of tasks can share one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct TaskSpec {
     /// What the task's sandbox starts from.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub environment: EnvironmentRef,
     /// The program that does the work.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub harness: HarnessRef,
     /// Items for the harness, by name.
+    #[cfg_attr(feature = "typescript", tsify(type = "Attachment[]"))]
     pub attachments: Attachments,
 }
 
@@ -49,11 +56,14 @@ impl Record for TaskSpec {
 /// same task. A new nonce makes another run of the same spec.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", tag = "kind", rename = "task")]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct TaskRoot {
     /// The task's inputs.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub spec: SpecRef,
     /// Random bytes that tell runs of one spec apart.
     #[serde(with = "serde_bytes")]
+    #[cfg_attr(feature = "typescript", tsify(type = "Uint8Array"))]
     pub nonce: [u8; 16],
 }
 

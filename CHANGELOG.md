@@ -23,6 +23,7 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Rust `covalence-app-tasks` tracks task lifecycles and turns using the verified event index.
 - Rust `covalence-app-relay` relays agent streams to processes, sandbox providers and authenticated tunnels.
 - Rust `covalence-app-acp` connects Agent Client Protocol clients to supervised processes, WebTransport and WebSocket. Its session helpers start and restore any agent that implements `Harness`, with presets for Codex, Claude Code, Pi and OpenCode.
+- JavaScript and Python check sandbox and task records and track numbered turns. Python can persist and replay a task through the shared event index.
 
 ## [0.1.0-dev.20] - 2026-12-21
 

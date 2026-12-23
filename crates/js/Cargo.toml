@@ -14,7 +14,10 @@ crate-type = ["cdylib"]
 
 # The bindings exist only on wasm32; on other targets the crate is empty.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono.workspace = true
 blake3.workspace = true
+covalence-app-tasks = { workspace = true, features = ["typescript"] }
+serde-wasm-bindgen = "0.6"
 covalence-blob-verify.workspace = true
 covalence-cas-client.workspace = true
 covalence-lib-cache.workspace = true
@@ -28,6 +31,7 @@ covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 futures-util = { version = "0.3.34", default-features = false }
 js-sys = "0.3.107"
+serde_json.workspace = true
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.80"
 wasm-streams = "0.7.1"

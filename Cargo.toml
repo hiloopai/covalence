@@ -124,6 +124,7 @@ repository = "https://github.com/hiloopai/covalence"
 publish = false
 
 [workspace.dependencies]
+tsify = { version = "0.5.8", default-features = false, features = ["js"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 lean-graph-model = { package = "covalence-lean-graph-model", path = "crates/lean/graph/model" }

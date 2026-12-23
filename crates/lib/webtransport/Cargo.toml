@@ -12,12 +12,15 @@ publish = true
 documentation = "https://docs.rs/covalence-lib-webtransport"
 
 [features]
+typescript = ["dep:tsify", "dep:wasm-bindgen"]
 default = ["webtransport", "websocket"]
 framing = ["dep:futures-util", "dep:tokio-util"]
 webtransport = ["framing", "dep:wtransport", "dep:tokio", "dep:covalence-lib-error"]
 websocket = ["framing", "dep:axum", "dep:tokio"]
 
 [dependencies]
+tsify = { workspace = true, optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 covalence-lib-serde.workspace = true
 covalence-lib-error = { workspace = true, optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"], optional = true }

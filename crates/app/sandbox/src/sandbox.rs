@@ -19,12 +19,16 @@ use crate::{
 /// Everything a sandbox starts from. Any number of sandboxes can share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Environment {
     /// The container image.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub image: ImageRef,
     /// The files and setup command of the workspace.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub startup: StartupRef,
     /// The resources and network access requested.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub policy: PolicyRef,
 }
 
@@ -36,14 +40,18 @@ impl Record for Environment {
 /// How a workspace is prepared before a sandbox is ready.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Startup {
     /// The working directory. Inputs are staged relative to it.
+    #[cfg_attr(feature = "typescript", tsify(type = "string"))]
     pub cwd: AbsolutePath,
     /// A command to run in the working directory once the inputs are staged.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", tsify(type = "string[]"))]
     pub setup: Option<Argv>,
     /// Files and directory trees to stage. A Git checkout is one kind of
     /// input, so a workspace can have several or none.
+    #[cfg_attr(feature = "typescript", tsify(type = "Attachment[]"))]
     pub inputs: Attachments,
 }
 
@@ -92,13 +100,17 @@ impl FromStr for Hostname {
     deny_unknown_fields,
     rename_all = "kebab-case"
 )]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Policy {
     /// The CPU limit in thousandths of one core.
+    #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub cpu_millis: NonZeroU32,
     /// The memory limit in MiB.
+    #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub memory_mib: NonZeroU32,
     /// The hosts the sandbox can reach over HTTPS. Unless internet access is requested, other traffic is denied,
     /// apart from what the host itself provides.
+    #[cfg_attr(feature = "typescript", tsify(type = "string[]"))]
     pub https_hosts: BTreeSet<Hostname>,
     /// Additional requirements. Absent for a basic isolated environment.
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
@@ -168,14 +180,18 @@ impl Workspace {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", tag = "kind", rename = "sandbox")]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct SandboxRoot {
     /// What the sandbox starts from.
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub environment: EnvironmentRef,
     /// The task that controls the sandbox, if it belongs to one.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", tsify(type = "DaslLink"))]
     pub task: Option<TaskId>,
     /// Random bytes that tell sandboxes of one environment apart.
     #[serde(with = "serde_bytes")]
+    #[cfg_attr(feature = "typescript", tsify(type = "Uint8Array"))]
     pub nonce: [u8; 16],
 }
 

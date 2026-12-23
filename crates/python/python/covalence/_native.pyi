@@ -1,6 +1,7 @@
 import builtins
 import enum
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import datetime
 from os import PathLike
 from pathlib import Path
 from types import GenericAlias
@@ -43,28 +44,41 @@ __all__ = [
     "ChunkedFile",
     "Cid",
     "Codec",
+    "ConflictError",
     "DeniedError",
     "DigestAccumulator",
     "DigestResult",
+    "Environment",
     "Error",
+    "Event",
     "EventIndex",
+    "Harness",
     "Hash",
     "IntegrityError",
+    "Item",
     "Kv",
     "LeanExport",
     "LeanGraphDatabase",
     "LeanGraphView",
+    "Lifecycle",
     "MemoryLruCache",
     "MissingEventError",
     "NoopCache",
     "OciChecker",
+    "Policy",
     "ProllyMap",
+    "ResolvedTask",
+    "SandboxRoot",
     "SchemaError",
     "SqliteConnection",
     "SqliteCursor",
     "SqliteDatabase",
     "SqliteError",
+    "Startup",
     "StoreError",
+    "TaskHistory",
+    "TaskRoot",
+    "TaskSpec",
     "Tree",
     "TreeSnapshot",
     "UnavailableError",
@@ -73,6 +87,7 @@ __all__ = [
     "Verdict",
     "VerifiedCas",
     "Vfs",
+    "View",
     "WriteBatch",
     "__version__",
     "config",
@@ -1220,6 +1235,402 @@ class EventIndex:
         schema, application identities and any required linked payloads.
         Keep callback effects local until replay succeeds.
         """
+
+_Goal: TypeAlias = Literal["ready", "suspended", "closed"]
+_State: TypeAlias = Literal["queued", "ready", "suspended", "closed"]
+_Reason: TypeAlias = Literal["stopped", "expired", "failed", "lost"]
+
+class ConflictError(Error):
+    """The current state does not allow the change."""
+
+@final
+class Environment:
+    """Name everything a sandbox starts from."""
+    def __new__(cls, image: Cid, startup: Cid, policy: Cid) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def image(self) -> Cid:
+        """The container image record."""
+    @property
+    def startup(self) -> Cid:
+        """The startup plan."""
+    @property
+    def policy(self) -> Cid:
+        """The resource and network policy."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Startup:
+    """Describe how a workspace is prepared before a sandbox is ready.
+
+    Inputs map relative paths to items. They are staged in cwd, then setup
+    runs there without a shell. No path repeats or contains another.
+    """
+    def __new__(cls, cwd: str, *, setup: Sequence[str] | None = None, inputs: Mapping[str, Cid] | None = None) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def cwd(self) -> str:
+        """The absolute working directory."""
+    @property
+    def setup(self) -> tuple[str, ...] | None:
+        """The setup program and its arguments, or None."""
+    @property
+    def inputs(self) -> Mapping[str, Cid]:
+        """The input items by relative path."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Policy:
+    """Ask for resources and network access. A host can grant less.
+
+    Both limits are positive. Hosts are lowercase DNS names. Use
+    model_validate for additional launch requirements.
+    """
+    def __new__(cls, *, cpu_millis: int, memory_mib: int, https_hosts: Sequence[str] = ...) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def cpu_millis(self) -> int:
+        """The CPU limit in thousandths of one core."""
+    @property
+    def memory_mib(self) -> int:
+        """The memory limit in MiB."""
+    @property
+    def https_hosts(self) -> tuple[str, ...]:
+        """The hosts reachable over HTTPS, in byte order."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class SandboxRoot:
+    """Name one sandbox. Its CID is the sandbox ID.
+
+    Without a nonce, a random one makes a new sandbox. Keep the record and
+    use it again to retry.
+    """
+    def __new__(cls, environment: Cid, *, task: Cid | None = None, nonce: bytes | None = None) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def environment(self) -> Cid:
+        """The environment the sandbox starts from."""
+    @property
+    def task(self) -> Cid | None:
+        """The task that controls the sandbox, or None."""
+    @property
+    def nonce(self) -> bytes:
+        """The 16 bytes that tell sandboxes of one environment apart."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Harness:
+    """Link a program that does a task's work and its public configuration.
+
+    Never link a secret. Anyone who can read the task can read these.
+    """
+    def __new__(cls, package: Cid, config: Cid) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def package(self) -> Cid:
+        """The program's files."""
+    @property
+    def config(self) -> Cid:
+        """The program's public configuration."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class TaskSpec:
+    """Describe a task's inputs. Any number of tasks can share one spec."""
+    def __new__(cls, environment: Cid, harness: Cid, attachments: Mapping[str, Cid] | None = None) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def environment(self) -> Cid:
+        """The environment of the task's sandbox."""
+    @property
+    def harness(self) -> Cid:
+        """The program that does the work."""
+    @property
+    def attachments(self) -> Mapping[str, Cid]:
+        """The attached items by relative path."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class TaskRoot:
+    """Name one run of a spec. Its CID is the task ID.
+
+    Without a nonce, a random one makes a new run. Keep the record and use
+    it again to retry.
+    """
+    def __new__(cls, spec: Cid, *, nonce: bytes | None = None) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    def sandbox(self, environment: Cid) -> SandboxRoot:
+        """Return the root of the task's own sandbox.
+
+        Pass the environment that the task's spec links.
+        """
+    @property
+    def spec(self) -> Cid:
+        """The task's spec."""
+    @property
+    def nonce(self) -> bytes:
+        """The 16 bytes that tell runs of one spec apart."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Item:
+    """Link data to the schema that says how to read it."""
+    def __new__(cls, schema: Cid, data: Cid) -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def schema(self) -> Cid:
+        """The schema of the data."""
+    @property
+    def data(self) -> Cid:
+        """The data."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Event:
+    """Record one change to a sandbox or task.
+
+    Fields that the kind of event does not have are None.
+    """
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @staticmethod
+    def requested(root: Cid, state: _Goal, *, reason: _Reason | None = None, expires_at: datetime | None = None, epoch: int = 0) -> Event:
+        """Ask for "ready", "suspended" or "closed".
+
+        Closing requires a reason.
+        The initial request needs a timezone-aware deadline.
+        Increment epoch on each wake.
+        """
+    @staticmethod
+    def settled(state: _Goal, *, epoch: int = 0) -> Event:
+        """Report that the provider reached a requested state."""
+    @staticmethod
+    def began(turn: int, input: Cid) -> Event:
+        """Begin the next numbered turn with its input."""
+    @staticmethod
+    def finished(turn: int, output: Cid | None = None) -> Event:
+        """Finish a running turn with an optional answer."""
+    @staticmethod
+    def renewed(expires_at: datetime) -> Event:
+        """Record a confirmed lease extension."""
+    @staticmethod
+    def linked(item: Cid) -> Event:
+        """Report an attached item."""
+    @property
+    def kind(self) -> Literal["requested", "settled", "linked", "began", "finished", "renewed"]:
+        """The kind of lifecycle change."""
+    @property
+    def root(self) -> Cid | None:
+        """The sandbox or task of a request."""
+    @property
+    def state(self) -> _Goal | None:
+        """The state requested or settled."""
+    @property
+    def reason(self) -> _Reason | None:
+        """Why a request closes."""
+    @property
+    def expires_at(self) -> datetime | None:
+        """The requested or renewed deadline in UTC."""
+    @property
+    def item(self) -> Cid | None:
+        """The attached item."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class Lifecycle:
+    """Compute the state of one sandbox or task from its events in order.
+
+    One request is pending at a time. Closing overtakes a pending request and
+    takes effect at once. Closed is final.
+    """
+    def __new__(cls, root: Cid) -> Self: ...
+    def admit(self, state: _Goal) -> bool:
+        """Return whether a request for a state is new, or repeats the last one.
+
+        Append nothing for a repeat. Raise ConflictError if it is not allowed.
+        """
+    def apply(self, event: Event) -> None:
+        """Apply the next event.
+
+        Raise ConflictError and change nothing if the state does not allow it.
+        When a late settled event is refused, release what it allocated.
+        """
+    @property
+    def root(self) -> Cid:
+        """The sandbox or task."""
+    @property
+    def state(self) -> _State | None:
+        """The current state, or None before the first request."""
+    @property
+    def turns(self) -> int:
+        """Number of turns started."""
+    @property
+    def epoch(self) -> int:
+        """Number of wakes requested."""
+    @property
+    def active(self) -> int | None:
+        """The running turn, or None."""
+    @property
+    def requested(self) -> _Goal | None:
+        """The last state asked for, or None before the first request."""
+    @property
+    def is_settled(self) -> bool:
+        """Whether the provider confirmed the last request."""
+    @property
+    def reason(self) -> _Reason | None:
+        """Why it closed, or None."""
+    @property
+    def expires_at(self) -> datetime | None:
+        """When it expires, in UTC, or None before the first request."""
+    @property
+    def items(self) -> tuple[Cid, ...]:
+        """The attached items, in order and without repeats."""
+
+@final
+class TaskHistory:
+    """Open a pinned task event index or start an empty one."""
+    def __new__(cls, cas: Cas, root: Cid, head: Cid | None = None) -> Self: ...
+    @property
+    def head(self) -> Cid:
+        """The index root, readable by covalence.events.EventIndex."""
+    @property
+    def lifecycle(self) -> Lifecycle:
+        """An independent copy of the lifecycle at this head."""
+    def append(self, event: Event) -> Cid:
+        """Store a change and return the new index root."""
+
+@final
+class View:
+    """Read and write what a client sees of a sandbox or task, as JSON over HTTP.
+
+    Services are (name, transports) pairs. A transport is "wt" for
+    WebTransport, "ws" for WebSocket or another name that the host uses.
+    Links are CID text in the JSON.
+    """
+    def __new__(cls, id: Cid, state: _State, *, expires_at: datetime, can_suspend: bool, services: Sequence[tuple[str, Sequence[str]]], head: Cid, position: int) -> Self: ...
+    @staticmethod
+    def from_json(text: str) -> View:
+        """Parse JSON. Unknown and missing fields raise ValueError."""
+    def to_json(self) -> str:
+        """The JSON text."""
+    @property
+    def id(self) -> Cid:
+        """The sandbox or task."""
+    @property
+    def state(self) -> _State:
+        """The current state."""
+    @property
+    def expires_at(self) -> datetime:
+        """When it expires, in UTC."""
+    @property
+    def can_suspend(self) -> bool:
+        """Whether it can be suspended."""
+    @property
+    def services(self) -> list[tuple[str, list[str]]]:
+        """The services it offers, with the transports each accepts."""
+    @property
+    def head(self) -> Cid:
+        """The latest stored event."""
+    @property
+    def position(self) -> int:
+        """The place of that event in the log."""
+    def __eq__(self, other: object, /) -> bool: ...
+
+@final
+class ResolvedTask:
+    """A task with every record its specification links, read before it starts."""
+    @staticmethod
+    def load(cas: Cas, task: Cid) -> ResolvedTask:
+        """Read a task and check each record against its link and schema.
+
+        The image, the harness content, and the schema and data of each item
+        only need to exist. A missing block raises StoreError. A corrupt block
+        or a link to another kind of record raises IntegrityError.
+        """
+    @property
+    def root(self) -> TaskRoot:
+        """The task's root."""
+    @property
+    def sandbox(self) -> SandboxRoot:
+        """The root of the task's sandbox."""
+    @property
+    def spec(self) -> TaskSpec:
+        """The task's spec."""
+    @property
+    def harness(self) -> Harness:
+        """The spec's harness."""
+    @property
+    def environment(self) -> Environment:
+        """The spec's environment."""
+    @property
+    def startup(self) -> Startup:
+        """The environment's startup plan."""
+    @property
+    def policy(self) -> Policy:
+        """The environment's policy."""
 
 @final
 class ProllyMap:

@@ -19,20 +19,24 @@ use crate::{
 /// Accelerator allocation in the provider's vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Gpu {
     /// Accelerator model.
     pub model: String,
     /// Number of devices.
+    #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub count: NonZeroU32,
 }
 
 /// Storage whose lifetime is independent of the sandbox.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Mount {
     /// Logical volume grant. Never interpret this as a path on the host.
     pub volume: String,
     /// Absolute location in the guest.
+    #[cfg_attr(feature = "typescript", tsify(type = "string"))]
     pub target: AbsolutePath,
     /// Forbid writes through this mount.
     pub read_only: bool,
@@ -41,9 +45,11 @@ pub struct Mount {
 /// Additional launch requirements. A provider must refuse unsupported ones.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub struct Requirements {
     /// Guest writable disk capacity in GiB, excluding mounts.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub disk_gib: Option<NonZeroU32>,
     /// Accelerator allocation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,6 +65,7 @@ pub struct Requirements {
     pub mounts: Vec<Mount>,
     /// Maximum idle time, independent of the absolute lease deadline.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub idle_seconds: Option<NonZeroU32>,
     /// Allow reuse of a clean prepared environment. False requires fresh setup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -67,6 +74,7 @@ pub struct Requirements {
     /// Prefix each name with its owner, as in `example.com/region`. A provider
     /// must refuse a name it does not enforce.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "typescript", tsify(type = "Record<string, string>"))]
     pub extensions: BTreeMap<String, String>,
 }
 
