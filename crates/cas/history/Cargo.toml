@@ -11,7 +11,7 @@ documentation = "https://docs.rs/covalence-cas-history"
 
 [dependencies]
 covalence-cas-memory.workspace = true
-covalence-cas-prolly.workspace = true
+covalence-cas-prolly = { workspace = true, default-features = false }
 covalence-cas-trait.workspace = true
 covalence-lib-cid.workspace = true
 covalence-lib-dasl.workspace = true

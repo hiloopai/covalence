@@ -25,6 +25,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Rust `covalence-app-acp` connects Agent Client Protocol clients to supervised processes, WebTransport and WebSocket. Its session helpers start and restore any agent that implements `Harness`, with presets for Codex, Claude Code, Pi and OpenCode.
 - JavaScript and Python check sandbox and task records and track numbered turns. Python can persist and replay a task through the shared event index.
 
+### Fixed
+
+- Rust `covalence-cas-history` and `covalence-app-tasks` no longer pull in
+  SQLite through Prolly maps. Applications can use their own SQLite bindings.
+
 ## [0.1.0-dev.20] - 2026-12-21
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.20)
