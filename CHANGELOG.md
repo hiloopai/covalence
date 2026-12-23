@@ -15,6 +15,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust `covalence-lib-webtransport` frames bounded text streams and selects WebTransport or WebSocket before data is sent.
+
 ## [0.1.0-dev.20] - 2026-12-21
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.20)

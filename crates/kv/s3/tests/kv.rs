@@ -271,7 +271,7 @@ fn response(status: &str, body: &str) -> String {
 
 #[test]
 fn async_spans_separate_uploads_connections_and_retries_without_request_data() {
-    use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing_subscriber::{filter::filter_fn, fmt::format::FmtSpan, layer::SubscriberExt};
 
     // Tracing callsite registration is shared with all other threads in the process.
     if std::env::var_os(child::CHILD).is_none() {
@@ -287,30 +287,48 @@ fn async_spans_separate_uploads_connections_and_retries_without_request_data() {
         .with_span_events(FmtSpan::CLOSE)
         .with_ansi(false)
         .with_writer(log.reopen().unwrap())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+        .finish()
+        // The test server logs the requests it receives.
+        .with(filter_fn(|metadata| !metadata.target().starts_with("s3s")));
+    // For every thread: a span that closes where there is no subscriber never
+    // lets its parent close, and connections can finish on a runtime thread.
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    // A connection that a request started but did not need finishes on its own,
+    // and keeps the request's span open until then.
+    let wait_for = |what: &str, found: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let spans = fs::read_to_string(log.path()).unwrap();
+            if found(&spans) {
+                return spans;
+            }
+            assert!(Instant::now() < deadline, "no {what}:\n{spans}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
     let object = b"private-object";
     let value = "private-value";
     assert!(block_on(store.aput_new(object, value.into())).unwrap());
     let (_, stream) = block_on(store.aget_stream(object)).unwrap().unwrap();
     // GET stops at headers, even with the body still live.
-    let spans = fs::read_to_string(log.path()).unwrap();
-    assert!(
-        spans
-            .lines()
-            .any(|line| line.contains("http.request.method=\"GET\"")
-                && line.contains("http.response.status_code=200"))
-    );
+    wait_for("closed GET span", &|spans| {
+        spans.lines().any(|line| {
+            line.contains("http.request.method=\"GET\"")
+                && line.contains("http.response.status_code=200")
+                && !line.contains("s3.connect")
+        })
+    });
     drop(stream);
     for _ in 0..5 {
         assert_eq!(block_on(store.aget(object)).unwrap().unwrap(), value);
     }
-    let spans = fs::read_to_string(log.path()).unwrap();
-    let connects: Vec<_> = spans
-        .lines()
-        .filter(|line| line.contains("s3.connect"))
-        .collect();
-    assert_eq!(connects.len(), server.accepted.load(Ordering::Relaxed));
+    let connects = |spans: &str| -> Vec<String> {
+        let lines = spans.lines().filter(|line| line.contains("s3.connect"));
+        lines.map(str::to_owned).collect()
+    };
+    let connects = connects(&wait_for("span for each connection", &|spans| {
+        connects(spans).len() == server.accepted.load(Ordering::Relaxed)
+    }));
     assert!(connects.len() < server.answered.lock().unwrap().len());
     assert!(connects[0].contains("s3.put_object"));
     assert!(connects.iter().all(|line| line.contains("s3.http.request")));

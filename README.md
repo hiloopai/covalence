@@ -177,6 +177,10 @@ Formats:
 - [`crates/sqlite/search`](crates/sqlite/search/README.md): full-text search
   over allowlisted fields, with read-only snapshots on a CAS. Experimental.
 
+Agent infrastructure
+
+- [`crates/lib/webtransport`](crates/lib/webtransport/README.md) frames bounded text streams and selects WebTransport or WebSocket before data is sent.
+
 Bindings:
 
 - [`crates/python`](crates/python/README.md): the `covalence` Python package.

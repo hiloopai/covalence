@@ -1,0 +1,36 @@
+[package]
+name = "covalence-lib-webtransport"
+description = "WebTransport and WebSocket framing and connection selection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["webtransport", "quic", "http3"]
+categories = ["network-programming", "asynchronous"]
+publish = true
+documentation = "https://docs.rs/covalence-lib-webtransport"
+
+[features]
+default = ["webtransport", "websocket"]
+framing = ["dep:futures-util", "dep:tokio-util"]
+webtransport = ["framing", "dep:wtransport", "dep:tokio", "dep:covalence-lib-error"]
+websocket = ["framing", "dep:axum", "dep:tokio"]
+
+[dependencies]
+covalence-lib-serde.workspace = true
+covalence-lib-error = { workspace = true, optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"], optional = true }
+wtransport = { version = "0.7.2", optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["io", "sink", "std"], optional = true }
+tokio-util = { version = "0.7.19", features = ["codec", "compat"], optional = true }
+tokio = { version = "1.53", features = ["time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.53.2", features = ["macros", "rt", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
