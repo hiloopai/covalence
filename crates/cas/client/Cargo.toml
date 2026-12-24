@@ -26,9 +26,13 @@ covalence-lib-cid.workspace = true
 covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
+covalence-lib-telemetry.workspace = true
 
 [dev-dependencies]
 covalence-cas-memory.workspace = true
+pollster = "1.0.1"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [lints]
 workspace = true

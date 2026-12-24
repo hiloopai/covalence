@@ -36,6 +36,7 @@ covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
 covalence-lib-rand.workspace = true
+covalence-lib-telemetry.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 tempfile = { workspace = true, optional = true }
@@ -46,6 +47,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 covalence-cas-memory.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.53", features = ["macros", "rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [package.metadata.docs.rs]
 features = ["gateway"]

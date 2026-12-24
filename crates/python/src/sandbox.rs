@@ -8,7 +8,7 @@ use std::{
 };
 
 use covalence_app_sandbox::{
-    self as sandboxes, Attachments, Link, Record,
+    self as sandboxes, Attachments, Link, Record, Traced,
     capabilities::{self, Continuity, Requirements},
     gateway,
     launch::{self, LaunchOption, Name},
@@ -22,7 +22,9 @@ use covalence_lib_python::pyo3::{
     types::{PyBytes, PyDict, PyFrozenSet, PyMapping, PyMappingProxy, PyTuple, PyType},
 };
 
-use crate::{Class, PyCid, PyValue, clients, count, errors, fail, mapping, raise_as, to_native};
+use crate::{
+    Class, PyCid, PyValue, clients, count, errors, fail, mapping, raise_as, telemetry, to_native,
+};
 
 pub(crate) fn error(error: sandboxes::Error) -> PyErr {
     match error {
@@ -429,6 +431,16 @@ create_exception!(
     "The outcome of the call is unknown. Repeat it with the same name."
 );
 
+/// The class that [`failed`] raises.
+fn class(error: &provider::Error) -> &'static str {
+    match error {
+        provider::Error::Config { .. } => "ValueError",
+        provider::Error::Unsupported { .. } => "UnsupportedOptionsError",
+        error if error.is_refusal() => "SandboxRefusedError",
+        _ => "SandboxUnavailableError",
+    }
+}
+
 fn failed(error: provider::Error) -> PyErr {
     let message = error.to_string();
     Python::attach(|py| {
@@ -464,13 +476,13 @@ fn options(names: BTreeSet<String>) -> PyResult<BTreeSet<LaunchOption>> {
     options.collect()
 }
 
-const HEALTH: [(&str, Health); 6] = [
-    ("starting", Health::Starting),
-    ("up", Health::Up),
-    ("suspending", Health::Suspending),
-    ("suspended", Health::Suspended),
-    ("ended", Health::Ended),
-    ("missing", Health::Missing),
+const HEALTH: [Health; 6] = [
+    Health::Starting,
+    Health::Up,
+    Health::Suspending,
+    Health::Suspended,
+    Health::Ended,
+    Health::Missing,
 ];
 
 const KEPT: [(&str, Continuity); 2] =
@@ -549,8 +561,8 @@ impl Status {
     #[new]
     #[pyo3(signature = (health, *, endpoints=None))]
     fn new(health: &str, endpoints: Option<BTreeMap<NonZeroU16, String>>) -> PyResult<Self> {
-        let known = HEALTH.iter().find(|(name, _)| *name == health);
-        let (_, health) = known.ok_or_else(|| fail("expected the health of a sandbox"))?;
+        let known = HEALTH.iter().find(|known| known.as_str() == health);
+        let health = known.ok_or_else(|| fail("expected the health of a sandbox"))?;
         Ok(Self(provider::Status {
             health: *health,
             endpoints: endpoints.unwrap_or_default(),
@@ -560,8 +572,7 @@ impl Status {
     /// Whether the sandbox runs.
     #[getter]
     fn health(&self) -> &'static str {
-        let known = HEALTH.iter().find(|(_, health)| *health == self.0.health);
-        known.expect("every health has a name").0
+        self.0.health.as_str()
     }
 
     /// The URL of each exposed port.
@@ -784,9 +795,9 @@ struct NativeProvider {
 }
 
 impl NativeProvider {
-    fn new(inner: impl SandboxProvider + 'static) -> PyResult<Self> {
+    fn new(inner: impl SandboxProvider + 'static, name: &'static str) -> PyResult<Self> {
         Ok(Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(Traced::new(inner, name).with_error_type(class)),
             runtime: runtime()?,
         })
     }
@@ -796,7 +807,8 @@ impl NativeProvider {
         py: Python<'_>,
         call: impl Future<Output = Result<T, provider::Error>> + Send,
     ) -> PyResult<T> {
-        py.detach(|| self.runtime.block_on(call)).map_err(failed)
+        let result = py.detach(|| self.runtime.block_on(call));
+        telemetry::interrupted(result.map_err(failed))
     }
 }
 
@@ -894,7 +906,7 @@ impl Gateway {
         if let Some(keeps) = suspend {
             inner = inner.with_suspend(continuity(keeps)?);
         }
-        Ok(PyClassInitializer::from(NativeProvider::new(inner)?).add_subclass(Self))
+        Ok(PyClassInitializer::from(NativeProvider::new(inner, "gateway")?).add_subclass(Self))
     }
 }
 
@@ -952,7 +964,7 @@ impl Docker {
             docker = docker.with_store(clients::store(store), seconds(setup_timeout)?);
         }
         let docker = Arc::new(docker);
-        let provider = NativeProvider::new(docker.clone())?;
+        let provider = NativeProvider::new(docker.clone(), "docker")?;
         Ok(PyClassInitializer::from(provider).add_subclass(Self(docker)))
     }
 

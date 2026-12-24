@@ -6,10 +6,12 @@ pub mod exchange;
 pub mod file;
 #[cfg(feature = "records")]
 pub mod record;
+mod traced;
 mod walk;
 
 pub use batch::WriteBatch;
 pub use file::ChunkedFile;
+pub use traced::Traced;
 pub use walk::{BlockWalk, WalkError};
 
 use covalence_cas_trait::{

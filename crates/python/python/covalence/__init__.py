@@ -36,6 +36,8 @@ from ._native import (
     Vfs,
     __version__,
     digest_fileobj,
+    instrument_telemetry,
+    uninstrument_telemetry,
 )
 
 
@@ -93,6 +95,8 @@ __all__ = [
     "__version__",
     "config",
     "digest_fileobj",
+    "instrument_telemetry",
+    "uninstrument_telemetry",
 ]
 
 if _os.name == "posix":

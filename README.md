@@ -185,6 +185,7 @@ Agent infrastructure
 
 - [`crates/lib/webtransport`](crates/lib/webtransport/README.md) frames bounded text streams and selects WebTransport or WebSocket before data is sent.
 - [`crates/lib/process`](crates/lib/process/README.md) supervises process groups and provides portable commands and pipes.
+- [`crates/lib/telemetry`](crates/lib/telemetry/README.md) gives store and sandbox operations the same `tracing` spans in Rust and Python.
 - [`crates/app/sandbox`](crates/app/sandbox/README.md) launches one portable sandbox spec with Docker, an HTTP gateway or your own provider.
 - [`crates/app/tasks`](crates/app/tasks/README.md) tracks task lifecycles and turns using the verified event index.
 - [`crates/app/relay`](crates/app/relay/README.md) relays agent streams to processes, sandbox providers and authenticated tunnels.

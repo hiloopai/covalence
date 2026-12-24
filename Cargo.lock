@@ -1476,6 +1476,7 @@ dependencies = [
  "covalence-lib-process",
  "covalence-lib-rand",
  "covalence-lib-serde",
+ "covalence-lib-telemetry",
  "covalence-lib-webtransport",
  "futures-core",
  "futures-io",
@@ -1485,6 +1486,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "tsify",
  "wasm-bindgen",
 ]
@@ -1638,10 +1641,14 @@ dependencies = [
  "covalence-lib-data",
  "covalence-lib-error",
  "covalence-lib-serde",
+ "covalence-lib-telemetry",
  "derive-where",
  "futures-util",
  "ipld-core",
+ "pollster",
  "serde_ipld_dagcbor",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2830,6 +2837,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-lib-telemetry"
+version = "0.1.0-dev.21"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "covalence-lib-term"
 version = "0.1.0-dev.21"
 dependencies = [
@@ -3027,6 +3042,7 @@ dependencies = [
  "covalence-lib-data",
  "covalence-lib-python",
  "covalence-lib-sqlite",
+ "covalence-lib-telemetry",
  "covalence-oci-build",
  "covalence-oci-spec",
  "covalence-sqlite-cas",

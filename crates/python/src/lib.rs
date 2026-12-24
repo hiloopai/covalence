@@ -22,6 +22,7 @@ mod snapshot;
 mod sqlite;
 mod streams;
 mod tasks;
+mod telemetry;
 #[cfg(unix)]
 mod tree;
 mod vfs;
@@ -47,6 +48,7 @@ use covalence_lib_cid::{Bdasl, Blake3, Cid, Cid64, Codec, Fact, Format, HashFn, 
 use covalence_lib_dasl::{Builder, DecodeProfile, Error, Event, Value};
 use covalence_lib_data::Bytes;
 use covalence_lib_python::pyo3;
+use covalence_lib_telemetry::{Operation, operation};
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     intern,
@@ -57,7 +59,10 @@ use pyo3::{
     },
 };
 
-use crate::errors::{Class, raise, raise_as};
+use crate::{
+    errors::{Class, raise, raise_as},
+    telemetry::run,
+};
 
 /// Bad input, as `ValueError`.
 fn fail(error: impl std::fmt::Display) -> PyErr {
@@ -1062,15 +1067,23 @@ impl PyCas {
             .into_iter()
             .map(|(k, v)| (Bytes::from_owner(k), v.inner.clone()))
             .collect();
-        py.detach(|| covalence_cas_prolly::Map::build(self.inner.clone(), entries))
-            .map(|map| map.root().into())
-            .map_err(maps::error)
+        let put = || {
+            py.detach(|| covalence_cas_prolly::Map::build(self.inner.clone(), entries))
+                .map(|map| map.root().into())
+                .map_err(maps::error)
+        };
+        run(py, operation!("cas.put_map", CAS), put, |_, _| {})
     }
 
     /// Read a checked path in a Prolly map, returning None for an absent key.
     fn map_get(&self, py: Python<'_>, root: &PyCid, key: &[u8]) -> PyResult<Option<PyValue>> {
         let map = covalence_cas_prolly::Map::open(self.inner.clone(), root.dasl()?);
-        maps::get(py, &map, key)
+        run(
+            py,
+            operation!("cas.map_get", CAS),
+            || maps::get(py, &map, key),
+            |span, value| span.hit(value.is_some()),
+        )
     }
 
     /// Read all checked history map rows in key order.
@@ -1303,7 +1316,10 @@ impl PyCas {
     ///
     /// Checks that the store keeps the data under that CID.
     fn put(&self, py: Python<'_>, data: PyBackedBytes) -> PyResult<PyCid> {
-        let key = self.store(py, Bytes::from_owner(data))?;
+        let span = operation!("cas.put", CAS);
+        span.bytes(data.len() as u64);
+        let put = || self.store(py, Bytes::from_owner(data));
+        let key = run(py, span, put, |_, _| {})?;
         Ok(PyCid { inner: key.into() })
     }
 
@@ -1314,20 +1330,28 @@ impl PyCas {
     /// error, some blocks may be stored.
     fn put_many(&self, py: Python<'_>, values: Vec<PyBackedBytes>) -> PyResult<Vec<PyCid>> {
         let values: Vec<Bytes> = values.into_iter().map(Bytes::from_owner).collect();
-        let claims: Vec<Blake3> = py.detach(|| {
-            values
-                .iter()
-                .map(|value| *Fact::<Blake3>::of(value.clone()).claim())
+        let span = operation!("cas.put_many", CAS);
+        if span.is_recording() {
+            span.batch(values.len());
+            span.bytes(values.iter().map(|value| value.len() as u64).sum());
+        }
+        let put = || {
+            let claims: Vec<Blake3> = py.detach(|| {
+                values
+                    .iter()
+                    .map(|value| *Fact::<Blake3>::of(value.clone()).claim())
+                    .collect()
+            });
+            let keys = py.detach(|| self.inner.put_many(values)).map_err(raise)?;
+            keys.into_iter()
+                .zip(claims)
+                .map(|(key, claim)| {
+                    check_key(key, claim)?;
+                    Ok(PyCid { inner: key.into() })
+                })
                 .collect()
-        });
-        let keys = py.detach(|| self.inner.put_many(values)).map_err(raise)?;
-        keys.into_iter()
-            .zip(claims)
-            .map(|(key, claim)| {
-                check_key(key, claim)?;
-                Ok(PyCid { inner: key.into() })
-            })
-            .collect()
+        };
+        run(py, span, put, |_, _| {})
     }
 
     /// Store the DRISL encoding of `value` and return its DRISL CID.
@@ -1346,7 +1370,9 @@ impl PyCas {
         let data = py
             .detach(|| value.inner.encode_with_profile(profile))
             .map_err(raise)?;
-        let key = self.store(py, data.into())?;
+        let span = operation!("cas.put_value", CAS);
+        span.bytes(data.len() as u64);
+        let key = run(py, span, || self.store(py, data.into()), |_, _| {})?;
         PyCid::new_cid(Multicodec::DAG_CBOR, key.hash(), key.digest())
     }
 
@@ -1360,11 +1386,16 @@ impl PyCas {
     /// - `Cas.kv` over `Kv.s3` streams the file; other stores read it into
     ///   memory.
     fn put_file(&self, py: Python<'_>, path: PathBuf) -> PyResult<PyCid> {
-        let (mut file, claim, len) = py.detach(|| hash_file(&path))?;
-        let key = py
-            .detach(|| self.inner.put_from(claim, &mut file, len))
-            .map_err(raise)?;
-        check_key(key, claim)?;
+        let put = || {
+            let (mut file, claim, len) = py.detach(|| hash_file(&path))?;
+            let key = py
+                .detach(|| self.inner.put_from(claim, &mut file, len))
+                .map_err(raise)?;
+            check_key(key, claim)?;
+            Ok((key, len))
+        };
+        let span = operation!("cas.put_file", CAS);
+        let (key, _) = run(py, span, put, |span, (_, len)| span.bytes(*len))?;
         Ok(PyCid { inner: key.into() })
     }
 
@@ -1397,7 +1428,9 @@ impl PyCas {
         max_bytes: u64,
         expected_length: Option<u64>,
     ) -> PyResult<PyCid> {
-        let key = streams::upload(py, self.inner.as_ref(), file, max_bytes, expected_length)?;
+        let store = self.inner.as_ref();
+        let put = || streams::upload(py, store, file, max_bytes, expected_length);
+        let key = run(py, operation!("cas.put_fileobj", CAS), put, |_, _| {})?;
         Ok(PyCid { inner: key.into() })
     }
 
@@ -1430,30 +1463,36 @@ impl PyCas {
             .key()?
             .raw_blake3()
             .ok_or_else(|| fail(format!("{} is not a BLAKE3 CID", cid.inner)))?;
-        let mut reader = Chunks {
-            iter: chunks.try_iter()?.unbind(),
-            chunk: None,
-            offset: 0,
-            left: length,
-            error: None,
-        };
-        // No read asks past the last byte, so check that nothing follows it here.
-        if length == 0 {
-            reader.end()?;
-        }
-        let result = py.detach(|| self.inner.put_from(claim, &mut reader, length));
-        if let Some(source) = reader.error.take() {
-            return match result {
-                Err(error @ covalence_cas_trait::Error::Backend { .. }) => {
-                    let error = raise(error);
-                    error.set_cause(py, Some(source));
-                    Err(error)
-                }
-                _ => Err(source),
+        let put = || {
+            let mut reader = Chunks {
+                iter: chunks.try_iter()?.unbind(),
+                chunk: None,
+                offset: 0,
+                left: length,
+                error: None,
             };
-        }
-        let key = result.map_err(raise)?;
-        check_key(key, claim)?;
+            // No read asks past the last byte, so check that nothing follows it here.
+            if length == 0 {
+                reader.end()?;
+            }
+            let result = py.detach(|| self.inner.put_from(claim, &mut reader, length));
+            if let Some(source) = reader.error.take() {
+                return match result {
+                    Err(error @ covalence_cas_trait::Error::Backend { .. }) => {
+                        let error = raise(error);
+                        error.set_cause(py, Some(source));
+                        Err(error)
+                    }
+                    _ => Err(source),
+                };
+            }
+            let key = result.map_err(raise)?;
+            check_key(key, claim)?;
+            Ok(key)
+        };
+        let span = operation!("cas.put_from", CAS);
+        span.bytes(length);
+        let key = run(py, span, put, |_, _| {})?;
         Ok(PyCid { inner: key.into() })
     }
 
@@ -1473,17 +1512,20 @@ impl PyCas {
         path: PathBuf,
     ) -> PyResult<Option<u64>> {
         let cid = cid.key()?;
-        let (mut temp, permissions) = py.detach(|| temp_beside(&path))?;
-        let len = py
-            .detach(|| self.inner.get_to(&cid, temp.as_file_mut()))
-            .map_err(raise)?;
-        if len.is_some() {
-            py.detach(|| {
-                temp.as_file().set_permissions(permissions)?;
-                temp.persist(&path).map_err(|error| error.error)
-            })?;
-        }
-        Ok(len)
+        let get = || {
+            let (mut temp, permissions) = py.detach(|| temp_beside(&path))?;
+            let len = py
+                .detach(|| self.inner.get_to(&cid, temp.as_file_mut()))
+                .map_err(raise)?;
+            if len.is_some() {
+                py.detach(|| {
+                    temp.as_file().set_permissions(permissions)?;
+                    temp.persist(&path).map_err(|error| error.error)
+                })?;
+            }
+            Ok(len)
+        };
+        run(py, operation!("cas.get_file", CAS), get, size)
     }
 
     /// Write a block to a binary file object, checking its CID and byte limits.
@@ -1514,14 +1556,9 @@ impl PyCas {
         expected_length: Option<u64>,
     ) -> PyResult<Option<u64>> {
         let cid = cid.key()?;
-        streams::download(
-            py,
-            self.inner.as_ref(),
-            &cid,
-            writer,
-            max_bytes,
-            expected_length,
-        )
+        let store = self.inner.as_ref();
+        let get = || streams::download(py, store, &cid, writer, max_bytes, expected_length);
+        run(py, operation!("cas.get_to", CAS), get, size)
     }
 
     /// The bytes under `cid`, checked against it, or None if missing.
@@ -1531,7 +1568,8 @@ impl PyCas {
         cid: PyRef<'_, PyCid>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let cid = cid.key()?;
-        let fact = py.detach(|| self.inner.get_fact(&cid)).map_err(raise)?;
+        let get = || py.detach(|| self.inner.get_fact(&cid)).map_err(raise);
+        let fact = run(py, operation!("cas.get", CAS), get, fact_size)?;
         Ok(fact.map(|fact| PyBytes::new(py, fact.bytes())))
     }
 
@@ -1548,7 +1586,8 @@ impl PyCas {
         cids: Vec<PyRef<'_, PyCid>>,
         #[pyo3(from_py_with = count)] max_bytes: u64,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
-        clients::get_many(py, cids, |keys| self.inner.get_facts(keys, max_bytes))
+        let span = || operation!("cas.get_many", CAS);
+        clients::get_many(py, span, cids, |keys| self.inner.get_facts(keys, max_bytes))
     }
 
     /// Whether the store holds bytes for `cid`, without checking their integrity.
@@ -1558,7 +1597,10 @@ impl PyCas {
     /// - `Cas.memory` looks the bytes up in memory.
     fn has(&self, py: Python<'_>, cid: PyRef<'_, PyCid>) -> PyResult<bool> {
         let cid = cid.key()?;
-        py.detach(|| self.inner.has(&cid)).map_err(raise)
+        let has = || py.detach(|| self.inner.has(&cid)).map_err(raise);
+        run(py, operation!("cas.has", CAS), has, |span, hit| {
+            span.hit(*hit)
+        })
     }
 
     /// Those of `cids` the store lacks, in order, as `has` finds them.
@@ -1567,7 +1609,10 @@ impl PyCas {
             .iter()
             .map(|cid| cid.key())
             .collect::<PyResult<Vec<_>>>()?;
-        let missing = py.detach(|| self.inner.missing(&keys)).map_err(raise)?;
+        let span = operation!("cas.missing", CAS);
+        span.batch(keys.len());
+        let missing = || py.detach(|| self.inner.missing(&keys)).map_err(raise);
+        let missing = run(py, span, missing, |_, _| {})?;
         Ok(missing
             .into_iter()
             .map(|key| PyCid { inner: key.into() })
@@ -1579,13 +1624,15 @@ impl PyCas {
     /// None if missing. No store checks sizes yet.
     fn size(&self, py: Python<'_>, cid: PyRef<'_, PyCid>) -> PyResult<Option<u64>> {
         let cid = cid.key()?;
-        py.detach(|| self.inner.size(&cid)).map_err(raise)
+        let get = || py.detach(|| self.inner.size(&cid)).map_err(raise);
+        run(py, operation!("cas.size", CAS), get, size)
     }
 
     /// The unchecked size in bytes of the value under `cid`, or None if missing.
     fn size_unchecked(&self, py: Python<'_>, cid: PyRef<'_, PyCid>) -> PyResult<Option<u64>> {
         let cid = cid.key()?;
-        py.detach(|| self.inner.size_unchecked(&cid)).map_err(raise)
+        let get = || py.detach(|| self.inner.size_unchecked(&cid)).map_err(raise);
+        run(py, operation!("cas.size_unchecked", CAS), get, size)
     }
 
     /// Up to `length` bytes from `start`, as the store vouches for them.
@@ -1611,9 +1658,13 @@ impl PyCas {
         length: u64,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let cid = cid.key()?;
-        let data = py
-            .detach(|| self.inner.get_range(&cid, start, length))
-            .map_err(raise)?;
+        let get = || {
+            py.detach(|| self.inner.get_range(&cid, start, length))
+                .map_err(raise)
+        };
+        let data = run(py, operation!("cas.get_range", CAS), get, |span, data| {
+            span.block(data.as_ref().map(|data| data.len() as u64))
+        })?;
         Ok(data.map(|data| PyBytes::new(py, &data)))
     }
 
@@ -1626,16 +1677,24 @@ impl PyCas {
         length: u64,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let cid = cid.key()?;
-        let data = py
-            .detach(|| self.inner.get_range_unchecked(&cid, start, length))
-            .map_err(raise)?;
+        let get = || {
+            py.detach(|| self.inner.get_range_unchecked(&cid, start, length))
+                .map_err(raise)
+        };
+        let data = run(
+            py,
+            operation!("cas.get_range_unchecked", CAS),
+            get,
+            |span, data| span.block(data.as_ref().map(|data| data.len() as u64)),
+        )?;
         Ok(data.map(|data| PyBytes::new(py, &data)))
     }
 
     /// The bytes under `cid` as a checked `BlobFact` for `cid`, or None if missing.
     fn get_fact(&self, py: Python<'_>, cid: PyRef<'_, PyCid>) -> PyResult<Option<Py<PyBlobFact>>> {
         let cid = cid.key()?;
-        let fact = py.detach(|| self.inner.get_fact(&cid)).map_err(raise)?;
+        let get = || py.detach(|| self.inner.get_fact(&cid)).map_err(raise);
+        let fact = run(py, operation!("cas.get_fact", CAS), get, fact_size)?;
         fact.map(|fact| PyBlobFact::new(py, fact)).transpose()
     }
 
@@ -1662,6 +1721,19 @@ impl PyCas {
         check_key(key, claim)?;
         Ok(key)
     }
+}
+
+/// The provider name of [`PyCas`] in its spans.
+const CAS: &str = "cas";
+
+/// Record a read that returned only a size.
+fn size(span: &Operation, size: &Option<u64>) {
+    span.block(*size);
+}
+
+/// Record a read of a whole checked block.
+fn fact_size(span: &Operation, fact: &Option<Fact>) {
+    span.block(fact.as_ref().map(|fact| fact.bytes().len() as u64));
 }
 
 /// The bytes of a Python iterable of chunks, read as exactly `left` more
@@ -1833,6 +1905,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     oci::add(m)?;
     sandbox::add(m)?;
     tasks::add(m)?;
+    telemetry::add(m)?;
     config::add(m)?;
     digest::add(m)?;
     history::add(m)?;

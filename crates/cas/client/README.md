@@ -52,6 +52,7 @@ assert!(graph.next_block(&client)?.is_none());
   Give each upstream authority its own cache. A hit bypasses fresh
   upstream access and availability checks. Use [`StoreCache`] for
   a writable local store such as SQLite.
+- [`Traced`] records a `tracing` span for each operation of a store.
 - [`ChunkedFile`] names an ordered list of separately stored blocks.
   Its default DRISL map has `type = "covalence.chunked-file.v1"`, a byte count
   `size`, 32 digest bytes `sha256` and a list of raw BLAKE3 links

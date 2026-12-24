@@ -116,6 +116,7 @@ __all__ = [
     "digest_fileobj",
     "event_key",
     "get_export",
+    "instrument_telemetry",
     "lean_graph_extract",
     "lean_olean_facts",
     "link",
@@ -126,6 +127,7 @@ __all__ = [
     "sandbox_name",
     "store_recipe",
     "subject_key",
+    "uninstrument_telemetry",
     "verify_closure",
     "walk_blocks",
 ]
@@ -508,6 +510,24 @@ def digest_fileobj(
     >>> from covalence import digest_fileobj
     >>> digest_fileobj(BytesIO(b'hello'), algorithms='blake3', max_len=5).len
     5
+    """
+
+def instrument_telemetry(*, tracer: object | None = None) -> None:
+    """Record a span for each store and sandbox call with OpenTelemetry.
+
+    Spans go to `tracer`, or else to the "covalence" tracer of the global
+    provider, which logfire.configure() sets too. Each one is a child of the
+    caller's current span. The README lists the spans and their attributes.
+
+    This applies to the whole process. Calling it again replaces the tracer and
+    never duplicates a span. It needs the opentelemetry-api package, and raises
+    ImportError without it.
+    """
+
+def uninstrument_telemetry() -> None:
+    """Stop recording spans, for example between tests.
+
+    Spans that are open still end. Does nothing if nothing is recorded.
     """
 
 @final

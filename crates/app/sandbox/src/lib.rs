@@ -8,6 +8,7 @@ pub mod item;
 pub mod launch;
 pub mod provider;
 pub mod sandbox;
+mod traced;
 
 #[cfg(all(feature = "host", unix))]
 mod docker;
@@ -16,6 +17,7 @@ pub use docker::{Docker, DockerChild};
 
 pub use covalence_cas_client::record::{Error, Link, Record, Reference};
 pub use item::{Attachments, Item, RelativeName};
+pub use traced::Traced;
 
 /// UTC instant used for provider leases.
 pub type Timestamp = chrono::DateTime<chrono::Utc>;

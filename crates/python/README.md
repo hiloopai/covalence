@@ -1351,6 +1351,49 @@ covalence.SqliteError: attempt to write a readonly database (8)
     operation, such as hashing with an unknown function.
 - A local file that cannot be read or written raises `OSError`.
 
+## Tracing calls
+
+`instrument_telemetry()` records an [OpenTelemetry](https://opentelemetry.io/docs/concepts/signals/traces/)
+span for each store and sandbox call. It uses the global tracer provider, or
+the `tracer` you pass, and needs the `opentelemetry-api` package:
+
+```pycon
+>>> from covalence import instrument_telemetry, uninstrument_telemetry
+>>> from opentelemetry.sdk.trace import TracerProvider
+>>> from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+>>> from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+>>> exporter, provider = InMemorySpanExporter(), TracerProvider()
+>>> provider.add_span_processor(SimpleSpanProcessor(exporter))
+>>> instrument_telemetry(tracer=provider.get_tracer("app"))
+>>> Cas.memory().get(Cid.of(b"absent"))
+>>> uninstrument_telemetry()
+>>> [span] = exporter.get_finished_spans()
+>>> span.name, span.attributes["covalence.hit"], span.attributes["covalence.outcome"]
+('cas.get', False, 'ok')
+
+```
+
+With [Logfire](https://logfire.pydantic.dev/), call `logfire.configure()` and
+then `covalence.instrument_telemetry()`.
+
+- Spans are named after the method: `cas.*` for `Cas`, `VerifiedCas` and
+  `CachedCas`, `cas.flush` for `WriteBatch`, `cas.get_typed` and `cas.put_typed`,
+  and `sandbox.*` for `Gateway` and `Docker`. `info`, `stats` and `capabilities`
+  have none.
+- One call is one span, however many blocks it reads. Calls that a Python
+  client, reader or writer makes back into Covalence are its children.
+- A span is a child of the caller's current one, also through `AsyncCas`.
+- `covalence.provider` is the class in lowercase. `covalence.outcome` is `ok`,
+  `error` or `cancelled`, and `error.type` names the exception. A read that
+  `AsyncCas` abandons still ends with its own outcome.
+- An argument that is refused before the call starts has no span. The span of
+  `get_typed` ends before your schema validates the record.
+- [The full list of attributes](https://github.com/hiloopai/covalence/blob/main/crates/lib/telemetry/README.md)
+  has sizes, hits and the resources of a launch. No span has CIDs, content, keys,
+  paths, commands, variables, tokens or error messages.
+- An exception in the tracer goes to `sys.unraisablehook` and never fails the
+  call.
+
 ## Developing
 
 - `glu build` builds the `covalence` wheel into `target/glu/wheels/`.

@@ -14,12 +14,14 @@ use covalence_lib_python::pyo3::{
     pybacked::PyBackedBytes,
     types::{PyBytes, PyDict, PyList, PyString},
 };
+use covalence_lib_telemetry::{Operation, operation};
 
 use crate::{
     PyCas, PyCid, PyValue,
     cache::{PyMemoryLruCache, PyNoopCache},
     errors::Class,
     fail, raise, raise_as,
+    telemetry::{provider, run},
 };
 
 fn client_error(source: PyErr) -> Error {
@@ -201,8 +203,15 @@ impl Cas for PythonClient {
     }
 }
 
+/// The size of each block of a batch, or None if missing.
+fn sizes(facts: &[Option<Fact>]) -> impl Iterator<Item = Option<u64>> {
+    let size = |fact: &Fact| fact.bytes().len() as u64;
+    facts.iter().map(move |fact| fact.as_ref().map(size))
+}
+
 pub(crate) fn get_many<'py>(
     py: Python<'py>,
+    span: impl FnOnce() -> Operation,
     cids: Vec<PyRef<'_, PyCid>>,
     read: impl FnOnce(&[Cid]) -> Result<Vec<Option<Fact>>, Error> + Send,
 ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
@@ -210,7 +219,14 @@ pub(crate) fn get_many<'py>(
         .iter()
         .map(|cid| cid.key())
         .collect::<PyResult<Vec<_>>>()?;
-    let facts = py.detach(|| read(&keys)).map_err(cas_error)?;
+    let span = span();
+    span.batch(keys.len());
+    let facts = run(
+        py,
+        span,
+        || py.detach(|| read(&keys)).map_err(cas_error),
+        |span, facts| span.blocks(sizes(facts)),
+    )?;
     Ok(facts
         .into_iter()
         .map(|fact| fact.map(|f| PyBytes::new(py, f.bytes())))
@@ -283,17 +299,29 @@ impl PyVerifiedCas {
 
     /// Store data and require its exact raw BLAKE3 write receipt.
     #[pyo3(signature=(data, /))]
-    fn put(&self, py: Python<'_>, data: PyBackedBytes) -> PyResult<PyCid> {
-        py.detach(|| self.0.put(Bytes::from_owner(data)))
-            .map(cid)
-            .map_err(cas_error)
+    fn put(slf: &Bound<'_, Self>, data: PyBackedBytes) -> PyResult<PyCid> {
+        let (py, store) = (slf.py(), &slf.get().0);
+        let span = operation!("cas.put", provider(slf));
+        span.bytes(data.len() as u64);
+        let put = || {
+            py.detach(|| store.put(Bytes::from_owner(data)))
+                .map(cid)
+                .map_err(cas_error)
+        };
+        run(py, span, put, |_, _| {})
     }
 
     /// Verify returned bytes against the requested CID, or return None.
     #[pyo3(signature=(cid, /))]
-    fn get<'py>(&self, py: Python<'py>, cid: &PyCid) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    fn get<'py>(slf: &Bound<'py, Self>, cid: &PyCid) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (py, store) = (slf.py(), &slf.get().0);
         let key = cid.key()?;
-        let data = py.detach(|| self.0.get(&key)).map_err(cas_error)?;
+        let data = run(
+            py,
+            operation!("cas.get", provider(slf)),
+            || py.detach(|| store.get(&key)).map_err(cas_error),
+            |span, data| span.block(data.as_ref().map(|data| data.len() as u64)),
+        )?;
         Ok(data.map(|bytes| PyBytes::new(py, &bytes)))
     }
     /// Read verified blocks in order, returning None for missing entries.
@@ -308,13 +336,16 @@ impl PyVerifiedCas {
         cids: Vec<PyRef<'_, PyCid>>,
         #[pyo3(from_py_with = crate::count)] max_bytes: u64,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
+        let span = || operation!("cas.get_many", provider(slf));
         if !slf.is_exact_instance_of::<Self>() && !slf.is_exact_instance_of::<PyCachedCas>() {
             // An inherited batch method must respect a subclass's get implementation.
             let client = PythonClient(slf.clone().into_any().unbind());
-            return get_many(slf.py(), cids, |keys| client.singles(keys, max_bytes));
+            return get_many(slf.py(), span, cids, |keys| client.singles(keys, max_bytes));
         }
         let store = &slf.get().0;
-        get_many(slf.py(), cids, |keys| store.get_facts(keys, max_bytes))
+        get_many(slf.py(), span, cids, |keys| {
+            store.get_facts(keys, max_bytes)
+        })
     }
 }
 
@@ -391,7 +422,12 @@ impl PyWriteBatch {
     /// Finish writing before calling flush. A failed flush retains the pending
     /// blocks and does not authorize publication.
     fn flush(&self, py: Python<'_>) -> PyResult<usize> {
-        py.detach(|| self.0.flush()).map_err(cas_error)
+        run(
+            py,
+            operation!("cas.flush", "writebatch"),
+            || py.detach(|| self.0.flush()).map_err(cas_error),
+            |span, blocks| span.batch(*blocks),
+        )
     }
 }
 
@@ -450,8 +486,9 @@ fn _put_record(
     profile: &str,
 ) -> PyResult<PyCid> {
     let profile = profile_for(profile)?;
+    let span = operation!("cas.put_typed", provider(&client));
     let store = store(client);
-    py.detach(|| {
+    let put = || {
         if value.inner != validated.inner {
             return Err(raise_as(
                 Class::Schema,
@@ -462,9 +499,17 @@ fn _put_record(
             .inner
             .encode_with_profile(profile)
             .map_err(|error| raise_as(Class::Schema, error))?;
+        let size = encoded.len() as u64;
         let raw = covalence_cas_client::put_verified(&store, encoded.into()).map_err(cas_error)?;
-        Ok(Cid::<Bdasl>::from(raw).with_codec(Codec::Drisl).into())
-    })
+        Ok((Cid::<Bdasl>::from(raw).with_codec(Codec::Drisl), size))
+    };
+    let (cid, _) = run(
+        py,
+        span,
+        || py.detach(put),
+        |span, (_, size)| span.bytes(*size),
+    )?;
+    Ok(cid.into())
 }
 
 #[pyfunction]
@@ -477,10 +522,15 @@ fn _get_record(
 ) -> PyResult<Option<PyValue>> {
     let profile = profile_for(profile)?;
     let key = key(cid)?;
+    let span = operation!("cas.get_typed", provider(&client));
     let store = store(client);
-    let record = py
-        .detach(|| covalence_cas_client::get_drisl(&store, key, profile))
-        .map_err(cas_error)?;
+    let get = || covalence_cas_client::get_drisl(&store, key, profile);
+    let record = run(
+        py,
+        span,
+        || py.detach(get).map_err(cas_error),
+        |span, record| span.hit(record.is_some()),
+    )?;
     Ok(record.map(|inner| PyValue { inner }))
 }
 

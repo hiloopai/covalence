@@ -31,6 +31,20 @@ pub enum Health {
     Missing,
 }
 
+impl Health {
+    /// The name in lowercase, such as `up`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Up => "up",
+            Self::Suspending => "suspending",
+            Self::Suspended => "suspended",
+            Self::Ended => "ended",
+            Self::Missing => "missing",
+        }
+    }
+}
+
 /// What a provider reports about one sandbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -141,6 +155,17 @@ impl Error {
             self,
             Self::Invalid { .. } | Self::Unsupported { .. } | Self::Refused { .. }
         )
+    }
+
+    /// The variant in lowercase, such as `refused`. It says nothing private.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Config { .. } => "config",
+            Self::Invalid { .. } => "invalid",
+            Self::Unsupported { .. } => "unsupported",
+            Self::Refused { .. } => "refused",
+            Self::Unavailable { .. } => "unavailable",
+        }
     }
 
     pub(crate) fn refused(reason: impl Into<String>) -> Self {

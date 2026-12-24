@@ -1,0 +1,19 @@
+[package]
+name = "covalence-lib-telemetry"
+description = "One tracing span for each Covalence operation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/covalence-lib-telemetry"
+publish = true
+
+[dependencies]
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

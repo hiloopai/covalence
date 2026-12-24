@@ -27,6 +27,8 @@ from covalence import (
     Value,
     config,
     digest_fileobj,
+    instrument_telemetry,
+    uninstrument_telemetry,
 )
 from covalence.cache import Cache, CacheStats, MemoryLruCache, NoopCache, cached
 from covalence.cas import (
@@ -55,6 +57,7 @@ from covalence.oci import (
 from covalence.refs import Head, MemoryRefs, Refs, S3Refs, SqliteRefs
 from covalence.sandbox import Gateway, Providers, SandboxProvider, SandboxSpec
 from covalence.tasks import Event, Lifecycle, TaskRoot
+from opentelemetry.trace import Tracer
 
 
 def use_config(path: Path) -> None:
@@ -310,3 +313,9 @@ def use_builds(store: CasClient, refs: Refs, context: Path) -> None:
     builds = Builds(store, refs, "images/")
     assert_type(builds.find(recipe), Build | None)
     assert_type(builds.ensure(recipe, builder).image, str)
+
+
+def use_telemetry(tracer: Tracer) -> None:
+    instrument_telemetry()
+    instrument_telemetry(tracer=tracer)
+    assert_type(uninstrument_telemetry(), None)

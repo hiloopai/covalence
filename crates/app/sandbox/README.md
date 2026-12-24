@@ -183,6 +183,13 @@ it for portable records and capabilities.
 bounded output with `covalence_lib_process::run`. The same interface
 works with ordinary Unix processes. Those run as the host user.
 
+## Tracing calls
+
+[`Traced`] wraps any provider and records a `tracing` span for each call, such
+as `sandbox.launch` or `sandbox.exec`. It has the provider, sandbox name,
+health, image and resources, but no command, variables or error message.
+`covalence-lib-telemetry` lists the attributes.
+
 ## HTTP gateway
 
 The `gateway` feature adds `gateway::Gateway`, a client for an HTTP service
