@@ -35,6 +35,10 @@ s3s-fs = "0.17"
 tempfile.workspace = true
 tokio = { version = "1", features = ["net", "rt", "sync"] }
 
+[[example]]
+name = "refs_bench"
+required-features = ["s3", "sqlite"]
+
 [package.metadata.docs.rs]
 all-features = true
 

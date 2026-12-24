@@ -86,13 +86,14 @@ async fn stdout(docker: &Docker, name: &Name, command: Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-async fn ends(docker: &Docker, name: &Name) {
-    let ended = async {
-        while docker.status(name).await.unwrap().health != Health::Ended {
+async fn becomes(docker: &Docker, name: &Name, health: Health) {
+    let reached = async {
+        while docker.status(name).await.unwrap().health != health {
             sleep(Duration::from_millis(100)).await;
         }
     };
-    timeout(LIMITS.time, ended).await.unwrap();
+    let reached = timeout(LIMITS.time, reached).await;
+    reached.unwrap_or_else(|_| panic!("{name} never became {health:?}"));
 }
 
 #[tokio::test]
@@ -114,10 +115,12 @@ async fn setup_runs_once_before_the_main_process() {
     assert_eq!(stdout(&docker, &name, seen).await, expected);
 
     // Suspending keeps files and does not repeat the setup.
-    let asleep = docker.suspend(&name).await.unwrap();
-    assert_eq!(asleep.health, Health::Suspended);
-    let awake = docker.resume(&name).await.unwrap();
-    assert_eq!(awake.health, Health::Up);
+    // Both calls can return before Docker reports the new state.
+    let asleep = docker.suspend(&name).await.unwrap().health;
+    assert!(matches!(asleep, Health::Suspending | Health::Suspended));
+    becomes(&docker, &name, Health::Suspended).await;
+    docker.resume(&name).await.unwrap();
+    becomes(&docker, &name, Health::Up).await;
     let count = stdout(&docker, &name, sh("cat /work/tree/count")).await;
     assert_eq!(count, "once\n");
     docker.stop(&name).await.unwrap();
@@ -274,7 +277,7 @@ async fn only_expired_sandboxes_are_removed() {
     let mut forever = idle();
     forever.lifetime_seconds = None;
     docker.launch(&unbounded, &forever).await.unwrap();
-    ends(&docker, &old).await;
+    becomes(&docker, &old, Health::Ended).await;
     // Other tests share the daemon, so only look for these two.
     sleep(Duration::from_secs(2)).await;
     let now = Timestamp::from(std::time::SystemTime::now());
@@ -306,7 +309,7 @@ async fn volumes_survive_and_can_be_read_only() {
     };
     let write = mounting("echo saved > /persist/file", false);
     docker.launch(&writer, &write).await.unwrap();
-    ends(&docker, &writer).await;
+    becomes(&docker, &writer, Health::Ended).await;
     docker.stop(&writer).await.unwrap();
     let read = mounting("while :; do sleep 1; done", true);
     docker.launch(&reader, &read).await.unwrap();
@@ -343,9 +346,12 @@ async fn an_entrypoint_can_change_user_only_with_the_capabilities_for_it() {
     let seen = stdout(&docker, &name, sh(user)).await;
     assert_eq!(seen, "nobody\nCapEff:\t00000000000000c0\n");
     // Root in the container can no longer signal it, but it still ends in time.
-    timeout(Duration::from_secs(30), ends(&docker, &name))
-        .await
-        .expect("the sandbox outlived its lifetime");
+    timeout(
+        Duration::from_secs(30),
+        becomes(&docker, &name, Health::Ended),
+    )
+    .await
+    .expect("the sandbox outlived its lifetime");
     docker.stop(&name).await.unwrap();
 }
 
