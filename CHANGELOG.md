@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.21] - 2026-12-24
+
+See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.21)
+for Python wheels and the source distribution.
+
 ### Added
 
 - Rust `covalence-lib-webtransport` frames bounded text streams and selects WebTransport or WebSocket before data is sent.
@@ -979,7 +984,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.20...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.21...HEAD
+[0.1.0-dev.21]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.20...python-v0.1.0-dev.21
 [0.1.0-dev.20]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.19...python-v0.1.0-dev.20
 [0.1.0-dev.19]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.18...python-v0.1.0-dev.19
 [0.1.0-dev.18]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.17...python-v0.1.0-dev.18

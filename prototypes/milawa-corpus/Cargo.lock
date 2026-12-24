@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-car"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "cid",
  "covalence-cas-trait",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-memory"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-prolly"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-trait",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-set"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "covalence-cas-prolly",
  "covalence-cas-trait",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-trait"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-dasl",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-xorb"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "blake3",
  "covalence-cas-trait",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cid"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "blake3",
  "covalence-lib-data",
@@ -339,14 +339,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cli"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "covalence-lib-dasl"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-data",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-data"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-error"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "miette",
  "snafu",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-rand"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "getrandom",
  "rand",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-sqlite"
-version = "0.1.0-dev.20"
+version = "0.1.0-dev.21"
 dependencies = [
  "covalence-lib-data",
  "covalence-lib-error",
