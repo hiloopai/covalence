@@ -59,13 +59,18 @@ use covalence_blob_verify::{Error as VerifyError, Expected, HashFn, VerifyingRea
 use covalence_cas_trait::{
     AsyncGet, AsyncGetExt, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, map,
 };
-use covalence_kv_trait::Kv;
+use covalence_kv_trait::{Kv, Op as KvOp, parallel};
 use covalence_lib_cid::{Blake3, Cid};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
 use data_encoding::{BASE32_NOPAD, Encoding};
 use stream::{Checked, Lent};
+#[cfg(feature = "batch")]
+use {
+    covalence_lib_cid::Fact,
+    std::sync::atomic::{AtomicU64, Ordering},
+};
 
 static KEY_BASE32: LazyLock<Encoding> = LazyLock::new(|| {
     let mut spec = BASE32_NOPAD.specification();
@@ -286,6 +291,8 @@ impl Compression {
 ///   are not checked.
 /// - `has` asks the key-value store whether the key exists, without reading
 ///   the bytes.
+/// - `put_many`, `missing` and batched reads make as many calls at once as
+///   [`Kv::parallelism`] says, each on a thread. That is 1 for local stores.
 /// - `put`, `aput`, `put_from` and `aput_from` never replace a block: they
 ///   store through the key-value store's [`Kv::put_new`], [`Kv::aput_new`],
 ///   [`Kv::put_new_from`] and [`Kv::aput_new_from`], so concurrent writers of
@@ -715,6 +722,12 @@ impl Put for KvCas {
     fn put(&self, bytes: Bytes) -> Result<Cid, Error> {
         Ok(Put::<Blake3>::put(self, bytes)?.into())
     }
+
+    fn put_many(&self, values: Vec<Bytes>) -> Result<Vec<Cid>, Error> {
+        parallel(&values, self.kv.parallelism(KvOp::PutNew), |bytes| {
+            self.put(bytes.clone())
+        })
+    }
 }
 
 impl AsyncPut for KvCas {
@@ -737,6 +750,33 @@ impl Cas for KvCas {
         key.raw_blake3().map_or(Ok(false), |key| {
             let key = self.key(&key);
             self.kv.exists(key.as_bytes()).map_err(backend)
+        })
+    }
+
+    fn missing(&self, keys: &[Cid]) -> Result<Vec<Cid>, Error> {
+        let has = parallel(keys, self.kv.parallelism(KvOp::Get), |key| self.has(key))?;
+        let pairs = keys.iter().zip(has);
+        Ok(pairs
+            .filter_map(|(key, has)| (!has).then_some(*key))
+            .collect())
+    }
+
+    /// Reads that overlap can each hold a block when `max_bytes` runs out.
+    #[cfg(feature = "batch")]
+    fn get_facts_unchecked(
+        &self,
+        keys: &[Cid],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Fact>>, Error> {
+        let left = AtomicU64::new(max_bytes);
+        parallel(keys, self.kv.parallelism(KvOp::Get), |key| {
+            let fact = self.get_fact_unchecked(key)?;
+            let len = fact.as_ref().map_or(0, |fact| fact.bytes().len() as u64);
+            left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(len)
+            })
+            .map_err(|_| Error::ByteLimit)?;
+            Ok(fact)
         })
     }
 

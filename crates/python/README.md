@@ -375,7 +375,11 @@ them:
   `client.put` or `verify_closure`.
 - At most `max_concurrency` calls run at once. Calls that a caller gave up on
   count until they finish, so timeouts cannot pile up threads.
-- One `get_many` takes one place, and a store can fetch its blocks together.
+- One `get_many` takes one place and reads up to 16 blocks from S3 at the same
+  time, or as many as `Kv.s3(..., concurrency=n)` says. For many small blocks it
+  is also the faster choice with local stores.
+- A read holds its block twice for a moment, and copying it into Python stops
+  the event loop. With blocks of several MiB, keep `max_concurrency` near 8.
 
 ### Bounded caches
 
@@ -515,6 +519,8 @@ True
 - Each block holds between one byte and 4 MiB.
   The default block size is 4 MiB. A manifest has at most 65,536 links,
   counting repeats. An empty file has none.
+- For S3, pass `window=16` to `store` and `iter_bytes`. Each then moves up to
+  that many blocks at the same time, and holds them in memory.
 - Storage reads from the current position and probes for EOF with one extra
   byte. A length, digest or receipt mismatch raises `IntegrityError`.
   A failed write may leave blocks behind.

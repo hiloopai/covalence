@@ -1,6 +1,6 @@
 //! Python readers and iterators over Rust chunked files.
 
-use std::{io, sync::Arc};
+use std::{io, num::NonZeroUsize, sync::Arc};
 
 use covalence_cas_client::{ChunkedFile as File, file};
 use covalence_cas_trait::Cas;
@@ -138,12 +138,14 @@ impl ChunkedFile {
     /// Short reads are combined into full blocks except for the last one.
     /// One extra byte is requested to check EOF. Reader and store errors propagate.
     ///
+    /// - A window above one holds up to that many blocks in memory and stores
+    ///   them with one put_many, which writes them to S3 at the same time.
     /// - Invalid limits or metadata raise ValueError before reading.
     /// - A wrong length, digest or write receipt raises IntegrityError.
     /// - Failure can leave blocks in the store. Publish the returned manifest
     ///   separately with put_typed or embed its fields in another record.
     #[classmethod]
-    #[pyo3(signature = (client, source, *, size, sha256, block_size=File::MAX_BLOCK_SIZE))]
+    #[pyo3(signature = (client, source, *, size, sha256, block_size=File::MAX_BLOCK_SIZE, window=1))]
     fn store(
         cls: &Bound<'_, PyType>,
         client: Bound<'_, PyAny>,
@@ -151,10 +153,15 @@ impl ChunkedFile {
         #[pyo3(from_py_with = count)] size: u64,
         #[pyo3(from_py_with = digest)] sha256: [u8; 32],
         #[pyo3(from_py_with = count)] block_size: usize,
+        #[pyo3(from_py_with = count)] window: usize,
     ) -> PyResult<Self> {
+        let window = NonZeroUsize::new(window).ok_or_else(|| fail("window must be positive"))?;
         let cas = clients::store(client);
         cls.py()
-            .detach(|| File::store(cas.as_ref(), &mut Source(source), size, sha256, block_size))
+            .detach(|| {
+                let source = &mut Source(source);
+                File::store_batches(cas.as_ref(), source, size, sha256, block_size, window)
+            })
             .map(Self)
             .map_err(file_error)
     }
@@ -174,8 +181,7 @@ impl ChunkedFile {
         Ok(Blocks {
             reader: self.0.reader(),
             cas: clients::store(client),
-            window: std::num::NonZeroUsize::new(window)
-                .ok_or_else(|| fail("window must be positive"))?,
+            window: NonZeroUsize::new(window).ok_or_else(|| fail("window must be positive"))?,
             ready: Default::default(),
         })
     }
@@ -185,7 +191,7 @@ impl ChunkedFile {
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 struct Blocks {
     reader: file::FileReader,
-    window: std::num::NonZeroUsize,
+    window: NonZeroUsize,
     ready: std::vec::IntoIter<covalence_lib_data::Bytes>,
     cas: Arc<dyn Cas>,
 }

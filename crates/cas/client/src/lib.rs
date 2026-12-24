@@ -33,6 +33,20 @@ pub fn put_verified(store: &(impl Put + ?Sized), data: Bytes) -> Result<Blake3, 
     receipt(*fact.claim(), store.put_fact(fact.widen())?)
 }
 
+/// Store blocks together and require the exact receipt of each, in order.
+pub fn put_many_verified(
+    store: &(impl Put + ?Sized),
+    blocks: Vec<Bytes>,
+) -> Result<Vec<Blake3>, Error> {
+    let expected: Vec<_> = blocks.iter().map(|block| Blake3::of(block)).collect();
+    let receipts = store.put_many(blocks)?;
+    if receipts.len() != expected.len() {
+        return Err(Error::Mismatch);
+    }
+    let pairs = expected.into_iter().zip(receipts);
+    pairs.map(|(cid, actual)| receipt(cid, actual)).collect()
+}
+
 /// Store bytes asynchronously and require their exact raw BLAKE3 receipt.
 pub async fn aput_verified(store: &(impl AsyncPut + ?Sized), data: Bytes) -> Result<Blake3, Error> {
     let fact = Fact::<Blake3>::of(data);
@@ -163,13 +177,8 @@ impl<S: Put, C: BlockCache> Put for VerifiedCas<S, C> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        let keys = self.upstream.put_many(values.clone())?;
-        if keys.len() != values.len() {
-            return Err(Error::Mismatch);
-        }
-        for (&key, bytes) in keys.iter().zip(&values) {
-            receipt(Blake3::of(bytes), key)?;
-        }
+        let keys = put_many_verified(&self.upstream, values.clone())?;
+        let keys: Vec<Cid> = keys.into_iter().map(Into::into).collect();
         for (key, bytes) in keys.iter().zip(values) {
             self.cache.fill(key, bytes)?;
         }

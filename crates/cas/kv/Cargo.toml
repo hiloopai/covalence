@@ -13,6 +13,7 @@ publish = true
 
 [features]
 default = ["zstd", "deflate", "brotli"]
+batch = ["covalence-cas-trait/batch"]
 zstd = ["dep:zstd"]
 deflate = ["dep:flate2"]
 brotli = ["dep:brotli"]

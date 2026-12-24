@@ -3,6 +3,7 @@
 use std::{
     future::poll_fn,
     io::{self, Read},
+    num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -13,7 +14,7 @@ use covalence_lib_dasl::Value;
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
 
-use crate::{aput_verified, put_verified};
+use crate::{aput_verified, put_many_verified, put_verified};
 
 /// An invalid manifest, failed check or I/O failure.
 #[derive(Debug, Snafu)]
@@ -174,26 +175,51 @@ impl ChunkedFile {
         sha256: [u8; 32],
         block_size: usize,
     ) -> Result<Self, Error> {
+        Self::store_batches(client, source, size, sha256, block_size, NonZeroUsize::MIN)
+    }
+
+    /// As [`Self::store`], but pass up to `window` blocks at once to
+    /// [`Put::put_many`], and hold them in memory.
+    ///
+    /// Stores that answer over a network then write several at the same time.
+    pub fn store_batches(
+        client: &(impl Put + ?Sized),
+        source: &mut (impl Read + ?Sized),
+        size: u64,
+        sha256: [u8; 32],
+        block_size: usize,
+        window: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let count = block_count(size, block_size)?;
         let expected = Expected::new(size, HashFn::Sha256, sha256);
         let mut reader = VerifyingReader::new(source, expected).require_eof();
         let mut blocks = Vec::with_capacity(count);
-        loop {
-            let len = reader.verifier().remaining().min(block_size as u64);
-            let mut block = Vec::with_capacity(len as usize);
-            // Even an empty stream needs an EOF probe and a digest check.
-            let read = reader
-                .by_ref()
-                .take(block_size as u64)
-                .read_to_end(&mut block);
-            if read.map_err(|source| match reader.error() {
-                Some(error) => Error::from(error),
-                None => Error::Io { source },
-            })? == 0
-            {
-                break;
+        let mut end = false;
+        while !end {
+            let mut batch = Vec::new();
+            while batch.len() < window.get() && !end {
+                let len = reader.verifier().remaining().min(block_size as u64);
+                let mut block = Vec::with_capacity(len as usize);
+                // Even an empty stream needs an EOF probe and a digest check.
+                let read = reader
+                    .by_ref()
+                    .take(block_size as u64)
+                    .read_to_end(&mut block);
+                end = read.map_err(|source| match reader.error() {
+                    Some(error) => Error::from(error),
+                    None => Error::Io { source },
+                })? == 0;
+                if !end {
+                    batch.push(Bytes::from(block));
+                }
             }
-            blocks.push(put_verified(client, block.into())?);
+            if batch.len() < 2 {
+                for block in batch {
+                    blocks.push(put_verified(client, block)?);
+                }
+            } else {
+                blocks.extend(put_many_verified(client, batch)?);
+            }
         }
         Self::new(size, sha256, blocks)
     }
@@ -287,7 +313,7 @@ impl FileReader {
     pub fn next_batch(
         &mut self,
         client: &(impl covalence_cas_trait::Cas + ?Sized),
-        window: std::num::NonZeroUsize,
+        window: NonZeroUsize,
     ) -> Result<Vec<Bytes>, Error> {
         use covalence_cas_trait::CasExt;
 

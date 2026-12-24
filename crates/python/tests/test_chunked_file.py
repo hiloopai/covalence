@@ -28,6 +28,9 @@ def test_short_reads_preserve_layout_and_repeated_links(
     file = ChunkedFile.store(
         store, ShortReads(), size=len(data), sha256=sha256(data).digest(), block_size=3
     )
+    assert file == ChunkedFile.store(
+        store, BytesIO(data), size=len(data), sha256=sha256(data).digest(), block_size=3, window=2
+    )
     chunks = [data[i : i + 3] for i in range(0, len(data), 3)]
     assert file.blocks == tuple(map(Cid.of, chunks))
     assert 1 <= min(requests) <= max(requests) <= 3

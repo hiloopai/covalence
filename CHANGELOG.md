@@ -22,9 +22,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python `covalence.refs` has the same stores and contract. Any object with the same methods is a store too.
 - Python `covalence.cas.AsyncCas` awaits the verified reads of any store or client without blocking the event loop. It limits how many calls run at once, and `run` awaits other blocking calls under the same limit.
 - Rust `Kv::parallelism` says how many blocking calls a store takes well at once, and `covalence_kv_trait::parallel` makes them.
+- Rust `ChunkedFile::store_batches` and the `window` of Python `ChunkedFile.store` write several blocks at once.
 
 ### Changed
 
+- `KvCas` (`Cas.kv` in Python) over S3 makes up to 16 requests at once for `get_many`, `put_many` and `missing`, rather than one. `S3Kv::concurrency` and `Kv.s3(concurrency=...)` set how many. Writes still go one at a time in a store with an upload budget.
 - S3 requests wait a random time before they are tried again, up to the earlier fixed one, so that clients that S3 slows down together do not return together.
 
 ### Fixed

@@ -2322,13 +2322,15 @@ class ChunkedFile:
     def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
         """Check the version and exact fields of a decoded DRISL manifest."""
     @classmethod
-    def store(cls, client: _CasClient, source: _BinaryReader, *, size: int, sha256: bytes, block_size: int = ...) -> Self:
+    def store(cls, client: _CasClient, source: _BinaryReader, *, size: int, sha256: bytes, block_size: int = ..., window: int = 1) -> Self:
         """Store blocks in one pass and return the verified manifest.
 
         Read from the current position without seeking or closing the source.
         Short reads are combined into full blocks except for the last one.
         One extra byte is requested to check EOF. Reader and store errors propagate.
 
+        - A window above one holds up to that many blocks in memory and stores
+          them with one put_many, which writes them to S3 at the same time.
         - Invalid limits or metadata raise ValueError before reading.
         - A wrong length, digest or write receipt raises IntegrityError.
         - Failure can leave blocks in the store. Publish the returned manifest
