@@ -137,6 +137,8 @@ Stores:
 - [`crates/cas/checked`](crates/cas/checked/README.md): experimental scoped I/O,
   checked ranges and streams.
 - `crates/cas/memory`: an in-memory store.
+- [`crates/cas/refs`](crates/cas/refs/README.md): names for current roots, moved
+  by compare-and-swap in memory, SQLite or S3.
 - [`crates/cas/sqlite`](crates/cas/sqlite/README.md): simple and compressed SQLite
   stores, with read-only access to Fossil repositories.
 - [`crates/cas/redb`](crates/cas/redb/README.md): a local persistent cache.

@@ -655,6 +655,47 @@ list only after all checks pass. The callback decides how to validate
 the schema, compare journal records and check application identities or
 required payloads. Use `VerifiedCas.get` to check a payload by CID.
 
+### Naming the current root
+
+A CID never changes, so something else has to say which root is current.
+`covalence.refs` keeps names for roots. A write says what it expects to find,
+and changes nothing if it finds something else:
+
+```pycon
+>>> from covalence import Cas
+>>> from covalence.refs import MemoryRefs, RefConflictError
+>>> blocks, refs = Cas.memory(), MemoryRefs()
+>>> first = refs.create("notes/main", blocks.put_value({"text": "one"}))
+>>> second = refs.compare_and_swap(
+...     "notes/main", first.version, blocks.put_value({"text": "two"}))
+>>> blocks.get_fact(refs.get("notes/main").root).value()
+Value({'text': 'two'})
+>>> try:
+...     refs.compare_and_swap("notes/main", first.version, first.root)
+... except RefConflictError as lost:
+...     lost.current == second
+True
+>>> [name for name, head in refs.list("notes/")]
+['notes/main']
+>>> refs.delete("notes/main", second.version)
+>>> refs.get("notes/main") is None
+True
+
+```
+
+- `SqliteRefs(path)` keeps refs in a file for any number of processes. It can be
+  the file of a `Cas.sqlite`. `S3Refs("s3://bucket/refs/")` keeps them in S3.
+- **A version is never used twice for a name**, even if the name is deleted and
+  created again. A version is a `str`, so it can travel in a request.
+- After `StoreError` a write may have been applied. Read the name again before
+  you decide what to do.
+- Store and flush every block of a root before you publish it. A ref does not
+  check that its root is stored.
+- Any object with the methods of `Refs` is a store of refs.
+
+The [contract](https://github.com/hiloopai/covalence/blob/main/crates/cas/refs/README.md#contract)
+is the same in Rust.
+
 ### Launching a sandbox
 
 `covalence.sandbox` runs a command in a sandbox. The caller says what it needs
@@ -1177,6 +1218,8 @@ covalence.SqliteError: attempt to write a readonly database (8)
     encoding fails an integrity check.
   - `SchemaError` (also a `ValueError`) when a typed record fails schema
     validation or cannot round-trip through DRISL on write.
+  - `covalence.refs.RefConflictError` when a name is not in the state that a
+    write expects.
   - `covalence.tasks.ConflictError` when a sandbox's or task's state does not
     allow a request or event.
   - `covalence.sandbox.SandboxRefusedError` when a sandbox can never be

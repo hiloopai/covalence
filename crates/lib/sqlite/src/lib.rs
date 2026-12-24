@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use libsqlite3_sys as ffi;
 
+mod busy;
 mod error;
 mod function;
 mod params;
@@ -23,6 +24,7 @@ mod rows;
 mod step;
 mod transaction;
 pub mod vfs;
+pub use busy::retry_busy;
 pub use error::{Error, ResultCode};
 pub use function::{FunctionArgs, FunctionSafety};
 pub use params::{Params, ToSql};
@@ -266,7 +268,7 @@ impl Connection {
         }
         // SAFETY: the connection is live and exclusively owned here.
         check(unsafe { ffi::sqlite3_extended_result_codes(raw.as_ptr(), 1) })?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.busy_timeout(busy::LIMIT)?;
         // FTS3's legacy SQL interface treats bound blobs as C module pointers,
         // even with SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER disabled. Safe callers
         // may bind arbitrary bytes, so remove both pointer-bearing overloads.

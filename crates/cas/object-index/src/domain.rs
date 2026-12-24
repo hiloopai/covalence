@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use covalence_cas_refs::{Head, Refs, Version, sqlite::Table};
 use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Get, Op, Put, ready};
 use covalence_lib_cid::{Bdasl, Cid, O256};
 use covalence_lib_dasl::Value;
@@ -14,6 +15,9 @@ use covalence_lib_sqlite::{Connection, Transaction};
 use crate::{DomainId, Limits, ObjectId, ObjectIndex, RetainError, retention};
 
 const HEAD: &str = "head";
+/// The original name of the heads table, kept for existing databases.
+const HEADS: &str = "arena_heads";
+const EPOCH: u64 = 0;
 
 /// An independent reason to retain a closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +50,16 @@ pub struct Published {
     pub root: Cid<Bdasl>,
     /// The generation, starting at one.
     pub generation: i64,
+}
+
+impl From<Head> for Published {
+    fn from(head: Head) -> Self {
+        Self {
+            root: head.root,
+            // The store keeps generations as signed integers.
+            generation: head.version.generation as i64,
+        }
+    }
 }
 
 /// A trusted local authority for numbering, publication and retention.
@@ -87,14 +101,12 @@ impl DomainServer {
              CREATE TABLE IF NOT EXISTS arena_released (
                  kind TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (kind, name)
              ) STRICT, WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS arena_heads (
-                 name TEXT PRIMARY KEY, root BLOB NOT NULL, generation INTEGER NOT NULL
-             );
              CREATE TABLE IF NOT EXISTS arena_publications (
                  request TEXT PRIMARY KEY, name TEXT NOT NULL, root BLOB NOT NULL,
                  generation INTEGER NOT NULL
              );",
         )?;
+        Table::init(&tx, HEADS)?;
         let id = tx.query_row_with("SELECT id FROM arena_identity", (), |row| {
             row.column::<[u8; 32]>(0)
         })?;
@@ -208,12 +220,13 @@ impl DomainServer {
 
     /// Read the current publication for a name, if any.
     pub fn head(&self, name: &str) -> Result<Option<Published>, RetainError> {
-        publication(&self.writer, "arena_heads", "name", name).map(|row| row.map(|(_, p)| p))
+        let head = heads(&self.writer).get(name)?;
+        Ok(head.map(Published::from))
     }
 
     /// Publish a copied closure if the current generation equals `expected`.
     ///
-    /// Use zero for a new name. Publication replaces only the head's own
+    /// Use zero for a new name, which has 1 to 256 bytes. Publication replaces only the head's own
     /// claim. Reusing a request with the same inputs returns its original
     /// result even after a later publication.
     pub fn publish(
@@ -235,9 +248,7 @@ impl DomainServer {
         mut checkpoint: impl FnMut(),
     ) -> Result<Published, RetainError> {
         let tx = self.write()?;
-        if let Some((saved_name, published)) =
-            publication(&tx, "arena_publications", "request", request)?
-        {
+        if let Some((saved_name, published)) = publication(&tx, request)? {
             return if saved_name == name
                 && published.root == root
                 && published.generation.checked_sub(1) == Some(expected)
@@ -247,31 +258,37 @@ impl DomainServer {
                 Err(RetainError::RequestConflict)
             };
         }
-        let current = publication(&tx, "arena_heads", "name", name)?;
-        if current.map_or(0, |(_, head)| head.generation) != expected {
-            return Err(RetainError::StaleGeneration);
-        }
-        let generation = expected.checked_add(1).ok_or(RetainError::Exhausted)?;
+        let heads = heads(&tx);
+        let head = match u64::try_from(expected) {
+            Ok(0) => heads.create(name, root)?,
+            Ok(generation) => {
+                let expected = Version {
+                    epoch: EPOCH,
+                    generation,
+                };
+                heads.compare_and_swap(name, expected, root)?
+            }
+            Err(_) => return Err(RetainError::StaleGeneration),
+        };
+        let published = Published::from(head);
         checkpoint();
         retention::release(&tx, HEAD, name)?;
         checkpoint();
         retention::add_claim(&tx, HEAD, name, root)?;
         checkpoint();
-        let bytes = root.to_bytes();
-        tx.execute(
-            "INSERT INTO arena_heads VALUES (?1, ?2, ?3)
-             ON CONFLICT(name) DO UPDATE SET root = excluded.root, generation = excluded.generation",
-            (&(name), &(bytes), &(generation)),
-        )?;
-        checkpoint();
         tx.execute(
             "INSERT INTO arena_publications VALUES (?1, ?2, ?3, ?4)",
-            (&(request), &(name), &(bytes), &(generation)),
+            (
+                &(request),
+                &(name),
+                &(root.to_bytes()),
+                &(published.generation),
+            ),
         )?;
         checkpoint();
         tx.commit()?;
         checkpoint();
-        Ok(Published { root, generation })
+        Ok(published)
     }
 
     /// Assign or recover a live number for an object in a named retained snapshot.
@@ -400,15 +417,16 @@ impl DomainServer {
     }
 }
 
-fn publication(
-    db: &Connection,
-    table: &str,
-    key: &str,
-    value: &str,
-) -> Result<Option<(String, Published)>, RetainError> {
+/// The heads in `db`. Their versions only leave this module as generations of
+/// one database, so their epoch says nothing.
+fn heads(db: &Connection) -> Table<'_> {
+    Table::new(db, HEADS, EPOCH)
+}
+
+fn publication(db: &Connection, request: &str) -> Result<Option<(String, Published)>, RetainError> {
     let row = db.query_row_with(
-        &format!("SELECT name, root, generation FROM {table} WHERE {key} = ?1"),
-        (value,),
+        "SELECT name, root, generation FROM arena_publications WHERE request = ?1",
+        (request,),
         |row| Ok((row.column(0)?, row.column::<Vec<u8>>(1)?, row.column(2)?)),
     )?;
     row.map(|(name, bytes, generation)| {

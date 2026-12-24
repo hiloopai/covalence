@@ -43,6 +43,7 @@ from covalence.cas import (
     walk_blocks,
 )
 from covalence.files import ChunkedFile
+from covalence.refs import Head, MemoryRefs, Refs, S3Refs, SqliteRefs
 from covalence.sandbox import Gateway, Providers, SandboxProvider, SandboxSpec
 from covalence.tasks import Event, Lifecycle, TaskRoot
 
@@ -264,3 +265,14 @@ def use_sandboxes(gateway: Gateway, spec: SandboxSpec) -> None:
     assert_type(capabilities.missing(spec), frozenset[str])
     if capabilities.suspend is not None:
         assert_type(provider.suspend("run-1").health == "suspended", bool)
+
+
+def use_refs(path: Path, root: Cid) -> None:
+    stores: list[Refs] = [MemoryRefs(), SqliteRefs(path), S3Refs("s3://bucket/refs")]
+    for refs in stores:
+        head = refs.create("main", root)
+        assert_type(head.root, Cid)
+        moved = refs.compare_and_swap("main", head.version, root)
+        assert_type(refs.get("main"), Head | None)
+        assert_type(refs.list("ma", after="", limit=1), list[tuple[str, Head]])
+        refs.delete("main", moved.version)

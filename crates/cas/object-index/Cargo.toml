@@ -8,10 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-retention = ["dep:covalence-lib-rand", "dep:covalence-lib-sqlite", "dep:covalence-cas-sqlite"]
+retention = ["dep:covalence-cas-refs", "dep:covalence-lib-rand", "dep:covalence-lib-sqlite", "dep:covalence-cas-sqlite"]
 
 [dependencies]
 covalence-cas-prolly = { path = "../prolly", default-features = false }
+covalence-cas-refs = { workspace = true, features = ["sqlite"], optional = true }
 covalence-cas-sqlite = { workspace = true, optional = true }
 covalence-cas-trait.workspace = true
 covalence-lib-cid.workspace = true

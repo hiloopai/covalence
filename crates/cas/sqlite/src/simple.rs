@@ -24,7 +24,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 use std::{
     collections::VecDeque,
     path::Path,
@@ -38,7 +37,9 @@ use covalence_lib_cid::{Blake3, Cid, Fact, Hashed, Multicodec, O256, Sha256, sto
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
-use covalence_lib_sqlite::{self as sqlite, Blob, Connection, ResultCode, Statement, Transaction};
+use covalence_lib_sqlite::{
+    self as sqlite, Blob, Connection, ResultCode, Statement, Transaction, retry_busy,
+};
 
 #[path = "scope.rs"]
 mod scope;
@@ -735,33 +736,6 @@ fn open_file(path: &Path) -> Result<Connection, Error> {
     retry_busy(|| db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"))
         .map_err(backend)?;
     Ok(db)
-}
-
-/// How long [`retry_busy`] keeps trying, matching the connection busy timeout.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// `step`, tried again while it fails with `SQLITE_BUSY`, for up to
-/// [`BUSY_TIMEOUT`].
-///
-/// Connections opening a new file at once can each hold a shared lock while
-/// asking for a write lock. SQLite then fails one with `SQLITE_BUSY` at once
-/// rather than wait for a lock it could never get. That one has released its
-/// locks, so trying again after the other finishes succeeds.
-fn retry_busy<T>(mut step: impl FnMut() -> sqlite::Result<T>) -> sqlite::Result<T> {
-    let deadline = Instant::now() + BUSY_TIMEOUT;
-    let mut pause = Duration::from_millis(1);
-    loop {
-        match step() {
-            Err(error)
-                if error.code().primary() == ResultCode::BUSY
-                    && Instant::now() + pause < deadline =>
-            {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-            result => return result,
-        }
-    }
 }
 
 /// Ask for a pointer map if the database has no pages yet, and leave any

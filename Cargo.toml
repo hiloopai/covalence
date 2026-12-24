@@ -23,6 +23,7 @@ members = [
     "crates/sqlite/search",
     "crates/lib/dasl",
     "crates/cas/trait",
+    "crates/cas/refs",
     "crates/cas/checker",
     "crates/cas/client",
     "crates/cas/history",
@@ -166,6 +167,7 @@ covalence-blob-trait = { path = "crates/blob/trait", version = "=0.1.0-dev.21" }
 covalence-blob-verify = { path = "crates/blob/verify", version = "=0.1.0-dev.21", default-features = false }
 covalence-cas-kv = { path = "crates/cas/kv", version = "=0.1.0-dev.21" }
 covalence-cas-memory = { path = "crates/cas/memory", version = "=0.1.0-dev.21" }
+covalence-cas-refs = { path = "crates/cas/refs", version = "=0.1.0-dev.21" }
 covalence-cas-sqlite = { path = "crates/cas/sqlite", version = "=0.1.0-dev.21" }
 covalence-cas-trait = { path = "crates/cas/trait", version = "=0.1.0-dev.21" }
 covalence-kv-memory = { path = "crates/kv/memory", version = "=0.1.0-dev.21" }

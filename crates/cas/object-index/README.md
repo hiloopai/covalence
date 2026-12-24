@@ -171,7 +171,8 @@ fresh database and copy the closures it should serve.
 
 - A publication replaces the named head and its own retention claim in one
   generation-checked transaction. A request identifier replays the original
-  result when all inputs match.
+  result when all inputs match. Heads follow the contract of
+  [`covalence-cas-refs`](../refs/README.md), so a name has 1 to 256 bytes.
 - A server-local number identifies the same object in any named snapshot that
   contains it. Retiring the number leaves a permanent tombstone. The retired
   number stops resolving across all snapshots. The snapshot bytes and aliases

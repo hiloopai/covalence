@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust `covalence-cas-refs` names the current root of immutable data. `Refs` creates, moves and deletes a name only if it is in the state that the caller expects, and never uses a version twice. It has stores in memory, SQLite and S3, and one test suite that you can copy for your own.
+- Python `covalence.refs` has the same stores and contract. Any object with the same methods is a store too.
+
 ## [0.1.0-dev.21] - 2026-12-24
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.21)

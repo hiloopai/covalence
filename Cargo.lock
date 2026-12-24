@@ -1748,6 +1748,7 @@ version = "0.1.0-dev.21"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
+ "covalence-cas-refs",
  "covalence-cas-sqlite",
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -1944,6 +1945,28 @@ dependencies = [
  "futures",
  "redb",
  "tempfile",
+]
+
+[[package]]
+name = "covalence-cas-refs"
+version = "0.1.0-dev.21"
+dependencies = [
+ "covalence-cas-sqlite",
+ "covalence-cas-trait",
+ "covalence-kv-s3",
+ "covalence-kv-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-rand",
+ "covalence-lib-sqlite",
+ "hyper",
+ "hyper-util",
+ "s3s",
+ "s3s-fs",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2934,6 +2957,7 @@ dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
  "covalence-cas-qr",
+ "covalence-cas-refs",
  "covalence-cas-sqlite",
  "covalence-cas-trait",
  "covalence-cas-vfs",

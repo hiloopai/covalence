@@ -13,6 +13,7 @@ mod history;
 mod lean;
 mod lean_graph;
 mod maps;
+mod refs;
 mod sandbox;
 #[cfg(unix)]
 mod snapshot;
@@ -720,24 +721,7 @@ impl PyKv {
         concurrency: Option<usize>,
         upload_buffer_bytes: Option<u64>,
     ) -> PyResult<Self> {
-        let location = match (location.strip_prefix("s3://"), prefix) {
-            (None, prefix) => S3Location::new(location, prefix.unwrap_or_default()),
-            (Some(_), None) => location.parse(),
-            (Some(_), Some(_)) => {
-                return Err(fail(
-                    "pass the prefix in the s3:// URL or with a bucket name",
-                ));
-            }
-        }
-        .map_err(raise)?;
-        let options = AwsOptions {
-            profile,
-            region,
-            ..AwsOptions::default()
-        };
-        let kv = py
-            .detach(|| S3Kv::from_aws(location, &options))
-            .map_err(raise)?;
+        let kv = s3_store(py, location, prefix, region, profile)?;
         let kv = match concurrency {
             Some(parts) => kv.concurrency(parts),
             None => kv,
@@ -771,6 +755,33 @@ impl PyKv {
     fn exists(&self, py: Python<'_>, key: PyBackedBytes) -> PyResult<bool> {
         py.detach(|| self.inner.exists(&key)).map_err(raise)
     }
+}
+
+/// The S3 store that `Kv.s3` documents, configured as the AWS SDKs are.
+fn s3_store(
+    py: Python<'_>,
+    location: &str,
+    prefix: Option<&str>,
+    region: Option<String>,
+    profile: Option<String>,
+) -> PyResult<S3Kv> {
+    let location = match (location.strip_prefix("s3://"), prefix) {
+        (None, prefix) => S3Location::new(location, prefix.unwrap_or_default()),
+        (Some(_), None) => location.parse(),
+        (Some(_), Some(_)) => {
+            return Err(fail(
+                "pass the prefix in the s3:// URL or with a bucket name",
+            ));
+        }
+    }
+    .map_err(raise)?;
+    let options = AwsOptions {
+        profile,
+        region,
+        ..AwsOptions::default()
+    };
+    py.detach(|| S3Kv::from_aws(location, &options))
+        .map_err(raise)
 }
 
 /// Bytes to snapshot, or a blob whose source to share.
@@ -1815,6 +1826,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlob>()?;
     m.add_class::<PyBlobFact>()?;
     sqlite::add(m)?;
+    refs::add(m)?;
     sandbox::add(m)?;
     tasks::add(m)?;
     config::add(m)?;

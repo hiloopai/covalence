@@ -297,6 +297,16 @@ impl Raise for covalence_cas_trait::Error {
     }
 }
 
+impl Raise for covalence_cas_refs::Error {
+    fn class(&self) -> Class {
+        use covalence_cas_refs::Error::*;
+        match self {
+            Exhausted | Backend { .. } => store_class(self),
+            _ => Class::Value,
+        }
+    }
+}
+
 impl Raise for covalence_sqlite_cas::Error {
     fn class(&self) -> Class {
         use covalence_sqlite_cas::Error::*;

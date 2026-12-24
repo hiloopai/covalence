@@ -351,3 +351,36 @@ fn sigkill_at_each_wal_write_or_sync_recovers() {
     }
     println!("total: {total} SIGKILLs recovered");
 }
+
+/// The table that earlier versions created does not allow a missing root.
+#[test]
+fn heads_of_an_earlier_version_can_be_read_and_moved() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("server.db");
+    let source = MemoryCas::default();
+    let (root, leaf) = closure(&source);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE arena_heads (
+             name TEXT PRIMARY KEY, root BLOB NOT NULL, generation INTEGER NOT NULL
+         );",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO arena_heads VALUES ('ref', ?1, 3)",
+        (leaf.to_bytes(),),
+    )
+    .unwrap();
+    drop(db);
+    let mut server = DomainServer::open(&path).unwrap();
+    let head = |root, generation| Published { root, generation };
+    assert_eq!(server.head("ref").unwrap(), Some(head(leaf, 3)));
+    server.copy(&source, root, LIMITS, "one").unwrap();
+    for stale in [i64::MIN, -1, 0, 2, 4] {
+        let refused = server.publish("ref", stale, root, "edit").unwrap_err();
+        assert!(matches!(refused, RetainError::StaleGeneration));
+    }
+    let moved = server.publish("ref", 3, root, "edit").unwrap();
+    assert_eq!(moved, head(root, 4));
+    assert_eq!(server.head("ref").unwrap(), Some(moved));
+}

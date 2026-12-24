@@ -57,6 +57,7 @@ __all__ = [
     "Gpu",
     "Harness",
     "Hash",
+    "Head",
     "IntegrityError",
     "Item",
     "Kv",
@@ -65,15 +66,19 @@ __all__ = [
     "LeanGraphView",
     "Lifecycle",
     "MemoryLruCache",
+    "MemoryRefs",
     "MissingEventError",
     "Mount",
     "NativeProvider",
+    "NativeRefs",
     "NoopCache",
     "OciChecker",
     "Policy",
     "ProllyMap",
     "ProviderCapabilities",
+    "RefConflictError",
     "ResolvedTask",
+    "S3Refs",
     "SandboxRefusedError",
     "SandboxRoot",
     "SandboxSpec",
@@ -83,6 +88,7 @@ __all__ = [
     "SqliteCursor",
     "SqliteDatabase",
     "SqliteError",
+    "SqliteRefs",
     "Startup",
     "Status",
     "StoreError",
@@ -1450,6 +1456,106 @@ class SandboxRoot:
         """The 16 bytes that tell sandboxes of one environment apart."""
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
+
+class RefConflictError(Error):
+    """The name was not in the state that the write expects. Nothing changed.
+
+    current is the Head that the write found, or None if the name had none.
+    """
+    current: Head | None
+
+@final
+class Head:
+    """What a name points at, and the version to expect when moving it.
+
+    Heads are equal when their roots and versions are.
+
+    - root is a raw or DRISL CID with a SHA-256 or BLAKE3 digest.
+    - version is a short text. Compare it only for equality, and only with
+      versions of the same name.
+    """
+    def __new__(cls, root: Cid, version: str) -> Self: ...
+    @property
+    def root(self) -> Cid:
+        """The current root."""
+    @property
+    def version(self) -> str:
+        """The version that the write of this root gave the name."""
+    def __hash__(self) -> int: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@disjoint_base
+class NativeRefs:
+    """A store of refs built into Covalence, such as SqliteRefs.
+
+    Calls block and release the GIL. Threads can share a store. A name that is
+    empty or over 256 bytes of UTF-8 raises ValueError.
+    """
+    def get(self, name: str) -> Head | None:
+        """Return the head of a name, or None if it was never created or is deleted."""
+    def create(self, name: str, root: Cid) -> Head:
+        """Point a name at root if it has no head, and return the new head.
+
+        Otherwise raise RefConflictError.
+        """
+    def compare_and_swap(self, name: str, expected: str, root: Cid) -> Head:
+        """Point a name at root if it is at version expected, and return the new head.
+
+        Otherwise raise RefConflictError. The version changes even if the root
+        does not.
+        """
+    def delete(self, name: str, expected: str) -> None:
+        """Remove the head of a name if it is at version expected.
+
+        Otherwise raise RefConflictError.
+        """
+    def list(self, prefix: str = "", *, after: str = "", limit: int = 1000) -> builtins.list[tuple[str, Head]]:
+        """Return the first heads under a prefix, in byte order of their names.
+
+        Pass the last name as after to continue. Fewer heads than limit means
+        that there are no more. Pages are not a snapshot of concurrent writes.
+        """
+
+@final
+class MemoryRefs(NativeRefs):
+    """Keep refs in memory, until this is dropped.
+
+    >>> from covalence import Cid
+    >>> from covalence.refs import MemoryRefs
+    >>> refs = MemoryRefs()
+    >>> head = refs.create('main', Cid.of(b'one'))
+    >>> refs.get('main') == head
+    True
+    """
+    def __new__(cls) -> Self: ...
+
+@final
+class SqliteRefs(NativeRefs):
+    """Keep refs in a SQLite file, which threads and processes can share.
+
+    A write that returned survives a power failure. The file can also hold the
+    blocks of Cas.sqlite. A ref then never survives a power failure without the
+    blocks stored before it. Open the block store first, since it chooses the
+    layout of a new file.
+
+    Do not put the file on a network filesystem. A call that waits more than
+    five seconds for another writer raises StoreError.
+    """
+    def __new__(cls, path: str | PathLike[str]) -> Self: ...
+
+@final
+class S3Refs(NativeRefs):
+    """Keep refs in an S3 bucket, one small object each.
+
+    location, prefix, region and profile are those of Kv.s3. Give the store a
+    prefix that nothing else writes to. The bucket needs conditional writes, as
+    Amazon S3 has. Directory buckets do not work.
+
+    A deleted ref keeps its object, so that no version is used twice. Do not
+    remove these objects while anyone can hold a version of the ref. list sends
+    one request for each ref, also for deleted ones.
+    """
+    def __new__(cls, location: str, prefix: str | None = None, *, region: str | None = None, profile: str | None = None) -> Self: ...
 
 class SandboxRefusedError(Error):
     """The provider will never do this, such as launch a sandbox as described.

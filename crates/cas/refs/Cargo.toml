@@ -1,0 +1,42 @@
+[package]
+name = "covalence-cas-refs"
+description = "Named heads: mutable names for content-addressed roots, moved by compare-and-swap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/covalence-cas-refs"
+keywords = ["cas", "content-addressing", "cid", "refs", "compare-and-swap"]
+categories = ["database"]
+publish = true
+
+[features]
+s3 = ["dep:covalence-kv-s3", "dep:covalence-kv-trait", "dep:covalence-lib-dasl"]
+sqlite = ["dep:covalence-lib-sqlite"]
+
+[dependencies]
+covalence-kv-s3 = { workspace = true, optional = true }
+covalence-kv-trait = { workspace = true, optional = true }
+covalence-lib-cid.workspace = true
+covalence-lib-dasl = { workspace = true, optional = true }
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-rand.workspace = true
+covalence-lib-sqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+covalence-cas-sqlite.workspace = true
+covalence-cas-trait.workspace = true
+hyper = "1"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+s3s = "0.17"
+s3s-fs = "0.17"
+tempfile.workspace = true
+tokio = { version = "1", features = ["net", "rt", "sync"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

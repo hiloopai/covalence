@@ -40,6 +40,12 @@ pub enum RetainError {
     /// The request identifier is already assigned to another publication.
     #[snafu(display("publication request identifier was reused with different inputs"))]
     RequestConflict,
+    /// The heads table failed, or the head's name is empty or over 256 bytes.
+    #[snafu(display("{source}"))]
+    Refs {
+        /// The error of the refs in the domain database.
+        source: covalence_cas_refs::Error,
+    },
     /// The expected generation does not match the current generation.
     #[snafu(display("publication generation changed"))]
     StaleGeneration,
@@ -55,6 +61,16 @@ pub enum RetainError {
         /// The block being verified.
         cid: Cid,
     },
+}
+
+impl From<covalence_cas_refs::Error> for RetainError {
+    fn from(source: covalence_cas_refs::Error) -> Self {
+        match source {
+            covalence_cas_refs::Error::Conflict { .. } => Self::StaleGeneration,
+            covalence_cas_refs::Error::Exhausted => Self::Exhausted,
+            source => Self::Refs { source },
+        }
+    }
 }
 
 pub(super) fn init(db: &Connection) -> Result<(), RetainError> {
