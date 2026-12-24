@@ -23,9 +23,14 @@ let client = VerifiedCas::new(MemoryCas::default())
 let mut data = &b"abcabc"[..];
 let sha256 = *Sha256::of(data).digest();
 let file = ChunkedFile::store(&client, &mut data, 6, sha256, 3)?;
+// Opt in only when all readers understand v2.
+let file = file.with_block_size(3)?;
 let root = client.put_bdasl(file.to_value().encode()?.into())?.into();
 let value = get_drisl(&client, root, DecodeProfile::Bdasl)?.unwrap();
-let mut reader = ChunkedFile::from_value(value)?.reader();
+let file = ChunkedFile::from_value(value)?;
+assert_eq!(file.block_size(), Some(3));
+assert_eq!(file.read_range(&client, 2, 5)?, "cab");
+let mut reader = file.reader();
 assert_eq!(reader.next_block(&client)?.unwrap(), "abc");
 assert_eq!(reader.next_block(&client)?.unwrap(), "abc");
 assert!(reader.next_block(&client)?.is_none());
@@ -48,10 +53,19 @@ assert!(graph.next_block(&client)?.is_none());
   upstream access and availability checks. Use [`StoreCache`] for
   a writable local store such as SQLite.
 - [`ChunkedFile`] names an ordered list of separately stored blocks.
-  Its DRISL map has `type = "covalence.chunked-file.v1"`, a byte count
+  Its default DRISL map has `type = "covalence.chunked-file.v1"`, a byte count
   `size`, 32 digest bytes `sha256` and a list of raw BLAKE3 links
   `blocks`. Empty files have no links. Short reads are combined on
   write. An import failure can leave unreferenced blocks.
+- [`ChunkedFile::with_block_size`] switches to `covalence.chunked-file.v2`
+  and adds the integer `block_size` (1 byte to 4 MiB). All blocks except
+  the last must have that length. Use the same size as at upload. Older
+  readers reject v2. The block links stay the same; the manifest CID changes.
+- [`ChunkedFile::read_range`] and [`ChunkedFile::read_range_async`] take
+  a start and exclusive end. They check the CID and length of each fetched
+  block, not the whole-file SHA-256. Trust the manifest for the layout.
+  For v2 they fetch only intersecting blocks. For v1 they scan from the
+  start through the requested end, since block lengths may vary.
 - Streaming verifies each block before returning it. Read through the
   end to check the complete file's length and SHA-256. Earlier bytes
   can already have been delivered if a later check fails.

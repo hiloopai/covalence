@@ -407,3 +407,22 @@ def test_pydantic_v2() -> None:
         with pytest.raises(SchemaError) as raised:
             get_typed(store, invalid, MessageV2)
         assert isinstance(raised.value.__cause__, ValidationError)
+
+
+def test_cold_file_ranges_do_not_fetch_neighboring_blocks() -> None:
+    origin = Origin()
+    size = 64 << 10
+    blocks = [bytes([i]) * size for i in range(32)]
+    keys = list(map(origin.put, blocks))
+    data = b"".join(blocks)
+    legacy = ChunkedFile(len(data), sha256(data).digest(), tuple(keys))
+    file = legacy.with_block_size(size)
+    start = 16 * size
+    assert file.read_range(origin, start, start) == b""
+    assert file.read_range(origin, start, start + size) == blocks[16]
+    assert file.read_range(origin, start + 1, start + size + 1) == data[start + 1 : start + size + 1]
+    assert origin.points == [keys[16]]
+    assert origin.batches == [(keys[16:18], 2 * size)]
+    origin.points.clear()
+    assert legacy.read_range(origin, size, size + 1) == b"\x01"
+    assert origin.points == keys[:2]

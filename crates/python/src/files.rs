@@ -53,9 +53,13 @@ struct ChunkedFile(File);
 #[pymethods]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl ChunkedFile {
-    /// Type and version stored in the DRISL record.
+    /// Default DRISL tag for files with unspecified block lengths.
     #[classattr]
     const TAG: &'static str = File::TAG;
+
+    /// DRISL tag for files with a fixed block size.
+    #[classattr]
+    const FIXED_TAG: &'static str = File::FIXED_TAG;
 
     /// Maximum payload length in bytes of one block.
     #[classattr]
@@ -81,6 +85,24 @@ impl ChunkedFile {
             })
             .collect::<PyResult<_>>()?;
         File::new(size, sha256, links).map(Self).map_err(file_error)
+    }
+
+    /// Return a v2 manifest with fixed-size blocks except for the last one.
+    ///
+    /// Use the block size passed to store. This checks the block count, not
+    /// the bytes. Older readers only accept the default v1 format.
+    fn with_block_size(&self, #[pyo3(from_py_with = count)] block_size: usize) -> PyResult<Self> {
+        self.0
+            .clone()
+            .with_block_size(block_size)
+            .map(Self)
+            .map_err(file_error)
+    }
+
+    /// Fixed block size in bytes, or None for v1 manifests.
+    #[getter]
+    fn block_size(&self) -> Option<usize> {
+        self.0.block_size()
     }
 
     /// Total length of the file in bytes.
@@ -136,6 +158,7 @@ impl ChunkedFile {
     ///
     /// Read from the current position without seeking or closing the source.
     /// Short reads are combined into full blocks except for the last one.
+    /// Call with_block_size on the result to record that layout instead of v1.
     /// One extra byte is requested to check EOF. Reader and store errors propagate.
     ///
     /// - A window above one holds up to that many blocks in memory and stores
@@ -164,6 +187,25 @@ impl ChunkedFile {
             })
             .map(Self)
             .map_err(file_error)
+    }
+
+    /// Read bytes in [start, end), checking block CIDs and lengths, not SHA-256.
+    ///
+    /// Require 0 <= start <= end <= size or raise ValueError. Empty ranges
+    /// fetch nothing. A fixed layout fetches only intersecting blocks. For v1,
+    /// scan from the beginning through the requested end.
+    fn read_range<'py>(
+        &self,
+        py: Python<'py>,
+        client: Bound<'py, PyAny>,
+        #[pyo3(from_py_with = count)] start: u64,
+        #[pyo3(from_py_with = count)] end: u64,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let cas = clients::store(client);
+        let bytes = py
+            .detach(|| self.0.read_range(cas.as_ref(), start, end))
+            .map_err(file_error)?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Read one verified block at a time and check the full file by the end.

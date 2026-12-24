@@ -8,11 +8,12 @@ use std::{
 };
 
 use covalence_blob_verify::{Expected, HashFn, Verifier, VerifyingReader};
-use covalence_cas_trait::{AsyncGet, AsyncGetExt, AsyncPut, Get, GetExt, Put, map};
+use covalence_cas_trait::{AsyncGet, AsyncGetExt, AsyncPut, Cas, Get, GetExt, Put};
 use covalence_lib_cid::{Blake3, Fact};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
+use futures_util::future::try_join_all;
 
 use crate::{aput_verified, put_many_verified, put_verified};
 
@@ -21,7 +22,7 @@ use crate::{aput_verified, put_many_verified, put_verified};
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
 pub enum Error {
-    /// The manifest or requested block size is invalid.
+    /// The manifest, block size or byte range is invalid.
     #[snafu(display("{reason}"))]
     Invalid {
         /// The constraint that was violated.
@@ -67,12 +68,20 @@ fn invalid(reason: &'static str) -> Error {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkedFile {
     expected: Expected,
+    layout: Layout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Layout {
     blocks: Arc<[Blake3]>,
+    block_size: Option<usize>,
 }
 
 impl ChunkedFile {
-    /// The type and version in the DRISL map.
+    /// The default DRISL tag, for files with unspecified block lengths.
     pub const TAG: &'static str = "covalence.chunked-file.v1";
+    /// The DRISL tag for files with a fixed block size.
+    pub const FIXED_TAG: &'static str = "covalence.chunked-file.v2";
     /// Maximum byte length of a block.
     pub const MAX_BLOCK_SIZE: usize = 4 << 20;
     /// Maximum number of links, counting repeats.
@@ -85,8 +94,28 @@ impl ChunkedFile {
         }
         Ok(Self {
             expected: Expected::new(size, HashFn::Sha256, sha256),
-            blocks: blocks.into(),
+            layout: Layout {
+                blocks: blocks.into(),
+                block_size: None,
+            },
         })
+    }
+
+    /// Opt into a v2 manifest with fixed-size blocks except for the last one.
+    ///
+    /// Use the size passed to [`Self::store`]. This checks the block count,
+    /// not the bytes. Older readers only accept the default v1 format.
+    pub fn with_block_size(mut self, block_size: usize) -> Result<Self, Error> {
+        if block_count(self.size(), block_size)? != self.layout.blocks.len() {
+            return Err(invalid("block size is inconsistent with block count"));
+        }
+        self.layout.block_size = Some(block_size);
+        Ok(self)
+    }
+
+    /// The fixed block size in bytes, or `None` for v1 manifests.
+    pub fn block_size(&self) -> Option<usize> {
+        self.layout.block_size
     }
 
     /// The byte length of the whole file.
@@ -101,28 +130,33 @@ impl ChunkedFile {
 
     /// Raw BLAKE3 links in file order.
     pub fn blocks(&self) -> &[Blake3] {
-        &self.blocks
+        &self.layout.blocks
     }
 
     /// Build the versioned DRISL record, preserving native links and digest bytes.
     pub fn to_value(&self) -> Value {
-        map([
-            ("type", Value::String(Self::TAG.into())),
-            ("size", Value::Integer(self.size() as i64)),
-            (
-                "sha256",
-                Value::Bytes(Bytes::copy_from_slice(self.sha256())),
-            ),
-            (
-                "blocks",
-                Value::List(
-                    self.blocks
-                        .iter()
-                        .map(|cid| Value::Link((*cid).into()))
-                        .collect(),
-                ),
-            ),
-        ])
+        let mut fields = std::collections::BTreeMap::new();
+        let tag = match self.layout.block_size {
+            Some(size) => {
+                fields.insert("block_size".into(), Value::Integer(size as i64));
+                Self::FIXED_TAG
+            }
+            None => Self::TAG,
+        };
+        let blocks = self
+            .layout
+            .blocks
+            .iter()
+            .map(|&cid| Value::Link(cid.into()))
+            .collect();
+        fields.insert("type".into(), Value::String(tag.into()));
+        fields.insert("size".into(), Value::Integer(self.size() as i64));
+        fields.insert(
+            "sha256".into(),
+            Value::Bytes(Bytes::copy_from_slice(self.sha256())),
+        );
+        fields.insert("blocks".into(), Value::List(blocks));
+        Value::Map(fields)
     }
 
     /// Read a decoded manifest, rejecting unknown fields, versions and link kinds.
@@ -144,7 +178,14 @@ impl ChunkedFile {
         else {
             return Err(invalid("invalid chunked file fields"));
         };
-        if tag != Self::TAG || !fields.is_empty() || size < 0 || links.len() > Self::MAX_BLOCKS {
+        let block_size = match (tag.as_str(), fields.remove("block_size")) {
+            (Self::TAG, None) => None,
+            (Self::FIXED_TAG, Some(Value::Integer(n))) => {
+                Some(usize::try_from(n).map_err(|_| invalid("invalid block size"))?)
+            }
+            _ => return Err(invalid("invalid chunked file version or block size")),
+        };
+        if !fields.is_empty() || size < 0 || links.len() > Self::MAX_BLOCKS {
             return Err(invalid("invalid chunked file manifest"));
         }
         let sha256 = digest
@@ -160,14 +201,19 @@ impl ChunkedFile {
                 Blake3::try_from(cid).map_err(|_| invalid("expected a raw BLAKE3 block link"))
             })
             .collect::<Result<_, _>>()?;
-        Self::new(size as u64, sha256, blocks)
+        let file = Self::new(size as u64, sha256, blocks)?;
+        match block_size {
+            Some(n) => file.with_block_size(n),
+            None => Ok(file),
+        }
     }
 
     /// Store a binary source in one pass and return its verified manifest.
     ///
     /// Combine short reads into full blocks except for the last one. Check EOF
     /// with one extra byte. Each write must return the exact raw BLAKE3 CID.
-    /// Failure may leave blocks in the store. Publish the manifest separately.
+    /// Failure may leave blocks in the store. Publish the v1 manifest separately,
+    /// or call [`Self::with_block_size`] first to record the layout for range reads.
     pub fn store(
         client: &(impl Put + ?Sized),
         source: &mut (impl Read + ?Sized),
@@ -259,13 +305,161 @@ impl ChunkedFile {
         Self::new(size, sha256, blocks)
     }
 
+    /// Read `[start, end)` into memory, checking block CIDs and lengths, not SHA-256.
+    ///
+    /// Requires `start <= end <= size`. Empty ranges fetch nothing. A fixed
+    /// layout fetches only intersecting blocks (in batches with the `batch`
+    /// feature). For v1, scan from the beginning through the requested end.
+    pub fn read_range(
+        &self,
+        client: &(impl Cas + ?Sized),
+        start: u64,
+        end: u64,
+    ) -> Result<Bytes, Error> {
+        let mut range = RangeRead::new(self, start, end)?;
+        while let Some(blocks) = range.pending() {
+            #[cfg(feature = "batch")]
+            if let Some(n) = self.layout.block_size
+                && blocks.len() > 1
+            {
+                let limit = (self.size() - range.offset).min((blocks.len() * n) as u64);
+                for fact in batch(client, blocks, limit)? {
+                    range.accept(fact)?;
+                }
+                continue;
+            }
+            for &cid in blocks {
+                range.accept(client.get_fact(&cid.into())?)?;
+            }
+        }
+        Ok(range.output.into())
+    }
+
+    /// As [`Self::read_range`], fetching up to 16 intersecting blocks concurrently.
+    pub async fn read_range_async(
+        &self,
+        client: &(impl AsyncGet + ?Sized),
+        start: u64,
+        end: u64,
+    ) -> Result<Bytes, Error> {
+        let mut range = RangeRead::new(self, start, end)?;
+        while let Some(blocks) = range.pending() {
+            let reads = blocks
+                .iter()
+                .map(|&cid| async move { client.aget_fact(&cid.into()).await });
+            for fact in try_join_all(reads).await? {
+                range.accept(fact)?;
+            }
+        }
+        Ok(range.output.into())
+    }
+
     /// Start an independent, lazy read with a whole-file verifier.
     pub fn reader(&self) -> FileReader {
         FileReader {
-            blocks: self.blocks.clone(),
+            layout: self.layout.clone(),
             check: Verifier::new(self.expected),
             next: Some(0),
         }
+    }
+}
+
+impl Layout {
+    // Both streaming and range reads receive CID-checked facts in manifest order.
+    fn block(&self, index: usize, remaining: u64, fact: Option<Fact>) -> Result<Bytes, Error> {
+        let fact = fact.ok_or(Error::Missing {
+            cid: self.blocks[index],
+        })?;
+        let bytes = fact.bytes();
+        let len = bytes.len() as u64;
+        let valid = match self.block_size {
+            Some(n) => len == remaining.min(n as u64),
+            None => {
+                (1..=ChunkedFile::MAX_BLOCK_SIZE).contains(&bytes.len())
+                    && len <= remaining
+                    && fits(remaining - len, self.blocks.len() - index - 1)
+            }
+        };
+        if !valid {
+            return Err(Error::Length);
+        }
+        Ok(bytes.clone())
+    }
+}
+
+#[cfg(feature = "batch")]
+fn batch(
+    client: &(impl Cas + ?Sized),
+    blocks: &[Blake3],
+    limit: u64,
+) -> Result<Vec<Option<Fact>>, Error> {
+    use covalence_cas_trait::CasExt;
+    let keys: Vec<_> = blocks.iter().copied().map(Into::into).collect();
+    client.get_facts(&keys, limit).map_err(|error| match error {
+        covalence_cas_trait::Error::ByteLimit => Error::Length,
+        e => e.into(),
+    })
+}
+
+// Both fetch paths advance in file order. Keep absolute offsets in u64 even on wasm32.
+struct RangeRead<'a> {
+    file: &'a ChunkedFile,
+    start: u64,
+    end: u64,
+    index: usize,
+    offset: u64,
+    output: Vec<u8>,
+}
+
+impl<'a> RangeRead<'a> {
+    fn new(file: &'a ChunkedFile, start: u64, end: u64) -> Result<Self, Error> {
+        if start > end || end > file.size() {
+            return Err(invalid("expected start <= end <= file size"));
+        }
+        let mut output = Vec::new();
+        let len = usize::try_from(end - start).map_err(|_| invalid("range too large"))?;
+        output
+            .try_reserve_exact(len)
+            .map_err(|_| invalid("range too large"))?;
+        let (index, offset) = match file.block_size() {
+            Some(n) => (start / n as u64, start - start % n as u64),
+            None => (0, 0),
+        };
+        Ok(Self {
+            file,
+            start,
+            end,
+            index: index as usize,
+            offset,
+            output,
+        })
+    }
+
+    fn pending(&self) -> Option<&'a [Blake3]> {
+        if self.start == self.end || self.offset >= self.end {
+            return None;
+        }
+        let stop = match self.file.block_size() {
+            Some(n) => (self.end.div_ceil(n as u64) as usize).min(self.index + 16),
+            None => self.index + 1,
+        };
+        Some(&self.file.blocks()[self.index..stop])
+    }
+
+    fn accept(&mut self, fact: Option<Fact>) -> Result<(), Error> {
+        let bytes = self
+            .file
+            .layout
+            .block(self.index, self.file.size() - self.offset, fact)?;
+        let next = self.offset + bytes.len() as u64;
+        self.index += 1;
+        if next > self.start {
+            let from = self.start.saturating_sub(self.offset) as usize;
+            let to = (self.end.min(next) - self.offset) as usize;
+            self.output.extend_from_slice(&bytes[from..to]);
+        }
+        self.offset = next;
+        Ok(())
     }
 }
 
@@ -291,7 +485,7 @@ fn block_count(size: u64, block_size: usize) -> Result<usize, Error> {
 /// The last block is returned only after checking the complete file. Read
 /// through EOF to check an empty file. Discard partial output on failure.
 pub struct FileReader {
-    blocks: Arc<[Blake3]>,
+    layout: Layout,
     check: Verifier,
     next: Option<usize>,
 }
@@ -302,7 +496,7 @@ impl FileReader {
         let Some(cid) = self.pending()? else {
             return Ok(None);
         };
-        self.accept(cid, client.get_fact(&cid.into())).map(Some)
+        self.accept(client.get_fact(&cid.into())).map(Some)
     }
 
     /// Check the next window of file blocks in order. An empty window means EOF.
@@ -312,41 +506,28 @@ impl FileReader {
     #[cfg(feature = "batch")]
     pub fn next_batch(
         &mut self,
-        client: &(impl covalence_cas_trait::Cas + ?Sized),
+        client: &(impl Cas + ?Sized),
         window: NonZeroUsize,
     ) -> Result<Vec<Bytes>, Error> {
-        use covalence_cas_trait::CasExt;
-
         let Some(index) = self.next else {
             return Ok(Vec::new());
         };
         let count = window
             .get()
-            .min(self.blocks.len().saturating_sub(1))
-            .min(self.blocks.len() - index);
+            .min(self.layout.blocks.len().saturating_sub(1))
+            .min(self.layout.blocks.len() - index);
         if count < 2 {
             return Ok(self.next_block(client)?.into_iter().collect());
         }
-        let keys: Vec<_> = self.blocks[index..index + count]
-            .iter()
-            .copied()
-            .map(Into::into)
-            .collect();
         let limit = self
             .check
             .remaining()
             .min(count as u64 * ChunkedFile::MAX_BLOCK_SIZE as u64);
-        let facts = client.get_facts(&keys, limit).map_err(|error| {
-            self.next = None;
-            match error {
-                covalence_cas_trait::Error::ByteLimit => Error::Length,
-                e => e.into(),
-            }
-        })?;
+        let facts = batch(client, &self.layout.blocks[index..index + count], limit)
+            .inspect_err(|_| self.next = None)?;
         facts
             .into_iter()
-            .enumerate()
-            .map(|(i, fact)| self.accept(self.blocks[index + i], Ok(fact)))
+            .map(|fact| self.accept(Ok(fact)))
             .collect()
     }
 
@@ -358,42 +539,34 @@ impl FileReader {
         let Some(cid) = self.pending()? else {
             return Ok(None);
         };
-        self.accept(cid, client.aget_fact(&cid.into()).await)
-            .map(Some)
+        self.accept(client.aget_fact(&cid.into()).await).map(Some)
     }
 
     fn pending(&mut self) -> Result<Option<Blake3>, Error> {
         let Some(index) = self.next else {
             return Ok(None);
         };
-        if self.blocks.is_empty() {
+        if self.layout.blocks.is_empty() {
             self.next = None;
             self.check.finish()?;
             return Ok(None);
         }
-        Ok(Some(self.blocks[index]))
+        Ok(Some(self.layout.blocks[index]))
     }
 
     fn accept(
         &mut self,
-        cid: Blake3,
         fact: Result<Option<Fact>, covalence_cas_trait::Error>,
     ) -> Result<Bytes, Error> {
-        let next = self.next.take().expect("pending block") + 1;
-        let fact = fact?.ok_or(Error::Missing { cid })?;
-        let bytes = fact.bytes();
-        if bytes.is_empty() || bytes.len() > ChunkedFile::MAX_BLOCK_SIZE {
-            return Err(Error::Length);
-        }
-        self.check.update(bytes)?;
-        if !fits(self.check.remaining(), self.blocks.len() - next) {
-            return Err(Error::Length);
-        }
-        if next == self.blocks.len() {
+        let index = self.next.take().expect("pending block");
+        let bytes = self.layout.block(index, self.check.remaining(), fact?)?;
+        self.check.update(&bytes)?;
+        let next = index + 1;
+        if next == self.layout.blocks.len() {
             self.check.finish()?;
         } else {
             self.next = Some(next);
         }
-        Ok(bytes.clone())
+        Ok(bytes)
     }
 }

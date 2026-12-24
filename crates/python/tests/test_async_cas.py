@@ -78,6 +78,10 @@ def test_reads_match_the_blocking_client(wrap: Callable[[Cas], CasClient]) -> No
             blocks[0],
         ]
         assert await cas.get_typed(root, ChunkedFile) == record
+        for file in (record, record.with_block_size(2)):
+            assert await cas.read_range(file, 1, 5) == b"ello"
+            with pytest.raises(ValueError):
+                await cas.read_range(file, 0, 6)
         assert await cas.get_typed(Cid.of(b"absent", codec="drisl"), ChunkedFile) is None
         with pytest.raises(OverflowError):
             await cas.get_many(keys, max_bytes=1)

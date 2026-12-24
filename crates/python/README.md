@@ -501,8 +501,12 @@ combining short reads so the layout depends only on the bytes and
 >>> data = b"abcabc!"
 >>> file = ChunkedFile.store(client, BytesIO(data), size=len(data),
 ...                          sha256=sha256(data).digest(), block_size=3)
->>> root = put_typed(client, file)
+>>> root = put_typed(client, file.with_block_size(3))
 >>> manifest = get_typed(client, root, ChunkedFile)
+>>> manifest.block_size
+3
+>>> manifest.read_range(client, 2, 7)
+b'cabc!'
 >>> list(manifest.iter_bytes(client))
 [b'abc', b'abc', b'!']
 >>> graph = dict(walk_blocks(client, [root], max_blocks=3, max_bytes=1024))
@@ -511,11 +515,21 @@ True
 
 ```
 
-- The versioned DRISL map has exactly four fields. `type` is
+- The default DRISL map has exactly four fields. `type` is
   `"covalence.chunked-file.v1"`, `size` is the total byte count,
   `sha256` is the 32-byte digest and `blocks` is a list of native links
   in file order. To read an existing list without changing its enclosing
   record, construct `ChunkedFile(size, bytes.fromhex(checksum), tuple(links))`.
+- `file.with_block_size(n)` returns a `covalence.chunked-file.v2` manifest
+  with an integer `block_size` field. Use the size passed to `store`.
+  The block links stay the same but the manifest CID changes. Publish v2
+  only after all readers support it.
+- `file.read_range(client, start, end)` and `await async_cas.read_range(file,
+  start, end)` read up to but not including `end`. Trust the manifest for
+  the layout. Reads check the CID and length of each block they fetch, not
+  the whole-file SHA-256. V2 fetches only intersecting blocks. V1 has
+  `block_size` set to `None` in Python and scans from the start of the file
+  through the requested end.
 - Each block holds between one byte and 4 MiB.
   The default block size is 4 MiB. A manifest has at most 65,536 links,
   counting repeats. An empty file has none.

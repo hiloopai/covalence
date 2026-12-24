@@ -2449,12 +2449,23 @@ class ChunkedFile:
     Construction checks the manifest's shape. Read the file to check its bytes.
     """
     TAG: ClassVar[str]
-    """Type and version stored in the DRISL record."""
+    """Default DRISL tag for files with unspecified block lengths."""
+    FIXED_TAG: ClassVar[str]
+    """DRISL tag for files with a fixed block size."""
     MAX_BLOCK_SIZE: ClassVar[int]
     """Maximum payload length in bytes of one block."""
     MAX_BLOCKS: ClassVar[int]
     """Maximum number of links in a manifest, including repeats."""
     def __new__(cls, size: int, sha256: bytes, blocks: tuple[Cid, ...]) -> Self: ...
+    def with_block_size(self, block_size: int) -> Self:
+        """Return a v2 manifest with fixed-size blocks except for the last one.
+
+        Use the block size passed to store. This checks the block count, not
+        the bytes. Older readers only accept the default v1 format.
+        """
+    @property
+    def block_size(self) -> int | None:
+        """Fixed block size in bytes, or None for v1 manifests."""
     @property
     def size(self) -> int:
         """Total length of the file in bytes."""
@@ -2475,6 +2486,7 @@ class ChunkedFile:
 
         Read from the current position without seeking or closing the source.
         Short reads are combined into full blocks except for the last one.
+        Call with_block_size on the result to record that layout instead of v1.
         One extra byte is requested to check EOF. Reader and store errors propagate.
 
         - A window above one holds up to that many blocks in memory and stores
@@ -2483,6 +2495,13 @@ class ChunkedFile:
         - A wrong length, digest or write receipt raises IntegrityError.
         - Failure can leave blocks in the store. Publish the returned manifest
           separately with put_typed or embed its fields in another record.
+        """
+    def read_range(self, client: _CasClient, start: int, end: int) -> bytes:
+        """Read bytes in [start, end), checking block CIDs and lengths, not SHA-256.
+
+        Require 0 <= start <= end <= size or raise ValueError. Empty ranges
+        fetch nothing. A fixed layout fetches only intersecting blocks. For v1,
+        scan from the beginning through the requested end.
         """
     def iter_bytes(self, client: _CasClient, *, window: int = 1) -> Iterator[bytes]:
         """Read one verified block at a time and check the full file by the end.

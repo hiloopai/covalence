@@ -1639,6 +1639,7 @@ dependencies = [
  "covalence-lib-error",
  "covalence-lib-serde",
  "derive-where",
+ "futures-util",
  "ipld-core",
  "serde_ipld_dagcbor",
 ]

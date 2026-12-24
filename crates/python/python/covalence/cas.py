@@ -19,6 +19,7 @@ from ._native import (
     verify_closure,
     walk_blocks,
 )
+from .files import ChunkedFile
 
 __all__ = [
     "AsyncCas",
@@ -166,6 +167,10 @@ class AsyncCas:
     ) -> list[bytes | None]:
         """Read verified blocks in order in one call, as VerifiedCas.get_many does."""
         return await self.run(self._client.get_many, cids, max_bytes=max_bytes)
+
+    async def read_range(self, file: ChunkedFile, start: int, end: int) -> bytes:
+        """Read [start, end) without blocking, as ChunkedFile.read_range does."""
+        return await self.run(file.read_range, self._client, start, end)
 
     async def get_typed(
         self,

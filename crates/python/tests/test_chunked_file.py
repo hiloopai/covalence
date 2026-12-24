@@ -46,8 +46,15 @@ def test_short_reads_preserve_layout_and_repeated_links(
         }
     )
     assert cid == wire.cid()
+    assert file.block_size is None
+    fixed = file.with_block_size(3)
+    assert fixed.block_size == 3
+    root = put_typed(store, fixed)
+    assert get_typed(store, root, ChunkedFile) == fixed
+    assert fixed.read_range(store, 0, len(data)) == data
     if data == b"abcabcX":
-        # The Rust and JavaScript stream tests pin the same record.
+        # Rust and JavaScript pin the same records.
+        assert str(root) == "bafyr4ifjhfafuddoqnqhunmjb2juahb4uv43saj55xkafcomaqvmsq5pji"
         assert str(cid) == "bafyr4iepwenchv6xkcanwrfiadid2bwp3r7tip5dvoon6h4tf74fkjsooq"
     assert get_typed(store, cid, ChunkedFile) == file
     assert decode_typed(wire.cid("sha256"), wire.encode(), ChunkedFile) == file
@@ -168,6 +175,12 @@ def test_external_manifests_require_native_links_and_exact_fields() -> None:
     fields = file.model_dump(mode="python")
     changes: list[dict[str, object]] = [
         {"type": "unknown"},
+        {"block_size": 1},
+        {"type": ChunkedFile.FIXED_TAG},
+        {"type": ChunkedFile.FIXED_TAG, "block_size": True},
+        {"type": ChunkedFile.FIXED_TAG, "block_size": 0},
+        {"type": ChunkedFile.FIXED_TAG, "block_size": -1},
+        {"type": ChunkedFile.FIXED_TAG, "block_size": 1, "extra": None},
         {"extra": None},
         {"blocks": [str(file.blocks[0])]},
         {"blocks": [Cid.of(b"x", codec="drisl")]},
@@ -221,3 +234,25 @@ def test_oversized_block_is_never_yielded() -> None:
     )
     with pytest.raises(IntegrityError):
         next(file.iter_bytes(store))
+
+
+def test_ranges_check_the_layout_and_the_block_even_for_one_byte() -> None:
+    cas = Cas.memory()
+    links = tuple(map(cas.put, [b"ab", b"cde", b"fg"]))
+    legacy = ChunkedFile(7, sha256(b"abcdefg").digest(), links)
+    fixed = legacy.with_block_size(3)
+    assert legacy.read_range(cas, 1, 6) == b"bcdef"
+    for start in (0, 6):
+        with pytest.raises(IntegrityError):
+            fixed.read_range(cas, start, start + 1)
+    with pytest.raises(IntegrityError):
+        next(fixed.iter_bytes(cas))
+    with pytest.raises(StoreError):
+        fixed.read_range(Cas.memory(), 3, 4)
+    cache = MemoryLruCache[Cid, bytes](1024)
+    cache.set(links[1], b"cd!")
+    with pytest.raises(IntegrityError):
+        fixed.read_range(CachedCas(cache, cas), 3, 4)
+    for start, end in [(-1, 0), (True, 2), (4, 3), (1, 8), (8, 8)]:
+        with pytest.raises(ValueError):
+            fixed.read_range(cas, start, end)

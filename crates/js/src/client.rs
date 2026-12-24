@@ -15,7 +15,11 @@ use crate::{
 };
 
 fn count(options: &JsValue, name: &str) -> Result<u64, JsValue> {
-    dasl::get(options, name)?
+    integer(dasl::get(options, name)?, name)
+}
+
+fn integer(value: JsValue, name: &str) -> Result<u64, JsValue> {
+    value
         .as_f64()
         .and_then(whole)
         .ok_or_else(|| errors::invalid(&format!("expected a nonnegative safe integer for {name}")))
@@ -63,18 +67,23 @@ impl Cas {
 
     /// Store a file of known size and SHA-256 and return its DRISL manifest CID.
     ///
+    /// Set `recordBlockSize` to write a fixed-layout v2 manifest instead of v1.
     /// A failure can leave unreferenced blocks. The manifest is stored last.
     #[wasm_bindgen(js_name = putFile)]
     pub async fn put_file(
         &self,
         #[wasm_bindgen(unchecked_param_type = "ReadableStream<Uint8Array>")] body: ReadableStream,
         #[wasm_bindgen(
-            unchecked_param_type = "{size: number, sha256: Uint8Array, blockSize?: number}"
+            unchecked_param_type = "{size: number, sha256: Uint8Array, blockSize?: number, recordBlockSize?: boolean}"
         )]
         options: JsValue,
     ) -> Result<String, JsValue> {
         let size = count(&options, "size")?;
         let block_size = dasl::limit(&options, "blockSize", ChunkedFile::MAX_BLOCK_SIZE)?;
+        let record = dasl::option(&options, "recordBlockSize")?
+            .unwrap_or(JsValue::FALSE)
+            .as_bool()
+            .ok_or_else(|| errors::invalid("expected a boolean for recordBlockSize"))?;
         let hash = dasl::get(&options, "sha256")?;
         let mut sha256 = [0; 32];
         hash.dyn_ref::<Uint8Array>()
@@ -85,6 +94,11 @@ impl Cas {
         let file = ChunkedFile::astore(&self.blocks, body, size, sha256, block_size)
             .await
             .map_err(file_error)?;
+        let file = if record {
+            file.with_block_size(block_size).map_err(file_error)?
+        } else {
+            file
+        };
         let bytes = file
             .to_value()
             .encode()
@@ -97,20 +111,50 @@ impl Cas {
         Ok(cid.to_string())
     }
 
-    /// Stream verified file blocks, or return null if the manifest is missing.
-    ///
-    /// Consume the stream through the end to check the whole-file length and SHA-256.
-    #[wasm_bindgen(js_name = getFile, unchecked_return_type = "SizedStream | null")]
-    pub async fn get_file(&self, cid: String) -> Result<JsValue, JsValue> {
-        let Some(value) = aget_drisl(&self.blocks, key(&cid)?, DecodeProfile::Bdasl)
+    async fn manifest(&self, cid: &str) -> Result<Option<ChunkedFile>, JsValue> {
+        aget_drisl(&self.blocks, key(cid)?, DecodeProfile::Bdasl)
             .await
             .map_err(errors::cas)?
-        else {
+            .map(ChunkedFile::from_value)
+            .transpose()
+            .map_err(|e| errors::error(Code::Integrity, &e.to_string(), None))
+    }
+
+    /// Read `[start, end)` or return null for a missing manifest.
+    ///
+    /// Checks block CIDs and lengths, not SHA-256. A v1 file needs a scan
+    /// from the beginning. Throws `invalid` unless 0 <= start <= end <= size.
+    #[wasm_bindgen(js_name = getFileRange, unchecked_return_type = "Uint8Array | null")]
+    pub async fn get_file_range(
+        &self,
+        cid: String,
+        #[wasm_bindgen(unchecked_param_type = "number")] start: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] end: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let start = integer(start, "start")?;
+        let end = integer(end, "end")?;
+        let Some(file) = self.manifest(&cid).await? else {
             return Ok(JsValue::NULL);
         };
-        let file = ChunkedFile::from_value(value)
-            .map_err(|e| errors::error(Code::Integrity, &e.to_string(), None))?;
+        let data = file
+            .read_range_async(&self.blocks, start, end)
+            .await
+            .map_err(file_error)?;
+        Ok(Uint8Array::from(data.as_ref()).into())
+    }
+
+    /// Stream verified file blocks, or return null if the manifest is missing.
+    ///
+    /// `blockSize` is null for v1. Read to the end to check the file length and SHA-256.
+    #[wasm_bindgen(js_name = getFile, unchecked_return_type = "(SizedStream & {blockSize: number | null}) | null")]
+    pub async fn get_file(&self, cid: String) -> Result<JsValue, JsValue> {
+        let Some(file) = self.manifest(&cid).await? else {
+            return Ok(JsValue::NULL);
+        };
         let size = file.size();
+        let block_size = file
+            .block_size()
+            .map_or(JsValue::NULL, |n| crate::number(n as u64));
         let chunks = try_unfold(
             (file.reader(), self.blocks.clone()),
             |(mut reader, store)| async move {
@@ -119,7 +163,12 @@ impl Cas {
             },
         );
         let body = wasm_streams::ReadableStream::from_stream(chunks).into_raw();
-        Ok(dasl::object([("size", crate::number(size)), ("body", body.into())]).into())
+        Ok(dasl::object([
+            ("size", crate::number(size)),
+            ("blockSize", block_size),
+            ("body", body.into()),
+        ])
+        .into())
     }
 
     /// Stream each reachable CID and its verified bytes once, breadth-first.

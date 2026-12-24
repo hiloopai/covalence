@@ -14,6 +14,7 @@ batch = ["covalence-cas-trait/batch"]
 records = ["dep:covalence-lib-serde", "dep:serde_ipld_dagcbor", "dep:ipld-core", "dep:derive-where"]
 
 [dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 covalence-lib-serde = { workspace = true, optional = true }
 serde_ipld_dagcbor = { version = "0.6.4", optional = true }
 ipld-core = { version = "0.4", features = ["serde"], optional = true }

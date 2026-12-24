@@ -2,7 +2,7 @@ use std::{num::NonZeroUsize, sync::Mutex};
 
 use covalence_cas_client::{ChunkedFile, file::Error};
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_trait::Put;
+use covalence_cas_trait::{AsyncGet, AsyncPut, Cas, CasFuture, Error as CasError, Get, Put, ready};
 use covalence_lib_cid::{Blake3, Cid, HashFn};
 use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
@@ -83,4 +83,156 @@ fn a_window_changes_how_blocks_are_written_but_not_the_file() {
         store(b"abcdefg", 4, true).0,
         Err(Error::Cas { .. })
     ));
+}
+
+#[test]
+fn both_layouts_read_half_open_ranges_sync_and_async() {
+    use futures_util::FutureExt;
+
+    let cas = MemoryCas::default();
+    let data = b"abcabcX";
+    let file = ChunkedFile::store(
+        &cas,
+        &mut data.as_slice(),
+        7,
+        HashFn::Sha256.digest(data),
+        3,
+    )
+    .unwrap();
+    assert_eq!(file.block_size(), None);
+    let fixed = file.clone().with_block_size(3).unwrap();
+    assert_eq!(fixed.block_size(), Some(3));
+    assert_eq!(
+        fixed.to_value().cid().unwrap().to_string(),
+        "bafyr4ifjhfafuddoqnqhunmjb2juahb4uv43saj55xkafcomaqvmsq5pji"
+    );
+    for file in [file, fixed] {
+        let wire = file.to_value().encode().unwrap();
+        let decoded = Value::decode_with_profile(&wire, DecodeProfile::Bdasl).unwrap();
+        assert_eq!(ChunkedFile::from_value(decoded).unwrap(), file);
+        for start in 0..=7 {
+            for end in start..=7 {
+                let expected = &data[start as usize..end as usize];
+                assert_eq!(file.read_range(&cas, start, end).unwrap(), expected);
+                let read = file
+                    .read_range_async(&cas, start, end)
+                    .now_or_never()
+                    .unwrap();
+                assert_eq!(read.unwrap(), expected);
+            }
+        }
+        for (start, end) in [(2, 1), (8, 8), (0, u64::MAX)] {
+            assert!(matches!(
+                file.read_range(&cas, start, end),
+                Err(Error::Invalid { .. })
+            ));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Meter {
+    store: MemoryCas,
+    reads: Mutex<Vec<Cid>>,
+    corrupt: bool,
+}
+
+impl Get for Meter {
+    fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, CasError> {
+        self.reads.lock().unwrap().push(*key);
+        if self.corrupt {
+            return Ok(Some("wrong".into()));
+        }
+        self.store.get_unchecked(key)
+    }
+}
+impl AsyncGet for Meter {
+    fn aget_unchecked<'a>(&'a self, key: &'a Cid) -> CasFuture<'a, Option<Bytes>> {
+        ready(self.get_unchecked(key))
+    }
+}
+impl Put for Meter {
+    fn put(&self, bytes: Bytes) -> Result<Cid, CasError> {
+        self.store.put(bytes)
+    }
+}
+impl AsyncPut for Meter {
+    fn aput(&self, bytes: Bytes) -> CasFuture<'_, Cid> {
+        ready(self.put(bytes))
+    }
+}
+impl Cas for Meter {}
+
+#[test]
+fn cold_reads_fetch_only_intersecting_blocks() {
+    use futures_util::FutureExt;
+
+    const BLOCK: usize = 64 << 10;
+    let mut cas = Meter::default();
+    let data: Vec<_> = (0..32u8)
+        .flat_map(|n| std::iter::repeat_n(n, BLOCK))
+        .collect();
+    let file = ChunkedFile::store(
+        &cas,
+        &mut data.as_slice(),
+        data.len() as u64,
+        HashFn::Sha256.digest(&data),
+        BLOCK,
+    )
+    .unwrap()
+    .with_block_size(BLOCK)
+    .unwrap();
+    let file = ChunkedFile::from_value(file.to_value()).unwrap();
+    for (start, end, indices) in [
+        (1, 1, 0..0),
+        (16 * BLOCK, 17 * BLOCK, 16..17),
+        (16 * BLOCK + 1, 17 * BLOCK + 1, 16..18),
+        (BLOCK, 31 * BLOCK, 1..31),
+    ] {
+        let keys: Vec<_> = file.blocks()[indices]
+            .iter()
+            .copied()
+            .map(Cid::from)
+            .collect();
+        for asynchronous in [false, true] {
+            let bytes = if asynchronous {
+                file.read_range_async(&cas, start as u64, end as u64)
+                    .now_or_never()
+                    .unwrap()
+            } else {
+                file.read_range(&cas, start as u64, end as u64)
+            };
+            assert_eq!(bytes.unwrap(), &data[start..end]);
+            assert_eq!(std::mem::take(&mut *cas.reads.lock().unwrap()), keys);
+        }
+    }
+    cas.corrupt = true;
+    assert!(matches!(
+        file.read_range(&cas, 0, 1),
+        Err(Error::Cas { .. })
+    ));
+}
+
+#[test]
+fn legacy_lengths_are_not_guessed_and_fixed_lengths_are_enforced() {
+    let cas = MemoryCas::default();
+    let blocks = [b"a".as_slice(), b"bcde", b"fg"];
+    let links = blocks
+        .iter()
+        .map(|&data| cas.put(data.into()).unwrap())
+        .collect();
+    let legacy = ChunkedFile::new(7, HashFn::Sha256.digest(b"abcdefg"), links).unwrap();
+    assert_eq!(legacy.read_range(&cas, 1, 6).unwrap(), "bcdef");
+    for n in [0, 2, 4, ChunkedFile::MAX_BLOCK_SIZE + 1] {
+        assert!(legacy.clone().with_block_size(n).is_err());
+    }
+    let file = legacy.with_block_size(3).unwrap();
+    // All CIDs and even the whole-file digest are correct, but no block fits.
+    for (start, end) in [(0, 1), (3, 4), (6, 7), (0, 7)] {
+        assert!(matches!(
+            file.read_range(&cas, start, end),
+            Err(Error::Length)
+        ));
+    }
+    assert!(matches!(file.reader().next_block(&cas), Err(Error::Length)));
 }

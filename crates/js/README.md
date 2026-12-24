@@ -76,7 +76,7 @@ A zero budget disables retention.
 ## Chunked files and linked blocks
 
 `putFile` stores raw BLAKE3 blocks and returns the DRISL CID of the
-`covalence.chunked-file.v1` manifest. Supply the known size in bytes
+`covalence.chunked-file.v1` manifest by default. Supply the known size in bytes
 and SHA-256 digest as a 32-byte `Uint8Array`. The default and maximum
 block size is 4 MiB. A manifest holds up to 65,536 links, including
 repeats. A failed write can leave blocks in the store.
@@ -91,6 +91,17 @@ try {
   client.free();
 }
 ```
+
+Set `recordBlockSize: true` in `putFile` options to write a
+`covalence.chunked-file.v2` manifest with the integer `block_size`.
+This changes the manifest CID, not the blocks. Older readers reject v2.
+`getFile` reports `blockSize` in bytes for v2 and `null` for v1.
+
+`await client.getFileRange(root, start, end)` returns a `Uint8Array`
+for `[start, end)`, or `null` for a missing manifest. Trust the manifest
+for the layout. V2 fetches only intersecting blocks; v1 scans from the
+beginning through the requested end. Both check block CIDs and lengths,
+not the whole-file SHA-256.
 
 `getFile` returns `null` for a missing manifest. Each block is checked
 before delivery. Read the stream to completion to check the file's length
