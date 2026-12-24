@@ -260,4 +260,7 @@ def use_sandboxes(gateway: Gateway, spec: SandboxSpec) -> None:
     down: bool = status.health in ("ended", "missing")
     assert_type(down, bool)
     assert_type(status.endpoints.get(8080), str | None)
-    assert_type(spec.options <= provider.capabilities(), bool)
+    capabilities = provider.capabilities()
+    assert_type(capabilities.missing(spec), frozenset[str])
+    if capabilities.suspend is not None:
+        assert_type(provider.suspend("run-1").health == "suspended", bool)

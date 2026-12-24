@@ -11,6 +11,7 @@ from ._native import (
     Mount,
     NativeProvider,
     Policy,
+    ProviderCapabilities,
     SandboxRefusedError,
     SandboxRoot,
     SandboxSpec,
@@ -28,6 +29,7 @@ __all__ = [
     "Mount",
     "NativeProvider",
     "Policy",
+    "ProviderCapabilities",
     "Providers",
     "SandboxProvider",
     "SandboxRefusedError",
@@ -50,21 +52,24 @@ class SandboxProvider(typing.Protocol):
     """Run sandboxes by name. Every call can be repeated safely.
 
     A caller needs nothing else to run a sandbox, and never has to ask which
-    provider it has. Every provider enforces the CPU and memory limits, env and
-    the lifetime. Anything else a spec can ask for is an option.
+    provider it has. Every provider enforces the CPU and memory limits and env.
+    Anything else a spec can ask for is an option.
 
-    Calls block. SandboxRefusedError from launch is final. After any other
-    failure, repeat the call with the same name.
+    Calls block. SandboxRefusedError is final. After any other failure, repeat
+    the call with the same name.
+
+    A provider that cannot suspend a sandbox can inherit suspend and resume.
     """
 
-    def capabilities(self) -> frozenset[str]:
-        """Return the options this provider can enforce."""
+    def capabilities(self) -> ProviderCapabilities:
+        """Return what this provider can do."""
         ...
 
     def launch(self, name: str, spec: SandboxSpec, /) -> Status:
         """Start a sandbox, unless one of this name exists, and report on it.
 
-        An existing one is returned as it is, whatever the spec says. Call
+        An existing one is returned as it is, whatever the spec says, even if it
+        is suspended. This can return while the sandbox is starting. Call
         spec.check first, so that an option is refused rather than ignored. A
         refused launch leaves nothing behind.
         """
@@ -77,6 +82,22 @@ class SandboxProvider(typing.Protocol):
     def stop(self, name: str, /) -> None:
         """End and remove the sandbox of this name. Absence is success."""
         ...
+
+    def suspend(self, name: str, /) -> Status:
+        """Ask for a sandbox that is up to be suspended, and report on it.
+
+        This can return while state is being saved. A sandbox that is not up is
+        returned as it is. Raise SandboxRefusedError if capabilities().suspend
+        is None.
+        """
+        raise SandboxRefusedError("the provider cannot suspend a sandbox")
+
+    def resume(self, name: str, /) -> Status:
+        """Ask for a suspended sandbox to continue, and report on it.
+
+        The same rules hold as for suspend.
+        """
+        raise SandboxRefusedError("the provider cannot resume a sandbox")
 
 
 class Providers(collections.abc.Mapping[str, SandboxProvider]):
@@ -116,6 +137,6 @@ class Providers(collections.abc.Mapping[str, SandboxProvider]):
             {
                 name: provider
                 for name, provider in self._providers.items()
-                if spec.options <= provider.capabilities()
+                if not provider.capabilities().missing(spec)
             }
         )

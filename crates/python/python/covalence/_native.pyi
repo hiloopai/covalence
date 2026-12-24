@@ -72,6 +72,7 @@ __all__ = [
     "OciChecker",
     "Policy",
     "ProllyMap",
+    "ProviderCapabilities",
     "ResolvedTask",
     "SandboxRefusedError",
     "SandboxRoot",
@@ -392,6 +393,7 @@ _SqlParameters: TypeAlias = Sequence[_SqlValue | bytearray] | Mapping[str, _SqlV
 _DigestAlgorithms: TypeAlias = Literal["sha256", "blake3", "both"]
 _Item = TypeVar("_Item")
 _NativeInput: TypeAlias = None | bool | int | str | _BytesLike | Cid | Value | list[_Item] | tuple[_Item, ...] | dict[str, _Item]
+_Continuity: TypeAlias = Literal["files", "memory"]
 _Health: TypeAlias = Literal["starting", "up", "suspending", "suspended", "ended", "missing"]
 _Native: TypeAlias = None | bool | int | str | bytes | Cid | list[_Native] | dict[str, _Native]
 
@@ -1352,7 +1354,10 @@ class Policy:
     - gpu, disk_gib and nested_docker shape the machine. nested_docker asks
       for a Docker daemon in the guest.
     - mounts name persistent volumes that the operator grants.
-    - idle_seconds ends the sandbox once it is idle for that long.
+    - idle_seconds ends the sandbox once it is idle for that long. The
+      provider decides what counts as activity.
+    - suspend_on_idle suspends it instead, and keeps at least its "files", or
+      its "memory" with every process too.
     - reuse_setup allows a prepared environment instead of a fresh setup.
     - extensions are your own requirements. Prefix each name with its owner,
       as in example.com/region.
@@ -1369,6 +1374,7 @@ class Policy:
         nested_docker: bool = False,
         mounts: Sequence[Mount] = ...,
         idle_seconds: int | None = None,
+        suspend_on_idle: _Continuity | None = None,
         reuse_setup: bool = False,
         extensions: Mapping[str, str] | None = None,
     ) -> Self: ...
@@ -1407,6 +1413,9 @@ class Policy:
     def idle_seconds(self) -> int | None:
         """How long the sandbox can be idle, or None."""
     @property
+    def suspend_on_idle(self) -> _Continuity | None:
+        """What to keep of an idle sandbox, "files" or "memory", or None to end it."""
+    @property
     def reuse_setup(self) -> bool:
         """Whether a prepared environment can replace a fresh setup."""
     @property
@@ -1443,7 +1452,7 @@ class SandboxRoot:
     def __hash__(self) -> int: ...
 
 class SandboxRefusedError(Error):
-    """The provider will never launch this sandbox as described.
+    """The provider will never do this, such as launch a sandbox as described.
 
     reason has the provider's words. They can repeat the spec, so do not log them.
     """
@@ -1467,13 +1476,35 @@ def sandbox_name(prefix: str, cid: Cid) -> str:
     """
 
 @final
+class ProviderCapabilities:
+    """Say what a provider can do beyond the calls that every one has.
+
+    - options names the launch options it can enforce.
+    - suspend is what survives a suspend: "files", or "memory" with every
+      process too. None means that it cannot suspend a sandbox.
+    """
+    def __new__(cls, options: Set[str], *, suspend: _Continuity | None = None) -> Self: ...
+    @property
+    def options(self) -> frozenset[str]:
+        """The launch options it can enforce."""
+    @property
+    def suspend(self) -> _Continuity | None:
+        """What survives a suspend, or None if it cannot suspend a sandbox."""
+    def missing(self, spec: SandboxSpec) -> frozenset[str]:
+        """Return the options the spec uses that are missing here.
+
+        "suspend_on_idle" is missing too if less than it asks for would survive.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
+
+@final
 class Status:
     """Report on one sandbox.
 
     - health is "starting", "up", "suspending", "suspended", "ended" or
       "missing". Only a sandbox that is "up" accepts work.
-    - endpoints has the URL that reaches each exposed port. It is empty until
-      the sandbox is up.
+    - endpoints has the URL that reaches each exposed port. It is empty unless
+      the sandbox is up, and can change after it was suspended.
     """
     def __new__(cls, health: _Health, *, endpoints: Mapping[int, str] | None = None) -> Self: ...
     @property
@@ -1488,19 +1519,28 @@ class Status:
 class SandboxSpec:
     """Hold everything a provider needs to start a sandbox and its main process.
 
-    It is not a record: env can hold secrets, so never store or log it.
+    It is not a record: secret_env holds secrets, so never store or log it.
 
     - image is a reference the provider can resolve. Pin a digest.
     - command runs without a shell, in cwd or else the image's directory.
-    - The provider ends the sandbox lifetime_seconds after it starts.
+    - The provider ends the sandbox lifetime_seconds after it starts, whatever
+      it is doing. Setup and time asleep count. With None, it runs until its
+      main process ends or it is stopped.
+    - The provider gives up unless the sandbox is up startup_seconds after the
+      launch, including any wait for capacity. The launch is then refused, or
+      the sandbox has ended if the launch had already returned.
+    - env, command and labels are never secret. A provider may keep them in
+      templates and snapshots that other sandboxes start from.
+    - secret_env has variables that only this sandbox can ever hold. A provider
+      that would keep them in anything shared refuses.
     - secrets maps variables to the names of secrets that the provider holds.
     - ports are the TCP ports to expose. Status.endpoints has their URLs.
-    - labels are for the operator's own tools. Never put a secret there.
+    - labels are for the operator's own tools.
     - caches names saved environments to start from, best first, if the
       policy allows reuse_setup.
     - startup stages files and runs a setup command before the main process.
 
-    Every provider enforces the CPU and memory limits, env and the lifetime.
+    Every provider enforces the CPU and memory limits and env.
     options names everything else that the spec asks for.
     """
     def __new__(
@@ -1509,9 +1549,11 @@ class SandboxSpec:
         command: Sequence[str],
         *,
         policy: Policy,
-        lifetime_seconds: int,
+        lifetime_seconds: int | None,
+        startup_seconds: int | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
+        secret_env: Mapping[str, str] | None = None,
         secrets: Mapping[str, str] | None = None,
         ports: Sequence[int] | None = None,
         labels: Mapping[str, str] | None = None,
@@ -1523,8 +1565,8 @@ class SandboxSpec:
         """The options that the spec uses, by the name of the field that asks for
         each, such as "gpu" or "deny_egress".
         """
-    def check(self, capabilities: Set[str]) -> None:
-        """Raise UnsupportedOptionsError unless capabilities has every option.
+    def check(self, capabilities: ProviderCapabilities) -> None:
+        """Raise UnsupportedOptionsError if capabilities is missing an option.
 
         Call this first when you write a provider, so that an option is refused
         rather than ignored.
@@ -1540,7 +1582,10 @@ class SandboxSpec:
         """The directory of the main process, or None for the image's."""
     @property
     def env(self) -> dict[str, str]:
-        """The variables of the main process. They can be secret."""
+        """The variables of the main process that are not secret."""
+    @property
+    def secret_env(self) -> dict[str, str]:
+        """The variables that only this sandbox can hold."""
     @property
     def secrets(self) -> dict[str, str]:
         """The names of the secrets to set variables to, by variable."""
@@ -1548,8 +1593,11 @@ class SandboxSpec:
     def policy(self) -> Policy:
         """The resources and network access."""
     @property
-    def lifetime_seconds(self) -> int:
-        """How long the sandbox can run."""
+    def lifetime_seconds(self) -> int | None:
+        """How long the sandbox can run, or None for until it is stopped."""
+    @property
+    def startup_seconds(self) -> int | None:
+        """How long the sandbox can take to be up, or None for no limit."""
     @property
     def ports(self) -> tuple[int, ...]:
         """The TCP ports to expose, in order."""
@@ -1570,12 +1618,13 @@ class NativeProvider:
 
     Calls block and release the GIL. Threads can share a provider.
     """
-    def capabilities(self) -> frozenset[str]:
-        """Return the options this provider can enforce."""
+    def capabilities(self) -> ProviderCapabilities:
+        """Return what this provider can do."""
     def launch(self, name: str, spec: SandboxSpec) -> Status:
         """Start a sandbox, unless one of this name exists, and report on it.
 
-        An existing one is returned as it is, whatever the spec says. Only
+        An existing one is returned as it is, whatever the spec says, even if it
+        is suspended. This can return while the sandbox is starting. Only
         SandboxRefusedError is final. After SandboxUnavailableError, repeat the
         call with the same name.
         """
@@ -1583,6 +1632,18 @@ class NativeProvider:
         """Report on the sandbox of this name without waking it."""
     def stop(self, name: str) -> None:
         """End and remove the sandbox of this name. Absence is success."""
+    def suspend(self, name: str) -> Status:
+        """Ask for a sandbox that is up to be suspended, and report on it.
+
+        This can return while state is being saved. A sandbox that is not up is
+        returned as it is. Raise SandboxRefusedError if capabilities().suspend is
+        None.
+        """
+    def resume(self, name: str) -> Status:
+        """Ask for a suspended sandbox to continue, and report on it.
+
+        The same rules hold as for suspend.
+        """
 
 @final
 class Gateway(NativeProvider):
@@ -1591,18 +1652,22 @@ class Gateway(NativeProvider):
     The url needs HTTPS, except on a loopback IP address. Each call is one
     request that takes at most timeout seconds.
 
-    options names what the service enforces: by default "caches", "disk_gib",
-    "gpu" and "internet". It can have any option but "startup". A spec that
-    uses another raises UnsupportedOptionsError before any request.
+    - options names what the service enforces: by default "caches", "disk_gib",
+      "gpu", "internet" and "lifetime_seconds". It can have any option but
+      "startup". A spec that uses another raises UnsupportedOptionsError before
+      any request.
+    - suspend says what the service keeps of a suspended sandbox, "files" or
+      "memory". By default it cannot suspend one.
     """
-    def __new__(cls, url: str, token: str, *, options: Set[str] | None = None, timeout: float = 30.0) -> Self: ...
+    def __new__(cls, url: str, token: str, *, options: Set[str] | None = None, suspend: _Continuity | None = None, timeout: float = 30.0) -> Self: ...
 
 @final
 class Docker(NativeProvider):
     """Run sandboxes as containers of the local Docker daemon.
 
     It uses the docker command and local images, and never pulls one. Every
-    container can have labels, a cwd and no network. Grant more here:
+    container can have labels, a cwd, secret_env, no network, any lifetime and a
+    startup limit. A suspend keeps its files and ends its processes. Grant more here:
 
     - network is a Docker network, such as "bridge". It allows internet access
       and ports, which are published on 127.0.0.1.

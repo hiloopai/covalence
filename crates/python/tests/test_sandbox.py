@@ -16,6 +16,7 @@ from covalence.sandbox import (
     Gpu,
     Mount,
     Policy,
+    ProviderCapabilities,
     Providers,
     SandboxRefusedError,
     SandboxSpec,
@@ -115,6 +116,7 @@ def test_every_option_has_a_field(server: Server) -> None:
         nested_docker=True,
         mounts=[Mount("data", "/data")],
         idle_seconds=600,
+        suspend_on_idle="memory",
         reuse_setup=True,
         extensions={"example.com/region": "eu"},
     )
@@ -123,14 +125,16 @@ def test_every_option_has_a_field(server: Server) -> None:
         ["agent"],
         policy=policy,
         lifetime_seconds=60,
+        startup_seconds=30,
         cwd="/work",
+        secret_env={"SESSION": SECRET},
         secrets={"API_TOKEN": "api"},
         ports=[8080],
         labels={"team": "tools"},
         caches=["warm"],
     )
-    gateway = Gateway(server.url, TOKEN, options=full.options)
-    assert gateway.capabilities() == full.options
+    gateway = Gateway(server.url, TOKEN, options=full.options, suspend="memory")
+    assert gateway.capabilities() == ProviderCapabilities(full.options, suspend="memory")
     endpoints = {"8080": "https://run-1.example"}
     server.reply(200, {"name": "run-1", "state": "running", "endpoints": endpoints})
     assert gateway.launch("run-1", full).endpoints == {8080: "https://run-1.example"}
@@ -153,9 +157,12 @@ def test_every_option_has_a_field(server: Server) -> None:
         "egress": ["example.com"],
         "extensions": {"example.com/region": "eu"},
         "idleS": 600,
+        "suspendOnIdle": "memory",
+        "startupS": 30,
         "labels": {"team": "tools"},
         "mounts": [{"volume": "data", "target": "/data", "readOnly": False}],
         "ports": [8080],
+        "secretEnv": {"SESSION": SECRET},
         "secrets": {"API_TOKEN": "api"},
     }
 
@@ -170,6 +177,29 @@ def test_status_and_stop_accept_an_absent_sandbox(server: Server) -> None:
     gateway.stop("run-1")
     paths = [path for path, _, _ in server.requests]
     assert paths == ["/base/sandboxes/get"] * 2 + ["/base/sandboxes/stop"]
+
+
+def test_an_unbounded_sandbox_has_no_lifetime_field(server: Server) -> None:
+    gateway = Gateway(server.url, TOKEN, options={"internet", "unbounded"})
+    server.reply(200, {"name": "run-1", "state": "running"})
+    gateway.launch("run-1", SandboxSpec("a", ["a"], policy=OPEN, lifetime_seconds=None))
+    [(_, _, body)] = server.requests
+    assert isinstance(body, dict)
+    assert "lifetimeS" not in body["spec"]
+
+
+def test_suspend_and_resume_are_sent_only_to_a_service_that_has_them(server: Server) -> None:
+    for call in (Gateway(server.url, TOKEN).suspend, Gateway(server.url, TOKEN).resume):
+        with pytest.raises(SandboxRefusedError):
+            call("run-1")
+    assert server.requests == []
+    gateway = Gateway(server.url, TOKEN, suspend="memory")
+    server.reply(200, {"name": "run-1", "state": "suspending"})
+    assert gateway.suspend("run-1") == Status("suspending")
+    server.reply(200, {"name": "run-1", "state": "starting"})
+    assert gateway.resume("run-1") == Status("starting")
+    paths = [path for path, _, _ in server.requests]
+    assert paths == ["/base/sandboxes/suspend", "/base/sandboxes/resume"]
 
 
 def test_only_a_definitive_answer_refuses_a_launch(server: Server) -> None:
@@ -242,13 +272,18 @@ def test_arguments_are_checked() -> None:
         lambda: SandboxSpec(
             "a", ["a"], policy=OPEN, lifetime_seconds=1, env={"A": "b"}, secrets={"A": "c"}
         ),
+        lambda: SandboxSpec(
+            "a", ["a"], policy=OPEN, lifetime_seconds=1, env={"A": "b"}, secret_env={"A": "c"}
+        ),
         lambda: Policy(cpu_millis=1, memory_mib=1, https_hosts=["a.com"], internet=True),
         lambda: Policy(cpu_millis=1, memory_mib=1, disk_gib=0),
         lambda: Policy(cpu_millis=1, memory_mib=1, extensions={"region": "eu"}),
         lambda: Gpu("H100", 0),
         lambda: Mount("data", "data"),
         lambda: Status("running"),  # type: ignore[arg-type]
-        lambda: spec().check({"gpus"}),
+        lambda: Policy(cpu_millis=1, memory_mib=1, suspend_on_idle="files"),
+        lambda: SandboxSpec("a", ["a"], policy=OPEN, lifetime_seconds=1, startup_seconds=0),
+        lambda: ProviderCapabilities({"gpus"}),
         lambda: Gateway("https://example.com", TOKEN, options={"startup"}),
     ):
         with pytest.raises(ValueError):
@@ -264,9 +299,25 @@ def test_a_name_belongs_to_one_record() -> None:
 
 
 def test_a_spec_does_not_show_its_secrets() -> None:
-    assert SECRET not in repr(spec())
+    private = SandboxSpec(
+        "a", ["a"], policy=OPEN, lifetime_seconds=1, secret_env={"SESSION": SECRET}
+    )
+    assert SECRET not in repr(private) + repr(spec())
+    assert private.secret_env == {"SESSION": SECRET}
     assert spec().env == {"TOKEN": SECRET}
     assert spec() == spec()
+
+
+def test_only_declared_extensions_are_taken(server: Server) -> None:
+    region, zone = "example.com/region", "example.com/zone"
+    asked = Policy(
+        cpu_millis=1, memory_mib=1, internet=True, extensions={region: "eu", zone: "a"}
+    )
+    options = {"internet", "lifetime_seconds", region}
+    with pytest.raises(UnsupportedOptionsError) as refused:
+        Gateway(server.url, TOKEN, options=options).launch("run-1", spec(asked))
+    assert refused.value.options == {zone}
+    assert server.requests == []
 
 
 def test_policy_options_survive_a_store() -> None:
@@ -280,13 +331,21 @@ def test_policy_options_survive_a_store() -> None:
 def test_docker_can_do_only_what_was_granted() -> None:
     from covalence.sandbox import Docker
 
-    plain = {"cwd", "deny_egress", "labels"}
-    assert Docker().capabilities() == plain
+    plain = {
+        "cwd",
+        "deny_egress",
+        "labels",
+        "lifetime_seconds",
+        "secret_env",
+        "startup_seconds",
+        "unbounded",
+    }
+    assert Docker().capabilities() == ProviderCapabilities(plain, suspend="files")
     granted = Docker(
         network="bridge", volumes={"data": "volume"}, secrets={"a": "b"}, store=Cas.memory()
     )
     more = {"internet", "mounts", "ports", "secrets", "startup"}
-    assert granted.capabilities() == plain | more
+    assert granted.capabilities().options == plain | more
     for grant in ({"network": "host"}, {"volumes": {"data": "/etc"}}, {"setup_timeout": -1.0}):
         with pytest.raises(ValueError):
             Docker(store=Cas.memory(), **grant)

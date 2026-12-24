@@ -19,14 +19,14 @@ use tokio::{
     process,
     sync::Mutex,
     task,
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{
     Item, ItemRef, Link, Record, Timestamp,
-    capabilities::{Continuity, Exec, Suspend},
+    capabilities::{Continuity, Exec},
     launch::{LaunchOption, Name, SandboxSpec},
-    provider::{Error, Health, SandboxProvider, Status},
+    provider::{Error, Health, ProviderCapabilities, SandboxProvider, Status},
     sandbox::{Child, Command, Exit, Pipes, Startup},
 };
 
@@ -56,13 +56,16 @@ while [ "$found" ]; do
 done"#;
 
 /// The main process, held until the file `$1` exists and ended at `$2` in Unix
-/// seconds. The kernel spares the init process, which then stops the container.
+/// seconds, unless that is empty. The kernel spares the init process, which then
+/// stops the container.
 const MAIN: &str = r#"while [ ! -e "$1" ]; do sleep 0.1 || sleep 1; done
-(
-    left=$(($2 - $(date +%s)))
-    [ "$left" -le 0 ] || sleep "$left"
-    kill -9 -1
-) >/dev/null 2>&1 &
+if [ "$2" ]; then
+    (
+        left=$(($2 - $(date +%s)))
+        [ "$left" -le 0 ] || sleep "$left"
+        kill -9 -1
+    ) >/dev/null 2>&1 &
+fi
 shift 2
 exec "$@""#;
 /// The file that lets the main process start.
@@ -130,7 +133,7 @@ impl Docker {
     pub async fn remove_expired(&self, now: Timestamp) -> Result<Vec<Name>, Error> {
         let mut removed = Vec::new();
         for container in list(&format!("label={UNTIL}")).await? {
-            if container.until < now.timestamp() {
+            if container.until.is_some_and(|until| until < now.timestamp()) {
                 docker(["rm", "-f", "-v", &container.id]).await?;
                 removed.push(container.sandbox);
             }
@@ -192,7 +195,12 @@ impl Docker {
             args.push(format!("--workdir={cwd}"));
         }
         let now = Timestamp::from(SystemTime::now()).timestamp();
-        let until = now.saturating_add(spec.lifetime_seconds.get().into());
+        let until = spec
+            .lifetime_seconds
+            .map(|lifetime| now.saturating_add(lifetime.get().into()).to_string());
+        if let Some(until) = &until {
+            args.push(format!("--label={UNTIL}={until}"));
+        }
         let cpu = policy.cpu_millis.get();
         args.extend([
             "--pull=never".into(),
@@ -205,7 +213,6 @@ impl Docker {
             format!("--memory={}m", policy.memory_mib),
             format!("--memory-swap={}m", policy.memory_mib),
             format!("--label={SANDBOX}={name}"),
-            format!("--label={UNTIL}={until}"),
             format!("--name={container}"),
             "--entrypoint=sh".into(),
             spec.image.clone(),
@@ -213,17 +220,18 @@ impl Docker {
             MAIN.into(),
             "sh".into(),
             GATE.into(),
-            until.to_string(),
+            until.unwrap_or_default(),
             spec.command.argv.program().to_owned(),
         ]);
         args.extend_from_slice(spec.command.argv.args());
         Ok(args)
     }
 
-    /// Start the container and do everything that comes before the main process.
-    async fn prepare(&self, container: &str, name: &Name, spec: &SandboxSpec) -> Result<(), Error> {
+    /// Start a container whose main process waits.
+    async fn start(&self, container: &str, name: &Name, spec: &SandboxSpec) -> Result<(), Error> {
         let mut args = self.create_args(container, name, spec)?;
         let mut env = spec.command.env.clone();
+        env.extend(spec.secret_env.clone());
         for (key, secret) in &spec.secrets {
             let value = self.secrets.get(secret);
             let value = value.ok_or_else(|| Error::refused("a secret was not granted"))?;
@@ -238,7 +246,11 @@ impl Docker {
             }
             error => error,
         })?;
-        docker(["start", container]).await?;
+        docker(["start", container]).await.map(drop)
+    }
+
+    /// Do everything that comes before the main process.
+    async fn prepare(&self, container: &str, spec: &SandboxSpec) -> Result<(), Error> {
         let Some(Startup { setup, inputs, .. }) = &spec.startup else {
             return Ok(());
         };
@@ -325,9 +337,17 @@ impl Contents {
 
 #[async_trait]
 impl SandboxProvider for Docker {
-    fn capabilities(&self) -> BTreeSet<LaunchOption> {
+    fn capabilities(&self) -> ProviderCapabilities {
         use LaunchOption::*;
-        let mut options = BTreeSet::from([Cwd, DenyEgress, Labels]);
+        let mut options = BTreeSet::from([
+            Cwd,
+            DenyEgress,
+            Labels,
+            LifetimeSeconds,
+            SecretEnv,
+            StartupSeconds,
+            Unbounded,
+        ]);
         if !self.volumes.is_empty() {
             options.insert(Mounts);
         }
@@ -340,7 +360,7 @@ impl SandboxProvider for Docker {
         if self.network.is_some() {
             options.extend([Internet, Ports]);
         }
-        options
+        ProviderCapabilities::new(options).with_suspend(Continuity::Files)
     }
 
     async fn launch(&self, name: &Name, spec: &SandboxSpec) -> Result<Status, Error> {
@@ -362,7 +382,18 @@ impl SandboxProvider for Docker {
         }
         let draft = Phase::Draft.container(name);
         let prepared = async {
-            self.prepare(&draft, name, spec).await?;
+            let limit = spec.startup_seconds.map(|limit| limit.get().into());
+            let deadline = limit.map(|limit| Instant::now() + Duration::from_secs(limit));
+            self.start(&draft, name, spec).await?;
+            let prepare = self.prepare(&draft, spec);
+            if let Some(deadline) = deadline {
+                let prepared = timeout_at(deadline, prepare).await.ok();
+                prepared
+                    .filter(|_| Instant::now() < deadline)
+                    .ok_or_else(|| Error::refused("the sandbox took too long to start"))??;
+            } else {
+                prepare.await?;
+            }
             docker(["rename", &draft, &ready]).await
         };
         if let Err(error) = prepared.await {
@@ -389,33 +420,39 @@ impl SandboxProvider for Docker {
             None => Ok(()),
         }
     }
+
+    async fn suspend(&self, name: &Name) -> Result<Status, Error> {
+        let _launching = self.launching.lock().await;
+        let suspended = Phase::Suspended.container(name);
+        match find(name).await?.map(|found| found.health()) {
+            // The new name tells a suspended container from one that ended.
+            Some(Health::Up) => {
+                docker(["rename", &Phase::Ready.container(name), &suspended]).await?;
+            }
+            // An interrupted call left it running.
+            Some(Health::Suspending) => {}
+            _ => return self.status(name).await,
+        }
+        docker(["stop", "--time=5", &suspended]).await?;
+        self.status(name).await
+    }
+
+    async fn resume(&self, name: &Name) -> Result<Status, Error> {
+        let _launching = self.launching.lock().await;
+        if let Some(found) = find(name).await?
+            && found.phase == Phase::Suspended
+        {
+            docker(["start", &found.id]).await?;
+            docker(["rename", &found.id, &Phase::Ready.container(name)]).await?;
+        }
+        self.status(name).await
+    }
 }
 
 impl Exec for Docker {
     type Child = DockerChild;
     async fn spawn(&self, name: &Name, command: Command) -> Result<DockerChild, Error> {
         exec(&Phase::Ready.container(name), &command)
-    }
-}
-
-impl Suspend for Docker {
-    fn continuity(&self) -> Continuity {
-        Continuity::Files
-    }
-
-    async fn suspend(&self, name: &Name) -> Result<(), Error> {
-        // The new name tells a suspended container from one that ended.
-        let suspended = Phase::Suspended.container(name);
-        docker(["rename", &Phase::Ready.container(name), &suspended]).await?;
-        docker(["stop", "--time=5", &suspended]).await.map(drop)
-    }
-
-    async fn resume(&self, name: &Name) -> Result<(), Error> {
-        let suspended = Phase::Suspended.container(name);
-        docker(["start", &suspended]).await?;
-        docker(["rename", &suspended, &Phase::Ready.container(name)])
-            .await
-            .map(drop)
     }
 }
 
@@ -594,7 +631,7 @@ struct Container {
     sandbox: Name,
     phase: Phase,
     state: String,
-    until: i64,
+    until: Option<i64>,
 }
 
 impl Container {
@@ -657,7 +694,8 @@ async fn list(filter: &str) -> Result<Vec<Container>, Error> {
             sandbox,
             phase,
             state: state.to_owned(),
-            until: fields.next()?.parse().ok()?,
+            // Empty, or trimmed from the last line, without a lifetime.
+            until: fields.next().and_then(|until| until.parse().ok()),
         })
     };
     Ok(listed.lines().filter_map(container).collect())

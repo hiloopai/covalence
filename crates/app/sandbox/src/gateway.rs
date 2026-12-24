@@ -4,11 +4,7 @@
 //! needs only its address and a bearer token, so any provider can sit behind
 //! it. The crate's front page describes the requests.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU16,
-    time::Duration,
-};
+use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 
 use async_trait::async_trait;
 use covalence_lib_serde::Deserialize;
@@ -20,8 +16,9 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
+    capabilities::Continuity,
     launch::{LaunchOption, Name, SandboxSpec},
-    provider::{Error, Health, SandboxProvider, Status},
+    provider::{Error, Health, ProviderCapabilities, SandboxProvider, Status},
 };
 
 /// The most of an answer that is read.
@@ -57,7 +54,7 @@ pub struct Gateway {
     http: Client,
     base: String,
     bearer: HeaderValue,
-    options: BTreeSet<LaunchOption>,
+    capabilities: ProviderCapabilities,
 }
 
 impl Gateway {
@@ -101,31 +98,45 @@ impl Gateway {
             http: client.build().map_err(|_| config("could not set up TLS"))?,
             base: base.as_str().trim_end_matches('/').to_owned(),
             bearer,
-            options: [
+            capabilities: ProviderCapabilities::new([
                 LaunchOption::Caches,
                 LaunchOption::DiskGib,
                 LaunchOption::Gpu,
                 LaunchOption::Internet,
-            ]
-            .into(),
+                LaunchOption::LifetimeSeconds,
+            ]),
         })
     }
 
     /// Say which options the service enforces, instead of the default
-    /// `caches`, `disk_gib`, `gpu` and `internet`.
+    /// `caches`, `disk_gib`, `gpu`, `internet` and `lifetime_seconds`.
     ///
     /// Startup plans link to stored inputs, which a request cannot carry.
     pub fn with_options(
         mut self,
         options: impl IntoIterator<Item = LaunchOption>,
     ) -> Result<Self, Error> {
-        self.options = options.into_iter().collect();
-        if self.options.contains(&LaunchOption::Startup) {
+        self.capabilities.options = options.into_iter().collect();
+        if self.capabilities.options.contains(&LaunchOption::Startup) {
             return Err(Error::Config {
                 reason: "a gateway takes no startup plan",
             });
         }
         Ok(self)
+    }
+
+    /// Say that the service can suspend a sandbox and keep at least this.
+    pub fn with_suspend(mut self, keeps: Continuity) -> Self {
+        self.capabilities.suspend = Some(keeps);
+        self
+    }
+
+    /// Make a request that names a sandbox and is answered with one.
+    async fn ask(&self, verb: &str, name: &Name) -> Result<Status, Error> {
+        match self.post(verb, &json!({"name": name.as_str()})).await? {
+            (StatusCode::OK, answer) => report(name, &answer),
+            (status, _) => Err(Error::unavailable(status.to_string())),
+        }
     }
 
     async fn post(&self, verb: &str, body: &Value) -> Result<(StatusCode, Vec<u8>), Error> {
@@ -156,12 +167,12 @@ impl Gateway {
 
 #[async_trait]
 impl SandboxProvider for Gateway {
-    fn capabilities(&self) -> BTreeSet<LaunchOption> {
-        self.options.clone()
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.capabilities.clone()
     }
 
     async fn launch(&self, name: &Name, spec: &SandboxSpec) -> Result<Status, Error> {
-        spec.check(&self.options)?;
+        spec.check(&self.capabilities)?;
         let body = json!({"name": name.as_str(), "spec": encode(spec)});
         match self.post("launch", &body).await? {
             (StatusCode::OK, answer) => match report(name, &answer)? {
@@ -176,10 +187,7 @@ impl SandboxProvider for Gateway {
     }
 
     async fn status(&self, name: &Name) -> Result<Status, Error> {
-        match self.post("get", &json!({"name": name.as_str()})).await? {
-            (StatusCode::OK, answer) => report(name, &answer),
-            (status, _) => Err(Error::unavailable(status.to_string())),
-        }
+        self.ask("get", name).await
     }
 
     async fn stop(&self, name: &Name) -> Result<(), Error> {
@@ -187,6 +195,20 @@ impl SandboxProvider for Gateway {
             (StatusCode::NO_CONTENT, _) => Ok(()),
             (status, _) => Err(Error::unavailable(status.to_string())),
         }
+    }
+
+    async fn suspend(&self, name: &Name) -> Result<Status, Error> {
+        if self.capabilities.suspend.is_none() {
+            return Err(Error::refused("the service cannot suspend a sandbox"));
+        }
+        self.ask("suspend", name).await
+    }
+
+    async fn resume(&self, name: &Name) -> Result<Status, Error> {
+        if self.capabilities.suspend.is_none() {
+            return Err(Error::refused("the service cannot resume a sandbox"));
+        }
+        self.ask("resume", name).await
     }
 }
 
@@ -230,7 +252,6 @@ fn encode(spec: &SandboxSpec) -> Value {
             "memoryMiB": policy.memory_mib,
             "gpu": gpu.map(|gpu| json!({"type": gpu.model, "count": gpu.count})),
         },
-        "lifetimeS": spec.lifetime_seconds,
         "caches": spec.caches.iter().map(Name::as_str).collect::<Vec<_>>(),
     });
     if let Some(disk) = requirements.disk_gib {
@@ -247,6 +268,9 @@ fn encode(spec: &SandboxSpec) -> Value {
                 continue;
             }
             LaunchOption::IdleSeconds => ("idleS", json!(requirements.idle_seconds)),
+            LaunchOption::LifetimeSeconds => ("lifetimeS", json!(spec.lifetime_seconds)),
+            LaunchOption::StartupSeconds => ("startupS", json!(spec.startup_seconds)),
+            LaunchOption::SuspendOnIdle => ("suspendOnIdle", json!(requirements.suspend_on_idle)),
             LaunchOption::Labels => ("labels", json!(spec.labels)),
             LaunchOption::Mounts => {
                 let mounts = requirements.mounts.iter().map(|mount| {
@@ -260,13 +284,16 @@ fn encode(spec: &SandboxSpec) -> Value {
             }
             LaunchOption::NestedDocker => ("docker", json!(true)),
             LaunchOption::Ports => ("ports", json!(spec.ports)),
+            LaunchOption::SecretEnv => ("secretEnv", json!(spec.secret_env)),
             LaunchOption::Secrets => ("secrets", json!(spec.secrets)),
-            // Always sent above, or refused by `with_options`.
+            // Sent above, said by leaving a field out, or refused by
+            // `with_options`.
             LaunchOption::Caches
             | LaunchOption::DiskGib
             | LaunchOption::Gpu
             | LaunchOption::Internet
-            | LaunchOption::Startup => continue,
+            | LaunchOption::Startup
+            | LaunchOption::Unbounded => continue,
         };
         body[key] = value;
     }

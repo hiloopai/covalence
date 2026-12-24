@@ -67,10 +67,14 @@ pub struct Requirements {
     /// Persistent volume grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<Mount>,
-    /// Maximum idle time, independent of the absolute lease deadline.
+    /// End the sandbox after this long without activity. The provider decides
+    /// what counts as activity.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", tsify(type = "number"))]
     pub idle_seconds: Option<NonZeroU32>,
+    /// Suspend an idle sandbox instead of ending it, and keep at least this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_on_idle: Option<Continuity>,
     /// Allow reuse of a clean prepared environment. False requires fresh setup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_setup: bool,
@@ -94,6 +98,9 @@ impl Requirements {
             .is_some_and(|g| g.model.trim().is_empty() || g.model.contains('\0'))
         {
             return Err(invalid("gpu", "expected a model"));
+        }
+        if self.suspend_on_idle.is_some() && self.idle_seconds.is_none() {
+            return Err(invalid("suspend_on_idle", "expected idle_seconds too"));
         }
         if !self.extensions.keys().all(|name| is_extension(name)) {
             return Err(invalid("extension", "expected an owner and a name"));
@@ -163,22 +170,16 @@ pub trait Pty: SandboxProvider {
 }
 
 /// State guaranteed to survive a successful operation. Excludes mounts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// More is greater: a provider that keeps memory also keeps files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
+#[cfg_attr(feature = "typescript", derive(tsify::Tsify))]
 pub enum Continuity {
     /// Writable filesystem only. Processes must restart.
     Files,
     /// Files, memory and processes. External connections may break.
     Memory,
-}
-
-/// Sleep and wake the same sandbox without repeating setup.
-pub trait Suspend: SandboxProvider {
-    /// Minimum continuity. Fail if the guarantee cannot be met.
-    fn continuity(&self) -> Continuity;
-    /// Save and stop.
-    fn suspend(&self, name: &Name) -> impl Future<Output = Result<(), Error>> + Send;
-    /// Wake a sleeping sandbox.
-    fn resume(&self, name: &Name) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Capture and restore a private filesystem independently of live suspension.

@@ -664,16 +664,19 @@ operator installed, best first:
 ```pycon
 >>> from covalence import Value
 >>> from covalence.sandbox import Gateway, Gpu, Policy, Providers, SandboxSpec, sandbox_name
->>> providers = Providers({"hosted": Gateway("https://sandboxes.example", "token")})
+>>> enforced = {"gpu", "internet", "lifetime_seconds", "secret_env"}
+>>> hosted = Gateway("https://sandboxes.example", "token", options=enforced)
+>>> providers = Providers({"hosted": hosted})
 >>> spec = SandboxSpec(
 ...     "registry.example/agent@sha256:" + "0" * 64,
 ...     ["agent", "--serve"],
 ...     policy=Policy(cpu_millis=2000, memory_mib=4096, internet=True, gpu=Gpu("H100")),
 ...     lifetime_seconds=3600,
-...     env={"AGENT_TOKEN": "secret"},
+...     env={"LOG_LEVEL": "info"},
+...     secret_env={"AGENT_TOKEN": "secret"},
 ... )
 >>> sorted(spec.options)
-['gpu', 'internet']
+['gpu', 'internet', 'lifetime_seconds', 'secret_env']
 >>> list(providers.supporting(spec))
 ['hosted']
 >>> name = sandbox_name("run", Value("the first run").cid())
@@ -687,6 +690,13 @@ operator installed, best first:
 - `provider.launch(name, spec)` and `provider.status(name)` return a `Status`
   with the `health` and the `endpoints` of exposed ports.
   `provider.stop(name)` removes the sandbox.
+- `provider.suspend(name)` and `provider.resume(name)` put a sandbox to sleep and
+  wake it. `capabilities().suspend` says what survives: `"files"`, `"memory"`,
+  or `None` if the provider cannot.
+- Put secrets in `secret_env`, never in `env`. A provider may keep `env` in
+  templates and snapshots that sandboxes share, and must then refuse
+  `secret_env`.
+- Set `lifetime_seconds=None` for a sandbox that runs until it is stopped.
 - Derive a name from the record a sandbox works for. A repeated launch then
   finds the first sandbox instead of starting another.
 - Only `SandboxRefusedError` is final. After `SandboxUnavailableError` the
@@ -694,16 +704,16 @@ operator installed, best first:
   retried for you.
 - Calls block and release the GIL. In async code, use `asyncio.to_thread`.
 
-Every provider enforces the CPU and memory limits, the variables and the
-lifetime. Anything else is an
+Every provider enforces the CPU and memory limits and the variables. Anything
+else is an
 [option](https://github.com/hiloopai/covalence/blob/main/crates/app/sandbox/README.md#provider-contract),
 named after the field that asks for it. A provider lists those it can enforce in
-`capabilities()` and refuses any other with `UnsupportedOptionsError`:
+`capabilities().options` and refuses any other with `UnsupportedOptionsError`:
 
 ```pycon
 >>> from covalence.sandbox import Docker, UnsupportedOptionsError
->>> sorted(Docker().capabilities())
-['cwd', 'deny_egress', 'labels']
+>>> sorted(Docker().capabilities().options)
+['cwd', 'deny_egress', 'labels', 'lifetime_seconds', 'secret_env', 'startup_seconds', 'unbounded']
 >>> try:
 ...     Docker().launch(name, spec)
 ... except UnsupportedOptionsError as error:
@@ -712,16 +722,16 @@ named after the field that asks for it. A provider lists those it can enforce in
 
 ```
 
-Any object with the four methods of `SandboxProvider` is a provider. This one
-only records what it was asked:
+Any object with the methods of `SandboxProvider` is a provider. Inherit from it
+to have `suspend` and `resume` refuse. This one only records what it was asked:
 
 ```pycon
->>> from covalence.sandbox import Status
->>> class Recorder:
+>>> from covalence.sandbox import ProviderCapabilities, SandboxProvider, Status
+>>> class Recorder(SandboxProvider):
 ...     def __init__(self):
 ...         self.running = {}
 ...     def capabilities(self):
-...         return frozenset({"gpu", "internet"})
+...         return ProviderCapabilities({"gpu", "internet", "lifetime_seconds", "secret_env"})
 ...     def launch(self, name, spec, /):
 ...         spec.check(self.capabilities())
 ...         self.running.setdefault(name, spec)

@@ -25,13 +25,13 @@ encoded as [DRISL](https://dasl.ing/drisl.html), a deterministic CBOR profile.
 
 ## Provider contract
 
-[`provider::SandboxProvider`] has four calls: `capabilities`, `launch`,
-`status` and `stop`. Each can be repeated with the same [`launch::Name`].
-Derive the name from the record a sandbox works for. A repeated launch then
+[`provider::SandboxProvider`] has `capabilities`, `launch`, `status` and `stop`,
+and `suspend` and `resume` for providers that can. Each can be repeated with
+the same [`launch::Name`]. Derive the name from the record a sandbox works for. A repeated launch then
 finds the first sandbox instead of starting another.
 
 Every provider enforces the CPU and memory limits, sets the variables, and
-ends the sandbox with its main process or at its lifetime. Anything else is a
+ends the sandbox with its main process. Anything else is a
 [`launch::LaunchOption`]. A provider lists those it can enforce, and
 **refuses a spec that uses another** with `Error::Unsupported`, which names
 each one:
@@ -44,21 +44,48 @@ each one:
 | `disk_gib` | A disk of this size | no | default |
 | `gpu` | GPUs of a model and count | no | default |
 | `https_hosts` | Outbound traffic only to these hosts | no | can enable |
-| `idle_seconds` | An end once idle | no | can enable |
+| `idle_seconds` | An end after this long without activity | no | can enable |
 | `internet` | Outbound traffic | with a network | default |
 | `labels` | Labels for the operator's tools | yes | can enable |
+| `lifetime_seconds` | An end this long after the start, whatever it is doing | yes | default |
 | `mounts` | Named persistent volumes, also read-only | with a grant | can enable |
 | `nested_docker` | A Docker daemon in the guest | no | can enable |
 | `ports` | TCP ports, reached through `Status::endpoints` | with a network | can enable |
+| `secret_env` | Variables that only this sandbox can ever hold | yes | can enable |
 | `secrets` | Variables whose values the provider holds | with a grant | can enable |
 | `startup` | Staged files and a setup command | with a store | no |
+| `startup_seconds` | Give up unless it is up this long after the launch | yes | can enable |
+| `suspend_on_idle` | Suspend it once idle, instead of ending it | no | can enable |
+| `unbounded` | No lifetime: run until stopped | yes | can enable |
 | `example.com/region` | Your own requirement, named by its owner | no | can enable |
 
-A policy that allows neither internet access nor any hosts asks for
-`deny_egress`, so no provider can quietly leave the network open.
+Two options stand for something left out, so that no provider can quietly do
+otherwise. A policy that allows neither internet access nor any hosts asks for
+`deny_egress`. A spec without a lifetime asks for `unbounded`.
+
+Never put a secret in `env`, the arguments or a label. A provider may keep those in
+templates and snapshots that other sandboxes start from. **A provider that
+cannot keep `secret_env` out of them must refuse it**, by not listing the option.
+
+A launch can return while the sandbox waits for capacity or setup. Its status is
+then `Starting`. Poll `status`, and set `startup_seconds` to bound the wait.
 
 A spec can hold secrets, and anyone who can read a store can read its records,
 so a spec is not a record.
+
+## Suspend and resume
+
+`ProviderCapabilities::suspend` says what survives a suspend. `Continuity::Files`
+keeps the disk and ends the processes. `Continuity::Memory` also keeps memory
+and every process. `None` means the provider cannot suspend.
+
+- `suspend` and `resume` ask, and can return before it is done. Poll `status`.
+- A suspended sandbox stays so until `resume` or `stop`. A repeated launch does
+  not wake it. Its lifetime goes on.
+- `suspend_on_idle` names the least that must survive. A provider that keeps
+  only files refuses a spec that needs memory.
+- A service that keeps nothing of an idle sandbox **ends** it. It has
+  `idle_seconds` but not `suspend_on_idle`.
 
 ## More than launching
 
@@ -68,7 +95,6 @@ bounds its provider by the trait in `capabilities`:
 | Need | Trait |
 | --- | --- |
 | Process pipes, interactive terminals and resize | `Exec`, `Pty` and `Terminal` |
-| Sleep and wake with files or with live processes | `Suspend` and `Continuity` |
 | Private filesystem restore or fork | `Snapshots` |
 | A prepared environment | `Preparation` |
 | A later deadline | `Renew` |
@@ -87,14 +113,11 @@ commands on the host without isolation, which can be useful in tests:
 
 ```rust
 # #[cfg(all(feature = "host", unix))] {
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
-};
+use std::{collections::BTreeMap, sync::Mutex};
 
 use covalence_app_sandbox::{
     launch::{LaunchOption, Name, SandboxSpec},
-    provider::{Error, Health, SandboxProvider, Status, async_trait},
+    provider::{Error, Health, ProviderCapabilities, SandboxProvider, Status, async_trait},
     sandbox::Child as _,
 };
 use covalence_lib_process::local::{self, LocalChild};
@@ -108,13 +131,14 @@ fn lost(error: std::io::Error) -> Error {
 
 #[async_trait]
 impl SandboxProvider for Unisolated {
-    fn capabilities(&self) -> BTreeSet<LaunchOption> {
-        [LaunchOption::Cwd, LaunchOption::Internet].into()
+    fn capabilities(&self) -> ProviderCapabilities {
+        use LaunchOption::*;
+        ProviderCapabilities::new([Cwd, Internet, Unbounded])
     }
 
     async fn launch(&self, name: &Name, spec: &SandboxSpec) -> Result<Status, Error> {
         spec.check(&self.capabilities())?;
-        // A real provider also enforces the limits and the lifetime.
+        // A real provider also enforces the limits.
         let mut running = self.0.lock().unwrap();
         if !running.contains_key(name) {
             running.insert(name.clone(), local::spawn(&spec.command).map_err(lost)?);
@@ -164,6 +188,8 @@ Each request is a `POST` of JSON with a bearer token:
 | `/sandboxes/launch` | `name`, `spec` | 200 with a sandbox, new or existing |
 | `/sandboxes/get` | `name` | 200 with a sandbox, or `null` if there is none |
 | `/sandboxes/stop` | `name` | 204, also if there is none |
+| `/sandboxes/suspend` | `name` | 200 as for `get`. Only if the service can suspend |
+| `/sandboxes/resume` | `name` | 200 as for `get`. Only if the service can suspend |
 
 ```json
 {
@@ -171,7 +197,7 @@ Each request is a `POST` of JSON with a bearer token:
   "spec": {
     "image": "registry.example/agent@sha256:...",
     "command": ["agent", "--serve"],
-    "env": {"AGENT_TOKEN": "..."},
+    "env": {"LOG_LEVEL": "info"},
     "resources": {"cpu": 2.0, "memoryMiB": 4096, "gpu": {"type": "H100", "count": 1}, "diskGiB": 100},
     "lifetimeS": 3600,
     "caches": []
@@ -179,7 +205,8 @@ Each request is a `POST` of JSON with a bearer token:
 }
 ```
 
-`gpu` is `null` and `caches` is empty if the spec does not use them. Any other
+`gpu` is `null` and `caches` is empty if the spec does not use them. Without
+`lifetimeS` the sandbox is `unbounded`. Any other
 option adds its own field to `spec`, and only when it is used:
 
 | Option | Field |
@@ -192,10 +219,14 @@ option adds its own field to `spec`, and only when it is used:
 | `mounts` | `"mounts": [{"volume": "data", "target": "/data", "readOnly": false}]` |
 | `nested_docker` | `"docker": true` |
 | `ports` | `"ports": [8080]` |
+| `secret_env` | `"secretEnv": {"SESSION_TOKEN": "..."}`. Never keep it in anything shared |
 | `secrets` | `"secrets": {"API_TOKEN": "name-of-the-secret"}` |
+| `startup_seconds` | `"startupS": 120` |
+| `suspend_on_idle` | `"suspendOnIdle": "files"` or `"memory"`, with `idleS` |
 | Your own | `"extensions": {"example.com/region": "eu"}` |
 
-- `Gateway::with_options` says which options the service enforces. Any other is
+- `Gateway::with_options` says which options the service enforces, and
+  `Gateway::with_suspend` what it keeps of a suspended sandbox. Anything else is
   refused before a request. **A service must refuse a field it does not know.**
 - A sandbox has its `name` and a `state`: `pending`, `starting`, `running`,
   `suspending`, `suspended` or `ended`. Its `endpoints` give the URL of each
@@ -221,7 +252,7 @@ option adds its own field to `spec`, and only when it is used:
 - Suspending stops the container and keeps its files. Resuming starts the
   main process again.
 - An exposed port is published on `127.0.0.1` of the Docker host.
-- The container ends itself at its deadline, but stays visible. Processes in
+- The container ends itself at the end of its lifetime, but stays visible. Processes in
   it could prevent that, so also call `Docker::remove_expired` regularly.
 
 A container shares the host's kernel. Use a stronger boundary for code you do

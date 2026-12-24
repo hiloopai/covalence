@@ -9,7 +9,10 @@ use std::{
 pub use async_trait::async_trait;
 use covalence_lib_error::{BoxError, snafu::Snafu};
 
-use crate::launch::{LaunchOption, Name, SandboxSpec};
+use crate::{
+    capabilities::Continuity,
+    launch::{LaunchOption, Name, SandboxSpec},
+};
 
 /// Provider observation. An observation failure is an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +23,7 @@ pub enum Health {
     Up,
     /// Saving state.
     Suspending,
-    /// Asleep.
+    /// Asleep, until it is resumed or stopped.
     Suspended,
     /// Stopped unexpectedly or completed.
     Ended,
@@ -33,7 +36,8 @@ pub enum Health {
 pub struct Status {
     /// Whether it runs.
     pub health: Health,
-    /// The URL that reaches each exposed port. Empty until the sandbox is up.
+    /// The URL that reaches each exposed port. Empty unless the sandbox is up,
+    /// and not always the same after it was suspended.
     pub endpoints: BTreeMap<NonZeroU16, String>,
 }
 
@@ -43,6 +47,46 @@ impl From<Health> for Status {
             health,
             endpoints: BTreeMap::new(),
         }
+    }
+}
+
+/// What a provider can do beyond the calls that every one has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderCapabilities {
+    /// The launch options it can enforce.
+    pub options: BTreeSet<LaunchOption>,
+    /// What survives [`SandboxProvider::suspend`], or `None` if it cannot
+    /// suspend a sandbox.
+    pub suspend: Option<Continuity>,
+}
+
+impl ProviderCapabilities {
+    /// Only launch options, and no suspending.
+    pub fn new(options: impl IntoIterator<Item = LaunchOption>) -> Self {
+        Self {
+            options: options.into_iter().collect(),
+            suspend: None,
+        }
+    }
+
+    /// Also suspend and resume, keeping at least this.
+    pub fn with_suspend(mut self, keeps: Continuity) -> Self {
+        self.suspend = Some(keeps);
+        self
+    }
+
+    /// The options the spec uses that are missing here.
+    ///
+    /// `suspend_on_idle` is missing too if less than it asks for would survive.
+    pub fn missing(&self, spec: &SandboxSpec) -> BTreeSet<LaunchOption> {
+        let mut options = spec.options();
+        let loses_state = spec.policy.requirements.suspend_on_idle > self.suspend;
+        options.retain(|option| {
+            !self.options.contains(option)
+                || (*option == LaunchOption::SuspendOnIdle && loses_state)
+        });
+        options
     }
 }
 
@@ -70,8 +114,8 @@ pub enum Error {
         /// Each of those options.
         options: BTreeSet<LaunchOption>,
     },
-    /// The provider will never launch this sandbox as described.
-    #[snafu(display("the provider refused to launch the sandbox"))]
+    /// The provider will never do this, such as launch a sandbox as described.
+    #[snafu(display("the provider refused"))]
     Refused {
         /// The provider's words. They can repeat the spec, so do not log them.
         reason: String,
@@ -91,7 +135,7 @@ fn list(options: &BTreeSet<LaunchOption>) -> String {
 }
 
 impl Error {
-    /// Whether the same launch would always fail. Only then give up on it.
+    /// Whether the same call would always fail. Only then give up on it.
     pub fn is_refusal(&self) -> bool {
         matches!(
             self,
@@ -126,19 +170,23 @@ impl From<crate::Error> for Error {
 /// A caller needs nothing else to run a sandbox, and never has to ask which
 /// provider it has. Authorize each name and spec before calling.
 ///
-/// - CPU and memory limits, variables and a lifetime are always enforced.
+/// - CPU and memory limits and variables are always enforced.
+/// - Variables are not secret unless they are in `secret_env`. A provider that
+///   shares templates or snapshots between sandboxes must not have that option.
 /// - Everything else a spec can ask for is a [`LaunchOption`].
 ///
 /// More abilities, such as running further commands, are traits of their own
 /// in [`crate::capabilities`].
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
-    /// The options this provider can enforce.
-    fn capabilities(&self) -> BTreeSet<LaunchOption>;
+    /// What this provider can do.
+    fn capabilities(&self) -> ProviderCapabilities;
 
     /// Start a sandbox, unless one of this name exists, and report on it.
     ///
-    /// - An existing one is returned as it is, whatever the spec says.
+    /// - An existing one is returned as it is, whatever the spec says. One
+    ///   that is suspended stays so.
+    /// - It can return while the sandbox is starting. Poll [`Self::status`].
     /// - Call [`SandboxSpec::check`] first, so that an option is refused
     ///   rather than ignored.
     /// - A refused launch leaves nothing behind.
@@ -150,11 +198,30 @@ pub trait SandboxProvider: Send + Sync {
     /// End and remove the sandbox of this name, keeping independent volumes.
     /// Absence is success.
     async fn stop(&self, name: &Name) -> Result<(), Error>;
+
+    /// Ask for a sandbox that is up to be suspended, and report on it.
+    ///
+    /// - It can return while state is being saved. Poll [`Self::status`].
+    /// - A sandbox that is not up is returned as it is.
+    /// - The default refuses, for a provider whose capabilities have no
+    ///   `suspend`.
+    async fn suspend(&self, name: &Name) -> Result<Status, Error> {
+        let _ = name;
+        Err(Error::refused("the provider cannot suspend a sandbox"))
+    }
+
+    /// Ask for a suspended sandbox to continue, and report on it.
+    ///
+    /// The same rules hold as for [`Self::suspend`].
+    async fn resume(&self, name: &Name) -> Result<Status, Error> {
+        let _ = name;
+        Err(Error::refused("the provider cannot resume a sandbox"))
+    }
 }
 
 #[async_trait]
 impl<P: SandboxProvider + ?Sized> SandboxProvider for Arc<P> {
-    fn capabilities(&self) -> BTreeSet<LaunchOption> {
+    fn capabilities(&self) -> ProviderCapabilities {
         (**self).capabilities()
     }
 
@@ -168,6 +235,14 @@ impl<P: SandboxProvider + ?Sized> SandboxProvider for Arc<P> {
 
     async fn stop(&self, name: &Name) -> Result<(), Error> {
         (**self).stop(name).await
+    }
+
+    async fn suspend(&self, name: &Name) -> Result<Status, Error> {
+        (**self).suspend(name).await
+    }
+
+    async fn resume(&self, name: &Name) -> Result<Status, Error> {
+        (**self).resume(name).await
     }
 }
 
@@ -193,9 +268,8 @@ impl Providers {
         &'a self,
         spec: &SandboxSpec,
     ) -> impl Iterator<Item = (&'a str, &'a Arc<dyn SandboxProvider>)> {
-        let options = spec.options();
         self.iter()
-            .filter(move |(_, provider)| options.is_subset(&provider.capabilities()))
+            .filter(move |(_, provider)| provider.capabilities().missing(spec).is_empty())
     }
 
     /// Every provider with its name, best first.

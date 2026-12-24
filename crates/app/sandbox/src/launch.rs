@@ -12,7 +12,8 @@ use std::{
 use crate::{
     Error, Link, Record, SandboxId,
     capabilities::{Requirements, is_extension},
-    invalid, provider,
+    invalid,
+    provider::{self, ProviderCapabilities},
     sandbox::{AbsolutePath, Command, Policy, Startup, Workspace},
 };
 
@@ -103,23 +104,33 @@ pub enum LaunchOption {
     Internet,
     /// Attach labels.
     Labels,
+    /// End a sandbox at its lifetime.
+    LifetimeSeconds,
     /// Mount persistent volumes.
     Mounts,
     /// Run a Docker daemon in the guest.
     NestedDocker,
     /// Expose ports.
     Ports,
+    /// Set variables that only this sandbox can ever hold.
+    SecretEnv,
     /// Set variables to secrets that the provider holds.
     Secrets,
     /// Stage files and run a setup command first.
     Startup,
+    /// Give up on a sandbox that takes too long to start.
+    StartupSeconds,
+    /// Suspend a sandbox that is idle instead of ending it.
+    SuspendOnIdle,
+    /// Run until stopped. A spec asks for this unless it has a lifetime.
+    Unbounded,
     /// Meet a requirement of this name that this crate does not define, such
     /// as `example.com/region`.
     Extension(String),
 }
 
 /// Every option with a fixed name.
-const OPTIONS: [(LaunchOption, &str); 14] = [
+const OPTIONS: [(LaunchOption, &str); 19] = [
     (LaunchOption::Caches, "caches"),
     (LaunchOption::Cwd, "cwd"),
     (LaunchOption::DenyEgress, "deny_egress"),
@@ -129,11 +140,16 @@ const OPTIONS: [(LaunchOption, &str); 14] = [
     (LaunchOption::IdleSeconds, "idle_seconds"),
     (LaunchOption::Internet, "internet"),
     (LaunchOption::Labels, "labels"),
+    (LaunchOption::LifetimeSeconds, "lifetime_seconds"),
     (LaunchOption::Mounts, "mounts"),
     (LaunchOption::NestedDocker, "nested_docker"),
     (LaunchOption::Ports, "ports"),
+    (LaunchOption::SecretEnv, "secret_env"),
     (LaunchOption::Secrets, "secrets"),
     (LaunchOption::Startup, "startup"),
+    (LaunchOption::StartupSeconds, "startup_seconds"),
+    (LaunchOption::SuspendOnIdle, "suspend_on_idle"),
+    (LaunchOption::Unbounded, "unbounded"),
 ];
 
 impl LaunchOption {
@@ -175,7 +191,7 @@ impl FromStr for LaunchOption {
 ///
 /// Start with [`SandboxSpec::new`] and set the fields you need. No field names
 /// a provider. [`SandboxSpec::options`] says what a spec asks for beyond CPU,
-/// memory, variables and a lifetime, which every provider enforces.
+/// memory and variables, which every provider enforces.
 ///
 /// Its `Debug` output leaves out the arguments and variables.
 #[derive(Clone, PartialEq, Eq)]
@@ -183,15 +199,27 @@ pub struct SandboxSpec {
     /// The image, as the provider names it. Pin a digest, so that a repeated
     /// launch starts from the same contents.
     pub image: String,
-    /// The main process. The sandbox ends with it. Its variables can be secret.
+    /// The main process. The sandbox ends with it.
+    ///
+    /// Never put a secret in its arguments or variables. A provider may keep
+    /// them in templates and snapshots that other sandboxes start from.
     pub command: Command,
+    /// More variables, whose values are secret. Only this sandbox can ever hold
+    /// them, so a provider that would keep them in anything shared refuses.
+    pub secret_env: BTreeMap<String, String>,
     /// Variables to set to secrets that the provider holds, each by the name
     /// it was granted under. The values are never in the spec.
     pub secrets: BTreeMap<String, String>,
     /// The resources, mounts and network access.
     pub policy: Policy,
-    /// The provider ends the sandbox this long after it starts.
-    pub lifetime_seconds: NonZeroU32,
+    /// The provider ends the sandbox this long after it starts, whatever it is
+    /// doing. Setup and time asleep count. Without it, the sandbox runs until
+    /// its main process ends or it is stopped.
+    pub lifetime_seconds: Option<NonZeroU32>,
+    /// The provider gives up unless the sandbox is up this long after the
+    /// launch, including any wait for capacity. The launch is then refused, or
+    /// the sandbox has ended if the launch had already returned.
+    pub startup_seconds: Option<NonZeroU32>,
     /// TCP ports to expose. The status gives the URL of each.
     pub ports: BTreeSet<NonZeroU16>,
     /// Labels for the operator's own tools. Never put a secret here.
@@ -205,19 +233,21 @@ pub struct SandboxSpec {
 
 impl SandboxSpec {
     /// Describe a sandbox that uses no option but those of its policy and
-    /// command.
+    /// command, and either ends after a lifetime or runs until stopped.
     pub fn new(
         image: impl Into<String>,
         command: Command,
         policy: Policy,
-        lifetime_seconds: NonZeroU32,
+        lifetime_seconds: impl Into<Option<NonZeroU32>>,
     ) -> Self {
         Self {
             image: image.into(),
             command,
+            secret_env: BTreeMap::new(),
             secrets: BTreeMap::new(),
             policy,
-            lifetime_seconds,
+            lifetime_seconds: lifetime_seconds.into(),
+            startup_seconds: None,
             ports: BTreeSet::new(),
             labels: BTreeMap::new(),
             caches: Vec::new(),
@@ -233,7 +263,7 @@ impl SandboxSpec {
         workspace: &Workspace,
         image: impl Into<String>,
         command: Command,
-        lifetime_seconds: NonZeroU32,
+        lifetime_seconds: impl Into<Option<NonZeroU32>>,
     ) -> Self {
         let Startup { cwd, setup, inputs } = &workspace.startup;
         let mut spec = Self::new(image, command, workspace.policy.clone(), lifetime_seconds);
@@ -255,6 +285,7 @@ impl SandboxSpec {
             internet,
             mounts,
             idle_seconds,
+            suspend_on_idle,
             // Permission to use a cache, not a demand for one.
             reuse_setup: _,
             extensions,
@@ -270,11 +301,19 @@ impl SandboxSpec {
             (LaunchOption::IdleSeconds, idle_seconds.is_some()),
             (LaunchOption::Internet, *internet),
             (LaunchOption::Labels, !self.labels.is_empty()),
+            (
+                LaunchOption::LifetimeSeconds,
+                self.lifetime_seconds.is_some(),
+            ),
             (LaunchOption::Mounts, !mounts.is_empty()),
             (LaunchOption::NestedDocker, *nested_docker),
             (LaunchOption::Ports, !self.ports.is_empty()),
+            (LaunchOption::SecretEnv, !self.secret_env.is_empty()),
             (LaunchOption::Secrets, !self.secrets.is_empty()),
             (LaunchOption::Startup, self.startup.is_some()),
+            (LaunchOption::StartupSeconds, self.startup_seconds.is_some()),
+            (LaunchOption::SuspendOnIdle, suspend_on_idle.is_some()),
+            (LaunchOption::Unbounded, self.lifetime_seconds.is_none()),
         ];
         let extensions = extensions.keys().cloned().map(LaunchOption::Extension);
         let used = used
@@ -285,10 +324,9 @@ impl SandboxSpec {
 
     /// Check the fields, and that a provider with these capabilities has every
     /// option the spec uses.
-    pub fn check(&self, capabilities: &BTreeSet<LaunchOption>) -> Result<(), provider::Error> {
+    pub fn check(&self, capabilities: &ProviderCapabilities) -> Result<(), provider::Error> {
         self.validate()?;
-        let options = self.options();
-        let options: BTreeSet<_> = options.difference(capabilities).cloned().collect();
+        let options = capabilities.missing(self);
         if options.is_empty() {
             Ok(())
         } else {
@@ -305,14 +343,18 @@ impl SandboxSpec {
             return Err(invalid("image", "expected an image reference"));
         }
         let variable = |key: &String| !key.is_empty() && !key.contains(['=', '\0']);
-        let env = &self.command.env;
-        if !env.keys().chain(self.secrets.keys()).all(variable)
-            || env.values().any(|value| value.contains('\0'))
-        {
+        let (env, secret_env) = (&self.command.env, &self.secret_env);
+        let names = || {
+            env.keys()
+                .chain(secret_env.keys())
+                .chain(self.secrets.keys())
+        };
+        let mut values = env.values().chain(secret_env.values());
+        if !names().all(variable) || values.any(|value| value.contains('\0')) {
             return Err(invalid("env", "expected names without = and no NUL"));
         }
-        if self.secrets.keys().any(|key| env.contains_key(key)) {
-            return Err(invalid("secrets", "a variable is set twice"));
+        if names().collect::<BTreeSet<_>>().len() < names().count() {
+            return Err(invalid("env", "a variable is set twice"));
         }
         let plain = |text: &str, more: &str| {
             text.len() <= 63

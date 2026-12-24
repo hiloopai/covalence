@@ -3,11 +3,11 @@
 //! Set `COVALENCE_TEST_IMAGE` to use a local image other than `alpine:3.22`.
 #![cfg(all(unix, feature = "host"))]
 
-use std::{io::Cursor, time::Duration};
+use std::{io::Cursor, num::NonZeroU32, time::Duration};
 
 use covalence_app_sandbox::{
     Attachments, ContentRef, Docker, Item, ItemRef, Record, SchemaRef, Timestamp,
-    capabilities::{Exec as _, Mount, Requirements, Suspend as _},
+    capabilities::{Exec as _, Mount, Requirements},
     launch::{Name, SandboxSpec},
     provider::{Error, Health, SandboxProvider as _},
     sandbox::{Argv, Child as _, Command, Exit, Policy, Startup},
@@ -42,7 +42,7 @@ fn spec(command: Command) -> SandboxSpec {
         memory_mib: 64.try_into().unwrap(),
         https_hosts: Default::default(),
     };
-    SandboxSpec::new(image, command, policy, 600.try_into().unwrap())
+    SandboxSpec::new(image, command, policy, NonZeroU32::new(600))
 }
 
 /// A sandbox that only waits for more commands.
@@ -114,11 +114,10 @@ async fn setup_runs_once_before_the_main_process() {
     assert_eq!(stdout(&docker, &name, seen).await, expected);
 
     // Suspending keeps files and does not repeat the setup.
-    docker.suspend(&name).await.unwrap();
-    let health = docker.status(&name).await.unwrap().health;
-    assert_eq!(health, Health::Suspended);
-    docker.resume(&name).await.unwrap();
-    assert_eq!(docker.status(&name).await.unwrap().health, Health::Up);
+    let asleep = docker.suspend(&name).await.unwrap();
+    assert_eq!(asleep.health, Health::Suspended);
+    let awake = docker.resume(&name).await.unwrap();
+    assert_eq!(awake.health, Health::Up);
     let count = stdout(&docker, &name, sh("cat /work/tree/count")).await;
     assert_eq!(count, "once\n");
     docker.stop(&name).await.unwrap();
@@ -130,7 +129,7 @@ async fn the_main_process_gets_its_options_and_no_more() {
     let docker = Docker::new().grant_secret("token", " # a=b ");
     let name = name();
     let mut spec = spec(sh(
-        r#"[ "$TOKEN" = " # a=b " ] && [ "$PLAIN" = 'x"y' ] && [ "$(pwd)" = /tmp ] &&
+        r#"[ "$TOKEN" = " # a=b " ] && [ "$SESSION" = hidden ] && [ "$PLAIN" = 'x"y' ] && [ "$(pwd)" = /tmp ] &&
         [ "$1" = "two words" ] && [ "$#" = 1 ] && [ "$(grep -c : /proc/net/dev)" = 1 ] && touch /tmp/ok;
         while :; do sleep 1; done"#,
     ));
@@ -142,6 +141,7 @@ async fn the_main_process_gets_its_options_and_no_more() {
     .unwrap();
     spec.command.cwd = Some("/tmp".parse().unwrap());
     spec.command.env.insert("PLAIN".into(), "x\"y".into());
+    spec.secret_env.insert("SESSION".into(), "hidden".into());
     spec.secrets.insert("TOKEN".into(), "token".into());
     docker.launch(&name, &spec).await.unwrap();
     let ok = "for i in 1 2 3 4 5 6 7 8 9; do [ -e /tmp/ok ] && exit; sleep 1; done; exit 1";
@@ -229,6 +229,17 @@ async fn what_was_not_granted_or_fails_to_prepare_leaves_nothing() {
     };
     let setup = refused(&|spec| spec.startup = Some(startup.clone())).await;
     assert!(setup.contains("sorry"), "{setup}");
+    let slow = refused(&|spec| {
+        let setup = Argv::new(["sleep", "60"]).unwrap();
+        let startup = startup.clone();
+        spec.startup = Some(Startup {
+            setup: Some(setup),
+            ..startup
+        });
+        spec.startup_seconds = NonZeroU32::new(5);
+    })
+    .await;
+    assert!(slow.contains("too long"), "{slow}");
     refused(&|spec| spec.image = "covalence.invalid/none".into()).await;
     refused(&|spec| {
         spec.secrets.insert("TOKEN".into(), "other".into());
@@ -255,21 +266,27 @@ async fn what_was_not_granted_or_fails_to_prepare_leaves_nothing() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn only_expired_sandboxes_are_removed() {
-    let (docker, old, new) = (Docker::new(), name(), name());
+    let (docker, old, new, unbounded) = (Docker::new(), name(), name(), name());
     let mut brief = idle();
-    brief.lifetime_seconds = 1.try_into().unwrap();
+    brief.lifetime_seconds = NonZeroU32::new(1);
     docker.launch(&old, &brief).await.unwrap();
     docker.launch(&new, &idle()).await.unwrap();
+    let mut forever = idle();
+    forever.lifetime_seconds = None;
+    docker.launch(&unbounded, &forever).await.unwrap();
     ends(&docker, &old).await;
     // Other tests share the daemon, so only look for these two.
     sleep(Duration::from_secs(2)).await;
     let now = Timestamp::from(std::time::SystemTime::now());
     let removed = docker.remove_expired(now).await.unwrap();
-    assert!(removed.contains(&old) && !removed.contains(&new));
+    assert!(removed.contains(&old));
+    assert!(!removed.contains(&new) && !removed.contains(&unbounded));
     let health = async |name| docker.status(name).await.unwrap().health;
     assert_eq!(health(&old).await, Health::Missing);
-    assert_eq!(health(&new).await, Health::Up);
-    docker.stop(&new).await.unwrap();
+    for name in [&new, &unbounded] {
+        assert_eq!(health(name).await, Health::Up);
+        docker.stop(name).await.unwrap();
+    }
 }
 
 #[tokio::test]

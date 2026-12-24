@@ -1,6 +1,6 @@
 use covalence_app_sandbox::{
     Record,
-    capabilities::{Gpu, Mount, Requirements},
+    capabilities::{Continuity, Gpu, Mount, Requirements},
     sandbox::Policy,
 };
 
@@ -23,6 +23,7 @@ fn resource_grants_are_addressed_and_mounts_cannot_shadow_one_another() {
             }),
             disk_gib: Some(n),
             idle_seconds: Some(n),
+            suspend_on_idle: Some(Continuity::Memory),
             nested_docker: true,
             reuse_setup: true,
             internet: true,
@@ -44,6 +45,9 @@ fn resource_grants_are_addressed_and_mounts_cannot_shadow_one_another() {
     assert!(policy.link().is_err());
     policy.https_hosts.clear();
     assert!(policy.link().is_ok());
+    policy.requirements.idle_seconds = None;
+    assert!(policy.link().is_err());
+    policy.requirements.suspend_on_idle = None;
     let extensions = &mut policy.requirements.extensions;
     extensions.insert("region".into(), "eu".into());
     assert!(policy.link().is_err());

@@ -2,14 +2,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU32},
     sync::Arc,
     time::Duration,
 };
 
 use covalence_app_sandbox::{
     self as sandboxes, Attachments, Link, Record,
-    capabilities::{self, Requirements},
+    capabilities::{self, Continuity, Requirements},
     gateway,
     launch::{self, LaunchOption, Name},
     provider::{self, Health, SandboxProvider},
@@ -185,6 +185,10 @@ fn maybe_count(value: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
     (!value.is_none()).then(|| count(value)).transpose()
 }
 
+fn positive(count: Option<u32>) -> PyResult<Option<NonZeroU32>> {
+    count.map(TryInto::try_into).transpose().map_err(fail)
+}
+
 /// Name an accelerator model and how many to attach.
 ///
 /// The model is the provider's own word for it, such as "H100".
@@ -268,13 +272,16 @@ record! {
     /// - gpu, disk_gib and nested_docker shape the machine. nested_docker asks
     ///   for a Docker daemon in the guest.
     /// - mounts name persistent volumes that the operator grants.
-    /// - idle_seconds ends the sandbox once it is idle for that long.
+    /// - idle_seconds ends the sandbox once it is idle for that long. The
+    ///   provider decides what counts as activity.
+    /// - suspend_on_idle suspends it instead, and keeps at least its "files", or
+    ///   its "memory" with every process too.
     /// - reuse_setup allows a prepared environment instead of a fresh setup.
     /// - extensions are your own requirements. Prefix each name with its owner,
     ///   as in example.com/region.
     Policy(sandbox::Policy) {
         #[new]
-        #[pyo3(signature = (*, cpu_millis, memory_mib, https_hosts=vec![], internet=false, gpu=None, disk_gib=None, nested_docker=false, mounts=vec![], idle_seconds=None, reuse_setup=false, extensions=None))]
+        #[pyo3(signature = (*, cpu_millis, memory_mib, https_hosts=vec![], internet=false, gpu=None, disk_gib=None, nested_docker=false, mounts=vec![], idle_seconds=None, suspend_on_idle=None, reuse_setup=false, extensions=None))]
         #[allow(clippy::too_many_arguments)]
         fn new(
             #[pyo3(from_py_with = count)] cpu_millis: u32,
@@ -286,11 +293,11 @@ record! {
             nested_docker: bool,
             mounts: Vec<Mount>,
             #[pyo3(from_py_with = maybe_count)] idle_seconds: Option<u32>,
+            suspend_on_idle: Option<&str>,
             reuse_setup: bool,
             extensions: Option<BTreeMap<String, String>>,
         ) -> PyResult<Self> {
             let hosts = https_hosts.iter().map(|host| host.parse());
-            let positive = |count: Option<u32>| count.map(TryInto::try_into).transpose().map_err(fail);
             let policy = sandbox::Policy {
                 requirements: Requirements {
                     disk_gib: positive(disk_gib)?,
@@ -299,6 +306,7 @@ record! {
                     internet,
                     mounts: mounts.into_iter().map(|mount| mount.0).collect(),
                     idle_seconds: positive(idle_seconds)?,
+                    suspend_on_idle: suspend_on_idle.map(continuity).transpose()?,
                     reuse_setup,
                     extensions: extensions.unwrap_or_default(),
                 },
@@ -350,6 +358,12 @@ record! {
         #[getter]
         fn idle_seconds(&self) -> Option<u32> { self.0.requirements.idle_seconds.map(Into::into) }
 
+        /// What to keep of an idle sandbox, "files" or "memory", or None to end it.
+        #[getter]
+        fn suspend_on_idle(&self) -> Option<&'static str> {
+            self.0.requirements.suspend_on_idle.map(kept)
+        }
+
         /// Whether a prepared environment can replace a fresh setup.
         #[getter]
         fn reuse_setup(&self) -> bool { self.0.requirements.reuse_setup }
@@ -398,7 +412,7 @@ create_exception!(
     covalence.sandbox,
     SandboxRefusedError,
     errors::Error,
-    "The provider will never launch this sandbox as described.\n\nreason has the provider's words. They can repeat the spec, so do not log them."
+    "The provider will never do this, such as launch a sandbox as described.\n\nreason has the provider's words. They can repeat the spec, so do not log them."
 );
 
 create_exception!(
@@ -459,12 +473,71 @@ const HEALTH: [(&str, Health); 6] = [
     ("missing", Health::Missing),
 ];
 
+const KEPT: [(&str, Continuity); 2] =
+    [("files", Continuity::Files), ("memory", Continuity::Memory)];
+
+fn continuity(name: &str) -> PyResult<Continuity> {
+    let known = KEPT.iter().find(|(known, _)| *known == name);
+    let (_, keeps) = known.ok_or_else(|| fail("expected files or memory"))?;
+    Ok(*keeps)
+}
+
+fn kept(keeps: Continuity) -> &'static str {
+    let known = KEPT.iter().find(|(_, known)| *known == keeps);
+    known.expect("every guarantee has a name").0
+}
+
+/// Say what a provider can do beyond the calls that every one has.
+///
+/// - options names the launch options it can enforce.
+/// - suspend is what survives a suspend: "files", or "memory" with every
+///   process too. None means that it cannot suspend a sandbox.
+#[pyclass(frozen, eq, module = "covalence.sandbox")]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+#[derive(PartialEq)]
+struct ProviderCapabilities(provider::ProviderCapabilities);
+
+#[pymethods]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+impl ProviderCapabilities {
+    #[new]
+    #[pyo3(signature = (options, *, suspend=None))]
+    fn new(options: BTreeSet<String>, suspend: Option<&str>) -> PyResult<Self> {
+        let mut capabilities = provider::ProviderCapabilities::new(self::options(options)?);
+        capabilities.suspend = suspend.map(continuity).transpose()?;
+        Ok(Self(capabilities))
+    }
+
+    /// The launch options it can enforce.
+    #[getter]
+    fn options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
+        names(py, &self.0.options)
+    }
+
+    /// What survives a suspend, or None if it cannot suspend a sandbox.
+    #[getter]
+    fn suspend(&self) -> Option<&'static str> {
+        self.0.suspend.map(kept)
+    }
+
+    /// Return the options the spec uses that are missing here.
+    ///
+    /// "suspend_on_idle" is missing too if less than it asks for would survive.
+    fn missing<'py>(
+        &self,
+        py: Python<'py>,
+        spec: &SandboxSpec,
+    ) -> PyResult<Bound<'py, PyFrozenSet>> {
+        names(py, &self.0.missing(&spec.0))
+    }
+}
+
 /// Report on one sandbox.
 ///
 /// - health is "starting", "up", "suspending", "suspended", "ended" or
 ///   "missing". Only a sandbox that is "up" accepts work.
-/// - endpoints has the URL that reaches each exposed port. It is empty until
-///   the sandbox is up.
+/// - endpoints has the URL that reaches each exposed port. It is empty unless
+///   the sandbox is up, and can change after it was suspended.
 #[pyclass(frozen, eq, module = "covalence.sandbox")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 #[derive(PartialEq)]
@@ -520,19 +593,28 @@ fn sandbox_name(prefix: &str, cid: &PyCid) -> PyResult<String> {
 
 /// Hold everything a provider needs to start a sandbox and its main process.
 ///
-/// It is not a record: env can hold secrets, so never store or log it.
+/// It is not a record: secret_env holds secrets, so never store or log it.
 ///
 /// - image is a reference the provider can resolve. Pin a digest.
 /// - command runs without a shell, in cwd or else the image's directory.
-/// - The provider ends the sandbox lifetime_seconds after it starts.
+/// - The provider ends the sandbox lifetime_seconds after it starts, whatever
+///   it is doing. Setup and time asleep count. With None, it runs until its
+///   main process ends or it is stopped.
+/// - The provider gives up unless the sandbox is up startup_seconds after the
+///   launch, including any wait for capacity. The launch is then refused, or
+///   the sandbox has ended if the launch had already returned.
+/// - env, command and labels are never secret. A provider may keep them in
+///   templates and snapshots that other sandboxes start from.
+/// - secret_env has variables that only this sandbox can ever hold. A provider
+///   that would keep them in anything shared refuses.
 /// - secrets maps variables to the names of secrets that the provider holds.
 /// - ports are the TCP ports to expose. Status.endpoints has their URLs.
-/// - labels are for the operator's own tools. Never put a secret there.
+/// - labels are for the operator's own tools.
 /// - caches names saved environments to start from, best first, if the
 ///   policy allows reuse_setup.
 /// - startup stages files and runs a setup command before the main process.
 ///
-/// Every provider enforces the CPU and memory limits, env and the lifetime.
+/// Every provider enforces the CPU and memory limits and env.
 /// options names everything else that the spec asks for.
 #[pyclass(frozen, eq, module = "covalence.sandbox")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
@@ -543,15 +625,17 @@ struct SandboxSpec(launch::SandboxSpec);
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl SandboxSpec {
     #[new]
-    #[pyo3(signature = (image, command, *, policy, lifetime_seconds, cwd=None, env=None, secrets=None, ports=None, labels=None, caches=vec![], startup=None))]
+    #[pyo3(signature = (image, command, *, policy, lifetime_seconds, startup_seconds=None, cwd=None, env=None, secret_env=None, secrets=None, ports=None, labels=None, caches=vec![], startup=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         image: String,
         command: Vec<String>,
         policy: &Policy,
-        #[pyo3(from_py_with = count)] lifetime_seconds: u32,
+        #[pyo3(from_py_with = maybe_count)] lifetime_seconds: Option<u32>,
+        #[pyo3(from_py_with = maybe_count)] startup_seconds: Option<u32>,
         cwd: Option<&str>,
         env: Option<BTreeMap<String, String>>,
+        secret_env: Option<BTreeMap<String, String>>,
         secrets: Option<BTreeMap<String, String>>,
         ports: Option<Vec<NonZeroU16>>,
         labels: Option<BTreeMap<String, String>>,
@@ -564,13 +648,15 @@ impl SandboxSpec {
             env: env.unwrap_or_default(),
             ..Command::new(Argv::new(command).map_err(fail)?)
         };
-        let lifetime = lifetime_seconds.try_into().map_err(fail)?;
+        let lifetime = positive(lifetime_seconds)?;
         let spec = launch::SandboxSpec {
+            secret_env: secret_env.unwrap_or_default(),
             secrets: secrets.unwrap_or_default(),
             ports: ports.into_iter().flatten().collect(),
             labels: labels.unwrap_or_default(),
             caches: caches.collect::<Result<_, _>>().map_err(error)?,
             startup: startup.map(|startup| startup.0.clone()),
+            startup_seconds: positive(startup_seconds)?,
             ..launch::SandboxSpec::new(image, command, policy.0.clone(), lifetime)
         };
         spec.validate().map_err(error)?;
@@ -584,12 +670,12 @@ impl SandboxSpec {
         names(py, &self.0.options())
     }
 
-    /// Raise UnsupportedOptionsError unless capabilities has every option.
+    /// Raise UnsupportedOptionsError if capabilities is missing an option.
     ///
     /// Call this first when you write a provider, so that an option is refused
     /// rather than ignored.
-    fn check(&self, capabilities: BTreeSet<String>) -> PyResult<()> {
-        self.0.check(&options(capabilities)?).map_err(failed)
+    fn check(&self, capabilities: &ProviderCapabilities) -> PyResult<()> {
+        self.0.check(&capabilities.0).map_err(failed)
     }
 
     /// The image reference.
@@ -610,10 +696,16 @@ impl SandboxSpec {
         self.0.cwd().map(|cwd| cwd.as_str())
     }
 
-    /// The variables of the main process. They can be secret.
+    /// The variables of the main process that are not secret.
     #[getter]
     fn env(&self) -> BTreeMap<String, String> {
         self.0.command.env.clone()
+    }
+
+    /// The variables that only this sandbox can hold.
+    #[getter]
+    fn secret_env(&self) -> BTreeMap<String, String> {
+        self.0.secret_env.clone()
     }
 
     /// The names of the secrets to set variables to, by variable.
@@ -646,10 +738,16 @@ impl SandboxSpec {
         Policy(self.0.policy.clone())
     }
 
-    /// How long the sandbox can run.
+    /// How long the sandbox can run, or None for until it is stopped.
     #[getter]
-    fn lifetime_seconds(&self) -> u32 {
-        self.0.lifetime_seconds.get()
+    fn lifetime_seconds(&self) -> Option<u32> {
+        self.0.lifetime_seconds.map(Into::into)
+    }
+
+    /// How long the sandbox can take to be up, or None for no limit.
+    #[getter]
+    fn startup_seconds(&self) -> Option<u32> {
+        self.0.startup_seconds.map(Into::into)
     }
 
     /// The saved environments to start from, best first.
@@ -694,14 +792,15 @@ impl NativeProvider {
 #[pymethods]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl NativeProvider {
-    /// Return the options this provider can enforce.
-    fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
-        names(py, &self.inner.capabilities())
+    /// Return what this provider can do.
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities(self.inner.capabilities())
     }
 
     /// Start a sandbox, unless one of this name exists, and report on it.
     ///
-    /// An existing one is returned as it is, whatever the spec says. Only
+    /// An existing one is returned as it is, whatever the spec says, even if it
+    /// is suspended. This can return while the sandbox is starting. Only
     /// SandboxRefusedError is final. After SandboxUnavailableError, repeat the
     /// call with the same name.
     fn launch(&self, py: Python<'_>, name: &str, spec: &SandboxSpec) -> PyResult<Status> {
@@ -720,6 +819,24 @@ impl NativeProvider {
         let name = name.parse().map_err(error)?;
         self.run(py, self.inner.stop(&name))
     }
+
+    /// Ask for a sandbox that is up to be suspended, and report on it.
+    ///
+    /// This can return while state is being saved. A sandbox that is not up is
+    /// returned as it is. Raise SandboxRefusedError if capabilities().suspend is
+    /// None.
+    fn suspend(&self, py: Python<'_>, name: &str) -> PyResult<Status> {
+        let name = name.parse().map_err(error)?;
+        self.run(py, self.inner.suspend(&name)).map(Status)
+    }
+
+    /// Ask for a suspended sandbox to continue, and report on it.
+    ///
+    /// The same rules hold as for suspend.
+    fn resume(&self, py: Python<'_>, name: &str) -> PyResult<Status> {
+        let name = name.parse().map_err(error)?;
+        self.run(py, self.inner.resume(&name)).map(Status)
+    }
 }
 
 fn seconds(seconds: f64) -> PyResult<Duration> {
@@ -731,9 +848,12 @@ fn seconds(seconds: f64) -> PyResult<Duration> {
 /// The url needs HTTPS, except on a loopback IP address. Each call is one
 /// request that takes at most timeout seconds.
 ///
-/// options names what the service enforces: by default "caches", "disk_gib",
-/// "gpu" and "internet". It can have any option but "startup". A spec that
-/// uses another raises UnsupportedOptionsError before any request.
+/// - options names what the service enforces: by default "caches", "disk_gib",
+///   "gpu", "internet" and "lifetime_seconds". It can have any option but
+///   "startup". A spec that uses another raises UnsupportedOptionsError before
+///   any request.
+/// - suspend says what the service keeps of a suspended sandbox, "files" or
+///   "memory". By default it cannot suspend one.
 #[pyclass(frozen, extends = NativeProvider, module = "covalence.sandbox")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 struct Gateway;
@@ -742,16 +862,20 @@ struct Gateway;
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl Gateway {
     #[new]
-    #[pyo3(signature = (url, token, *, options=None, timeout=30.0))]
+    #[pyo3(signature = (url, token, *, options=None, suspend=None, timeout=30.0))]
     fn new(
         url: &str,
         token: &str,
         options: Option<BTreeSet<String>>,
+        suspend: Option<&str>,
         timeout: f64,
     ) -> PyResult<PyClassInitializer<Self>> {
         let mut inner = gateway::Gateway::new(url, token, seconds(timeout)?).map_err(failed)?;
         if let Some(names) = options {
             inner = inner.with_options(self::options(names)?).map_err(failed)?;
+        }
+        if let Some(keeps) = suspend {
+            inner = inner.with_suspend(continuity(keeps)?);
         }
         Ok(PyClassInitializer::from(NativeProvider::new(inner)?).add_subclass(Self))
     }
@@ -760,7 +884,8 @@ impl Gateway {
 /// Run sandboxes as containers of the local Docker daemon.
 ///
 /// It uses the docker command and local images, and never pulls one. Every
-/// container can have labels, a cwd and no network. Grant more here:
+/// container can have labels, a cwd, secret_env, no network, any lifetime and a
+/// startup limit. A suspend keeps its files and ends its processes. Grant more here:
 ///
 /// - network is a Docker network, such as "bridge". It allows internet access
 ///   and ports, which are published on 127.0.0.1.
@@ -835,6 +960,7 @@ pub(super) fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SandboxSpec>()?;
     m.add_class::<Gpu>()?;
     m.add_class::<Mount>()?;
+    m.add_class::<ProviderCapabilities>()?;
     m.add_class::<Status>()?;
     m.add_class::<NativeProvider>()?;
     #[cfg(unix)]

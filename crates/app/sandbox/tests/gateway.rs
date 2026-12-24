@@ -1,7 +1,7 @@
 //! What the gateway sends and accepts. `conformance.rs` has the rest.
 #![cfg(feature = "gateway")]
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use axum::{Router, extract::State, http::StatusCode, routing::post};
 use covalence_app_sandbox::{
@@ -52,7 +52,7 @@ fn spec() -> SandboxSpec {
         },
     };
     let command = Command::new(Argv::new(["agent", "--token=secret"]).unwrap());
-    SandboxSpec::new("agent", command, policy, 3600.try_into().unwrap())
+    SandboxSpec::new("agent", command, policy, NonZeroU32::new(3600))
 }
 
 #[tokio::test]
@@ -153,6 +153,7 @@ fn settings_that_cannot_work_are_errors() {
 fn debug_output_leaves_out_arguments() {
     let mut spec = spec();
     spec.command.env.insert("KEY".into(), "hidden".into());
+    spec.secret_env.insert("SESSION".into(), "hidden".into());
     let text = format!("{spec:?}");
     assert!(
         !text.contains("secret") && !text.contains("hidden"),
