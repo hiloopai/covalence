@@ -813,6 +813,55 @@ True
 The [design](https://github.com/hiloopai/covalence/blob/main/docs/spec/oci-build.md)
 says how images, stores, builders and sandboxes fit together.
 
+### Keeping records
+
+`covalence.repo` keeps small typed documents by collection and key, with the
+names and write rules of the [AT Protocol](https://atproto.com/specs/atp). A
+`Repo` is one author's records in one space. Each call to `apply` makes one
+commit, and moves one ref to it:
+
+```pycon
+>>> from covalence import Cas
+>>> from covalence.refs import MemoryRefs
+>>> from covalence.repo import Repo, RepoConflictError, Write
+>>> cas = Cas.memory()
+>>> repo = Repo(cas, MemoryRefs(), "group/amy", repo="did:plc:amy",
+...     space="at:space/did:plc:org/com.example.group/default")
+>>> note = "com.example.note"
+>>> draft, _ = repo.apply([Write.create(note, "1", {"$type": note, "text": "draft"})])
+>>> cid = draft.get(note, "1")
+>>> final, _ = repo.apply([Write.put(note, "1", {"$type": note, "text": "final"}, swap=cid)])
+>>> try:
+...     repo.apply([Write.delete(note, "1", swap=cid)])
+... except RepoConflictError as lost:
+...     lost.current == final.get(note, "1")
+True
+>>> [(op.rkey, op.prev == cid) for op in final.ops_since(draft)]
+[('1', True)]
+>>> _, ops = repo.apply([Write.delete(note, "1")])
+>>> cas.erase([op.prev for op in ops])
+>>> draft.read(note, "1").to_native()["text"]
+'draft'
+
+```
+
+- A record is a dict whose `$type` is its collection. Nothing else about it is
+  checked: validate it against its
+  [Lexicon](https://atproto.com/specs/lexicon) first. `check_format` checks
+  the Lexicon string formats.
+- Deleting a record leaves its block in the store. `Cas.erase` removes the
+  block, here the one with the text "final". Equal records share a block, so
+  first check that no other record has the same `Cid`.
+- `LtHash` is a digest of the set of records. A reader that applies each
+  `RepoOp` to it can tell that it has missed none.
+- Many writers of one repository take turns. Put their writes in one `apply`,
+  or give each writer a repository of its own.
+- A commit is not signed, and its CIDs use BLAKE3. It is not a wire format of
+  the AT Protocol, whose networks use SHA-256.
+
+The [crate's page](https://github.com/hiloopai/covalence/blob/main/crates/cas/repo/README.md)
+describes the model.
+
 ### Launching a sandbox
 
 `covalence.sandbox` runs a command in a sandbox. The caller says what it needs
@@ -1337,6 +1386,8 @@ covalence.SqliteError: attempt to write a readonly database (8)
     validation or cannot round-trip through DRISL on write.
   - `covalence.refs.RefConflictError` when a name is not in the state that a
     write expects.
+  - `covalence.repo.RepoConflictError` when a record or repository is not in the
+    state that a write expects.
   - `covalence.tasks.ConflictError` when a sandbox's or task's state does not
     allow a request or event.
   - `covalence.sandbox.SandboxRefusedError` when a sandbox can never be

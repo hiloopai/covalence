@@ -72,6 +72,11 @@ impl Kv for MemoryKv {
         Ok(true)
     }
 
+    fn erase(&self, key: &[u8]) -> Result<(), Error> {
+        self.0.write().unwrap().remove(key);
+        Ok(())
+    }
+
     /// Reads the value into memory first, so the store is locked only to
     /// insert it.
     fn put_new_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> Result<bool, Error> {

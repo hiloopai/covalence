@@ -1,7 +1,7 @@
 import ModelCheck
 
 /-! A single authority models binding changes, membership retirement, claim
-release and physical removal as distinct transitions. A guard contains a
+release, physical removal and erasure as distinct transitions. A guard contains a
 verified, complete closure. A registered copy is readable and verified.
 Transitions are serialized and atomic. The model assumes closure
 verification, copy integrity and transaction durability. -/
@@ -80,6 +80,11 @@ def removeCopy (s : State) (block place : Nat) : State × Bool :=
   if (s.copies block).contains place && (!keep.isEmpty || !covered s block) then
     ({ s with copies := fun k => if k = block then keep else s.copies k }, true)
   else (s, false)
+
+/-- Remove every copy of all the blocks, or of none if a guard covers any. -/
+def erase (s : State) (blocks : List Nat) : State × Bool :=
+  if blocks.any (covered s) then (s, false)
+  else ({ s with copies := fun k => if k ∈ blocks then [] else s.copies k }, true)
 
 theorem binding_keeps_membership_and_claims (s : State) (object : Nat) (v : Option Nat) :
     (bind s object v).memberships = s.memberships ∧ (bind s object v).guards = s.guards ∧
@@ -178,6 +183,45 @@ theorem live_last_copy_refused (s : State) (block place : Nat)
     removeCopy s block place = (s, false) := by
   simp [removeCopy, last, live]
 
+theorem erase_keeps_bindings_membership_and_claims (s : State) (blocks : List Nat) :
+    (erase s blocks).1.bindings = s.bindings ∧
+    (erase s blocks).1.memberships = s.memberships ∧
+    (erase s blocks).1.guards = s.guards := by
+  simp only [erase]
+  split <;> exact ⟨rfl, rfl, rfl⟩
+
+theorem erase_refuses_covered (s : State) (blocks : List Nat) (block : Nat)
+    (member : block ∈ blocks) (live : covered s block = true) :
+    erase s blocks = (s, false) := by
+  have found : blocks.any (covered s) = true := List.any_eq_true.mpr ⟨block, member, live⟩
+  simp [erase, found]
+
+theorem erase_leaves_no_copy (s : State) (blocks : List Nat) (block : Nat)
+    (member : block ∈ blocks) (done : (erase s blocks).2 = true) :
+    (erase s blocks).1.copies block = [] := by
+  unfold erase at done ⊢
+  split
+  next refused => simp [refused] at done
+  next => simp [member]
+
+theorem erase_keeps_other_block (s : State) (blocks : List Nat) (block : Nat)
+    (other : block ∉ blocks) : (erase s blocks).1.copies block = s.copies block := by
+  unfold erase
+  split
+  · rfl
+  · simp [other]
+
+theorem erase_safe (s : State) (blocks : List Nat) (safe : Safe s) :
+    Safe (erase s blocks).1 := by
+  intro block live
+  have before : covered s block = true := by
+    simpa only [covered, (erase_keeps_bindings_membership_and_claims s blocks).2.2] using live
+  by_cases member : block ∈ blocks
+  · rw [erase_refuses_covered s blocks block member before]
+    exact safe block before
+  · rw [erase_keeps_other_block s blocks block member]
+    exact safe block before
+
 /-- A checked destination keeps the last copy after the source is released. -/
 theorem handoff_preserves_last_copy (s : State) (source dest : Guard) (block place : Nat)
     (distinct : dest.kind ≠ source.kind ∨ dest.id ≠ source.id)
@@ -209,12 +253,14 @@ private def scenario (name : String) (kinds : List Kind) (order : List Nat) : Mo
   let place := 1
   let initial := copy {} block place
   let guarded := kinds.zipIdx.foldl (fun s (kind, id) => admit s ⟨id, kind, [block]⟩) initial
-  let (_, outcomes) := order.foldl (fun (s, seen) id =>
-    let kind := kinds[id]?.getD .job
-    let (next, removed) := removeCopy (release s kind id) block place
-    (next, seen ++ [removed])) (guarded, [])
+  let replay (remove : State → State × Bool) : ModelCheck.Json :=
+    let (_, outcomes) := order.foldl (fun (s, seen) id =>
+      let (next, removed) := remove (release s (kinds[id]?.getD .job) id)
+      (next, seen ++ [removed])) (guarded, [])
+    .arr (outcomes.map .bool)
   .obj [("name", .str name), ("guards", .arr (kinds.map fun kind => .str kind.label)),
-    ("release", .arr (order.map .num)), ("collect", .arr (outcomes.map .bool))]
+    ("release", .arr (order.map .num)), ("collect", replay (removeCopy · block place)),
+    ("erase", replay (erase · [block]))]
 
 def document (_ : Nat) : ModelCheck.Json :=
   .obj [("cases", .arr [

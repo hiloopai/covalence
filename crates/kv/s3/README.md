@@ -47,6 +47,9 @@ assert!(matches!(source.downcast_ref(), Some(Error::Key { .. })));
   key and up to a page size, with each object's size and modification time.
   `S3Kv::alist_with` does the same inside a Tokio runtime without blocking.
   Pages that break the prefix, encoding or pagination contract fail.
+- `S3Kv::erase` deletes every version of an object and its delete markers, one
+  request each. It needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion`,
+  and does not reach the parts of unfinished multipart uploads.
 - Configure S3 lifecycle cleanup for multipart uploads interrupted by
   cancellation or process termination.
 
@@ -78,6 +81,7 @@ directly, ignoring proxy variables.
   arrive and streams the body, checking its length.
 - Version listings page with key and version markers and keep delete markers
   apart. Bucket versioning and default encryption can be read.
+- `VersionedS3::erase` deletes every version of one key and its delete markers.
 - `presign` signs URLs for a fixed instant with one leased identity, with
   `UNSIGNED-PAYLOAD` and no checksum headers, for clients such as multipart
   uploaders. `lease_valid_for` refreshes cached credentials that would

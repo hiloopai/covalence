@@ -139,6 +139,8 @@ Stores:
 - `crates/cas/memory`: an in-memory store.
 - [`crates/cas/refs`](crates/cas/refs/README.md): names for current roots, moved
   by compare-and-swap in memory, SQLite or S3.
+- [`crates/cas/repo`](crates/cas/repo/README.md): repositories of records, with
+  AT Protocol names, conditional writes and set digests.
 - [`crates/cas/sqlite`](crates/cas/sqlite/README.md): simple and compressed SQLite
   stores, with read-only access to Fossil repositories.
 - [`crates/cas/redb`](crates/cas/redb/README.md): a local persistent cache.

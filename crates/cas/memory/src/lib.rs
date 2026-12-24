@@ -273,6 +273,11 @@ impl Cas for MemoryCas {
         Some(self)
     }
 
+    /// Drops the store's copies. A [`Fact`] a reader already has keeps its bytes.
+    fn erase(&self, keys: &[Blake3]) -> Result<(), Error> {
+        self.0.write().unwrap().erase(keys)
+    }
+
     fn info(&self) -> Result<Value, Error> {
         Ok(map([("name", Value::String("memory".into()))]))
     }

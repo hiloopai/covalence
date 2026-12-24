@@ -41,6 +41,7 @@ covalence-cas-memory.workspace = true
 covalence-cas-prolly = { path = "../cas/prolly" }
 covalence-cas-qr = { path = "../cas/qr" }
 covalence-cas-refs = { workspace = true, features = ["s3", "sqlite"] }
+covalence-cas-repo.workspace = true
 covalence-cas-sqlite.workspace = true
 covalence-cas-trait = { workspace = true, features = ["batch"] }
 covalence-kv-memory.workspace = true

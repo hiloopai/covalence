@@ -736,3 +736,23 @@ fn async_reads_keep_the_backends_async_view() {
         assert_eq!(block_on(store.aget_range(&missing, 0, 0)).unwrap(), None);
     }
 }
+
+#[test]
+fn erase_reaches_one_representation() {
+    let kv = MemoryKv::default().into_dyn();
+    let raw = KvCas::new(kv.clone());
+    let zstd = KvCas::new(kv.clone()).with_compression(Compression::zstd(0));
+    let key = Blake3::of(b"record");
+    for store in [&raw, &zstd] {
+        let _: Cid = store.put("record".into()).unwrap();
+    }
+    // Through the shared-store boundary, as callers hold it.
+    let raw = raw.into_dyn();
+    for _ in 0..2 {
+        raw.erase(&[key]).unwrap();
+        assert!(!raw.has(&key.into()).unwrap());
+        assert!(zstd.has(&key.into()).unwrap());
+    }
+    zstd.erase(&[key]).unwrap();
+    assert_eq!(kv.stats().unwrap(), MemoryKv::default().stats().unwrap());
+}

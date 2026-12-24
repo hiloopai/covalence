@@ -6,7 +6,7 @@ use std::{
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_sqlite::{Sha256Policy, SqliteCas};
 use covalence_cas_trait::{
-    Cas, Error, GetExt, Reclaimed, RetentionPolicy, ScopeError, ScopeOptions, map,
+    Cas, Error, GetExt, Put, Reclaimed, RetentionPolicy, ScopeError, ScopeOptions, map,
 };
 use covalence_lib_cid::{Blake3, Cid, Format, Sha256};
 use covalence_lib_dasl::Value;
@@ -478,4 +478,150 @@ fn aborted_sqlite_close_and_gc_roll_back_every_change() {
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn erase_removes_a_block_from_every_holder_unless_guarded() {
+    both(|root| {
+        let bytes = Value::String("private".into()).encode().unwrap();
+        let key = Blake3::of(&bytes);
+        let other = Blake3::of(b"other");
+        root.put("other".into()).unwrap();
+        let drisl = Cid::new(Format::DRISL_BLAKE3, key.digest()).unwrap();
+        let parent = {
+            root.put(bytes.clone().into()).unwrap();
+            link(&root, &[drisl])
+        };
+        let held = |error| {
+            matches!(error, Err(Error::Scope { source })
+                if matches!(*source, ScopeError::Held { key: held } if held == key.into()))
+        };
+
+        // Each kind of cover blocks it, and only while it lasts.
+        let scope = root.scope(ScopeOptions::default()).unwrap();
+        scope.put(bytes.clone().into()).unwrap();
+        assert!(held(root.erase(&[other, key])));
+        assert!(scope.delete(&key.into()).unwrap());
+        root.pin(&parent).unwrap();
+        assert!(held(root.erase(&[other, key])));
+        assert!(root.unpin(&parent).unwrap());
+        let reader = root.hold(&parent).unwrap();
+        assert!(held(root.erase(&[other, key])));
+        // A refused call erases none of its blocks.
+        check(&root, &[key.into(), drisl, other.into()]);
+        reader.release().unwrap();
+        // A scope controls only its own claims.
+        assert!(matches!(
+            scope.erase(&[key]),
+            Err(Error::Unsupported { .. })
+        ));
+
+        root.erase(&[other, key]).unwrap();
+        assert_eq!(root.missing(&[key.into(), other.into()]).unwrap().len(), 2);
+        assert!(root.get(&drisl).unwrap().is_none());
+        check(&root, &[parent]);
+        root.erase(&[other, key]).unwrap();
+        // The bytes may be stored again.
+        root.put(bytes.into()).unwrap();
+        check(&root, &[drisl]);
+    });
+}
+
+/// The `erase` outcomes of the Lean model `ArenaRetention`.
+#[test]
+fn erase_replays_the_lean_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../prototypes/cas-provider-laws/vectors/arena-retention.json"
+    ))
+    .unwrap();
+    for case in vectors["cases"].as_array().unwrap() {
+        both(|root| {
+            let shared: Cid = root.put("shared".into()).unwrap();
+            let key = Blake3::of(b"shared");
+            let kinds = case["guards"].as_array().unwrap().iter().enumerate();
+            let mut guards: Vec<_> = kinds
+                .map(|(n, kind)| -> Option<Box<dyn FnOnce() + '_>> {
+                    let root = &root;
+                    // A block of its own that links to the shared one.
+                    let links = [shared, root.put(format!("{n}").into()).unwrap()];
+                    let parent = link(root, &links);
+                    Some(match kind.as_str().unwrap() {
+                        "job" => {
+                            let scope = root.scope(ScopeOptions::default()).unwrap();
+                            scope.put("shared".into()).unwrap();
+                            Box::new(move || assert!(scope.delete(&shared).unwrap()))
+                        }
+                        "snapshot" | "backup" => {
+                            root.pin(&parent).unwrap();
+                            Box::new(move || assert!(root.unpin(&parent).unwrap()))
+                        }
+                        "reader" => {
+                            let reader = root.hold(&parent).unwrap();
+                            Box::new(move || reader.release().unwrap())
+                        }
+                        kind => panic!("unknown Lean claim kind: {kind}"),
+                    })
+                })
+                .collect();
+            let order = case["release"].as_array().unwrap();
+            for (release, erased) in order.iter().zip(case["erase"].as_array().unwrap()) {
+                let index = usize::try_from(release.as_u64().unwrap()).unwrap();
+                guards[index].take().unwrap()();
+                let erased = erased.as_bool().unwrap();
+                assert_eq!(root.erase(&[key]).is_ok(), erased, "{case}");
+                assert_eq!(root.has(&shared).unwrap(), !erased, "{case}");
+            }
+        });
+    }
+}
+
+/// Whether any file in `dir` holds `needle`.
+fn on_disk(dir: &std::path::Path, needle: &[u8]) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        bytes.windows(needle.len()).any(|window| window == needle)
+    })
+}
+
+#[test]
+fn erase_leaves_no_bytes_in_the_database_or_its_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cas.db");
+    let store = SqliteCas::open_with(&path, Sha256Policy::Always).unwrap();
+    // Small blocks move between pages as the table grows. Long ones have
+    // pages of their own.
+    let block = |n: usize| format!("PRIVATE-{n:04}-").repeat(1 + n % 5 * 60 * (n % 7 / 5));
+    let blocks: Vec<_> = (0..200).map(block).collect();
+    for bytes in &blocks {
+        let _: Cid = store.put(bytes.clone().into()).unwrap();
+        let _: Cid = store.put(bytes.repeat(9).into()).unwrap();
+    }
+    let kept: Cid = Blake3::of(blocks[0].repeat(9).as_bytes()).into();
+    let keys: Vec<_> = blocks
+        .iter()
+        .flat_map(|bytes| [bytes.clone(), bytes.repeat(9)])
+        .map(|bytes| Blake3::of(bytes.as_bytes()))
+        .filter(|key| Cid::from(*key) != kept)
+        .collect();
+    let left = || (0..200).filter(|n| on_disk(tmp.path(), format!("PRIVATE-{n:04}-").as_bytes()));
+    assert_eq!(left().count(), 200);
+
+    // A reader that still uses the log makes the first try incomplete.
+    let reader = Connection::open_existing(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM blobs;")
+        .unwrap();
+    let error = store.erase(&keys).unwrap_err();
+    assert!(error.to_string().contains("write-ahead log"), "{error}");
+    reader.execute_batch("COMMIT").unwrap();
+
+    store.erase(&keys).unwrap();
+    assert_eq!(left().collect::<Vec<_>>(), [0]);
+    check(&store, &[kept]);
+    let sha256: Cid = Sha256::of(blocks[1].as_bytes()).into();
+    assert!(!store.has(&sha256).unwrap());
+    assert!(store.verify().unwrap().is_empty());
+    let read_only = SqliteCas::open_read_only(&path).unwrap();
+    let error = read_only.erase(&keys).unwrap_err();
+    assert!(matches!(error, Error::Unsupported { .. }));
 }

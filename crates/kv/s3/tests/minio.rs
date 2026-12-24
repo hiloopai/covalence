@@ -277,6 +277,23 @@ async fn versioned_s3_end_to_end() {
     assert!(page.delete_markers.is_empty());
     assert!(s3.head("list/b b").await.unwrap().is_some());
 
+    // Erasing removes a key's versions and markers, and no other key's.
+    for name in ["list/a", "list/a.zst"] {
+        let body = Bytes::from_static(b"newest");
+        s3.put(name, body, &PutOptions::default()).await.unwrap();
+        let deleted = server.presigned("DELETE", name, &[], &[], Vec::new()).await;
+        assert_eq!(deleted.status(), 204);
+    }
+    for _ in 0..2 {
+        s3.erase("list/a").await.unwrap();
+        let page = s3.list_versions("list/a", None, 1000).await.unwrap();
+        let keys = page.versions.iter().map(|v| &v.key);
+        let keys: Vec<_> = keys
+            .chain(page.delete_markers.iter().map(|m| &m.key))
+            .collect();
+        assert_eq!(keys, ["list/a.zst"; 2]);
+    }
+
     // A presigned single PUT binds its signed headers.
     let response = server
         .presigned(

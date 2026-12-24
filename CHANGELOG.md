@@ -30,6 +30,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Rust `covalence-cas-oci::hash_reproducible_build_context` gives two checkouts of the same files one CID.
 - Python `covalence.instrument_telemetry()` records an OpenTelemetry span for each store and sandbox call, as a child of the caller's span. Spans have sizes, hits, outcomes and requested resources, but no content. Nothing is recorded until you turn them on.
 - Rust `covalence-lib-telemetry` defines the same spans with `tracing`. `Traced` in `covalence-cas-client` and `covalence-app-sandbox` adds them to any store or sandbox provider.
+- Rust `covalence-cas-repo` keeps each author's typed records on a CAS, with AT Protocol names. One call makes all of its writes or none, and each write can require the record's current CID. An `LtHash` digest lets readers check that they have every change.
+- Python `covalence.repo` has the same repositories, digest and name checks.
+- `Cas::erase` (`Cas.erase` in Python) removes the bytes of blocks from a store for good, for records that must not be kept. It refuses blocks that a scope or reader still holds. Memory, SQLite and key-value stores over memory or S3 support it.
+- Rust `Kv::erase` and `VersionedS3::erase` delete every version of an S3 object and its delete markers.
 
 ### Changed
 

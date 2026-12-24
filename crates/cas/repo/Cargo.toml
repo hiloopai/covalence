@@ -1,0 +1,37 @@
+[package]
+name = "covalence-cas-repo"
+description = "Repositories of records on a CAS, with AT Protocol names and set digests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/covalence-cas-repo"
+keywords = ["cas", "content-addressing", "atproto", "records", "lthash"]
+categories = ["database"]
+publish = true
+
+[dependencies]
+blake3.workspace = true
+covalence-cas-client = { workspace = true, features = ["records"] }
+covalence-cas-prolly.workspace = true
+covalence-cas-refs.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-rand.workspace = true
+covalence-lib-serde.workspace = true
+proto-blue-syntax = "0.3.3"
+serde_bytes = "0.11"
+sha2.workspace = true
+
+[dev-dependencies]
+covalence-cas-memory.workspace = true
+covalence-cas-refs = { workspace = true, features = ["sqlite"] }
+covalence-cas-sqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

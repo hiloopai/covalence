@@ -488,6 +488,26 @@ pub trait Cas: Get + Put + AsyncGet + AsyncPut {
         }
     }
 
+    /// Remove the bytes of blocks from this store for good, whoever stored them.
+    ///
+    /// For data that must not be kept, such as a record its owner deleted.
+    /// Unlike [`Cas::delete`], which releases one scope's claim and leaves
+    /// the bytes to [`Cas::gc`], this ignores who else relies on a block.
+    ///
+    /// - A block is stored once however many objects link to it, under every
+    ///   codec, so erasing it takes it from all of them. Check first that
+    ///   nothing live links to it.
+    /// - Success means the store no longer holds the bytes. Missing blocks
+    ///   are not an error, so a call that failed partway can be repeated.
+    /// - Fails with [`ScopeError::Held`], changing nothing, if a scope claim,
+    ///   pin or reader guard covers any of the blocks.
+    /// - Reaches this store only, not caches, replicas, backups or readers
+    ///   that already have the bytes. A concurrent writer can store them again.
+    /// - Unsupported by default, and through a scope or a cache.
+    fn erase(&self, _keys: &[Blake3]) -> Result<(), Error> {
+        Err(Op::Erase.unsupported())
+    }
+
     /// Apply this scope's sweep policy and reclaim unclaimed physical blocks.
     ///
     /// Policies in other scopes are left alone. Sweeping the root only
@@ -857,6 +877,9 @@ impl Cas for Arc<dyn Cas> {
     fn delete(&self, key: &Cid) -> Result<bool, Error> {
         (**self).delete(key)
     }
+    fn erase(&self, keys: &[Blake3]) -> Result<(), Error> {
+        (**self).erase(keys)
+    }
     fn gc(&self) -> Result<Reclaimed, Error> {
         (**self).gc()
     }
@@ -932,6 +955,8 @@ pub enum Op {
     ScopeInfo,
     /// A scoped claim release.
     Delete,
+    /// The removal of blocks for every holder.
+    Erase,
     /// A garbage collection sweep.
     Gc,
     /// A root pin.

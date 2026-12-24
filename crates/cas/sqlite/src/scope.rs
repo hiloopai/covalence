@@ -1,13 +1,14 @@
 // SQLite schema names retain their original spelling for on-disk compatibility.
 
 use covalence_cas_trait::{
-    Error, Reclaimed, RetentionPolicy, ScopeError, ScopeId, ScopeInfo, ScopeOptions, ScopeStorage,
+    Error, Op, Reclaimed, RetentionPolicy, ScopeError, ScopeId, ScopeInfo, ScopeOptions,
+    ScopeStorage,
     scope_storage::{closure, deadline, encode_meta, now},
 };
-use covalence_lib_cid::{Cid, Fact, Hashed, storage};
+use covalence_lib_cid::{Blake3, Cid, Fact, Hashed, Multicodec, storage};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
-use covalence_lib_sqlite::Connection;
+use covalence_lib_sqlite::{self as sqlite, Connection, ResultCode};
 
 use super::{
     BlockWrite, Sha256Policy, SimpleSqliteCas, Transaction, UnknownStorage, backend, require_row,
@@ -212,6 +213,59 @@ impl SimpleSqliteCas {
         tx.commit().map_err(backend)?;
         Ok(result)
     }
+}
+
+impl SimpleSqliteCas {
+    pub(super) fn erase_blocks(&self, keys: &[Blake3]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Op::Erase.unsupported());
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let db = self.db();
+        let tx = Transaction::immediate(&db).map_err(backend)?;
+        for key in keys {
+            erase(&tx, key)?;
+        }
+        tx.commit().map_err(backend)?;
+        // Also when every block was missing: an earlier call may have deleted
+        // them and then found the file busy.
+        db.execute_batch("VACUUM").map_err(backend)?;
+        let busy: bool = db
+            .query_row_with("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| row.column(0))
+            .and_then(require_row)
+            .map_err(backend)?;
+        if busy {
+            return Err(backend(sqlite::Error::with_message(
+                ResultCode::BUSY,
+                "erased bytes may remain in the write-ahead log",
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Delete the rows of a block unless something holds it.
+fn erase(tx: &Connection, key: &Blake3) -> Result<(), Error> {
+    let Some(blobid) = SimpleSqliteCas::find_blob(tx, Multicodec::BLAKE3, key.digest())? else {
+        return Ok(());
+    };
+    let held: bool = tx
+        .query_row_with(
+            "SELECT EXISTS (SELECT 1 FROM arena_claims WHERE blobid = ?1)
+                 OR EXISTS (SELECT 1 FROM arena_guard_blocks WHERE blobid = ?1)",
+            (blobid,),
+            |row| row.column(0),
+        )
+        .and_then(require_row)
+        .map_err(backend)?;
+    if held {
+        return Err(ScopeError::Held { key: (*key).into() }.into());
+    }
+    tx.execute("DELETE FROM hashes WHERE blobid = ?1", (blobid,))
+        .and_then(|()| tx.execute("DELETE FROM blobs WHERE blobid = ?1", (blobid,)))
+        .map_err(backend)
 }
 
 // Stage the unclaimed rowids once, use the same set for the counts and both

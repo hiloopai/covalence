@@ -160,6 +160,15 @@ pub trait Kv: MaybeSend + MaybeSync {
         Err(Op::PutNew.unsupported())
     }
 
+    /// Remove the value under `key` for good, with any older versions of it.
+    ///
+    /// Success means the store no longer holds the value or a way to restore
+    /// it. Erasing a missing value succeeds. The default returns
+    /// [`Error::Unsupported`] without changing anything.
+    fn erase(&self, _key: &[u8]) -> Result<(), Error> {
+        Err(Op::Erase.unsupported())
+    }
+
     /// Write the value under `key` to `writer` and return its length, or
     /// `None`, writing nothing, if missing. Fails with [`Error::Io`] if
     /// `writer` fails; after any failure `writer` may hold part of the value.
@@ -312,6 +321,9 @@ impl Kv for Arc<dyn Kv> {
     fn put_new_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> Result<bool, Error> {
         (**self).put_new_from(key, reader, len)
     }
+    fn erase(&self, key: &[u8]) -> Result<(), Error> {
+        (**self).erase(key)
+    }
     fn get_to(&self, key: &[u8], writer: &mut dyn Write) -> Result<Option<u64>, Error> {
         (**self).get_to(key, writer)
     }
@@ -379,6 +391,8 @@ pub enum Op {
     Put,
     /// An atomic create-only write.
     PutNew,
+    /// The removal of a value and its older versions.
+    Erase,
 }
 
 impl Op {

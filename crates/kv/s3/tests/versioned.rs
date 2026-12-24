@@ -10,9 +10,10 @@ use std::{
 };
 
 use covalence_kv_s3::{
-    Credentials, Error, FailureKind, TransportKind, VersionedS3,
+    Credentials, Error, FailureKind, S3Kv, TransportKind, VersionedS3,
     versioned::{Identity, Lease, Presign, PutOptions, PutOutcome, VersionMarker, Versioning},
 };
+use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -1161,4 +1162,65 @@ fn requests_with_usable_credentials_do_not_wait_for_a_fetch() {
     let requests = server.join().unwrap();
     let authorization = header(&requests[0], "authorization").unwrap();
     assert!(authorization.contains("Credential=SYNTHETICKEY0/"));
+}
+
+#[test]
+fn erase_deletes_every_version_of_exactly_one_key() {
+    // `k.zst` shares the prefix, and must keep its version and marker.
+    let first = listing(
+        "k",
+        true,
+        "<NextKeyMarker>k</NextKeyMarker><NextVersionIdMarker>v2</NextVersionIdMarker>",
+        &format!("{}{}", marker("k", "m1"), version("k", "v2", false)),
+    );
+    let last = listing(
+        "k",
+        true,
+        "<NextKeyMarker>k.zst</NextKeyMarker><NextVersionIdMarker>o1</NextVersionIdMarker>",
+        &format!(
+            "{}{}{}",
+            version("k", "v1", false),
+            marker("k.zst", "o2"),
+            version("k.zst", "o1", false)
+        ),
+    );
+    let empty = listing("k", false, "", &version("k.zst", "o1", false));
+    let deleted = || response("204 No Content", &[], "");
+    let denied = "<Error><Code>AccessDenied</Code></Error>";
+    let (endpoint, server) = fake(vec![
+        response("200 OK", &[], &first),
+        response("200 OK", &[], &last),
+        deleted(),
+        deleted(),
+        deleted(),
+        response("200 OK", &[], &empty),
+        response(
+            "200 OK",
+            &[],
+            &listing("k", false, "", &version("k", "v1", true)),
+        ),
+        response("403 Forbidden", &[], denied),
+    ]);
+    // The key-value store erases through the same requests, blocking.
+    let kv = S3Kv::new(
+        &endpoint,
+        "us-east-1",
+        "s3://bucket".parse().unwrap(),
+        Credentials::new("SYNTHETICKEY", SECRET),
+    )
+    .unwrap();
+    kv.erase(b"k").unwrap();
+    kv.erase(b"k").unwrap();
+    let error = run(client(&endpoint).erase("k")).unwrap_err();
+    assert_eq!(status(&error), (403, Some("AccessDenied")));
+
+    let requests = server.join().unwrap();
+    let lines: Vec<_> = requests.iter().map(|r| request_line(r)).collect();
+    assert!(lines[1].contains("key-marker=k&version-id-marker=v2"));
+    // Oldest first, then delete markers.
+    assert_eq!(
+        lines[2..5],
+        ["v1", "v2", "m1"].map(|id| format!("DELETE /bucket/k?versionId={id} HTTP/1.1"))
+    );
+    assert!(lines[5].starts_with("GET /bucket?") || lines[5].starts_with("GET /bucket/?"));
 }

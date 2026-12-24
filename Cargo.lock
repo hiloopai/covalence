@@ -1068,8 +1068,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -1993,6 +1995,29 @@ dependencies = [
  "s3s-fs",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "covalence-cas-repo"
+version = "0.1.0-dev.21"
+dependencies = [
+ "blake3",
+ "covalence-cas-client",
+ "covalence-cas-memory",
+ "covalence-cas-prolly",
+ "covalence-cas-refs",
+ "covalence-cas-sqlite",
+ "covalence-cas-trait",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-rand",
+ "covalence-lib-serde",
+ "proto-blue-syntax",
+ "serde_bytes",
+ "sha2 0.11.0",
+ "tempfile",
 ]
 
 [[package]]
@@ -3022,6 +3047,7 @@ dependencies = [
  "covalence-cas-prolly",
  "covalence-cas-qr",
  "covalence-cas-refs",
+ "covalence-cas-repo",
  "covalence-cas-sqlite",
  "covalence-cas-trait",
  "covalence-cas-vfs",
@@ -5969,6 +5995,19 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "proto-blue-syntax"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a90d01d1c84072229bfed56be3062fe605ace06bebb5b9ca011f069c374048f"
+dependencies = [
+ "chrono",
+ "once_cell",
+ "regex",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

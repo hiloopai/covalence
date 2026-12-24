@@ -74,20 +74,38 @@ impl Scopes {
             .or_insert(Claim { order, expires });
         Ok(())
     }
+
+    /// What pins and reader guards cover.
+    fn guarded(&self) -> impl Iterator<Item = &Coverage> {
+        self.pins.values().chain(self.readers.values())
+    }
 }
 
 impl Table {
+    pub(super) fn erase(&mut self, keys: &[Blake3]) -> Result<(), Error> {
+        let held = |key: &Blake3| {
+            let mut scopes = self.scopes.scopes.values();
+            scopes.any(|scope| scope.claims.contains_key(key))
+                || self.scopes.guarded().any(|blocks| blocks.contains(key))
+        };
+        if let Some(key) = keys.iter().find(|key| held(key)) {
+            return Err(ScopeError::Held { key: (*key).into() }.into());
+        }
+        for key in keys {
+            let block = |block: &Block| block.fact.claim() == key;
+            if let Ok(block) = self.blocks.find_entry(hash(key), block) {
+                block.remove();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn collect(&mut self) -> Reclaimed {
         let mut covered = HashSet::new();
         for scope in self.scopes.scopes.values() {
             covered.extend(scope.claims.keys().copied());
         }
-        for coverage in self
-            .scopes
-            .pins
-            .values()
-            .chain(self.scopes.readers.values())
-        {
+        for coverage in self.scopes.guarded() {
             covered.extend(coverage);
         }
         let mut reclaimed = Reclaimed::default();

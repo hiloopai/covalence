@@ -293,4 +293,10 @@ impl<S: Cas> Cas for Traced<S> {
     fn get_to(&self, key: &Cid, writer: &mut dyn Write) -> Result<Option<u64>, Error> {
         operation!("cas.get_to", self.name).run(|| self.store.get_to(key, writer), size, failure)
     }
+
+    fn erase(&self, keys: &[Blake3]) -> Result<(), Error> {
+        let span = operation!("cas.erase", self.name);
+        span.batch(keys.len());
+        span.run(|| self.store.erase(keys), nothing, failure)
+    }
 }

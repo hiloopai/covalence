@@ -97,6 +97,8 @@ fn blocking_calls_have_sizes_and_hits() {
         assert_eq!(store.get_to(&key, &mut Vec::new()).unwrap(), Some(5));
         let from = store.put_from(Blake3::of(b"hello"), &mut &b"hello"[..], 5);
         assert_eq!(from.unwrap(), key);
+        store.erase(&[Blake3::of(b"hello")]).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
     });
     assert_eq!(
         spans,
@@ -113,6 +115,8 @@ fn blocking_calls_have_sizes_and_hits() {
             r#"cas.get_many{provider="memory" batch.count=1 outcome="error" error.type="byte_limit" otel.status_code="ERROR"}"#,
             r#"cas.get_to{provider="memory" hit=true bytes=5 outcome="ok"}"#,
             r#"cas.put_from{provider="memory" bytes=5 outcome="ok"}"#,
+            r#"cas.erase{provider="memory" batch.count=1 outcome="ok"}"#,
+            r#"cas.get{provider="memory" hit=false outcome="ok"}"#,
         ]
     );
 }

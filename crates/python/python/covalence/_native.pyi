@@ -69,6 +69,7 @@ __all__ = [
     "LeanGraphDatabase",
     "LeanGraphView",
     "Lifecycle",
+    "LtHash",
     "MemoryLruCache",
     "MemoryRefs",
     "MissingEventError",
@@ -81,6 +82,9 @@ __all__ = [
     "ProllyMap",
     "ProviderCapabilities",
     "RefConflictError",
+    "Repo",
+    "RepoConflictError",
+    "RepoOp",
     "ResolvedTask",
     "S3Refs",
     "SandboxRefusedError",
@@ -88,6 +92,7 @@ __all__ = [
     "SandboxSpec",
     "SandboxUnavailableError",
     "SchemaError",
+    "Snapshot",
     "SqliteConnection",
     "SqliteCursor",
     "SqliteDatabase",
@@ -110,8 +115,10 @@ __all__ = [
     "VerifiedCas",
     "Vfs",
     "View",
+    "Write",
     "WriteBatch",
     "__version__",
+    "check_format",
     "config",
     "digest_fileobj",
     "event_key",
@@ -120,6 +127,7 @@ __all__ = [
     "lean_graph_extract",
     "lean_olean_facts",
     "link",
+    "next_tid",
     "olean_facts",
     "pin_image",
     "put_export",
@@ -1158,6 +1166,26 @@ class Cas:
         declared length or each streamed chunk before buffering it. Other stores
         can read a whole block before checking the limit.
         """
+    def erase(self, cids: Sequence[Cid]) -> None:
+        """Remove the bytes of blocks from this store for good, whoever stored them.
+
+        For data that must not be kept, such as a record its owner deleted.
+
+        - A block is stored once however many objects link to it, under every
+          codec, so erasing it takes it from all of them. Check first that
+          nothing live links to it.
+        - `cids` must be BLAKE3 CIDs; another hash raises ValueError.
+        - Success means the store no longer holds the bytes. Missing blocks are
+          not an error, so a call that failed partway can be repeated.
+        - `Cas.memory`, `Cas.sqlite` and `Cas.kv` over `Kv.memory` or `Kv.s3`
+          support it. Other stores raise UnsupportedError.
+        - SQLite rewrites its whole file in each call. Erase many blocks at once.
+        - On S3 this deletes every version of each object and its delete
+          markers. It needs the permissions `s3:ListBucketVersions` and
+          `s3:DeleteObjectVersion`.
+        - It reaches this store only, not caches, replicas, backups or readers
+          that already have the bytes. A concurrent writer can store them again.
+        """
     def get_file(self, cid: Cid, path: str | PathLike[str]) -> int | None:
         """Write the bytes under `cid` to the file at `path` and return their length.
 
@@ -1723,6 +1751,213 @@ class BuildKit:
 
         Paths are relative to a scratch directory. No argument has the value of
         a secret.
+        """
+
+_StringFormat: TypeAlias = Literal["at-uri", "datetime", "did", "nsid", "record-key", "space-ref", "tid"]
+
+class RepoConflictError(Error):
+    """A record or the repository was not in the state that the write expects. Nothing changed.
+
+    collection and rkey name the record, or are None if the repository was at another
+    commit. current is the Cid that the write found there, or None if there was none.
+    """
+    collection: str | None
+    rkey: str | None
+    current: Cid | None
+
+def check_format(format: _StringFormat, text: str) -> str:
+    """Return text if it has a Lexicon string format, else raise ValueError.
+
+    format is one of "at-uri", "datetime", "did", "nsid", "record-key",
+    "space-ref" or "tid". An "at-uri" can also be one of the at:space/ names of
+    permissioned data. In a Pydantic model, bind the format with
+    functools.partial and use the result as an AfterValidator.
+
+    >>> from covalence.repo import check_format
+    >>> check_format('nsid', 'com.example.note')
+    'com.example.note'
+    """
+
+def next_tid(after: str | None = None) -> str:
+    """Return a new TID from the clock, which sorts after another TID.
+
+    A TID is a 13-character timestamp, usual as a record key or a revision. If
+    the clock is behind after, the result is one microsecond later than after.
+
+    >>> from covalence.repo import next_tid
+    >>> first = next_tid()
+    >>> next_tid(first) > first
+    True
+    """
+
+@final
+class LtHash:
+    """A digest of a set of strings that can add or remove one without the others.
+
+    This is the set hash of AT Protocol permissioned data, with the same states
+    and digests. A hash never changes: add and remove return a new one.
+
+    - state is the 2048 bytes of an earlier hash, or None for the empty set.
+    - Hashes are equal when their states are, whatever the order of changes.
+    - Adding a string twice differs from adding it once. Removing one that was
+      never added is not detected.
+
+    >>> from covalence.repo import LtHash
+    >>> LtHash().add('a').add('b').remove('a') == LtHash().add('b')
+    True
+    """
+    def __new__(cls, state: bytes | None = None) -> Self: ...
+    def add(self, element: str) -> Self:
+        """Return the hash of this set with one more element."""
+    def remove(self, element: str) -> Self:
+        """Return the hash of this set without an element that was added."""
+    @property
+    def state(self) -> bytes:
+        """The 2048 bytes to store, from which a new LtHash resumes."""
+    @property
+    def digest(self) -> bytes:
+        """The SHA-256 of the state: the data of an AT Protocol space commit."""
+    def __eq__(self, other: object, /) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+
+@final
+class Write:
+    """A change to make to one record with Repo.apply.
+
+    Make one with create, put or delete. value is anything that Value takes: a
+    dict whose "$type" is the collection, of at most 1 MiB when encoded.
+    """
+    @staticmethod
+    def create(collection: str, rkey: str, value: _NativeInput[_Item]) -> Write:
+        """Store a record where there is none."""
+    @staticmethod
+    def put(collection: str, rkey: str, value: _NativeInput[_Item], *, swap: Cid | None = None) -> Write:
+        """Store a record, or replace the one that is there.
+
+        With swap, the record must be there with that Cid.
+        """
+    @staticmethod
+    def delete(collection: str, rkey: str, *, swap: Cid | None = None) -> Write:
+        """Delete a record, if there is one.
+
+        With swap, the record must be there with that Cid.
+        """
+
+@final
+class RepoOp:
+    """A change to one record between two states of a repository.
+
+    It has the fields of an AT Protocol space repoOp. The new content is not
+    included, only its Cid.
+    """
+    @property
+    def collection(self) -> str:
+        """The record's collection."""
+    @property
+    def rkey(self) -> str:
+        """The record's key in the collection."""
+    @property
+    def cid(self) -> Cid | None:
+        """The record's Cid after the change, or None if it was deleted."""
+    @property
+    def prev(self) -> Cid | None:
+        """The record's Cid before the change, or None if it was created."""
+    def __eq__(self, other: object, /) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+
+@final
+class Snapshot:
+    """The records of a repository at one commit. It never changes.
+
+    Reads check each block against its Cid. A block that is missing, such as
+    one that was erased, raises StoreError.
+
+    ProllyMap(cas, snapshot.records) reads the same records one at a time. Its
+    keys are the UTF-8 text of collection/rkey, and its values are links.
+    """
+    @staticmethod
+    def open(cas: Cas, cid: Cid) -> Snapshot:
+        """Read the commit named by a Cid."""
+    @property
+    def cid(self) -> Cid:
+        """The commit's Cid, which names this state and all its records."""
+    @property
+    def space(self) -> str:
+        """The space the records are in."""
+    @property
+    def repo(self) -> str:
+        """The DID whose repository this is."""
+    @property
+    def rev(self) -> str:
+        """The TID of this state, which sorts after those of earlier commits."""
+    @property
+    def state(self) -> LtHash:
+        """The hash of the set of collection/rkey/cid of every record."""
+    @property
+    def records(self) -> Cid:
+        """The root of the ProllyMap of the records."""
+    def get(self, collection: str, rkey: str) -> Cid | None:
+        """Return the Cid of a record, or None if there is none."""
+    def read(self, collection: str, rkey: str) -> Value | None:
+        """Return the content of a record, or None if there is none."""
+    def list(self, collection: str | None = None) -> builtins.list[tuple[str, str, Cid]]:
+        """Return the collection, key and Cid of every record, in byte order.
+
+        With collection, return only the records in it.
+        """
+    def ops_since(self, older: Snapshot) -> builtins.list[RepoOp]:
+        """Return what changed from an older state to this one, in byte order.
+
+        This reads only the parts that differ. A record that changed and changed
+        back is not included. A state of another repository raises
+        IntegrityError.
+        """
+    def verify(self) -> None:
+        """Check the whole record map, and that state is the hash of its records.
+
+        Otherwise raise IntegrityError. This does not read the records.
+        """
+
+@final
+class Repo:
+    """One author's records in a space: a named, mutable set of small documents.
+
+    - cas holds the blocks. refs holds the current commit under name. Give each
+      repository a name of its own, of at most 256 bytes of UTF-8.
+    - space is the at:space/ name of the space, and repo the author's DID.
+    - Making a Repo reads nothing. The repository exists from its first write.
+
+    Calls block and release the GIL. Threads can share a Repo. After StoreError
+    a write may have been applied. Read head again before you decide what to do.
+
+    >>> from covalence import Cas
+    >>> from covalence.refs import MemoryRefs
+    >>> from covalence.repo import Repo, Write
+    >>> repo = Repo(Cas.memory(), MemoryRefs(), 'amy', repo='did:plc:amy',
+    ...     space='at:space/did:plc:org/com.example.group/default')
+    >>> note = {'$type': 'com.example.note', 'text': 'hello'}
+    >>> state, ops = repo.apply([Write.create('com.example.note', '1', note)])
+    >>> state.read('com.example.note', '1').to_native() == note
+    True
+    """
+    def __new__(cls, cas: Cas, refs: NativeRefs, name: str, *, space: str, repo: str) -> Self: ...
+    def head(self) -> Snapshot | None:
+        """Return the current state, or None before the first write.
+
+        If name is another repository's, raise IntegrityError.
+        """
+    def apply(self, writes: Sequence[Write], *, swap_commit: Cid | None = None) -> tuple[Snapshot, list[RepoOp]]:
+        """Make all writes in one commit, or none of them.
+
+        Return the new state, and what this call changed. If the records already
+        were as written, there are no changes and no new commit.
+
+        - A write that does not find what it expects raises RepoConflictError.
+          So does the call if swap_commit is given and is not the current commit.
+        - Writers of different records do not conflict. A call that another
+          writer overtakes checks its writes again and retries. After 16 lost
+          races it raises covalence.refs.RefConflictError and changes nothing.
+        - An invalid record, or two writes to one record, raises ValueError.
         """
 
 class SandboxRefusedError(Error):

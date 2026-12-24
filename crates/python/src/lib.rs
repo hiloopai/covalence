@@ -16,6 +16,7 @@ mod maps;
 #[cfg(unix)]
 mod oci;
 mod refs;
+mod repo;
 mod sandbox;
 #[cfg(unix)]
 mod snapshot;
@@ -262,6 +263,13 @@ impl PyCid {
     fn key(&self) -> PyResult<Cid> {
         Cid::try_from(self.inner)
             .map_err(|_| fail(format!("{} has a digest over 32 bytes", self.inner)))
+    }
+
+    /// The raw BLAKE3 CID with this digest, or `ValueError` for another hash.
+    fn blake3(&self) -> PyResult<Blake3> {
+        self.key()?
+            .raw_blake3()
+            .ok_or_else(|| fail(format!("{} is not a BLAKE3 CID", self.inner)))
     }
 }
 
@@ -1459,10 +1467,7 @@ impl PyCas {
         chunks: &Bound<'_, PyAny>,
         length: u64,
     ) -> PyResult<PyCid> {
-        let claim = cid
-            .key()?
-            .raw_blake3()
-            .ok_or_else(|| fail(format!("{} is not a BLAKE3 CID", cid.inner)))?;
+        let claim = cid.blake3()?;
         let put = || {
             let mut reader = Chunks {
                 iter: chunks.try_iter()?.unbind(),
@@ -1494,6 +1499,35 @@ impl PyCas {
         span.bytes(length);
         let key = run(py, span, put, |_, _| {})?;
         Ok(PyCid { inner: key.into() })
+    }
+
+    /// Remove the bytes of blocks from this store for good, whoever stored them.
+    ///
+    /// For data that must not be kept, such as a record its owner deleted.
+    ///
+    /// - A block is stored once however many objects link to it, under every
+    ///   codec, so erasing it takes it from all of them. Check first that
+    ///   nothing live links to it.
+    /// - `cids` must be BLAKE3 CIDs; another hash raises ValueError.
+    /// - Success means the store no longer holds the bytes. Missing blocks are
+    ///   not an error, so a call that failed partway can be repeated.
+    /// - `Cas.memory`, `Cas.sqlite` and `Cas.kv` over `Kv.memory` or `Kv.s3`
+    ///   support it. Other stores raise UnsupportedError.
+    /// - SQLite rewrites its whole file in each call. Erase many blocks at once.
+    /// - On S3 this deletes every version of each object and its delete
+    ///   markers. It needs the permissions `s3:ListBucketVersions` and
+    ///   `s3:DeleteObjectVersion`.
+    /// - It reaches this store only, not caches, replicas, backups or readers
+    ///   that already have the bytes. A concurrent writer can store them again.
+    fn erase(&self, py: Python<'_>, cids: Vec<PyRef<'_, PyCid>>) -> PyResult<()> {
+        let keys: Vec<_> = cids
+            .iter()
+            .map(|cid| cid.blake3())
+            .collect::<PyResult<_>>()?;
+        let span = operation!("cas.erase", CAS);
+        span.batch(keys.len());
+        let erase = || py.detach(|| self.inner.erase(&keys)).map_err(raise);
+        run(py, span, erase, |_, _| {})
     }
 
     /// Write the bytes under `cid` to the file at `path` and return their length.
@@ -1903,6 +1937,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     refs::add(m)?;
     #[cfg(unix)]
     oci::add(m)?;
+    repo::add(m)?;
     sandbox::add(m)?;
     tasks::add(m)?;
     telemetry::add(m)?;

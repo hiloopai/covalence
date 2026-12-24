@@ -49,6 +49,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, Response, header::HeaderMap};
 use roxmltree::{Document, Node};
 use sha2::{Digest, Sha256};
+use ureq::tls::TlsConfig;
 use url::{Host, Url};
 
 use crate::{
@@ -270,11 +271,20 @@ pub struct SseRule {
 }
 
 #[derive(Clone, Debug)]
-enum Style {
+pub(crate) enum Style {
     /// `<endpoint>/<bucket>/<key>`.
     Path,
     /// `<bucket>.<endpoint>/<key>`, with the bucket already in the endpoint.
     VirtualHost,
+}
+
+impl From<rusty_s3::UrlStyle> for Style {
+    fn from(style: rusty_s3::UrlStyle) -> Self {
+        match style {
+            rusty_s3::UrlStyle::Path => Self::Path,
+            rusty_s3::UrlStyle::VirtualHost => Self::VirtualHost,
+        }
+    }
 }
 
 /// Async S3 requests on full keys and exact versions in one bucket.
@@ -340,15 +350,20 @@ impl VersionedS3 {
         let ambient = Ambient::load(options, None)?;
         let (endpoint, style) = match ambient.endpoint {
             Some(endpoint) => (endpoint, Style::Path),
-            None => match default_endpoint(&ambient.region, options.accelerate) {
-                (endpoint, rusty_s3::UrlStyle::Path) => (endpoint, Style::Path),
-                (endpoint, rusty_s3::UrlStyle::VirtualHost) => (endpoint, Style::VirtualHost),
-            },
+            None => {
+                let (endpoint, style) = default_endpoint(&ambient.region, options.accelerate);
+                (endpoint, style.into())
+            }
         };
         let endpoint = Url::parse(&endpoint).map_err(|_| Error::Origin)?;
-        let mut s3 = Self::new(bucket, &ambient.region, &endpoint, style, ambient.source)?;
-        s3.owned = true;
-        Ok(s3)
+        Self::owned(
+            bucket,
+            &ambient.region,
+            &endpoint,
+            style,
+            ambient.source,
+            &TlsConfig::default(),
+        )
     }
 
     /// A client for `bucket` at `endpoint`, signing for `region` as `identity`.
@@ -376,7 +391,22 @@ impl VersionedS3 {
                 Source::Provider(Arc::new(Cached::new(Runtime::new()?, provider, None)))
             }
         };
-        Self::new(bucket, region, endpoint, Style::Path, source)
+        let tls = TlsConfig::default();
+        Self::new(bucket, region, endpoint, Style::Path, source, &tls)
+    }
+
+    /// As [`VersionedS3::new`], with a `source` loaded on its own runtime.
+    pub(crate) fn owned(
+        bucket: &str,
+        region: &str,
+        endpoint: &Url,
+        style: Style,
+        source: Source,
+        tls: &TlsConfig,
+    ) -> Result<Self, Error> {
+        let mut s3 = Self::new(bucket, region, endpoint, style, source, tls)?;
+        s3.owned = true;
+        Ok(s3)
     }
 
     fn new(
@@ -385,6 +415,7 @@ impl VersionedS3 {
         endpoint: &Url,
         style: Style,
         source: Source,
+        tls: &TlsConfig,
     ) -> Result<Self, Error> {
         S3Location::new(bucket, "")?;
         if region.is_empty() {
@@ -398,7 +429,7 @@ impl VersionedS3 {
         Ok(Self {
             // The AWS SDK this replaces ignores proxy variables, and a proxy
             // would see local traffic: connect directly.
-            client: crate::async_http::builder(&ureq::tls::TlsConfig::default())?
+            client: crate::async_http::builder(tls)?
                 .no_proxy()
                 .build()
                 .map_err(|error| Error::Runtime {
@@ -751,6 +782,42 @@ impl VersionedS3 {
         let response = self.send(call).await?;
         if !response.status().is_success() {
             return Err(status_error(response).await);
+        }
+        Ok(())
+    }
+
+    /// Delete every version of `key` and every delete marker, permanently.
+    ///
+    /// - Versions go first, oldest first, so that a call that fails partway
+    ///   never makes an older version current. Call again to finish.
+    /// - Erasing a key with no versions succeeds. In an unversioned bucket
+    ///   this deletes the object.
+    /// - Needs permission to list the bucket's versions
+    ///   (`s3:ListBucketVersions`) and to delete them
+    ///   (`s3:DeleteObjectVersion`), and a server that implements
+    ///   `ListObjectVersions`. A version under Object Lock fails.
+    /// - Leaves versions written while it runs, and parts of incomplete
+    ///   multipart uploads.
+    pub async fn erase(&self, key: &str) -> Result<(), Error> {
+        check_key(key)?;
+        let (mut versions, mut markers) = (Vec::new(), Vec::new());
+        let mut after = None;
+        // A listing is by prefix, in key order: `key` itself comes first.
+        // Finish listing before deleting anything a page marker could name.
+        loop {
+            let page = self.list_versions(key, after.as_ref(), 1000).await?;
+            let own = page.versions.into_iter().filter(|entry| entry.key == key);
+            versions.extend(own.map(|entry| entry.version));
+            let own = page.delete_markers.into_iter();
+            markers.extend(own.filter(|m| m.key == key).map(|m| m.version));
+            after = page.next.filter(|next| next.key == key);
+            if after.is_none() {
+                break;
+            }
+        }
+        // S3 lists the newest first.
+        for version in versions.iter().rev().chain(&markers) {
+            self.delete_version(key, version).await?;
         }
         Ok(())
     }

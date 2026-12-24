@@ -784,6 +784,11 @@ pub struct S3Kv {
     /// The client for async listings, built on first use. It is apart from
     /// `async_store`, whose connections live on another runtime.
     list_http: OnceLock<reqwest::Client>,
+    /// The client for [`Kv::erase`] and the runtime its connections live on,
+    /// built on first use.
+    versioned: OnceLock<(Runtime, VersionedS3)>,
+    endpoint: url::Url,
+    style: UrlStyle,
     prefix: String,
     credentials: Source,
     agent: ureq::Agent,
@@ -870,12 +875,15 @@ impl S3Kv {
         let url = url::Url::parse(endpoint).context(EndpointSnafu { endpoint })?;
         let async_store =
             async_http::store(&url, &style, region, &location, credentials.clone(), &tls)?;
-        let bucket =
-            Bucket::new(url, style, location.bucket, region.to_owned()).context(BucketSnafu)?;
+        let bucket = Bucket::new(url.clone(), style, location.bucket, region.to_owned())
+            .context(BucketSnafu)?;
         Ok(Self {
             bucket,
             async_store,
             list_http: OnceLock::new(),
+            versioned: OnceLock::new(),
+            endpoint: url,
+            style,
             prefix: location.prefix,
             credentials,
             agent: agent(IDLE_CONNECTIONS, ADDRESS_REUSE, tls),
@@ -1076,6 +1084,23 @@ impl S3Kv {
             Source::Static(credentials) => Ok(credentials.clone()),
             Source::Provider(cached) => Ok(cached.lease_async(Duration::ZERO).await?.0),
         }
+    }
+
+    /// The client for whole keys and exact versions, and its runtime.
+    fn versioned(&self) -> Result<&(Runtime, VersionedS3), Error> {
+        if let Some(versioned) = self.versioned.get() {
+            return Ok(versioned);
+        }
+        let s3 = VersionedS3::owned(
+            self.bucket.name(),
+            self.bucket.region(),
+            &self.endpoint,
+            self.style.into(),
+            self.credentials.clone(),
+            self.agent.config().tls_config(),
+        )?;
+        let runtime = Runtime::new()?;
+        Ok(self.versioned.get_or_init(|| (runtime, s3)))
     }
 
     /// The object name for `key`, which must be UTF-8 and a valid key.
@@ -1355,6 +1380,16 @@ impl Kv for S3Kv {
         len: u64,
     ) -> Result<bool, covalence_kv_trait::Error> {
         Ok(self.write_from(key, reader, len, Write::New)?)
+    }
+
+    /// Deletes every version of the object, and every delete marker, with
+    /// [`VersionedS3::erase`], which says what permissions and server support
+    /// that needs. Connects as [`VersionedS3`] does: directly, and over plain
+    /// HTTP only to a local or private address, else [`Error::Origin`].
+    fn erase(&self, key: &[u8]) -> Result<(), covalence_kv_trait::Error> {
+        let object = self.object(key)?;
+        let (runtime, s3) = self.versioned()?;
+        Ok(block_on(runtime.get(), s3.erase(&object))??)
     }
 
     /// Stream the value down in ranges, writing them in order and holding

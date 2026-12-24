@@ -1009,6 +1009,20 @@ impl Cas for SimpleSqliteCas {
         Ok(missing)
     }
 
+    /// Deletes the blocks, then rewrites the whole file with `VACUUM` and
+    /// empties the write-ahead log.
+    ///
+    /// SQLite can leave copies of a small row in pages it once lay in, which
+    /// only a rewrite removes. That takes time and temporary space in
+    /// proportion to the file, so erase many blocks in one call.
+    ///
+    /// Fails with a busy backend error if another connection writes, or keeps
+    /// the log in use, past the busy timeout. The blocks are gone by then, but
+    /// the file can still hold their bytes: erase them again to finish.
+    fn erase(&self, keys: &[Blake3]) -> Result<(), Error> {
+        self.erase_blocks(keys)
+    }
+
     /// The name `sqlite` and the database's id as hex, or null if unset.
     fn info(&self) -> Result<Value, Error> {
         let id = match self.id()? {

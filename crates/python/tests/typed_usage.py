@@ -55,6 +55,7 @@ from covalence.oci import (
     store_recipe,
 )
 from covalence.refs import Head, MemoryRefs, Refs, S3Refs, SqliteRefs
+from covalence.repo import LtHash, Repo, RepoOp, Snapshot, Write, check_format, next_tid
 from covalence.sandbox import Gateway, Providers, SandboxProvider, SandboxSpec
 from covalence.tasks import Event, Lifecycle, TaskRoot
 from opentelemetry.trace import Tracer
@@ -288,6 +289,20 @@ def use_refs(path: Path, root: Cid) -> None:
         assert_type(refs.get("main"), Head | None)
         assert_type(refs.list("ma", after="", limit=1), list[tuple[str, Head]])
         refs.delete("main", moved.version)
+
+
+def use_repo(store: Cas) -> None:
+    repo = Repo(store, MemoryRefs(), "amy", space="at:space/did:plc:org/a.b.c/d", repo="did:plc:amy")
+    assert_type(repo.head(), Snapshot | None)
+    write = Write.create("a.b.note", next_tid(), {"$type": "a.b.note", "tags": ["x"]})
+    snapshot, ops = repo.apply([write], swap_commit=None)
+    assert_type(ops, list[RepoOp])
+    assert_type(snapshot.get("a.b.note", ops[0].rkey), Cid | None)
+    assert_type(snapshot.read("a.b.note", ops[0].rkey), Value | None)
+    assert_type(snapshot.list("a.b.note"), list[tuple[str, str, Cid]])
+    assert_type(snapshot.state.add("a"), LtHash)
+    assert_type(check_format("tid", snapshot.rev), str)
+    assert_type(store.erase([snapshot.cid]), None)
 
 
 async def use_async_cas(store: Cas, cid: Cid) -> None:

@@ -113,6 +113,7 @@ def test_each_store_call_is_one_span_without_content(spans: Spans, tmp_path: Pat
         ("missing", lambda: cas.missing([key, absent]), {**OK, "covalence.batch.count": 2}),
         ("map_get", lambda: cas.map_get(root, b"private-key"), {**OK, "covalence.hit": True}),
         ("map_get", lambda: cas.map_get(root, b"other"), MISS),
+        ("erase", lambda: cas.erase([key, absent]), {**OK, "covalence.batch.count": 2}),
     ]
     for method, call, attributes in calls:
         call()

@@ -137,6 +137,12 @@ pub enum ScopeError {
         /// The missing block.
         key: Cid,
     },
+    /// A block to erase is covered by a scope claim, pin or reader guard.
+    #[snafu(display("block {key} is held by a scope, pin or reader"))]
+    Held {
+        /// The block that was not erased.
+        key: Cid,
+    },
     /// The closure or metadata exceeded a scope limit.
     #[snafu(display("scope limit exceeded: {what}"))]
     Limit {

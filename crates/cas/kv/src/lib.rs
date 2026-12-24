@@ -473,6 +473,7 @@ fn backend(error: covalence_kv_trait::Error) -> Error {
         KvError::Unsupported {
             op: KvOp::Put | KvOp::PutNew,
         } => Op::Put.unsupported(),
+        KvError::Unsupported { op: KvOp::Erase } => Op::Erase.unsupported(),
         error => Error::Backend {
             source: Box::new(error),
         },
@@ -759,6 +760,18 @@ impl Cas for KvCas {
         Ok(pairs
             .filter_map(|(key, has)| (!has).then_some(*key))
             .collect())
+    }
+
+    /// Erases through [`Kv::erase`], as many at once as [`Kv::parallelism`] says.
+    ///
+    /// Reaches only this store's representation: a block also stored with
+    /// another [`Compression`] in the same key-value store stays there.
+    fn erase(&self, keys: &[Blake3]) -> Result<(), Error> {
+        self.compression.require(Op::Erase)?;
+        parallel(keys, self.kv.parallelism(KvOp::Erase), |key| {
+            self.kv.erase(self.key(key).as_bytes()).map_err(backend)
+        })
+        .map(drop)
     }
 
     /// Reads that overlap can each hold a block when `max_bytes` runs out.

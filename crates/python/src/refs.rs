@@ -21,7 +21,7 @@ create_exception!(
     "The name was not in the state that the write expects. Nothing changed.\n\ncurrent is the Head that the write found, or None if the name had none."
 );
 
-fn failed(error: refs::Error) -> PyErr {
+pub(super) fn failed(error: refs::Error) -> PyErr {
     let refs::Error::Conflict { current } = error else {
         return raise(error);
     };
@@ -90,7 +90,7 @@ impl PyHead {
 /// empty or over 256 bytes of UTF-8 raises ValueError.
 #[pyclass(frozen, subclass, module = "covalence.refs")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
-struct NativeRefs(Arc<dyn Refs>);
+pub(super) struct NativeRefs(pub(super) Arc<dyn Refs>);
 
 impl NativeRefs {
     fn new(inner: impl Refs + 'static) -> Self {
