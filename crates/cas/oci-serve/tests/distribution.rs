@@ -183,6 +183,11 @@ fn blobs_and_persistent_upload_sessions() -> Result<(), BoxError> {
     assert_eq!(location(&mount), format!("/v2/a/dst/blobs/{digest}"));
     assert_eq!(registry.call("DELETE", &path, &[], b"").status(), 202);
     assert_eq!(registry.call("HEAD", &path, &[], b"").status(), 404);
+    assert_code(
+        registry.call("GET", &path, &[("range", "bytes=0-1")], b""),
+        404,
+        "BLOB_UNKNOWN",
+    );
     assert_eq!(
         body(registry.call("GET", location(&mount), &[], b"")),
         b"hello world"
@@ -252,6 +257,66 @@ fn blobs_and_persistent_upload_sessions() -> Result<(), BoxError> {
         404,
         "BLOB_UPLOAD_UNKNOWN",
     );
+    Ok(())
+}
+
+#[test]
+fn blob_ranges_clip_at_eof_and_reject_multiple_or_invalid_ranges() -> Result<(), BoxError> {
+    let registry = Fixture::start(RegistryServer::memory(Auth::Anonymous)?)?;
+    let digest = registry.upload("repo", b"abcde", &[]);
+    let path = format!("/v2/repo/blobs/{digest}");
+    for (range, expected, bounds) in [
+        ("bytes=0-0", "a", "0-0"),
+        ("bytes=4-", "e", "4-4"),
+        ("bytes=3-99", "de", "3-4"),
+        ("bytes=-99", "abcde", "0-4"),
+    ] {
+        let reply = registry.call("GET", &path, &[("range", range)], b"");
+        assert_eq!(reply.status(), 206);
+        assert_eq!(
+            reply.headers()["content-range"],
+            format!("bytes {bounds}/5")
+        );
+        assert_eq!(
+            reply.headers()["content-length"],
+            expected.len().to_string()
+        );
+        assert_eq!(reply.headers()["accept-ranges"], "bytes");
+        assert!(!reply.headers().contains_key("docker-content-digest"));
+        assert_eq!(body(reply), expected.as_bytes());
+    }
+    for range in [
+        "bytes=0-1,3-4",
+        "bytes=5-",
+        "bytes=2-1",
+        "bytes=-0",
+        "bytes=-",
+        "bytes=+1-2",
+        "items=0-1",
+    ] {
+        let reply = registry.call("GET", &path, &[("range", range)], b"");
+        assert_eq!(reply.headers()["content-range"], "bytes */5");
+        assert_code(reply, 416, "RANGE_INVALID");
+    }
+    assert_code(
+        registry.call(
+            "GET",
+            &path,
+            &[("range", "bytes=0-1"), ("range", "bytes=3-4")],
+            b"",
+        ),
+        416,
+        "RANGE_INVALID",
+    );
+    let empty = registry.upload("repo", b"", &[]);
+    let reply = registry.call(
+        "GET",
+        &format!("/v2/repo/blobs/{empty}"),
+        &[("range", "bytes=0-")],
+        b"",
+    );
+    assert_eq!(reply.headers()["content-range"], "bytes */0");
+    assert_code(reply, 416, "RANGE_INVALID");
     Ok(())
 }
 
@@ -497,6 +562,17 @@ fn authorization_is_first_and_mounts_do_not_leak_source_membership() -> Result<(
     let registry = Fixture::start(RegistryServer::open(dir.path(), Auth::Bearer(issuer))?)?;
     let refs = Connection::open(dir.path().join("refs.db"))?;
     let digest = registry.upload("src", b"private", &[("authorization", &src)]);
+    let range = |repo: &str, token: &str| {
+        registry.call(
+            "GET",
+            &format!("/v2/{repo}/blobs/{digest}"),
+            &[("authorization", token), ("range", "bytes=0-2")],
+            b"",
+        )
+    };
+    assert_eq!(body(range("src", &src)), b"pri");
+    assert_code(range("src", &dst), 403, "DENIED");
+    assert_code(range("dst", &dst), 404, "BLOB_UNKNOWN");
     for repo in ["src", "unknown"] {
         for digest in [digest.to_string(), "malformed".into()] {
             for path in [
@@ -597,11 +673,32 @@ fn corrupt_cas_bytes_never_leave_on_full_head_or_range_reads() -> Result<(), Box
     );
     let path = format!("/v2/repo/blobs/{digest}");
     assert_code(registry.call("GET", &path, &[], b""), 500, "UNKNOWN");
-    assert_code(
-        registry.call("GET", &path, &[("range", "bytes=0-2")], b""),
-        500,
-        "UNKNOWN",
-    );
+    // Verification precedes range selection even for an unsatisfiable range.
+    for range in ["bytes=0-2", "bytes=99-"] {
+        assert_code(
+            registry.call("GET", &path, &[("range", range)], b""),
+            500,
+            "UNKNOWN",
+        );
+    }
+    assert_eq!(registry.call("HEAD", &path, &[], b"").status(), 500);
+
+    // A failed verification must not poison the cache. Repair, then corrupt
+    // the source again: only ranges may reuse the original checked bytes.
+    db.execute(
+        "UPDATE blobs SET data=?1 WHERE data=?2",
+        (b"correct content", b"corrupt content"),
+    )?;
+    let range = |text: &str| registry.call("GET", &path, &[("range", text)], b"");
+    assert_eq!(body(range("bytes=0-2")), b"cor");
+    db.execute(
+        "UPDATE blobs SET data=?1 WHERE data=?2",
+        (b"corrupt content", b"correct content"),
+    )?;
+    let reply = range("bytes=4-6");
+    assert_eq!(reply.status(), 206);
+    assert_eq!(body(reply), b"ect");
+    assert_code(registry.call("GET", &path, &[], b""), 500, "UNKNOWN");
     assert_eq!(registry.call("HEAD", &path, &[], b"").status(), 500);
     Ok(())
 }

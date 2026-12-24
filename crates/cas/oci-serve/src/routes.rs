@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     Error, Failure, MAX_BLOB, MAX_MANIFEST, Payload, RegistryServer, Reply, auth::Decision, empty,
-    error as error_reply, header, refs, response, value,
+    error as error_reply, header, ranges::RangeCache, refs, response, value,
 };
 
 const BINARY: &str = "application/octet-stream";
@@ -159,7 +159,7 @@ impl Route {
             let object = server
                 .refs
                 .transaction(false, |tx| self.object(server, tx))?;
-            return object.read(&self.method, headers);
+            return object.read(&server.ranges, &self.method, headers);
         }
         server
             .refs
@@ -576,14 +576,16 @@ struct Object {
 }
 
 impl Object {
-    fn read(self, method: &Method, headers: &HeaderMap) -> Result<Reply, Failure> {
-        let bytes = self.map.get(&self.digest)?.ok_or(Error::State)?;
-        let length = bytes.len();
-        let mut reply = if self.blob
-            && method == Method::GET
-            && let Some(range) = value(headers, "range")
-        {
-            let Some((start, end)) = parse_range(range, length) else {
+    fn read(
+        self,
+        ranges: &RangeCache,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<Reply, Failure> {
+        let mut reply = if self.blob && method == Method::GET && headers.contains_key("range") {
+            let bytes = ranges.get(&self.map, &self.digest)?;
+            let length = bytes.len();
+            let Some((start, end)) = parse_range(headers, length) else {
                 let mut reply = error_reply(StatusCode::RANGE_NOT_SATISFIABLE, "RANGE_INVALID");
                 header(&mut reply, "content-range", &format!("bytes */{length}"));
                 return Ok(reply);
@@ -597,6 +599,8 @@ impl Object {
             header(&mut reply, "content-length", &(end - start + 1).to_string());
             reply
         } else {
+            let bytes = self.map.get(&self.digest)?.ok_or(Error::State)?;
+            let length = bytes.len();
             let mut reply = response(StatusCode::OK, bytes);
             header(&mut reply, DIGEST_HEADER, self.digest.as_str());
             header(&mut reply, "content-length", &length.to_string());
@@ -649,7 +653,12 @@ fn matches_media(document: Option<&str>, media: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn parse_range(text: &str, length: usize) -> Option<(usize, usize)> {
+fn parse_range(headers: &HeaderMap, length: usize) -> Option<(usize, usize)> {
+    let mut ranges = headers.get_all("range").iter();
+    let text = ranges.next()?.to_str().ok()?;
+    if ranges.next().is_some() || text.contains('+') {
+        return None;
+    }
     let (start, end) = text.strip_prefix("bytes=")?.split_once('-')?;
     let last = length.checked_sub(1)?;
     if start.is_empty() {

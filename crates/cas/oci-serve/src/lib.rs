@@ -3,6 +3,7 @@
 
 mod auth;
 mod catalog;
+mod ranges;
 mod refs;
 mod routes;
 
@@ -154,6 +155,7 @@ pub struct RegistryServer {
     refs: Refs,
     auth: Auth,
     bodies: Arc<Semaphore>,
+    ranges: ranges::RangeCache,
 }
 
 impl RegistryServer {
@@ -163,6 +165,9 @@ impl RegistryServer {
     }
 
     /// Keep refs in memory and use the supplied store for verified content.
+    ///
+    /// The registry may retain verified blob bytes for subsequent range
+    /// requests. Use registry authorization and membership to control access.
     pub fn with_store(cas: Arc<dyn Cas>, auth: Auth) -> Result<Self, Error> {
         Self::new(Connection::open_in_memory()?, cas, auth)
     }
@@ -184,6 +189,7 @@ impl RegistryServer {
             refs: Refs::new(db, cas)?,
             auth,
             bodies: Arc::new(Semaphore::new(MAX_BODIES)),
+            ranges: ranges::RangeCache::new(MAX_BLOB as usize),
         })
     }
 

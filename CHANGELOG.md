@@ -22,6 +22,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python `covalence.refs` has the same stores and contract. Any object with the same methods is a store too.
 - Python `covalence.cas.AsyncCas` awaits the verified reads of any store or client without blocking the event loop. It limits how many calls run at once, and `run` awaits other blocking calls under the same limit.
 
+### Fixed
+
+- `covalence-oci-serve` reuses verified blob bytes for repeated range requests instead of reading and hashing the whole blob each time.
+
 ## [0.1.0-dev.21] - 2026-12-24
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.21)

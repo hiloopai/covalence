@@ -1827,6 +1827,7 @@ dependencies = [
  "covalence-cas-oci",
  "covalence-cas-sqlite",
  "covalence-cas-trait",
+ "covalence-lib-cache",
  "covalence-lib-cid",
  "covalence-lib-cli",
  "covalence-lib-error",

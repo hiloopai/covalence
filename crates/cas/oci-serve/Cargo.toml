@@ -14,6 +14,7 @@ covalence-cas-memory.workspace = true
 covalence-cas-oci = { path = "../oci" }
 covalence-cas-sqlite.workspace = true
 covalence-cas-trait.workspace = true
+covalence-lib-cache.workspace = true
 covalence-lib-cid.workspace = true
 covalence-lib-cli.workspace = true
 covalence-lib-error.workspace = true

@@ -19,9 +19,13 @@ for the repositories and actions that login may request. Use a private
 network or TLS proxy for a non-loopback listener.
 
 A blob is one CAS block. Uploads are capped at 512 MiB, manifests at 4 MiB.
-The server checks the whole CAS block before sending a blob or a byte
-range. The registry supports one range per request. Upload sessions live
-in the refs database and survive a restart.
+The registry supports one byte range per request. On the first range read,
+it checks the whole block against the CID, OCI digest and size. It keeps up
+to 512 MiB of verified blob data in memory for subsequent ranges, evicting
+the least recently used blobs first. Each request still checks access and
+repository membership. Full GET and HEAD requests recheck the store.
+
+Upload sessions live in the refs database and survive a restart.
 
 Tags are listed in case-insensitive order. Concurrent writes to a tag use
 the version observed before the request body is read. A stale request
