@@ -11,6 +11,7 @@ use crate::Error;
 // Cache bytes, not a verdict about the store: a later unchecked read could
 // return different data. Never cache repository membership or authorization.
 pub(crate) struct RangeCache {
+    catalog: Mutex<Option<Rosetta>>,
     verified: MemoryLruCache<(Digest, Blake3, u64), Bytes>,
     loads: [Mutex<()>; 256],
 }
@@ -18,12 +19,22 @@ pub(crate) struct RangeCache {
 impl RangeCache {
     pub(crate) fn new(budget: usize) -> Self {
         Self {
+            catalog: Mutex::new(None),
             verified: MemoryLruCache::new(budget, None),
             loads: [const { Mutex::new(()) }; 256],
         }
     }
 
     pub(crate) fn get(&self, map: &Rosetta, digest: &Digest) -> Result<Bytes, Error> {
+        // Each request opens a fresh snapshot. Reuse its bounded Prolly node
+        // cache only for the same root, releasing the lock before any I/O.
+        let map = {
+            let mut catalog = self.catalog.lock().map_err(|_| Error::State)?;
+            match &*catalog {
+                Some(cached) if cached.root() == map.root() => cached.clone(),
+                _ => catalog.insert(map.clone()).clone(),
+            }
+        };
         let info = map.info(digest)?.ok_or(Error::State)?;
         // Coalesce concurrent cold reads without holding a global lock over I/O.
         let _load = self.loads[usize::from(info.cid.digest()[0])]

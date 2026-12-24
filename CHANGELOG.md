@@ -35,7 +35,7 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Fixed
 
-- `covalence-oci-serve` reuses verified blob bytes for repeated range requests instead of reading and hashing the whole blob each time.
+- `covalence-oci-serve` reuses verified blob bytes and catalog nodes for repeated range requests instead of rereading the catalog and hashing the whole blob each time.
 
 ## [0.1.0-dev.21] - 2026-12-24
 

@@ -36,3 +36,21 @@ To serve a closure retained by `covalence-oci pull` or
 and pass `--admit REPOSITORY@DIGEST`. Repeat the option for each image or
 artifact root. This is a local operator action. The server rechecks the
 entire closure and its digests before publishing repository membership.
+
+## Measuring amplification
+
+Run `cargo bench -p covalence-cas-oci-serve --bench shapes` for CSV from a
+loopback server with an in-memory CAS. Each case starts a fresh server and
+measures the upload separately:
+
+- 1,000 full reads of a 128-byte blob.
+- 20 seeded random 64 KiB ranges over a 2 MiB blob.
+- One full read of a 16 MiB blob.
+- One 4 KiB range over a 1 MiB blob, cold and warm.
+
+Both range cases replay the same requests against the warm cache. `read_x`
+and `write_x` divide CAS bytes (including catalog blocks) by HTTP payload
+bytes uploaded or returned in that phase. A cold range can exceed 1× because
+verification reads the whole blob. `calls_per_request` counts CAS calls,
+not SQL statements or disk operations. Latency includes the client and
+response checks; only counts and bytes are used for regression tests.

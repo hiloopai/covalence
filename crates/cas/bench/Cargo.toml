@@ -1,0 +1,25 @@
+[package]
+name = "covalence-cas-bench"
+description = "Storage counters for CAS tests and benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-trait = { workspace = true, features = ["batch"] }
+covalence-lib-cid.workspace = true
+covalence-lib-data.workspace = true
+
+[dev-dependencies]
+covalence-cas-client = { workspace = true, features = ["batch"] }
+covalence-cas-memory.workspace = true
+covalence-cas-xorb.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-error.workspace = true
+pollster = "1.0.1"
+
+[lints]
+workspace = true

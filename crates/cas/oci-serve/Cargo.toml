@@ -33,7 +33,13 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+covalence-cas-bench = { path = "../bench" }
+covalence-lib-rand.workspace = true
 ureq = { version = "3.4", default-features = false }
+
+[[bench]]
+name = "shapes"
+harness = false
 
 [[bin]]
 name = "covalence-oci-serve"

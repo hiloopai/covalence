@@ -1548,6 +1548,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-cas-bench"
+version = "0.1.0-dev.21"
+dependencies = [
+ "covalence-cas-client",
+ "covalence-cas-memory",
+ "covalence-cas-trait",
+ "covalence-cas-xorb",
+ "covalence-lib-cid",
+ "covalence-lib-dasl",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "pollster",
+]
+
+[[package]]
 name = "covalence-cas-car"
 version = "0.1.0-dev.21"
 dependencies = [
@@ -1823,6 +1838,7 @@ name = "covalence-cas-oci-serve"
 version = "0.1.0-dev.21"
 dependencies = [
  "base64 0.23.1",
+ "covalence-cas-bench",
  "covalence-cas-memory",
  "covalence-cas-oci",
  "covalence-cas-sqlite",
@@ -1831,6 +1847,7 @@ dependencies = [
  "covalence-lib-cid",
  "covalence-lib-cli",
  "covalence-lib-error",
+ "covalence-lib-rand",
  "covalence-lib-serde",
  "covalence-lib-sqlite",
  "covalence-oci-spec",

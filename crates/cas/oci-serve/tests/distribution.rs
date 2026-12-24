@@ -1,7 +1,6 @@
 use std::{
     io::{BufRead as _, BufReader, Write as _},
     net::TcpStream,
-    sync::Arc,
     time::Duration,
 };
 
@@ -13,55 +12,12 @@ use covalence_lib_error::BoxError;
 use covalence_lib_sqlite::Connection;
 use covalence_oci_spec::{Digest, media_type};
 use serde_json::{Value, json};
-use ureq::{
-    Agent, Body,
-    http::{Request, Response},
-};
+use ureq::{Body, http::Response};
 
-struct Fixture {
-    origin: String,
-    agent: Agent,
-    _runtime: tokio::runtime::Runtime,
-}
+mod support;
+use support::{Fixture, RANDOM, payload, ranges};
 
 impl Fixture {
-    fn start(registry: RegistryServer) -> Result<Self, BoxError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
-        let origin = format!("http://{}", listener.local_addr()?);
-        runtime.spawn(Arc::new(registry).serve(listener));
-        let agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build()
-            .new_agent();
-        Ok(Self {
-            origin,
-            agent,
-            _runtime: runtime,
-        })
-    }
-
-    fn call(
-        &self,
-        method: &str,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> Response<Body> {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(format!("{}{path}", self.origin));
-        for (name, value) in headers {
-            req = req.header(*name, *value);
-        }
-        self.agent.run(req.body(body).unwrap()).unwrap()
-    }
-
     fn pause_manifest(
         &self,
         path: &str,
@@ -88,19 +44,6 @@ impl Fixture {
         pending.read_line(&mut interim)?;
         assert_eq!(interim, "\r\n");
         Ok(pending)
-    }
-
-    fn upload(&self, repo: &str, bytes: &[u8], auth: &[(&str, &str)]) -> Digest {
-        let digest = Digest::sha256(bytes);
-        let reply = self.call(
-            "POST",
-            &format!("/v2/{repo}/blobs/uploads/?digest={digest}"),
-            auth,
-            bytes,
-        );
-        assert_eq!(reply.status(), 201);
-        assert_eq!(reply.headers()["docker-content-digest"], digest.as_str());
-        digest
     }
 }
 
@@ -848,5 +791,42 @@ fn tag_pages_use_case_folded_order_and_keep_case_aliases() -> Result<(), BoxErro
         tags.push(json_body(page)["tags"][0].as_str().unwrap().to_owned());
     }
     assert_eq!(tags, ["A", "a", "aa", "B", "b", "Z"]);
+    Ok(())
+}
+
+#[test]
+fn repeated_ranges_read_at_most_one_blob_and_nothing_warm() -> Result<(), BoxError> {
+    let (registry, store) = Fixture::counted()?;
+    let bytes = payload(RANDOM.size);
+    let size = bytes.len() as u64;
+    let digest = registry.upload(RANDOM.name, &bytes, &[]);
+    let path = format!("/v2/{}/blobs/{digest}", RANDOM.name);
+    let upload = store.take();
+    // One blob plus the small catalog, without reading the blob back.
+    assert!(upload.bytes_written <= size * 11 / 10, "{upload:?}");
+    assert!(upload.bytes_read < size / 10, "{upload:?}");
+
+    let mut requests = ranges(bytes.len(), RANDOM.range.unwrap(), RANDOM.requests);
+    registry.check_range(&path, &bytes, requests.next().unwrap());
+    let cold = store.take();
+    // Include the CAS-backed catalog in the 10% allowance. Two full blob
+    // reads cannot fit, even if they come through different CAS methods.
+    assert!(
+        (size..=size * 11 / 10).contains(&cold.bytes_read),
+        "{cold:?}"
+    );
+    assert!(cold.calls() <= 2, "{cold:?}");
+    for range in requests {
+        registry.check_range(&path, &bytes, range);
+    }
+    assert_eq!(store.take(), Default::default());
+
+    // A new catalog root needs a fresh lookup, not a reload of the old blob.
+    let other = registry.upload("repo", b"other", &[]);
+    store.take();
+    registry.check_range(&path, &bytes, 0..1024);
+    let refreshed = store.take();
+    assert!(refreshed.bytes_read < size / 10, "{refreshed:?}");
+    registry.check_range(&format!("/v2/repo/blobs/{other}"), b"other", 1..3);
     Ok(())
 }

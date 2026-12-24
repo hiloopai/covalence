@@ -73,3 +73,40 @@ fn a_table_follows_its_transaction() {
         .unwrap();
     assert!(matches!(table.get("main"), Err(Error::Backend { .. })));
 }
+
+#[test]
+fn listing_heads_does_not_pay_for_a_lookup_per_row() {
+    use std::{
+        num::{NonZeroU32, NonZeroUsize},
+        sync::atomic::Ordering,
+    };
+
+    let db = Connection::open_in_memory().unwrap();
+    Table::init(&db, "heads").unwrap();
+    let table = Table::new(&db, "heads", 1);
+    for i in 0..20 {
+        let name = format!("r{i:02}");
+        table
+            .create(&name, Root::of(Codec::Raw, HashFn::Blake3, name.as_bytes()))
+            .unwrap();
+    }
+    // Count SQLite VM instructions, not elapsed time. Calibrate the budget
+    // against point lookups on this same database and SQLite build.
+    let ticks = db.count_progress(NonZeroU32::MIN).unwrap();
+    let work = || ticks.swap(0, Ordering::Relaxed);
+    let list = |n| {
+        let page = table.list("r", "", NonZeroUsize::new(n).unwrap()).unwrap();
+        assert_eq!(page.len(), n);
+        (page, work())
+    };
+    let (_, small) = list(2);
+    let (page, large) = list(20);
+    for (name, head) in &page[2..] {
+        assert_eq!(table.get(name).unwrap(), Some(*head));
+    }
+    let lookups = work();
+    assert!(
+        large < small + lookups,
+        "2 rows: {small}, 20 rows: {large}, 18 lookups: {lookups}"
+    );
+}
