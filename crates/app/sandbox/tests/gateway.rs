@@ -150,6 +150,35 @@ fn settings_that_cannot_work_are_errors() {
 }
 
 #[test]
+fn an_identity_goes_only_to_a_plain_address_the_policy_allows() {
+    let mut spec = spec();
+    for (url, valid) in [
+        ("https://boot.example.com", true),
+        ("https://boot.example.com/start", true),
+        ("http://boot.example.com", false),
+        ("https://user@boot.example.com", false),
+        ("https://boot.example.com:8443", false),
+        ("https://boot.example.com?a=b", false),
+        ("https://boot.example.com\\@other.example", false),
+        ("https://boot.example.com/two words", false),
+        ("https://127.0.0.1/start", false),
+        ("https:///start", false),
+    ] {
+        spec.identity_url = Some(url.into());
+        assert_eq!(spec.validate().is_ok(), valid, "{url}");
+    }
+    spec.identity_url = Some("https://boot.example.com/start".into());
+    spec.policy.requirements.internet = false;
+    assert!(spec.validate().is_err());
+    spec.policy.https_hosts = ["other.example.com".parse().unwrap()].into();
+    assert!(spec.validate().is_err());
+    spec.policy
+        .https_hosts
+        .insert("boot.example.com".parse().unwrap());
+    assert!(spec.validate().is_ok());
+}
+
+#[test]
 fn debug_output_leaves_out_arguments() {
     let mut spec = spec();
     spec.command.env.insert("KEY".into(), "hidden".into());

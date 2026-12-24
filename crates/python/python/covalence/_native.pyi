@@ -1534,6 +1534,11 @@ class SandboxSpec:
     - secret_env has variables that only this sandbox can ever hold. A provider
       that would keep them in anything shared refuses.
     - secrets maps variables to the names of secrets that the provider holds.
+    - identity_url is where the sandbox proves who it is, for example to collect
+      its secrets while it runs. The provider sets the Authorization header of
+      its requests to that host to a short-lived token that it signs and that
+      names the sandbox. The sandbox never holds the token. The service must
+      check it. The policy must let the sandbox reach the host.
     - ports are the TCP ports to expose. Status.endpoints has their URLs.
     - labels are for the operator's own tools.
     - caches names saved environments to start from, best first, if the
@@ -1555,6 +1560,7 @@ class SandboxSpec:
         env: Mapping[str, str] | None = None,
         secret_env: Mapping[str, str] | None = None,
         secrets: Mapping[str, str] | None = None,
+        identity_url: str | None = None,
         ports: Sequence[int] | None = None,
         labels: Mapping[str, str] | None = None,
         caches: Sequence[str] = ...,
@@ -1589,6 +1595,9 @@ class SandboxSpec:
     @property
     def secrets(self) -> dict[str, str]:
         """The names of the secrets to set variables to, by variable."""
+    @property
+    def identity_url(self) -> str | None:
+        """Where the sandbox proves who it is, or None."""
     @property
     def policy(self) -> Policy:
         """The resources and network access."""

@@ -267,6 +267,7 @@ fn encode(spec: &SandboxSpec) -> Value {
                 body["extensions"][&name] = json!(requirements.extensions[&name]);
                 continue;
             }
+            LaunchOption::IdentityUrl => ("identityUrl", json!(spec.identity_url)),
             LaunchOption::IdleSeconds => ("idleS", json!(requirements.idle_seconds)),
             LaunchOption::LifetimeSeconds => ("lifetimeS", json!(spec.lifetime_seconds)),
             LaunchOption::StartupSeconds => ("startupS", json!(spec.startup_seconds)),

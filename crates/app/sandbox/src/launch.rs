@@ -14,7 +14,7 @@ use crate::{
     capabilities::{Requirements, is_extension},
     invalid,
     provider::{self, ProviderCapabilities},
-    sandbox::{AbsolutePath, Command, Policy, Startup, Workspace},
+    sandbox::{AbsolutePath, Command, Hostname, Policy, Startup, Workspace},
 };
 
 /// A name for a sandbox or a saved cache.
@@ -98,6 +98,8 @@ pub enum LaunchOption {
     Gpu,
     /// Allow outbound traffic only to some hosts.
     HttpsHosts,
+    /// Let the sandbox prove who it is to one service.
+    IdentityUrl,
     /// End a sandbox that is idle.
     IdleSeconds,
     /// Allow outbound traffic.
@@ -130,13 +132,14 @@ pub enum LaunchOption {
 }
 
 /// Every option with a fixed name.
-const OPTIONS: [(LaunchOption, &str); 19] = [
+const OPTIONS: [(LaunchOption, &str); 20] = [
     (LaunchOption::Caches, "caches"),
     (LaunchOption::Cwd, "cwd"),
     (LaunchOption::DenyEgress, "deny_egress"),
     (LaunchOption::DiskGib, "disk_gib"),
     (LaunchOption::Gpu, "gpu"),
     (LaunchOption::HttpsHosts, "https_hosts"),
+    (LaunchOption::IdentityUrl, "identity_url"),
     (LaunchOption::IdleSeconds, "idle_seconds"),
     (LaunchOption::Internet, "internet"),
     (LaunchOption::Labels, "labels"),
@@ -210,6 +213,16 @@ pub struct SandboxSpec {
     /// Variables to set to secrets that the provider holds, each by the name
     /// it was granted under. The values are never in the spec.
     pub secrets: BTreeMap<String, String>,
+    /// Where the sandbox proves who it is, for example to collect its secrets
+    /// while it runs.
+    ///
+    /// The provider sets the `Authorization` header of its requests to this
+    /// host to a short-lived token that it signs and that names the sandbox.
+    /// The sandbox never holds the token. The service must check it.
+    ///
+    /// This is an HTTPS URL with a DNS name and an optional path. The policy
+    /// must let the sandbox reach the host.
+    pub identity_url: Option<String>,
     /// The resources, mounts and network access.
     pub policy: Policy,
     /// The provider ends the sandbox this long after it starts, whatever it is
@@ -245,6 +258,7 @@ impl SandboxSpec {
             command,
             secret_env: BTreeMap::new(),
             secrets: BTreeMap::new(),
+            identity_url: None,
             policy,
             lifetime_seconds: lifetime_seconds.into(),
             startup_seconds: None,
@@ -298,6 +312,7 @@ impl SandboxSpec {
             (LaunchOption::DiskGib, disk_gib.is_some()),
             (LaunchOption::Gpu, gpu.is_some()),
             (LaunchOption::HttpsHosts, hosts),
+            (LaunchOption::IdentityUrl, self.identity_url.is_some()),
             (LaunchOption::IdleSeconds, idle_seconds.is_some()),
             (LaunchOption::Internet, *internet),
             (LaunchOption::Labels, !self.labels.is_empty()),
@@ -368,6 +383,13 @@ impl SandboxSpec {
         if !self.labels.iter().all(label) {
             return Err(invalid("labels", "expected short plain text"));
         }
+        if let Some(url) = &self.identity_url {
+            let host = identity_host(url)
+                .ok_or(invalid("identity_url", "expected a plain HTTPS address"))?;
+            if !self.policy.requirements.internet && !self.policy.https_hosts.contains(&host) {
+                return Err(invalid("identity_url", "the policy denies this host"));
+            }
+        }
         if !self.caches.is_empty() && !self.policy.requirements.reuse_setup {
             return Err(invalid("caches", "the policy requires a fresh setup"));
         }
@@ -384,6 +406,14 @@ impl SandboxSpec {
         let startup = self.startup.as_ref().map(|startup| &startup.cwd);
         startup.or(self.command.cwd.as_ref())
     }
+}
+
+/// The host of an HTTPS URL that has nothing else but a path.
+fn identity_host(url: &str) -> Option<Hostname> {
+    let address = url.strip_prefix("https://")?;
+    let plain = |b: u8| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\');
+    let (host, _) = address.split_once('/').unwrap_or((address, ""));
+    address.bytes().all(plain).then(|| host.parse().ok())?
 }
 
 impl fmt::Debug for SandboxSpec {

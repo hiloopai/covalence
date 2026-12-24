@@ -695,7 +695,8 @@ operator installed, best first:
   or `None` if the provider cannot.
 - Put secrets in `secret_env`, never in `env`. A provider may keep `env` in
   templates and snapshots that sandboxes share, and must then refuse
-  `secret_env`.
+  `secret_env`. With such a provider, set `identity_url` to a service that hands
+  out the secrets. The provider signs the sandbox's requests to it.
 - Set `lifetime_seconds=None` for a sandbox that runs until it is stopped.
 - Derive a name from the record a sandbox works for. A repeated launch then
   finds the first sandbox instead of starting another.

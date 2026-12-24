@@ -608,6 +608,11 @@ fn sandbox_name(prefix: &str, cid: &PyCid) -> PyResult<String> {
 /// - secret_env has variables that only this sandbox can ever hold. A provider
 ///   that would keep them in anything shared refuses.
 /// - secrets maps variables to the names of secrets that the provider holds.
+/// - identity_url is where the sandbox proves who it is, for example to collect
+///   its secrets while it runs. The provider sets the Authorization header of
+///   its requests to that host to a short-lived token that it signs and that
+///   names the sandbox. The sandbox never holds the token. The service must
+///   check it. The policy must let the sandbox reach the host.
 /// - ports are the TCP ports to expose. Status.endpoints has their URLs.
 /// - labels are for the operator's own tools.
 /// - caches names saved environments to start from, best first, if the
@@ -625,7 +630,7 @@ struct SandboxSpec(launch::SandboxSpec);
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl SandboxSpec {
     #[new]
-    #[pyo3(signature = (image, command, *, policy, lifetime_seconds, startup_seconds=None, cwd=None, env=None, secret_env=None, secrets=None, ports=None, labels=None, caches=vec![], startup=None))]
+    #[pyo3(signature = (image, command, *, policy, lifetime_seconds, startup_seconds=None, cwd=None, env=None, secret_env=None, secrets=None, identity_url=None, ports=None, labels=None, caches=vec![], startup=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         image: String,
@@ -637,6 +642,7 @@ impl SandboxSpec {
         env: Option<BTreeMap<String, String>>,
         secret_env: Option<BTreeMap<String, String>>,
         secrets: Option<BTreeMap<String, String>>,
+        identity_url: Option<String>,
         ports: Option<Vec<NonZeroU16>>,
         labels: Option<BTreeMap<String, String>>,
         caches: Vec<String>,
@@ -652,6 +658,7 @@ impl SandboxSpec {
         let spec = launch::SandboxSpec {
             secret_env: secret_env.unwrap_or_default(),
             secrets: secrets.unwrap_or_default(),
+            identity_url,
             ports: ports.into_iter().flatten().collect(),
             labels: labels.unwrap_or_default(),
             caches: caches.collect::<Result<_, _>>().map_err(error)?,
@@ -712,6 +719,12 @@ impl SandboxSpec {
     #[getter]
     fn secrets(&self) -> BTreeMap<String, String> {
         self.0.secrets.clone()
+    }
+
+    /// Where the sandbox proves who it is, or None.
+    #[getter]
+    fn identity_url(&self) -> Option<&str> {
+        self.0.identity_url.as_deref()
     }
 
     /// The TCP ports to expose, in order.

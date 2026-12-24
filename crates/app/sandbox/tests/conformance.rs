@@ -28,7 +28,7 @@ use covalence_app_sandbox::{
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
-const OPTIONS: [&str; 20] = [
+const OPTIONS: [&str; 21] = [
     "caches",
     "cwd",
     "deny_egress",
@@ -36,6 +36,7 @@ const OPTIONS: [&str; 20] = [
     "example.com/region",
     "gpu",
     "https_hosts",
+    "identity_url",
     "idle_seconds",
     "internet",
     "labels",
@@ -90,6 +91,10 @@ fn asking_for(option: &LaunchOption, capabilities: &BTreeSet<LaunchOption>) -> S
         LaunchOption::HttpsHosts => {
             requirements.internet = false;
             spec.policy.https_hosts = ["example.com".parse().unwrap()].into();
+        }
+        LaunchOption::IdentityUrl => {
+            requirements.internet = true;
+            spec.identity_url = Some("https://boot.example.com/start".into());
         }
         LaunchOption::IdleSeconds => requirements.idle_seconds = Some(60.try_into().unwrap()),
         LaunchOption::Internet => requirements.internet = true,
@@ -468,6 +473,7 @@ fn decode(spec: &Value) -> SandboxSpec {
     command.cwd = read::<Option<String>>(&spec["cwd"]).map(|cwd| cwd.parse().unwrap());
     let image: String = read(&spec["image"]);
     SandboxSpec {
+        identity_url: read(&spec["identityUrl"]),
         secret_env: read::<Option<_>>(&spec["secretEnv"]).unwrap_or_default(),
         secrets: read::<Option<_>>(&spec["secrets"]).unwrap_or_default(),
         ports: read::<Option<_>>(&spec["ports"]).unwrap_or_default(),

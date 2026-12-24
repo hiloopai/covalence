@@ -44,6 +44,7 @@ each one:
 | `disk_gib` | A disk of this size | no | default |
 | `gpu` | GPUs of a model and count | no | default |
 | `https_hosts` | Outbound traffic only to these hosts | no | can enable |
+| `identity_url` | A signed identity on requests to this host | no | can enable |
 | `idle_seconds` | An end after this long without activity | no | can enable |
 | `internet` | Outbound traffic | with a network | default |
 | `labels` | Labels for the operator's tools | yes | can enable |
@@ -66,6 +67,13 @@ otherwise. A policy that allows neither internet access nor any hosts asks for
 Never put a secret in `env`, the arguments or a label. A provider may keep those in
 templates and snapshots that other sandboxes start from. **A provider that
 cannot keep `secret_env` out of them must refuse it**, by not listing the option.
+
+With such a provider, a sandbox can collect its secrets while it runs. Give it an
+`identity_url`. The provider sets the `Authorization` header of its requests to
+that host to a short-lived signed token that names the sandbox, so neither the
+sandbox nor a snapshot holds a credential. The form of the token is the
+provider's. Your service must check its signature, its expiry and which sandbox
+it names before it hands anything out.
 
 A launch can return while the sandbox waits for capacity or setup. Its status is
 then `Starting`. Poll `status`, and set `startup_seconds` to bound the wait.
@@ -214,6 +222,7 @@ option adds its own field to `spec`, and only when it is used:
 | `cwd` | `"cwd": "/work"` |
 | `deny_egress`, `https_hosts` | `"egress": []`, or the hosts. Without it, internet access is allowed |
 | `disk_gib` | `"diskGiB"` in `resources` |
+| `identity_url` | `"identityUrl": "https://boot.example.com/start"` |
 | `idle_seconds` | `"idleS": 600` |
 | `labels` | `"labels": {"team": "tools"}` |
 | `mounts` | `"mounts": [{"volume": "data", "target": "/data", "readOnly": false}]` |

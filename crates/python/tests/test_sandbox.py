@@ -129,6 +129,7 @@ def test_every_option_has_a_field(server: Server) -> None:
         cwd="/work",
         secret_env={"SESSION": SECRET},
         secrets={"API_TOKEN": "api"},
+        identity_url="https://example.com/start",
         ports=[8080],
         labels={"team": "tools"},
         caches=["warm"],
@@ -156,6 +157,7 @@ def test_every_option_has_a_field(server: Server) -> None:
         "docker": True,
         "egress": ["example.com"],
         "extensions": {"example.com/region": "eu"},
+        "identityUrl": "https://example.com/start",
         "idleS": 600,
         "suspendOnIdle": "memory",
         "startupS": 30,
@@ -274,6 +276,9 @@ def test_arguments_are_checked() -> None:
         ),
         lambda: SandboxSpec(
             "a", ["a"], policy=OPEN, lifetime_seconds=1, env={"A": "b"}, secret_env={"A": "c"}
+        ),
+        lambda: SandboxSpec(
+            "a", ["a"], policy=OPEN, lifetime_seconds=1, identity_url="http://example.com"
         ),
         lambda: Policy(cpu_millis=1, memory_mib=1, https_hosts=["a.com"], internet=True),
         lambda: Policy(cpu_millis=1, memory_mib=1, disk_gib=0),

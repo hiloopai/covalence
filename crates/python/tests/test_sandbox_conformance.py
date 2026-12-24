@@ -60,6 +60,7 @@ class Fields(TypedDict, total=False):
     cwd: str
     secret_env: dict[str, str]
     secrets: dict[str, str]
+    identity_url: str
     ports: list[int]
     labels: dict[str, str]
     caches: list[str]
@@ -75,6 +76,10 @@ OPTIONS: dict[str, tuple[Access, Fields]] = {
     "example.com/region": ({"extensions": {"example.com/region": "eu"}}, {}),
     "gpu": ({"gpu": Gpu("H100", 2)}, {}),
     "https_hosts": ({"internet": False, "https_hosts": ["example.com"]}, {}),
+    "identity_url": (
+        {"internet": True},
+        {"identity_url": "https://boot.example.com/start"},
+    ),
     "idle_seconds": ({"idle_seconds": 60}, {}),
     "internet": ({"internet": True}, {}),
     "labels": ({}, {"labels": {"team": "tools"}}),
@@ -185,6 +190,7 @@ def decode(request: bytes) -> SandboxSpec:
         env=spec["env"],
         secret_env=spec.get("secretEnv"),
         secrets=spec.get("secrets"),
+        identity_url=spec.get("identityUrl"),
         ports=spec.get("ports"),
         labels=spec.get("labels"),
         caches=spec["caches"],
