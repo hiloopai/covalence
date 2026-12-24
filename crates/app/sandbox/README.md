@@ -248,8 +248,9 @@ option adds its own field to `spec`, and only when it is used:
 
 `Docker` uses the `docker` command and local images. It never pulls one.
 
-- The container has no Linux capabilities, and the CPU, memory and process
-  limits of its policy. It has no network unless you name one with
+- The container has the CPU, memory and process limits of its policy. It has no
+  Linux capabilities unless you add them with `Docker::cap_add`. An entrypoint
+  that changes user needs `SETUID` and `SETGID`. It has no network unless you name one with
   `with_network` and the policy asks for internet access.
 - The image needs `sh`, `cat`, `date`, `grep`, `mkdir`, `sleep`, `tail` and
   `touch`, and a writable `/tmp`.

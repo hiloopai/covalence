@@ -1788,6 +1788,9 @@ class Docker(NativeProvider):
       and ports, which are published on 127.0.0.1.
     - volumes maps the names that a policy can mount to named Docker volumes.
     - secrets maps the names that a spec can use to their values.
+    - cap_add lists Linux capabilities for root in every container, which has none
+      by default. An entrypoint that changes user needs ["SETUID", "SETGID"], and
+      "KILL" to get SIGTERM on suspend. Only those Docker gives by default are valid.
     - store is any CasClient. It allows startup plans, whose inputs it holds. A
       setup command can run for at most setup_timeout seconds.
 
@@ -1800,6 +1803,7 @@ class Docker(NativeProvider):
         network: str | None = None,
         volumes: Mapping[str, str] | None = None,
         secrets: Mapping[str, str] | None = None,
+        cap_add: Sequence[str] = ...,
         store: _CasClient | None = None,
         setup_timeout: float = 600.0,
     ) -> Self: ...

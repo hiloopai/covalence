@@ -17,6 +17,7 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- `Docker` sandboxes accept `cap_add` in Rust and Python, so an entrypoint can start as root and change user with `SETUID` and `SETGID`. Containers still have no Linux capabilities by default, and only those Docker gives by default can be added.
 - Rust `covalence-cas-refs` names the current root of immutable data. `Refs` creates, moves and deletes a name only if it is in the state that the caller expects, and never uses a version twice. It has stores in memory, SQLite and S3, and one test suite that you can copy for your own.
 - Python `covalence.refs` has the same stores and contract. Any object with the same methods is a store too.
 - Python `covalence.cas.AsyncCas` awaits the verified reads of any store or client without blocking the event loop. It limits how many calls run at once, and `run` awaits other blocking calls under the same limit.

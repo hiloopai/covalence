@@ -904,6 +904,9 @@ impl Gateway {
 ///   and ports, which are published on 127.0.0.1.
 /// - volumes maps the names that a policy can mount to named Docker volumes.
 /// - secrets maps the names that a spec can use to their values.
+/// - cap_add lists Linux capabilities for root in every container, which has none
+///   by default. An entrypoint that changes user needs ["SETUID", "SETGID"], and
+///   "KILL" to get SIGTERM on suspend. Only those Docker gives by default are valid.
 /// - store is any CasClient. It allows startup plans, whose inputs it holds. A
 ///   setup command can run for at most setup_timeout seconds.
 ///
@@ -919,11 +922,12 @@ struct Docker(Arc<sandboxes::Docker>);
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl Docker {
     #[new]
-    #[pyo3(signature = (*, network=None, volumes=None, secrets=None, store=None, setup_timeout=600.0))]
+    #[pyo3(signature = (*, network=None, volumes=None, secrets=None, cap_add=vec![], store=None, setup_timeout=600.0))]
     fn new(
         network: Option<&str>,
         volumes: Option<BTreeMap<String, String>>,
         secrets: Option<BTreeMap<String, String>>,
+        cap_add: Vec<String>,
         store: Option<Bound<'_, PyAny>>,
         setup_timeout: f64,
     ) -> PyResult<PyClassInitializer<Self>> {
@@ -936,6 +940,9 @@ impl Docker {
         }
         for (name, value) in secrets.unwrap_or_default() {
             docker = docker.grant_secret(&name, &value);
+        }
+        for capability in cap_add {
+            docker = docker.cap_add(&capability).map_err(failed)?;
         }
         if let Some(store) = store {
             docker = docker.with_store(clients::store(store), seconds(setup_timeout)?);

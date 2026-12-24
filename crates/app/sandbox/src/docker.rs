@@ -57,19 +57,40 @@ done"#;
 
 /// The main process, held until the file `$1` exists and ended at `$2` in Unix
 /// seconds, unless that is empty. The kernel spares the init process, which then
-/// stops the container.
+/// stops the container. Without the `KILL` capability, a main process that
+/// changed user survives. The init process cannot signal it either, and gives up
+/// when asked to, which also stops the container.
 const MAIN: &str = r#"while [ ! -e "$1" ]; do sleep 0.1 || sleep 1; done
 if [ "$2" ]; then
     (
         left=$(($2 - $(date +%s)))
         [ "$left" -le 0 ] || sleep "$left"
         kill -9 -1
+        kill 1
     ) >/dev/null 2>&1 &
 fi
 shift 2
 exec "$@""#;
 /// The file that lets the main process start.
 const GATE: &str = "/tmp/.covalence-ready";
+
+/// The Linux capabilities that Docker gives a container by default.
+const CAPABILITIES: [&str; 14] = [
+    "AUDIT_WRITE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "MKNOD",
+    "NET_BIND_SERVICE",
+    "NET_RAW",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYS_CHROOT",
+];
 
 /// Runs each sandbox as a Docker container.
 ///
@@ -82,6 +103,7 @@ pub struct Docker {
     network: Option<String>,
     volumes: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
+    cap_add: BTreeSet<String>,
     launching: Mutex<()>,
 }
 
@@ -126,6 +148,30 @@ impl Docker {
     pub fn grant_secret(mut self, name: &str, value: &str) -> Self {
         self.secrets.insert(name.to_owned(), value.to_owned());
         self
+    }
+
+    /// Give root in every container this Linux capability, such as `SETUID`.
+    /// Without any, a container has none.
+    ///
+    /// An entrypoint that starts as root and changes user needs `SETUID` and
+    /// `SETGID`. Such a process:
+    ///
+    /// - gets no `SIGTERM` when the sandbox is suspended, unless you also add
+    ///   `KILL`.
+    /// - outlives [`Child::kill`] if it was started with [`Exec`]. It ends with
+    ///   the sandbox.
+    ///
+    /// Only the capabilities that Docker gives a container by default can be
+    /// added, by their names in capitals without `CAP_`. Others, such as
+    /// `SYS_ADMIN` or `ALL`, are errors.
+    pub fn cap_add(mut self, capability: &str) -> Result<Self, Error> {
+        if !CAPABILITIES.contains(&capability) {
+            return Err(Error::Config {
+                reason: "expected a Linux capability that Docker gives by default, such as SETUID",
+            });
+        }
+        self.cap_add.insert(capability.to_owned());
+        Ok(self)
     }
 
     /// Remove the sandboxes that expired before `now`, whoever launched them,
@@ -200,6 +246,9 @@ impl Docker {
             .map(|lifetime| now.saturating_add(lifetime.get().into()).to_string());
         if let Some(until) = &until {
             args.push(format!("--label={UNTIL}={until}"));
+        }
+        for capability in &self.cap_add {
+            args.push(format!("--cap-add={capability}"));
         }
         let cpu = policy.cpu_millis.get();
         args.extend([
@@ -728,4 +777,42 @@ async fn docker_with(
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::{
+        capabilities::Requirements,
+        sandbox::{Argv, Policy},
+    };
+
+    #[test]
+    fn a_container_has_only_the_capabilities_that_were_added() {
+        let policy = Policy {
+            requirements: Requirements::default(),
+            cpu_millis: 500.try_into().unwrap(),
+            memory_mib: 64.try_into().unwrap(),
+            https_hosts: Default::default(),
+        };
+        let command = Command::new(Argv::new(["true"]).unwrap());
+        let spec = SandboxSpec::new("image", command, policy, NonZeroU32::new(60));
+        let capabilities = |docker: Docker| {
+            let args = docker.create_args("container", &"run-1".parse().unwrap(), &spec);
+            let mut args = args.unwrap();
+            args.retain(|arg| arg.starts_with("--cap-") || arg.starts_with("--security-opt"));
+            args.sort();
+            args
+        };
+        let least = ["--cap-drop=ALL", "--security-opt=no-new-privileges"];
+        assert_eq!(capabilities(Docker::new()), least);
+
+        let docker = ["SETUID", "SETGID", "SETUID"]
+            .into_iter()
+            .try_fold(Docker::new(), Docker::cap_add);
+        let added = ["--cap-add=SETGID", "--cap-add=SETUID"];
+        assert_eq!(capabilities(docker.unwrap()), [added, least].concat());
+    }
 }

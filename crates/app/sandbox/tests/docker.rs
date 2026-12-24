@@ -319,6 +319,51 @@ async fn volumes_survive_and_can_be_read_only() {
     assert!(removed.unwrap().status.success());
 }
 
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_entrypoint_can_change_user_only_with_the_capabilities_for_it() {
+    let (least, name) = (Docker::new(), name());
+    let become_nobody = |script| {
+        let argv = Argv::new(["su", "nobody", "-s", "/bin/sh", "-c", script]);
+        Command::new(argv.unwrap())
+    };
+    least.launch(&name, &idle()).await.unwrap();
+    let child = least.spawn(&name, become_nobody("true")).await.unwrap();
+    let refused = run(child, b"", LIMITS).await.unwrap();
+    assert_ne!(refused.exit, Exit::Code(0));
+    least.stop(&name).await.unwrap();
+
+    let docker = Docker::new().cap_add("SETUID").unwrap();
+    let docker = docker.cap_add("SETGID").unwrap();
+    let mut spec = spec(become_nobody("id -un > /tmp/user; exec sleep 300"));
+    spec.lifetime_seconds = NonZeroU32::new(10);
+    docker.launch(&name, &spec).await.unwrap();
+    let user =
+        "until [ -s /tmp/user ]; do sleep 0.1; done; cat /tmp/user; grep CapEff /proc/self/status";
+    let seen = stdout(&docker, &name, sh(user)).await;
+    assert_eq!(seen, "nobody\nCapEff:\t00000000000000c0\n");
+    // Root in the container can no longer signal it, but it still ends in time.
+    timeout(Duration::from_secs(30), ends(&docker, &name))
+        .await
+        .expect("the sandbox outlived its lifetime");
+    docker.stop(&name).await.unwrap();
+}
+
+#[test]
+fn only_capabilities_that_docker_gives_by_default_can_be_added() {
+    for capability in [
+        "ALL",
+        "SYS_ADMIN",
+        "CAP_SETUID",
+        "setuid",
+        "SETUID,KILL",
+        "",
+    ] {
+        let refused = Docker::new().cap_add(capability);
+        assert!(matches!(refused, Err(Error::Config { .. })), "{capability}");
+    }
+}
+
 #[test]
 fn a_network_must_isolate_containers() {
     for name in ["host", "none", "container:other", ""] {

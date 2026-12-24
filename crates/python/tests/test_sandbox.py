@@ -8,6 +8,7 @@ import os
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 from covalence import Cas, Value
@@ -351,7 +352,14 @@ def test_docker_can_do_only_what_was_granted() -> None:
     )
     more = {"internet", "mounts", "ports", "secrets", "startup"}
     assert granted.capabilities().options == plain | more
-    for grant in ({"network": "host"}, {"volumes": {"data": "/etc"}}, {"setup_timeout": -1.0}):
+    for grant in (
+        {"network": "host"},
+        {"volumes": {"data": "/etc"}},
+        {"setup_timeout": -1.0},
+        {"cap_add": ["ALL"]},
+        {"cap_add": ["SYS_ADMIN"]},
+        {"cap_add": ["CAP_SETUID"]},
+    ):
         with pytest.raises(ValueError):
             Docker(store=Cas.memory(), **grant)
     startup = SandboxSpec(
@@ -359,6 +367,25 @@ def test_docker_can_do_only_what_was_granted() -> None:
     )
     assert startup.cwd == "/work"
     startup.check(granted.capabilities())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Docker needs Unix")
+@pytest.mark.parametrize("cap_add", [[], ["SETUID", "SETGID"]])
+def test_a_container_has_only_the_capabilities_that_were_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap_add: list[str]
+) -> None:
+    from covalence.sandbox import Docker
+
+    # A docker command that only notes how it was called.
+    command, calls = tmp_path / "docker", tmp_path / "calls"
+    command.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{calls}'\n")
+    command.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    offline = Policy(cpu_millis=1, memory_mib=1)
+    spec = SandboxSpec("a", ["a"], policy=offline, lifetime_seconds=1)
+    Docker(cap_add=cap_add).launch("run-1", spec)
+    given = {line for line in calls.read_text().splitlines() if line.startswith("--cap-")}
+    assert given == {"--cap-drop=ALL", *(f"--cap-add={name}" for name in cap_add)}
 
 
 def test_a_provider_that_is_not_installed_refuses(server: Server) -> None:
