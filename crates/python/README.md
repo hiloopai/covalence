@@ -351,6 +351,32 @@ Redirects are disabled. A missing read returns `None`. Access failures
 (401 or 403) raise `DeniedError`, and throttling or outages raise
 `UnavailableError`.
 
+### Reading from async code
+
+Every store call blocks its thread and releases the GIL. `AsyncCas(client)`
+runs the calls of any client on threads of its own, so an event loop can await
+them:
+
+```pycon
+>>> import asyncio
+>>> from covalence.cas import AsyncCas
+>>> blocks = AsyncCas(client, max_concurrency=8)
+>>> async def read():
+...     async with asyncio.timeout(10):
+...         return await asyncio.gather(blocks.get(key), blocks.get(Cid.of(b"other")))
+>>> asyncio.run(read())
+[b'block', None]
+
+```
+
+- `get`, `get_many` and `get_typed` verify every block, like their blocking
+  twins, and raise the same errors.
+- `await blocks.run(operation, ...)` runs any other blocking call, such as
+  `client.put` or `verify_closure`.
+- At most `max_concurrency` calls run at once. Calls that a caller gave up on
+  count until they finish, so timeouts cannot pile up threads.
+- One `get_many` takes one place, and a store can fetch its blocks together.
+
 ### Bounded caches
 
 Implement just `get(key, default=None)` and

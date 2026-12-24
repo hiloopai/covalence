@@ -30,6 +30,7 @@ from covalence import (
 )
 from covalence.cache import Cache, CacheStats, MemoryLruCache, NoopCache, cached
 from covalence.cas import (
+    AsyncCas,
     CachedCas,
     CasClient,
     DrislModel,
@@ -276,3 +277,11 @@ def use_refs(path: Path, root: Cid) -> None:
         assert_type(refs.get("main"), Head | None)
         assert_type(refs.list("ma", after="", limit=1), list[tuple[str, Head]])
         refs.delete("main", moved.version)
+
+
+async def use_async_cas(store: Cas, cid: Cid) -> None:
+    blocks = AsyncCas(store, max_concurrency=2)
+    assert_type(await blocks.get(cid), bytes | None)
+    assert_type(await blocks.get_many([cid], max_bytes=1), list[bytes | None])
+    assert_type(await blocks.get_typed(cid, TaskRoot), TaskRoot | None)
+    assert_type(await blocks.run(store.put, b"block"), Cid)

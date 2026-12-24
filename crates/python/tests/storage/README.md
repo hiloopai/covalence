@@ -25,7 +25,7 @@ for buffering and ownership semantics. Memory/SQLite can buffer complete blocks:
 accepted-byte and callback limits do not establish an aggregate RAM ceiling.
 Reopen tests qualify the filesystem used in the run receipt, not physical-disk
 durability, disk pressure, crash recovery or concurrent writers. Python exposes
-no backend close/context-manager, async CAS, cancellation token or disk factory;
+no backend close/context-manager, native async I/O, cancellation token or disk factory;
 releasing caller references does not prove deterministic resource closure.
 
 Local SQLite evidence does not qualify S3 wire/SDK/IAM. Controlled HTTP and native

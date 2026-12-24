@@ -1,6 +1,10 @@
-"""Synchronous clients, typed DRISL records and directory snapshots for Covalence stores."""
+"""Clients, typed DRISL records and directory snapshots for Covalence stores."""
 
+import asyncio
 import collections.abc
+import concurrent.futures
+import contextvars
+import functools
 import os
 import typing
 
@@ -17,6 +21,7 @@ from ._native import (
 )
 
 __all__ = [
+    "AsyncCas",
     "BlockTransfer",
     "CachedCas",
     "CasClient",
@@ -61,6 +66,8 @@ class DrislModel(typing.Protocol):
 
 
 _T = typing.TypeVar("_T", bound=DrislModel)
+_P = typing.ParamSpec("_P")
+_R = typing.TypeVar("_R")
 
 
 def put_typed(
@@ -126,6 +133,60 @@ def get_typed(
     """
     value = _native._get_record(client, cid, profile)
     return None if value is None else _validate(value, schema)
+
+
+class AsyncCas:
+    """Await the reads of any client without blocking the event loop.
+
+    Calls run on threads of this object, up to max_concurrency at once. The
+    rest wait in order. Reads verify every block, whatever the client.
+
+    - The client must be safe to call from several threads. Every store and
+      client in Covalence is.
+    - Cancelling a call that still waits drops it. One that has started
+      finishes in its thread, keeps its place until then, and its result is
+      discarded. Bound a wait with asyncio.timeout.
+    - One object serves any number of event loops. Its threads end after it
+      is garbage collected.
+    """
+
+    def __init__(self, client: CasClient, *, max_concurrency: int = 8) -> None:
+        """Wrap a client, or raise ValueError unless max_concurrency is positive."""
+        self._client = client if isinstance(client, VerifiedCas) else VerifiedCas(client)
+        self._threads = concurrent.futures.ThreadPoolExecutor(
+            max_concurrency, thread_name_prefix="covalence-cas"
+        )
+
+    async def get(self, cid: Cid, /) -> bytes | None:
+        """Read a verified block, returning None only on a miss."""
+        return await self.run(self._client.get, cid)
+
+    async def get_many(
+        self, cids: collections.abc.Sequence[Cid], *, max_bytes: int
+    ) -> list[bytes | None]:
+        """Read verified blocks in order in one call, as VerifiedCas.get_many does."""
+        return await self.run(self._client.get_many, cids, max_bytes=max_bytes)
+
+    async def get_typed(
+        self,
+        cid: Cid,
+        schema: type[_T],
+        *,
+        profile: typing.Literal["bdasl", "strict"] = "bdasl",
+    ) -> _T | None:
+        """Read and validate a DRISL record, as the function get_typed does."""
+        return await self.run(get_typed, self._client, cid, schema, profile=profile)
+
+    async def run(
+        self, operation: collections.abc.Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _R:
+        """Await any other blocking call, such as put_typed, under the same limit.
+
+        The operation sees the caller's context variables. It must not wait
+        for another call of this object: with every thread taken, that never starts.
+        """
+        call = functools.partial(contextvars.copy_context().run, operation, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(self._threads, call)
 
 
 def import_snapshot(
