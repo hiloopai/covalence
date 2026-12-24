@@ -1,6 +1,6 @@
 [package]
 name = "covalence-cas-bench"
-description = "Storage counters for CAS tests and benchmarks"
+description = "Storage counters and Criterion benchmarks for content-addressed stores"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,9 @@ publish.workspace = true
 covalence-cas-trait = { workspace = true, features = ["batch"] }
 covalence-lib-cid.workspace = true
 covalence-lib-data.workspace = true
+covalence-lib-rand.workspace = true
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 covalence-cas-client = { workspace = true, features = ["batch"] }

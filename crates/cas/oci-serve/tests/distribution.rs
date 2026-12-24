@@ -7,6 +7,7 @@ use std::{
 #[path = "vectors/serve_model.rs"]
 mod serve_model;
 
+use covalence_cas_bench::Shape;
 use covalence_cas_oci_serve::{Auth, RegistryServer, TokenIssuer};
 use covalence_lib_error::BoxError;
 use covalence_lib_sqlite::Connection;
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use ureq::{Body, http::Response};
 
 mod support;
-use support::{Fixture, RANDOM, payload, ranges};
+use support::Fixture;
 
 impl Fixture {
     fn pause_manifest(
@@ -797,16 +798,16 @@ fn tag_pages_use_case_folded_order_and_keep_case_aliases() -> Result<(), BoxErro
 #[test]
 fn repeated_ranges_read_at_most_one_blob_and_nothing_warm() -> Result<(), BoxError> {
     let (registry, store) = Fixture::counted()?;
-    let bytes = payload(RANDOM.size);
+    let bytes = Shape::RANDOM.payload();
     let size = bytes.len() as u64;
-    let digest = registry.upload(RANDOM.name, &bytes, &[]);
-    let path = format!("/v2/{}/blobs/{digest}", RANDOM.name);
+    let digest = registry.upload("random", &bytes, &[]);
+    let path = format!("/v2/random/blobs/{digest}");
     let upload = store.take();
     // One blob plus the small catalog, without reading the blob back.
     assert!(upload.bytes_written <= size * 11 / 10, "{upload:?}");
     assert!(upload.bytes_read < size / 10, "{upload:?}");
 
-    let mut requests = ranges(bytes.len(), RANDOM.range.unwrap(), RANDOM.requests);
+    let mut requests = Shape::RANDOM.windows().into_iter();
     registry.check_range(&path, &bytes, requests.next().unwrap());
     let cold = store.take();
     // Include the CAS-backed catalog in the 10% allowance. Two full blob

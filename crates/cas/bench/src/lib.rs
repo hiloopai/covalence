@@ -1,9 +1,56 @@
-//! Measure calls and payloads at a content-addressed store (CAS) boundary.
+//! Benchmark and test what an operation costs at a content-addressed store
+//! (CAS) boundary.
 //!
-//! Place [`CountingCas`] below the client or cache being tested. A batch is
-//! one call, even if the wrapped store implements it with a loop. Counts do
-//! not measure disk traffic or operations inside the wrapped store.
+//! - [`CountingCas`] counts calls and payloads. Place it below the client or
+//!   cache being tested. A batch is one call, even if the wrapped store
+//!   implements it with a loop. Counts do not measure disk traffic or
+//!   operations inside the wrapped store.
+//! - [`Shape`] has the four workloads that benchmarks share.
+//! - [`Suite`] times a case with [Criterion](criterion) and reports its
+//!   counts per operation.
+//!
+//! A benchmark's `Cargo.toml` entry sets `harness = false` for Criterion and
+//! `test = true`, so that `cargo test` runs each case once:
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use covalence_cas_bench::{CountingCas, Shape, Suite, config, criterion::Criterion};
+//! use covalence_cas_memory::MemoryCas;
+//! use covalence_cas_trait::{Cas, Get, Put};
+//!
+//! fn reads(criterion: &mut Criterion) {
+//!     let mut suite = Suite::new(criterion, "memory");
+//!     for shape in Shape::ALL {
+//!         let setup = || {
+//!             let store = Arc::new(CountingCas::new(MemoryCas::default().into_dyn()));
+//!             let key = store.put(shape.payload().into()).unwrap();
+//!             (store.clone(), (store, key))
+//!         };
+//!         suite.cold(shape.read("read"), setup, |(store, key)| {
+//!             for window in shape.windows() {
+//!                 let (start, len) = (window.start as u64, window.len() as u64);
+//!                 store.get_range(key, start, len).unwrap().unwrap();
+//!             }
+//!         });
+//!     }
+//! }
+//! # // A doctest is not a `[[bench]]` target; run the cases once, as `cargo test` does.
+//! covalence_cas_bench::criterion::criterion_group! {
+//!     name = benches;
+//!     config = config();
+//!     targets = reads
+//! }
+//! covalence_cas_bench::criterion::criterion_main!(benches);
+//! ```
 #![deny(missing_docs)]
+
+mod shape;
+mod suite;
+
+pub use criterion;
+pub use shape::Shape;
+pub use suite::{Case, Suite, config};
 
 use std::{
     io::{Read, Write},

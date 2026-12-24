@@ -17,11 +17,17 @@ covalence-lib-data = { path = "../../lib/data" }
 covalence-lib-error.workspace = true
 
 [dev-dependencies]
+covalence-cas-bench = { path = "../../cas/bench" }
 covalence-cas-memory = { path = "../../cas/memory" }
 covalence-git-object = { path = "../object", features = ["testing"] }
 hex = "0.4.3"
 sha2 = "0.11.0"
 tempfile = "3.27.0"
+
+[[bench]]
+name = "oracle"
+harness = false
+test = true
 
 [lints]
 workspace = true

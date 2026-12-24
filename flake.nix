@@ -11,7 +11,7 @@
       devShells = nixpkgs.lib.genAttrs systems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          python = pkgs.python313.withPackages (ps: [ ps.mypy ps.opentelemetry-sdk ps.pytest ]);
+          python = pkgs.python313.withPackages (ps: [ ps.mypy ps.opentelemetry-sdk ps.pytest ps.pytest-benchmark ]);
         in {
           default = assert pkgs.rustc.version == toolchain; pkgs.mkShell {
             packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer git fossil direnv python maturin lld nodejs osmium-tool pkg-config openssl rustup ];

@@ -13,6 +13,8 @@ python -I -m pip install -r /path/to/covalence/crates/python/requirements-test.t
 python -I -m pytest -c /path/to/covalence/crates/python/pyproject.toml /path/to/covalence/crates/python/tests
 ```
 
+`glu` also runs each of the [benchmarks](../benchmarks) once, without timing it.
+
 This suite needs no Cargo. The separate [SQLite interop lane](storage/README.md)
 requires an explicitly prebuilt native peer; `glu` builds it once before running
 `interop/`. Omitting or misnaming that peer fails the requested lane. Normal

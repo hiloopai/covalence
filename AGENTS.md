@@ -41,6 +41,9 @@ Documentation is public; write it for readers outside the team:
   `covalence/_native.pyi` repeats them word for word (a test checks this).
   Readers see `covalence.X`, never `covalence._native.X`.
 
+Benchmarks follow `docs/benchmarking.md`: Criterion in Rust, pytest-benchmark in
+Python, with store calls and bytes counted for each operation.
+
 Before handoff, run `./bin/glu ci` in the development environment. Test affected
 authority boundaries and process behavior, rather than adding tests of simple
 re-exports. Do not commit ignored `.context/` design files or generated artifacts.

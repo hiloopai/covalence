@@ -39,18 +39,13 @@ entire closure and its digests before publishing repository membership.
 
 ## Measuring amplification
 
-Run `cargo bench -p covalence-cas-oci-serve --bench shapes` for CSV from a
-loopback server with an in-memory CAS. Each case starts a fresh server and
-measures the upload separately:
+Run `cargo bench -p covalence-cas-oci-serve --bench shapes` to measure a
+loopback server with an in-memory CAS. Each case uploads or reads one of the
+[four shared workloads](https://github.com/hiloopai/covalence/blob/main/docs/benchmarking.md#shapes).
+Cold reads start a new server each time.
 
-- 1,000 full reads of a 128-byte blob.
-- 20 seeded random 64 KiB ranges over a 2 MiB blob.
-- One full read of a 16 MiB blob.
-- One 4 KiB range over a 1 MiB blob, cold and warm.
-
-Both range cases replay the same requests against the warm cache. `read_x`
-and `write_x` divide CAS bytes (including catalog blocks) by HTTP payload
-bytes uploaded or returned in that phase. A cold range can exceed 1× because
-verification reads the whole blob. `calls_per_request` counts CAS calls,
-not SQL statements or disk operations. Latency includes the client and
-response checks; only counts and bytes are used for regression tests.
+Amplification divides CAS bytes (including catalog blocks) by HTTP payload
+bytes uploaded or returned. A cold range can exceed 1× because verification
+reads the whole blob. `calls/op` counts CAS calls, not SQL statements or disk
+operations. Latency includes the client and response checks. Only counts and
+bytes are used for regression tests.

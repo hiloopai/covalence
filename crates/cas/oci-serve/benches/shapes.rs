@@ -1,101 +1,67 @@
 //! End-to-end loopback workloads. Times are descriptive, not test thresholds.
-use std::time::Instant;
+use std::{ops::Range, sync::Arc};
 
-use covalence_cas_bench::CountingCas;
-use covalence_lib_error::BoxError;
+use covalence_cas_bench::{
+    CountingCas, Shape, Suite, config,
+    criterion::{Criterion, criterion_group, criterion_main},
+};
 
 #[path = "../tests/support/mod.rs"]
 mod support;
-use support::{Fixture, RANDOM, Shape, payload, ranges};
+use support::Fixture;
 
-const SHAPES: [Shape; 4] = [
-    Shape {
-        name: "tiny",
-        size: 128,
-        requests: 1000,
-        range: None,
-    },
-    RANDOM,
-    Shape {
-        name: "fat",
-        size: 16 << 20,
-        requests: 1,
-        range: None,
-    },
-    Shape {
-        name: "cache",
-        size: 1 << 20,
-        requests: 1,
-        range: Some(4096),
-    },
-];
-
-fn measure<T>(
-    store: &CountingCas,
-    name: &str,
-    phase: &str,
-    requests: usize,
-    bytes: usize,
-    run: impl FnOnce() -> T,
-) -> T {
-    let start = Instant::now();
-    let result = run();
-    let ns = start.elapsed().as_nanos();
-    let io = store.take();
-    println!(
-        "{name},{phase},{requests},{bytes},{},{},{},{},{:.6},{:.6},{:.6}",
-        ns / requests as u128,
-        io.calls(),
-        io.bytes_read,
-        io.bytes_written,
-        io.calls() as f64 / requests as f64,
-        io.bytes_read as f64 / bytes as f64,
-        io.bytes_written as f64 / bytes as f64
-    );
-    result
+/// A server that holds one blob, and the path to that blob.
+fn serving(data: &[u8]) -> (Arc<CountingCas>, (Fixture, String)) {
+    let (registry, store) = Fixture::counted().unwrap();
+    let digest = registry.upload("bench", data, &[]);
+    (store, (registry, format!("/v2/bench/blobs/{digest}")))
 }
 
-fn main() -> Result<(), BoxError> {
-    println!(
-        "shape,phase,requests,logical_bytes,ns_per_request,calls,bytes_read,bytes_written,calls_per_request,read_x,write_x"
-    );
-    for Shape {
-        name,
-        size,
-        requests,
-        range,
-    } in SHAPES
-    {
-        let (registry, store) = Fixture::counted()?;
-        let data = payload(size);
-        let digest = measure(&store, name, "upload", 1, size, || {
+fn read(registry: &Fixture, path: &str, data: &[u8], windows: &[Range<usize>]) {
+    for window in windows {
+        if window.len() < data.len() {
+            registry.check_range(path, data, window.clone());
+            continue;
+        }
+        let mut reply = registry.call("GET", path, &[], b"");
+        assert_eq!(reply.status(), 200);
+        let body = reply
+            .body_mut()
+            .with_config()
+            .limit(data.len() as u64 + 1)
+            .read_to_vec()
+            .unwrap();
+        assert!(body == data);
+    }
+}
+
+fn shapes(criterion: &mut Criterion) {
+    let mut suite = Suite::new(criterion, "oci_serve");
+    for shape in Shape::ALL {
+        let (data, windows) = (shape.payload(), shape.windows());
+        let empty = || {
+            let (registry, store) = Fixture::counted().unwrap();
+            (store, registry)
+        };
+        suite.cold(shape.write("upload"), empty, |registry| {
             registry.upload("bench", &data, &[])
         });
-        let path = format!("/v2/bench/blobs/{digest}");
-        if let Some(len) = range {
-            let trace: Vec<_> = ranges(size, len, requests).collect();
-            for phase in ["cold", "warm"] {
-                measure(&store, name, phase, requests, requests * len, || {
-                    for window in &trace {
-                        registry.check_range(&path, &data, window.clone());
-                    }
-                });
-            }
-        } else {
-            measure(&store, name, "full", requests, requests * size, || {
-                for _ in 0..requests {
-                    let mut reply = registry.call("GET", &path, &[], b"");
-                    assert_eq!(reply.status(), 200);
-                    let body = reply
-                        .body_mut()
-                        .with_config()
-                        .limit(size as u64 + 1)
-                        .read_to_vec()
-                        .unwrap();
-                    assert!(body == data);
-                }
-            });
-        }
+        suite.cold(
+            shape.read("read_cold"),
+            || serving(&data),
+            |(registry, path)| read(registry, path, &data, &windows),
+        );
+        suite.warm(
+            shape.read("read_warm"),
+            || serving(&data),
+            |(registry, path)| read(registry, path, &data, &windows),
+        );
     }
-    Ok(())
 }
+
+criterion_group! {
+    name = benches;
+    config = config();
+    targets = shapes
+}
+criterion_main!(benches);

@@ -5,7 +5,6 @@ use covalence_cas_memory::MemoryCas;
 use covalence_cas_oci_serve::{Auth, RegistryServer};
 use covalence_cas_trait::Cas;
 use covalence_lib_error::BoxError;
-use covalence_lib_rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use covalence_oci_spec::Digest;
 use ureq::{
     Agent, Body,
@@ -84,32 +83,4 @@ impl Fixture {
         let body = reply.body_mut().read_to_vec().unwrap();
         assert!(body == bytes[range.clone()], "wrong bytes for {range:?}");
     }
-}
-
-pub(super) struct Shape {
-    pub(super) name: &'static str,
-    pub(super) size: usize,
-    pub(super) requests: usize,
-    pub(super) range: Option<usize>,
-}
-
-pub(super) const RANDOM: Shape = Shape {
-    name: "random",
-    size: 2 << 20,
-    requests: 20,
-    range: Some(64 << 10),
-};
-
-pub(super) fn payload(size: usize) -> Vec<u8> {
-    let mut bytes = vec![0; size];
-    StdRng::seed_from_u64(42).fill_bytes(&mut bytes);
-    bytes
-}
-
-pub(super) fn ranges(size: usize, len: usize, count: usize) -> impl Iterator<Item = Range<usize>> {
-    let mut rng = StdRng::seed_from_u64(206);
-    (0..count).map(move |_| {
-        let start = rng.random_range(0..=size - len);
-        start..start + len
-    })
 }

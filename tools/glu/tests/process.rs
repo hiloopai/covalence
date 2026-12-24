@@ -70,7 +70,7 @@ case "${0##*/}" in
       [ "$failed" = 0 ] || exit 101
     fi
     if [ "${1:-}" = metadata ]; then
-      printf '%s\n' '{"packages":[{"name":"public-crate","manifest_path":"/some path/public/Cargo.toml","publish":null},{"name":"private-crate","manifest_path":"/some path/private/Cargo.toml","publish":[]}]}'
+      printf '%s\n' '{"packages":[{"name":"public-crate","manifest_path":"/some path/public/Cargo.toml","publish":null,"targets":[{"name":"fast","kind":["bench"],"test":true},{"name":"study","kind":["bench"],"test":false},{"name":"api","kind":["test"],"test":true}]},{"name":"private-crate","manifest_path":"/some path/private/Cargo.toml","publish":[]}]}'
     fi
     if [ "${1:-}" = install ]; then
       while [ "$1" != --root ]; do shift; done
@@ -89,6 +89,9 @@ case "${0##*/}" in
     case "${7:-}" in
       */crates/python/tests)
         if [ "${GLU_TEST_PYTEST_FAIL:-0}" = 1 ]; then exit 28; fi
+        ;;
+      */crates/python/benchmarks)
+        if [ "$8 $9" != "-p benchmark" ] || [ "${GLU_TEST_BENCHMARK_FAIL:-0}" = 1 ]; then exit 31; fi
         ;;
       */crates/python/interop)
         printf '%s\n' "${COVALENCE_STORAGE_PEER:-}" > "$GLU_TEST_PEER_PATH"
@@ -464,6 +467,7 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
             "python",
             "python",
             "python",
+            "python",
             "cargo",
             "python",
             "node",
@@ -499,15 +503,16 @@ fn ci_builds_one_wheel_and_tests_an_isolated_install() {
         assert!(args.windows(2).any(|pair| pair == ["--features", codec]));
     }
     assert_eq!(args.iter().filter(|arg| *arg == "--isolated").count(), 1);
-    assert_eq!(args.iter().filter(|arg| *arg == "-I").count(), 8);
+    assert_eq!(args.iter().filter(|arg| *arg == "-I").count(), 9);
     assert!(args.iter().any(|arg| arg == "--require-hashes"));
     assert!(!args.iter().any(|arg| arg == "--clear"));
-    assert_eq!(args.iter().filter(|arg| *arg == "pytest").count(), 2);
+    assert_eq!(args.iter().filter(|arg| *arg == "pytest").count(), 3);
+    assert!(args.iter().any(|arg| arg == "--benchmark-disable"));
     assert_eq!(
         args.iter()
             .filter(|arg| arg.ends_with("crates/python/pyproject.toml"))
             .count(),
-        2
+        3
     );
     assert!(
         args.iter()
@@ -620,23 +625,62 @@ fn check_propagates_changelog_failure() {
 }
 
 #[test]
-fn changelog_checker_regression_cases() {
-    let output = Command::new("python3")
-        .args([
-            "-I",
-            "-B",
-            "-m",
-            "unittest",
-            "discover",
-            "-s",
-            "tools/glu",
-            "-p",
-            "test_changelog.py",
-        ])
-        .current_dir(root())
-        .output()
-        .unwrap();
+fn changelog_checker_and_benchmark_report_regression_cases() {
+    for cases in ["test_changelog.py", "test_bmf.py"] {
+        let output = Command::new("python3")
+            .args(["-I", "-B", "-m", "unittest", "discover", "-s", "tools/glu"])
+            .args(["-p", cases])
+            .current_dir(root())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn bench_runs_standard_benchmarks_and_merges_new_results() {
+    let fixture = Fixture::new("bench");
+    let results = fixture.dir.join("target/glu/bench");
+    fs::create_dir_all(&results).unwrap();
+    fs::write(results.join("stale"), "").unwrap();
+    let output = fixture.run(&["bench"]);
     assert!(output.status.success(), "{output:?}");
+    assert!(!results.join("stale").exists());
+    let commands = fixture.commands();
+    // The study is a benchmark that `cargo test` does not run.
+    assert_eq!(
+        commands[1],
+        "cargo bench --locked -p public-crate --bench fast -- --noplot"
+    );
+    assert!(commands[2].starts_with("maturin build ") && commands[2].ends_with(" --release"));
+    let (dir, root) = (results.display(), root());
+    let pytest = &commands[commands.len() - 2];
+    assert!(
+        pytest.ends_with(&format!(
+            "crates/python/benchmarks -p benchmark --benchmark-json {dir}/pytest.json"
+        )),
+        "{pytest}"
+    );
+    let report = commands.last().unwrap();
+    assert!(
+        report.contains("tools/glu/bmf.py")
+            && report.ends_with(&format!(
+                "--criterion {dir}/criterion --pytest {dir}/pytest.json --output {dir}/bmf.json"
+            )),
+        "{report}"
+    );
+    assert_eq!(fixture.cwds().last().unwrap(), &root);
+    for program in ["cargo", "maturin", "python"] {
+        let fixture = Fixture::new(&format!("bench-{program}"));
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_glu"))
+            .arg("bench")
+            .env("GLU_TEST_FAIL_PROGRAM", program)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert!(!fixture.args().iter().any(|arg| arg == "--output"));
+    }
 }
 
 #[test]
@@ -679,6 +723,7 @@ fn python_dependency_and_suite_failures_stop_before_interop_build() {
     for (name, variable, status) in [
         ("test_dependencies", "GLU_TEST_TEST_DEPS_FAIL", 27),
         ("pytest", "GLU_TEST_PYTEST_FAIL", 28),
+        ("benchmarks", "GLU_TEST_BENCHMARK_FAIL", 31),
         ("unittest", "GLU_TEST_UNITTEST_FAIL", 30),
     ] {
         let fixture = Fixture::new(name);

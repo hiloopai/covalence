@@ -1457,24 +1457,23 @@ then `covalence.instrument_telemetry()`.
   older test files still awaiting annotations.
 - Classes are named after the Rust types they wrap.
 
-### Benchmarking Prolly maps
+### Benchmarks
 
-From the repository root, with a virtual environment active, run
+`glu bench` times these with the Rust benchmarks. See the
+[benchmarking guide](https://github.com/hiloopai/covalence/blob/main/docs/benchmarking.md)
+for the measures and for how to run or add one.
 
-```sh
-./bin/glu build --release python
-python -m pip install --force-reinstall target/glu/wheels/covalence-*.whl
-python -I crates/python/benchmarks/prolly.py
-```
+- `python_client` reads and writes the four shared workloads through
+  `VerifiedCas` and `CachedCas`.
+- `python_prolly` edits and reads a map of 16,384 event links. It makes 64
+  evenly spaced replacements and 256-row scans. The `scan_diff` baseline scans
+  both maps with Python and assumes identical key sets.
+- Each edit starts with the old map in memory. Full builds use prepared sorted
+  rows.
 
-The benchmark checks results and reports 11 wall-clock samples per operation
-and their medians in nanoseconds, after one warm-up. It uses 16,384 event
-links, 64 evenly spaced replacements and 256-row scans. Each edit starts
-with the old map in memory. Full builds use prepared sorted rows. The diff
-baseline scans both maps with Python and assumes identical key sets.
-
-Cold runs reopen a read-only SQLite store containing only reachable blocks.
-Setup and copying are untimed. The OS page cache is left alone.
+The `cold` Prolly cases reopen a read-only SQLite store that contains only
+reachable blocks. Setup, copying and opening the store are untimed. The OS page
+cache is left alone.
 
 - `cold_verify` checks the tree. `cold_replay` also reads every row.
 - `cold_rebuild` reads every row and bulk-builds the map in fresh memory.

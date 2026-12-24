@@ -49,6 +49,7 @@ in CI.
 | --- | --- |
 | `glu build [--release] [rust\|python\|js\|proofs...]` | Build all project artifacts, or only the named families |
 | `glu test` | Run all project tests |
+| `glu bench` | Run the [benchmarks](docs/benchmarking.md) and write one report |
 | `glu check` | Check the changelog format, formatting and Clippy |
 | `glu fmt` | Format Rust sources |
 | `glu doc` | Build the Rust documentation, denying rustdoc warnings |

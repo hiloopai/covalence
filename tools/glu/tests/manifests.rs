@@ -1,6 +1,8 @@
 //! Member crates take each other by path alone, or through the workspace
 //! table. An exact version on a member's own path dependency stops resolving
 //! when the workspace version moves, as the port to a newer release does.
+//!
+//! Benchmarks set `test = true`, so that `cargo test` and `glu bench` run them.
 
 use std::{fs, path::Path};
 
@@ -50,5 +52,38 @@ fn members_do_not_pin_exact_versions_of_covalence_paths() {
         pinned.is_empty(),
         "exact versions on path dependencies:\n{}",
         pinned.join("\n")
+    );
+}
+
+/// Parameter studies with their own command line and output, which
+/// `glu bench` leaves out.
+const STUDIES: [&str; 1] = ["crates/sqlite/cas/benches/policies.rs"];
+
+#[test]
+fn benchmarks_are_standard() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    manifests(&root.join("crates"), &mut found);
+    let (mut standard, mut others) = (0, Vec::new());
+    for manifest in found {
+        let Ok(benches) = fs::read_dir(manifest.with_file_name("benches")) else {
+            continue;
+        };
+        let text = fs::read_to_string(&manifest).unwrap();
+        for bench in benches {
+            let bench = bench.unwrap().path();
+            let name = bench.file_stem().unwrap().to_str().unwrap();
+            let target = format!("[[bench]]\nname = \"{name}\"\nharness = false\ntest = true\n");
+            if text.contains(&target) {
+                standard += 1;
+            } else {
+                others.push(bench.strip_prefix(&root).unwrap().display().to_string());
+            }
+        }
+    }
+    assert!(standard > 1, "found only {standard} standard benchmarks");
+    assert_eq!(
+        others, STUDIES,
+        "a benchmark needs `harness = false` and `test = true`: see docs/benchmarking.md"
     );
 }

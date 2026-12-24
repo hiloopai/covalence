@@ -34,6 +34,8 @@ enum Task {
     },
     /// Run all project tests.
     Test,
+    /// Run the benchmarks and write one report to `target/glu/bench/bmf.json`.
+    Bench,
     /// Check the changelog, formatting and Rust workspace lints.
     Check,
     /// Format Rust sources.
@@ -199,7 +201,9 @@ fn build_python(release: bool) -> Result<(), Error> {
     subprocess("maturin", "maturin", args, &root())
 }
 
-fn test_python() -> Result<(), Error> {
+/// Installs the built wheel and the test requirements in a new virtual
+/// environment. Returns its interpreter and directory.
+fn install_python() -> Result<(PathBuf, PathBuf), Error> {
     let wheels = fs::read_dir(artifacts().join("wheels"))
         .context(FilesystemSnafu)?
         .collect::<Result<Vec<_>, _>>()
@@ -224,7 +228,8 @@ fn test_python() -> Result<(), Error> {
             "-I",
             "-c",
             "from importlib.util import find_spec; import sys; \
-             sys.exit(not (sys.prefix == sys.base_prefix and find_spec('pytest') and find_spec('mypy')))",
+             sys.exit(not (sys.prefix == sys.base_prefix and \
+             all(map(find_spec, ('pytest', 'mypy', 'pytest_benchmark')))))",
         ])
         .current_dir(root())
         .status()
@@ -273,7 +278,17 @@ fn test_python() -> Result<(), Error> {
                 .current_dir(&venv),
         )?;
     }
+    Ok((python, venv))
+}
+
+fn test_python() -> Result<(), Error> {
+    let (python, venv) = install_python()?;
     run_command("Python tests", &mut pytest_command(&python, &venv, "tests"))?;
+    // Run each benchmark once, without timing it.
+    run_command(
+        "Python benchmark tests",
+        benchmark_command(&python, &venv).arg("--benchmark-disable"),
+    )?;
     run_command(
         "Python unittest discovery",
         Command::new(&python)
@@ -296,6 +311,72 @@ fn pytest_command(python: &Path, cwd: &Path, suite: &str) -> Command {
         .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
         .current_dir(cwd);
     command
+}
+
+/// Runs the Python benchmarks with the pytest-benchmark plugin.
+fn benchmark_command(python: &Path, cwd: &Path) -> Command {
+    let mut command = pytest_command(python, cwd, "benchmarks");
+    command.args(["-p", "benchmark"]);
+    command
+}
+
+/// Runs the standard Rust and Python benchmarks, then merges their results.
+/// A Rust benchmark is standard if `cargo test` runs it too (`test = true`).
+fn bench() -> Result<(), Error> {
+    let results = artifacts().join("bench");
+    if results.exists() {
+        fs::remove_dir_all(&results).context(FilesystemSnafu)?;
+    }
+    fs::create_dir_all(results.join("criterion")).context(FilesystemSnafu)?;
+    // Each benchmark runs in its package's directory, so needs a full path.
+    let results = fs::canonicalize(&results).context(FilesystemSnafu)?;
+    let criterion = results.join("criterion");
+    let mut command = cargo_command();
+    command.args(["bench", "--locked"]);
+    for package in workspace_metadata()?.packages {
+        for target in package.targets {
+            if target.test && target.kind.iter().any(|kind| kind == "bench") {
+                command.args(["-p", &package.name, "--bench", &target.name]);
+            }
+        }
+    }
+    timed("run Rust benchmarks", || {
+        run_command(
+            "Rust benchmarks",
+            command
+                .args(["--", "--noplot"])
+                .env("CRITERION_HOME", &criterion),
+        )
+    })?;
+
+    timed("build Python wheel", || build_python(true))?;
+    let (python, venv) = install_python()?;
+    let pytest = results.join("pytest.json");
+    timed("run Python benchmarks", || {
+        run_command(
+            "Python benchmarks",
+            benchmark_command(&python, &venv)
+                .arg("--benchmark-json")
+                .arg(&pytest),
+        )
+    })?;
+
+    let report = results.join("bmf.json");
+    run_command(
+        "Benchmark report",
+        Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(root().join("tools/glu/bmf.py"))
+            .arg("--criterion")
+            .arg(&criterion)
+            .arg("--pytest")
+            .arg(&pytest)
+            .arg("--output")
+            .arg(&report)
+            .current_dir(root()),
+    )?;
+    eprintln!("glu: wrote {}", report.display());
+    Ok(())
 }
 
 fn test_storage_interop(python: &Path, cwd: &Path) -> Result<(), Error> {
@@ -687,9 +768,21 @@ struct PackageMetadata {
     name: String,
     manifest_path: String,
     publish: Option<Vec<String>>,
+    #[serde(default)]
+    targets: Vec<TargetMetadata>,
 }
 
-fn package() -> Result<(), Error> {
+#[derive(covalence_lib_serde::Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde")]
+struct TargetMetadata {
+    name: String,
+    kind: Vec<String>,
+    /// Whether `cargo test` runs the target.
+    #[serde(default)]
+    test: bool,
+}
+
+fn workspace_metadata() -> Result<WorkspaceMetadata, Error> {
     let output = cargo_command()
         .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
         .output()
@@ -701,8 +794,11 @@ fn package() -> Result<(), Error> {
             status: output.status,
         });
     }
-    let metadata: WorkspaceMetadata =
-        serde_json::from_slice(&output.stdout).context(MetadataSnafu)?;
+    serde_json::from_slice(&output.stdout).context(MetadataSnafu)
+}
+
+fn package() -> Result<(), Error> {
+    let metadata = workspace_metadata()?;
 
     // Dry-run verification can resolve already published versions. Patch those
     // dependencies to the checkout so the tarballs are checked together.
@@ -881,7 +977,10 @@ fn test() -> Result<(), Error> {
 fn run(task: Task) -> Result<(), Error> {
     // Coordinate the wheel, the JavaScript package, the installed tools and
     // the test environment across simultaneous glu tasks.
-    let _lock = if matches!(&task, Task::Build { .. } | Task::Test | Task::Ci { .. }) {
+    let _lock = if matches!(
+        &task,
+        Task::Build { .. } | Task::Test | Task::Bench | Task::Ci { .. }
+    ) {
         Some(artifact_lock()?)
     } else {
         None
@@ -889,6 +988,7 @@ fn run(task: Task) -> Result<(), Error> {
     match task {
         Task::Build { release, only } => build(release, &only),
         Task::Test => test(),
+        Task::Bench => bench(),
         Task::Check => check(),
         Task::Fmt => cargo(["fmt", "--all"]),
         Task::Doc => doc(),
