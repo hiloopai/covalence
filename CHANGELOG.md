@@ -15,10 +15,15 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.22] - 2026-12-24
+
+See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.22)
+for Python wheels and the source distribution.
+
 ### Added
 
-- Rust, Python and JavaScript can read byte ranges of chunked files. Opt into a v2 manifest to fetch only the blocks a range touches. Writes still default to v1 for older readers.
-- `Docker` sandboxes accept `cap_add` in Rust and Python, so an entrypoint can start as root and change user with `SETUID` and `SETGID`. Containers still have no Linux capabilities by default, and only those Docker gives by default can be added.
+- Rust, Python and JavaScript can read byte ranges of chunked files. Rust `ChunkedFile` provides `read_range` and `read_range_async`. A v2 manifest records `block_size` so readers fetch only the blocks a range touches. Writes still default to v1 for older readers.
+- The Docker provider for the shared sandbox API accepts `cap_add` in Rust and Python, so an entrypoint can start as root and change user with `SETUID` and `SETGID`. Containers still have no Linux capabilities by default, and only those Docker gives by default can be added.
 - Rust `covalence-cas-refs` names the current root of immutable data. `Refs` creates, moves and deletes a name only if it is in the state that the caller expects, and never uses a version twice. It has stores in memory, SQLite and S3, and one test suite that you can copy for your own.
 - Python `covalence.refs` has the same stores and contract. Any object with the same methods is a store too.
 - Python `covalence.cas.AsyncCas` awaits the verified reads of any store or client without blocking the event loop. It limits how many calls run at once, and `run` awaits other blocking calls under the same limit.
@@ -34,9 +39,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python `covalence.repo` has the same repositories, digest and name checks.
 - `Cas::erase` (`Cas.erase` in Python) removes the bytes of blocks from a store for good, for records that must not be kept. It refuses blocks that a scope or reader still holds. Memory, SQLite and key-value stores over memory or S3 support it.
 - Rust `Kv::erase` and `VersionedS3::erase` delete every version of an S3 object and its delete markers.
+- [`glu bench`](docs/benchmarking.md) runs Criterion for Rust and pytest-benchmark for Python. The report shows latency, throughput, store calls and read and write amplification (bytes moved per payload byte). Tests limit store calls and bytes to catch regressions.
 
 ### Changed
 
+- SQLite named refs group concurrent writes into commits and use separate connections for reads. Listing names on S3 now reads refs in parallel.
 - `KvCas` (`Cas.kv` in Python) over S3 makes up to 16 requests at once for `get_many`, `put_many` and `missing`, rather than one. `S3Kv::concurrency` and `Kv.s3(concurrency=...)` set how many. Writes still go one at a time in a store with an upload budget.
 - S3 requests wait a random time before they are tried again, up to the earlier fixed one, so that clients that S3 slows down together do not return together.
 
@@ -1013,7 +1020,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.21...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.22...HEAD
+[0.1.0-dev.22]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.21...python-v0.1.0-dev.22
 [0.1.0-dev.21]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.20...python-v0.1.0-dev.21
 [0.1.0-dev.20]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.19...python-v0.1.0-dev.20
 [0.1.0-dev.19]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.18...python-v0.1.0-dev.19

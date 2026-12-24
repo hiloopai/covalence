@@ -6,7 +6,7 @@ A content identifier (CID) binds a codec and hash to bytes. The request and resu
 
 ## Export contract
 
-The reference module is a core WebAssembly module for `wasm32-unknown-unknown`. Its raw/SHA-256 CID is `bafkreihgdm5x5g5tli6anegxin2cxb7grbkqjso7a3baspjf7edz3ph2om`. The host checks those bytes before compilation. Every instance has zero imports, one memory and a fresh proof store. The verifier retains the compiled code and locally admitted root CIDs between calls.
+The reference module is a core WebAssembly module for `wasm32-unknown-unknown`. Its raw/SHA-256 CID is `bafkreibduymf5h4d6s6totj3lkw7kd3cuujijj56on5g3piaifmfgn7muu`. The host checks those bytes before compilation. Every instance has zero imports, one memory and a fresh proof store. The verifier retains the compiled code and locally admitted root CIDs between calls.
 
 | Export | Input | Completed result |
 | --- | --- | --- |
