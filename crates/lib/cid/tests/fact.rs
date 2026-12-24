@@ -40,6 +40,21 @@ fn checks_bytes() {
 }
 
 #[test]
+fn only_an_exact_copy_can_replace_the_backing_buffer() {
+    let fact = Fact::<Blake3>::of(HELLO);
+    let copy = Bytes::copy_from_slice(&HELLO);
+    let moved = fact.clone().with_bytes(copy.clone()).unwrap();
+    assert_eq!(moved, fact);
+    assert_eq!(moved.bytes().as_ptr(), copy.as_ptr());
+    for bytes in ["hell", "hellp", "hello!"] {
+        assert!(matches!(
+            fact.clone().with_bytes(bytes.into()),
+            Err(Error::Mismatch)
+        ));
+    }
+}
+
+#[test]
 fn ignores_the_codec() {
     let digest = HashFn::Blake3.digest(&HELLO);
     let cid = Cid32::new(

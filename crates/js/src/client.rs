@@ -1,6 +1,8 @@
 //! Web streams and JavaScript options for the shared block client.
 
-use covalence_cas_client::{BlockWalk, ChunkedFile, VerifiedCas, WalkError, aget_drisl, file};
+use covalence_cas_client::{
+    BlockWalk, ChunkedFile, FactCache, VerifiedCas, WalkError, aget_drisl, file,
+};
 use covalence_cas_trait::{AsyncPutDrisl, Cas as _};
 use covalence_lib_dasl::DecodeProfile;
 use futures_util::stream::try_unfold;
@@ -50,7 +52,7 @@ fn walk_error(error: WalkError) -> JsValue {
 impl Cas {
     /// Return a client with a fresh private block cache and optional TTL in seconds.
     ///
-    /// Hits verify bytes but bypass current host permissions and availability.
+    /// Hits reuse verified bytes but bypass current host permissions and availability.
     /// Use the original client to require a fresh upstream read.
     #[wasm_bindgen(js_name = withCache)]
     pub fn with_cache(
@@ -60,7 +62,7 @@ impl Cas {
     ) -> Result<Cas, JsValue> {
         let origin = self.origin.clone();
         let blocks = VerifiedCas::new(origin.clone())
-            .with_cache(cache::memory(budget, ttl)?)
+            .with_cache(FactCache(cache::memory(budget, ttl)?))
             .into_dyn();
         Ok(Cas { origin, blocks })
     }

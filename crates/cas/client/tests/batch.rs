@@ -12,11 +12,16 @@ fn staged_blocks_are_private_until_flush() -> Result<(), Error> {
     let typed: Cid = writer.put_bdasl(vec![1].into())?.into();
     let second = writer.put(vec![2].into())?;
     assert_eq!(writer.get(&typed)?.unwrap(), writer.get(&raw)?.unwrap());
+    assert_eq!(
+        writer.get_retained_fact(&typed, 1)?.unwrap().claim(),
+        &typed
+    );
     assert!(reader.get(&typed)?.is_none());
     assert!(reader.get(&second)?.is_none());
     let excess = writer.put("".into())?;
     assert!(reader.has(&excess)?);
     assert_eq!(writer.flush()?, 2);
+    assert!(writer.get_retained_fact(&typed, 1)?.is_none());
     assert!(reader.has(&typed)?);
     assert!(reader.has(&second)?);
     assert_eq!(writer.flush()?, 0);

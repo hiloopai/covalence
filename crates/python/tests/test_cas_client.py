@@ -1,8 +1,10 @@
 """Composition and schema boundaries of the synchronous CAS clients."""
 
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 import pytest
@@ -426,3 +428,50 @@ def test_cold_file_ranges_do_not_fetch_neighboring_blocks() -> None:
     origin.points.clear()
     assert legacy.read_range(origin, size, size + 1) == b"\x01"
     assert origin.points == keys[:2]
+
+
+def test_warm_hits_reuse_the_verified_python_buffer_until_replaced() -> None:
+    upstream = Cas.memory()
+    data = bytes(range(256)) * 4096
+    key = upstream.put(data)
+    alias = Cid.of(data, codec="drisl")
+    cache = MemoryLruCache[Cid, bytes](len(data))
+    client = CachedCas(cache, upstream)
+    cold = client.get(alias)
+    assert cold == data
+    assert client.get(key) is cold
+    assert client.get(alias) is cold
+    assert all(x is cold for x in client.get_many([key, alias], max_bytes=2 * len(data)))
+    stats = cache.stats()
+    assert (stats.hits, stats.misses, stats.weight) == (4, 1, len(data))
+    assert cache[key] is cold
+
+    # Replacing a verified entry through the public mapping drops its proof.
+    cache[key] = data[:-1] + b"!"
+    with pytest.raises(IntegrityError):
+        client.get(alias)
+    with pytest.raises(IntegrityError):
+        client.get_many([key], max_bytes=len(data))
+    cache.clear()
+    assert client.get(key) == data
+
+
+def test_warm_fact_does_not_admit_records_under_another_profile() -> None:
+    client = CachedCas(MemoryLruCache[Cid, bytes](1024), Cas.memory())
+    record = Record(Cid.of(b"parent"))
+    key = put_typed(client, record, profile="bdasl")
+    assert get_typed(client, key, Record) == record
+    with pytest.raises(IntegrityError):
+        get_typed(client, key, Record, profile="strict")
+
+
+def test_persistent_cache_checks_bytes_again_after_a_good_hit(tmp_path: Path) -> None:
+    path = tmp_path / "cache.db"
+    client = CachedCas(Cas.sqlite(str(path)), Cas.memory())
+    key = client.put(b"one")
+    assert client.get(key) == b"one"
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE blobs SET data = ?", (b"two",))
+    db.close()
+    with pytest.raises(IntegrityError):
+        client.get(key)

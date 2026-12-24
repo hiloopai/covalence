@@ -1608,6 +1608,7 @@ dependencies = [
  "covalence-cas-memory",
  "covalence-cas-trait",
  "covalence-cas-xorb",
+ "covalence-lib-cache",
  "covalence-lib-cid",
  "covalence-lib-dasl",
  "covalence-lib-data",

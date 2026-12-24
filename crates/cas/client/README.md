@@ -11,7 +11,7 @@ them with a codec. [DASL](https://dasl.ing/) describes linked values.
 ## Store a chunked file
 
 ```rust
-use covalence_cas_client::{BlockWalk, ChunkedFile, VerifiedCas, get_drisl};
+use covalence_cas_client::{BlockWalk, ChunkedFile, FactCache, VerifiedCas, get_drisl};
 use covalence_cas_memory::MemoryCas;
 use covalence_cas_trait::PutDrisl;
 use covalence_lib_cache::MemoryLruCache;
@@ -19,7 +19,7 @@ use covalence_lib_cid::Sha256;
 use covalence_lib_dasl::DecodeProfile;
 
 let client = VerifiedCas::new(MemoryCas::default())
-    .with_cache(MemoryLruCache::new(1024, None));
+    .with_cache(FactCache(MemoryLruCache::new(1024, None)));
 let mut data = &b"abcabc"[..];
 let sha256 = *Sha256::of(data).digest();
 let file = ChunkedFile::store(&client, &mut data, 6, sha256, 3)?;
@@ -49,6 +49,8 @@ assert!(graph.next_block(&client)?.is_none());
 - [`VerifiedCas`] checks each read and each raw BLAKE3 write receipt.
   It forwards a batch of writes together and verifies the complete list
   of receipts in input order before filling the cache.
+  Wrap an in-memory cache in [`FactCache`] to reuse immutable verified
+  blocks. Byte-only caches require a fresh digest check on every hit.
   Give each upstream authority its own cache. A hit bypasses fresh
   upstream access and availability checks. Use [`StoreCache`] for
   a writable local store such as SQLite.

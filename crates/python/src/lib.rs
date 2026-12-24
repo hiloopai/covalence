@@ -1621,7 +1621,9 @@ impl PyCas {
         #[pyo3(from_py_with = count)] max_bytes: u64,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let span = || operation!("cas.get_many", CAS);
-        clients::get_many(py, span, cids, |keys| self.inner.get_facts(keys, max_bytes))
+        clients::get_many(py, span, cids, None, |keys| {
+            self.inner.get_facts(keys, max_bytes)
+        })
     }
 
     /// Whether the store holds bytes for `cid`, without checking their integrity.

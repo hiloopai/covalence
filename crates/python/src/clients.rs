@@ -24,7 +24,7 @@ use crate::{
     telemetry::{provider, run},
 };
 
-fn client_error(source: PyErr) -> Error {
+pub(super) fn client_error(source: PyErr) -> Error {
     Error::Backend {
         source: Box::new(source),
     }
@@ -213,6 +213,7 @@ pub(crate) fn get_many<'py>(
     py: Python<'py>,
     span: impl FnOnce() -> Operation,
     cids: Vec<PyRef<'_, PyCid>>,
+    memory: Option<&PyMemoryLruCache>,
     read: impl FnOnce(&[Cid]) -> Result<Vec<Option<Fact>>, Error> + Send,
 ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
     let keys = cids
@@ -229,8 +230,18 @@ pub(crate) fn get_many<'py>(
     )?;
     Ok(facts
         .into_iter()
-        .map(|fact| fact.map(|f| PyBytes::new(py, f.bytes())))
+        .map(|fact| fact.map(|f| export(py, memory, &f)))
         .collect())
+}
+
+fn export<'py>(
+    py: Python<'py>,
+    memory: Option<&PyMemoryLruCache>,
+    fact: &Fact,
+) -> Bound<'py, PyBytes> {
+    memory
+        .and_then(|cache| cache.export(py, fact))
+        .unwrap_or_else(|| PyBytes::new(py, fact.bytes()))
 }
 
 /// Use native handles directly. Honor overrides on Python subclasses.
@@ -244,7 +255,7 @@ pub(crate) fn store(client: Bound<'_, PyAny>) -> Arc<dyn Cas> {
             .cast::<PyVerifiedCas>()
             .expect("native client")
             .get()
-            .0
+            .store
             .clone()
     } else {
         Arc::new(PythonClient(client.unbind()))
@@ -271,15 +282,27 @@ impl BlockCache for PythonClient {
     }
 }
 
-struct MemoryCache(Py<PyMemoryLruCache>);
+struct MemoryCache(Arc<Py<PyMemoryLruCache>>);
 
 impl BlockCache for MemoryCache {
     fn lookup(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
-        self.0.get().get_block((*key).into()).map_err(client_error)
+        Ok(self.lookup_fact(key)?.map(|f| f.bytes().clone()))
+    }
+
+    fn lookup_fact(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        self.0.get().get_block(key)
+    }
+
+    fn retained_fact(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        Ok(self.0.get().retained_block(key))
     }
 
     fn fill(&self, key: &Cid, bytes: Bytes) -> Result<(), Error> {
-        self.0.get().set_block((*key).into(), bytes);
+        self.fill_fact(Fact::new(*key, bytes)?)
+    }
+
+    fn fill_fact(&self, fact: Fact) -> Result<(), Error> {
+        self.0.get().set_block(fact);
         Ok(())
     }
 }
@@ -287,20 +310,32 @@ impl BlockCache for MemoryCache {
 /// Check a client's write receipts and the bytes of every read.
 #[pyclass(frozen, subclass, name = "VerifiedCas", module = "covalence.cas")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
-struct PyVerifiedCas(Arc<dyn Cas>);
+struct PyVerifiedCas {
+    store: Arc<dyn Cas>,
+    memory: Option<Arc<Py<PyMemoryLruCache>>>,
+}
+
+impl PyVerifiedCas {
+    fn memory(&self) -> Option<&PyMemoryLruCache> {
+        self.memory.as_ref().map(|cache| cache.get())
+    }
+}
 
 #[pymethods]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl PyVerifiedCas {
     #[new]
     fn new(client: Bound<'_, PyAny>) -> Self {
-        Self(VerifiedCas::new(store(client)).into_dyn())
+        Self {
+            store: VerifiedCas::new(store(client)).into_dyn(),
+            memory: None,
+        }
     }
 
     /// Store data and require its exact raw BLAKE3 write receipt.
     #[pyo3(signature=(data, /))]
     fn put(slf: &Bound<'_, Self>, data: PyBackedBytes) -> PyResult<PyCid> {
-        let (py, store) = (slf.py(), &slf.get().0);
+        let (py, store) = (slf.py(), &slf.get().store);
         let span = operation!("cas.put", provider(slf));
         span.bytes(data.len() as u64);
         let put = || {
@@ -314,15 +349,15 @@ impl PyVerifiedCas {
     /// Verify returned bytes against the requested CID, or return None.
     #[pyo3(signature=(cid, /))]
     fn get<'py>(slf: &Bound<'py, Self>, cid: &PyCid) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let (py, store) = (slf.py(), &slf.get().0);
+        let (py, store) = (slf.py(), &slf.get().store);
         let key = cid.key()?;
         let data = run(
             py,
             operation!("cas.get", provider(slf)),
-            || py.detach(|| store.get(&key)).map_err(cas_error),
-            |span, data| span.block(data.as_ref().map(|data| data.len() as u64)),
+            || py.detach(|| store.get_fact(&key)).map_err(cas_error),
+            |span, data| span.block(data.as_ref().map(|data| data.bytes().len() as u64)),
         )?;
-        Ok(data.map(|bytes| PyBytes::new(py, &bytes)))
+        Ok(data.map(|fact| export(py, slf.get().memory(), &fact)))
     }
     /// Read verified blocks in order, returning None for missing entries.
     ///
@@ -340,10 +375,12 @@ impl PyVerifiedCas {
         if !slf.is_exact_instance_of::<Self>() && !slf.is_exact_instance_of::<PyCachedCas>() {
             // An inherited batch method must respect a subclass's get implementation.
             let client = PythonClient(slf.clone().into_any().unbind());
-            return get_many(slf.py(), span, cids, |keys| client.singles(keys, max_bytes));
+            return get_many(slf.py(), span, cids, None, |keys| {
+                client.singles(keys, max_bytes)
+            });
         }
-        let store = &slf.get().0;
-        get_many(slf.py(), span, cids, |keys| {
+        let store = &slf.get().store;
+        get_many(slf.py(), span, cids, slf.get().memory(), |keys| {
             store.get_facts(keys, max_bytes)
         })
     }
@@ -367,18 +404,23 @@ impl PyCachedCas {
         upstream: Bound<'_, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let client = VerifiedCas::new(store(upstream));
+        let mut memory = None;
         let cached = if cache.is_exact_instance_of::<PyMemoryLruCache>()
             || cache.is_exact_instance_of::<PyNoopCache>()
         {
-            client
-                .with_cache(MemoryCache(cache.cast_into()?.unbind()))
-                .into_dyn()
+            let handle = Arc::new(cache.cast_into()?.unbind());
+            memory = Some(handle.clone());
+            client.with_cache(MemoryCache(handle)).into_dyn()
         } else if cache.hasattr("set")? {
             client.with_cache(PythonClient(cache.unbind())).into_dyn()
         } else {
             client.with_cache(StoreCache(store(cache))).into_dyn()
         };
-        Ok(PyClassInitializer::from(PyVerifiedCas(cached)).add_subclass(Self))
+        Ok(PyClassInitializer::from(PyVerifiedCas {
+            store: cached,
+            memory,
+        })
+        .add_subclass(Self))
     }
 }
 

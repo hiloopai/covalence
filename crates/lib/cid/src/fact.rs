@@ -200,6 +200,12 @@ impl Fact<Blake3> {
 /// A fact about a CID depends only on its hash function and digest, so it
 /// holds in any storage that holds the CID, and for any codec.
 impl<S: CidFormat> Fact<Cid<S>> {
+    /// Move the proof to an immutable copy, rejecting different bytes with [`Error::Mismatch`].
+    pub fn with_bytes(self, bytes: Bytes) -> Result<Self, Error> {
+        ensure!(self.bytes == bytes, MismatchSnafu);
+        Ok(Self { bytes, ..self })
+    }
+
     /// The same fact in storage `T`, or [`Error::Unsupported`] if `T` does
     /// not hold the CID.
     pub fn cast<T: CidFormat>(self) -> Result<Fact<Cid<T>>, Error> {

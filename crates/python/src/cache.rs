@@ -7,8 +7,10 @@ use std::{
     time::Duration,
 };
 
+use covalence_cas_client::cache_key;
+use covalence_cas_trait::Error;
 use covalence_lib_cache::{Cache, MemoryLruCache};
-use covalence_lib_cid::Cid64;
+use covalence_lib_cid::{Cid, Cid64, Fact};
 use covalence_lib_data::Bytes;
 use covalence_lib_python::pyo3::{
     PyTraverseError, PyVisit,
@@ -18,7 +20,7 @@ use covalence_lib_python::pyo3::{
     types::{PyByteArray, PyBytes, PyMemoryView},
 };
 
-use crate::{PyCid, count, errors::Class, fail, raise_as};
+use crate::{PyCid, clients::client_error, count, errors::Class, fail, raise_as};
 
 // Python equality can fail, release the GIL or reenter the cache. Resolve
 // collisions before taking the LRU lock. Interned handles live only as long
@@ -64,14 +66,46 @@ enum Key {
 
 #[derive(Clone)]
 enum Entry {
-    Block(Bytes),
+    Block(Arc<Mutex<Block>>),
     Object(Arc<Py<PyAny>>),
+}
+
+// Rust-only reads (including chunk ranges) need no Python allocation. On
+// first export, let the fact share the immutable Python allocation instead
+// of keeping a second payload outside the LRU budget.
+struct Block {
+    fact: Fact,
+    exported: Option<Py<PyBytes>>,
+}
+
+impl Block {
+    fn export<'py>(block: &Mutex<Self>, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let fact = {
+            let entry = block.lock().unwrap();
+            if let Some(bytes) = &entry.exported {
+                return bytes.bind(py).clone();
+            }
+            entry.fact.clone()
+        };
+        let bytes = PyBytes::new(py, fact.bytes());
+        let owner = Bytes::from_owner(PyBackedBytes::from(bytes.clone()));
+        let fact = fact.with_bytes(owner).expect("exact Python copy");
+        let old = std::mem::replace(
+            &mut *block.lock().unwrap(),
+            Self {
+                fact,
+                exported: Some(bytes.clone().unbind()),
+            },
+        );
+        drop(old);
+        bytes
+    }
 }
 
 impl Entry {
     fn object(self, py: Python<'_>) -> Py<PyAny> {
         match self {
-            Self::Block(data) => PyBytes::new(py, &data).into_any().unbind(),
+            Self::Block(block) => Block::export(&block, py).into_any().unbind(),
             Self::Object(obj) => obj.clone_ref(py),
         }
     }
@@ -173,24 +207,55 @@ impl PyMemoryLruCache {
         }
     }
 
-    pub(crate) fn get_block(&self, key: Cid64) -> PyResult<Option<Bytes>> {
-        match self.inner.get(&Key::Cid(key)) {
-            Some(Entry::Block(data)) => Ok(Some(data)),
-            Some(Entry::Object(obj)) => Python::attach(|py| {
-                let data = obj.bind(py);
-                if !data.is_instance_of::<PyBytes>() {
-                    return Err(raise_as(Class::Integrity, "expected cached bytes"));
-                }
-                Ok(Some(Bytes::from_owner(data.extract::<PyBackedBytes>()?)))
-            }),
+    pub(crate) fn get_block(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        match self.inner.get(&Key::Cid((*key).into())) {
+            Some(Entry::Block(block)) => Ok(Some(block.lock().unwrap().fact.clone())),
+            // Public mapping writes are not evidence, even after a verified hit.
+            Some(Entry::Object(obj)) => {
+                let data = Python::attach(|py| {
+                    let data = obj.bind(py);
+                    if !data.is_instance_of::<PyBytes>() {
+                        return Err(raise_as(Class::Integrity, "expected cached bytes"));
+                    }
+                    Ok(data.extract::<PyBackedBytes>()?)
+                })
+                .map_err(client_error)?;
+                Ok(Some(Fact::new(*key, Bytes::from_owner(data))?))
+            }
             None => Ok(None),
         }
     }
 
-    pub(crate) fn set_block(&self, key: Cid64, data: Bytes) {
-        let cost = data.len();
+    pub(crate) fn retained_block(&self, key: &Cid) -> Option<Fact> {
+        let Entry::Block(block) = self.inner.get(&Key::Cid((*key).into()))? else {
+            return None;
+        };
+        Some(block.lock().unwrap().fact.clone())
+    }
+
+    pub(crate) fn set_block(&self, fact: Fact) {
+        let key = Key::Cid((*fact.claim()).into());
+        let cost = fact.bytes().len();
+        let block = Block {
+            fact,
+            exported: None,
+        };
         self.inner
-            .set(Key::Cid(key), Entry::Block(data), cost, None);
+            .set(key, Entry::Block(Arc::new(Mutex::new(block))), cost, None);
+    }
+
+    pub(crate) fn export<'py>(&self, py: Python<'py>, fact: &Fact) -> Option<Bound<'py, PyBytes>> {
+        // A racing replacement or eviction must not change a completed read.
+        // Only reuse the exact immutable buffer verified by this operation.
+        let key = Key::Cid(cache_key(fact.claim()).into());
+        let Entry::Block(block) = self.inner.peek(&key)? else {
+            return None;
+        };
+        let same = std::ptr::eq::<[u8]>(
+            block.lock().unwrap().fact.bytes().as_ref(),
+            fact.bytes().as_ref(),
+        );
+        same.then(|| Block::export(&block, py))
     }
 }
 

@@ -15,6 +15,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Fixed
+
+- Python `CachedCas` with `MemoryLruCache` no longer hashes and copies a whole block on every warm read. JavaScript `withCache` and Rust `VerifiedCas` with the new `FactCache` adapter also reuse verified blocks. Byte-only caches still check each hit.
+
 ## [0.1.0-dev.22] - 2026-12-24
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.22)

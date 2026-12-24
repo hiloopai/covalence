@@ -15,7 +15,7 @@ pub use traced::Traced;
 pub use walk::{BlockWalk, WalkError};
 
 use covalence_cas_trait::{
-    AsyncGet, AsyncGetExt, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Put,
+    AsyncGet, AsyncGetExt, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Key, Put,
 };
 use covalence_lib_cache::{Cache, NoopCache};
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, Fact};
@@ -41,12 +41,23 @@ pub fn put_many_verified(
     blocks: Vec<Bytes>,
 ) -> Result<Vec<Blake3>, Error> {
     let expected: Vec<_> = blocks.iter().map(|block| Blake3::of(block)).collect();
+    check_receipts(store, blocks, expected.iter().copied())?;
+    Ok(expected)
+}
+
+fn check_receipts(
+    store: &(impl Put + ?Sized),
+    blocks: Vec<Bytes>,
+    expected: impl ExactSizeIterator<Item = Blake3>,
+) -> Result<(), Error> {
     let receipts = store.put_many(blocks)?;
     if receipts.len() != expected.len() {
         return Err(Error::Mismatch);
     }
-    let pairs = expected.into_iter().zip(receipts);
-    pairs.map(|(cid, actual)| receipt(cid, actual)).collect()
+    for (cid, actual) in expected.zip(receipts) {
+        receipt(cid, actual)?;
+    }
+    Ok(())
 }
 
 /// Store bytes asynchronously and require their exact raw BLAKE3 receipt.
@@ -55,9 +66,20 @@ pub async fn aput_verified(store: &(impl AsyncPut + ?Sized), data: Bytes) -> Res
     receipt(*fact.claim(), store.aput_fact(fact.widen()).await?)
 }
 
+#[cfg(test)]
+thread_local! {
+    static CACHE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_cached_bytes(key: &Cid, bytes: Bytes) -> Result<Fact, Error> {
+    #[cfg(test)]
+    CACHE_HASHES.set(CACHE_HASHES.get() + 1);
+    Ok(Fact::new(*key, bytes)?)
+}
+
 /// A fallible local block cache, private to one upstream authority.
 ///
-/// Any [`Cache`] of CIDs and bytes implements this trait. Both operations
+/// Any [`Cache`] of CIDs and bytes implements this trait. All operations
 /// are synchronous even for an asynchronous upstream.
 pub trait BlockCache: MaybeSend + MaybeSync {
     /// Look up bytes to be verified by the caller. Only a miss returns None.
@@ -65,6 +87,24 @@ pub trait BlockCache: MaybeSend + MaybeSync {
 
     /// Offer verified bytes for reuse. A cache may decline to retain them.
     fn fill(&self, key: &Cid, bytes: Bytes) -> Result<(), Error>;
+
+    /// Return a retained fact or check the bytes from [`Self::lookup`].
+    /// The client checks the returned multihash against the request.
+    fn lookup_fact(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        self.lookup(key)?
+            .map(|bytes| check_cached_bytes(key, bytes))
+            .transpose()
+    }
+
+    /// Return only an already verified in-memory block, without reading storage.
+    fn retained_fact(&self, _key: &Cid) -> Result<Option<Fact>, Error> {
+        Ok(None)
+    }
+
+    /// Retain an immutable fact, or offer its bytes to [`Self::fill`].
+    fn fill_fact(&self, fact: Fact) -> Result<(), Error> {
+        self.fill(fact.claim(), fact.bytes().clone())
+    }
 }
 
 impl<C: Cache<Cid, Bytes> + MaybeSend + MaybeSync> BlockCache for C {
@@ -79,12 +119,50 @@ impl<C: Cache<Cid, Bytes> + MaybeSend + MaybeSync> BlockCache for C {
     }
 }
 
+/// Keep verified blocks in a cache of immutable facts, without rehashing hits.
+pub struct FactCache<C>(pub C);
+
+impl<C: Cache<Cid, Fact> + MaybeSend + MaybeSync> BlockCache for FactCache<C> {
+    fn lookup(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
+        Ok(self.0.get(key).map(|fact| fact.bytes().clone()))
+    }
+
+    fn fill(&self, key: &Cid, bytes: Bytes) -> Result<(), Error> {
+        self.fill_fact(check_cached_bytes(key, bytes)?)
+    }
+
+    fn lookup_fact(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        Ok(self.0.get(key))
+    }
+
+    fn retained_fact(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        self.lookup_fact(key)
+    }
+
+    fn fill_fact(&self, fact: Fact) -> Result<(), Error> {
+        let cost = fact.bytes().len().max(1);
+        self.0.set(*fact.claim(), fact, cost, None);
+        Ok(())
+    }
+}
+
 /// Use a writable CAS as a block cache. It stores under raw BLAKE3 keys.
 pub struct StoreCache<S>(pub S);
 
 impl<S: Get + Put + MaybeSend + MaybeSync> BlockCache for StoreCache<S> {
     fn lookup(&self, key: &Cid) -> Result<Option<Bytes>, Error> {
         self.0.get(key)
+    }
+
+    fn lookup_fact(&self, key: &Cid) -> Result<Option<Fact>, Error> {
+        self.0.get_fact(key)
+    }
+
+    fn fill_fact(&self, fact: Fact) -> Result<(), Error> {
+        let raw = raw_fact(fact);
+        let key = *raw.claim();
+        receipt(key, self.0.put_fact(raw.widen())?)?;
+        Ok(())
     }
 
     fn fill(&self, _: &Cid, bytes: Bytes) -> Result<(), Error> {
@@ -120,7 +198,8 @@ impl<S> VerifiedCas<S> {
     }
 }
 
-fn cache_key(cid: &Cid) -> Cid {
+/// The cache key for a block. Raw and DRISL aliases share a raw BDASL key.
+pub fn cache_key(cid: &Cid) -> Cid {
     if let Ok(link) = cid.cast::<Bdasl>() {
         link.with_codec(Codec::Raw).into()
     } else {
@@ -131,21 +210,29 @@ fn cache_key(cid: &Cid) -> Cid {
 impl<S, C: BlockCache> VerifiedCas<S, C> {
     fn written(&self, fact: Fact<Blake3>, actual: Cid) -> Result<Cid, Error> {
         let cid = receipt(*fact.claim(), actual)?.into();
-        self.cache.fill(&cid, fact.bytes().clone())?;
+        self.cache.fill_fact(fact.widen())?;
         Ok(cid)
     }
 
     fn hit(&self, key: &Cid) -> Result<Option<Fact>, Error> {
-        self.cache
-            .lookup(&cache_key(key))?
-            .map(|bytes| Fact::new(*key, bytes).map_err(Error::from))
-            .transpose()
+        Self::checked_hit(key, self.cache.lookup_fact(&cache_key(key))?)
+    }
+
+    fn checked_hit(key: &Cid, fact: Option<Fact>) -> Result<Option<Fact>, Error> {
+        let Some(fact) = fact else {
+            return Ok(None);
+        };
+        // Even a cache of genuine facts can return one for the wrong block.
+        if !fact.claim().same_multihash(key) {
+            return Err(Error::Mismatch);
+        }
+        Ok(Some(key.relabel(fact)?))
     }
 
     fn retain(&self, fact: Option<Fact>) -> Result<Option<Fact>, Error> {
         if let Some(block) = &fact {
             self.cache
-                .fill(&cache_key(block.claim()), block.bytes().clone())?;
+                .fill_fact(cache_key(block.claim()).relabel(block.clone())?)?;
         }
         Ok(fact)
     }
@@ -161,6 +248,11 @@ impl<S: Get, C: BlockCache> Get for VerifiedCas<S, C> {
             return Ok(Some(hit));
         }
         self.retain(self.upstream.get_fact(key)?)
+    }
+
+    fn get_retained_fact(&self, key: &Cid, max_bytes: usize) -> Result<Option<Fact>, Error> {
+        let fact = self.cache.retained_fact(&cache_key(key))?;
+        Self::checked_hit(key, fact.filter(|f| f.bytes().len() <= max_bytes))
     }
 }
 
@@ -179,12 +271,16 @@ impl<S: Put, C: BlockCache> Put for VerifiedCas<S, C> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        let keys = put_many_verified(&self.upstream, values.clone())?;
-        let keys: Vec<Cid> = keys.into_iter().map(Into::into).collect();
-        for (key, bytes) in keys.iter().zip(values) {
-            self.cache.fill(key, bytes)?;
-        }
-        Ok(keys)
+        let facts: Vec<_> = values.iter().cloned().map(Fact::<Blake3>::of).collect();
+        check_receipts(&self.upstream, values, facts.iter().map(|f| *f.claim()))?;
+        facts
+            .into_iter()
+            .map(|fact| {
+                let key = (*fact.claim()).into();
+                self.cache.fill_fact(fact.widen())?;
+                Ok(key)
+            })
+            .collect()
     }
 }
 
@@ -321,6 +417,69 @@ mod tests {
     use super::*;
     use covalence_lib_cache::MemoryLruCache;
 
+    use covalence_cas_memory::MemoryCas;
+
+    #[test]
+    fn verified_hits_reuse_the_buffer_without_hashing() -> Result<(), Error> {
+        let cache = FactCache(MemoryLruCache::new(1024, None));
+        let upstream = MemoryCas::default();
+        let key: Cid = upstream.put("abcdef".into())?;
+        let alias = key.cast::<Bdasl>()?.with_codec(Codec::Drisl).into();
+        let client = VerifiedCas::new(upstream).with_cache(cache);
+        let cold = client.get_fact(&alias)?.unwrap();
+        let ptr = cold.bytes().as_ptr();
+        assert_eq!(client.get_fact(&key)?.unwrap().bytes().as_ptr(), ptr);
+        assert_eq!(
+            client.get_range(&alias, 1, 2)?.unwrap().as_ptr(),
+            ptr.wrapping_add(1)
+        );
+        assert_eq!(
+            pollster::block_on(client.aget_fact(&alias))?
+                .unwrap()
+                .claim(),
+            &alias
+        );
+        assert_eq!(client.get_retained_fact(&alias, 6)?.unwrap(), cold);
+        assert!(client.get_retained_fact(&key, 5)?.is_none());
+        #[cfg(feature = "batch")]
+        {
+            use covalence_cas_trait::CasExt;
+            assert!(matches!(
+                client.get_facts(&[key, alias], 11),
+                Err(Error::ByteLimit)
+            ));
+            assert_eq!(client.get_facts(&[key, alias], 12)?[1], Some(cold));
+        }
+        let written = client.put("new".into())?;
+        assert_eq!(client.get(&written)?.unwrap(), "new");
+        assert_eq!(CACHE_HASHES.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_wrong_facts_and_hash_even_preloaded_bytes() -> Result<(), Error> {
+        let key: Cid = Blake3::of(b"good").into();
+        let cache = FactCache(MemoryLruCache::new(16, None));
+        assert!(cache.fill(&key, "evil".into()).is_err());
+        assert!(cache.0.is_empty());
+        assert_eq!(CACHE_HASHES.get(), 1);
+        cache
+            .0
+            .set(key, Fact::<Blake3>::of("evil".into()).widen(), 4, None);
+        let client = VerifiedCas::new(MemoryCas::default()).with_cache(cache);
+        assert!(matches!(client.get(&key), Err(Error::Mismatch)));
+        assert!(matches!(
+            client.get_retained_fact(&key, 4),
+            Err(Error::Mismatch)
+        ));
+        let cache = MemoryLruCache::new(16, None);
+        cache.set(key, Bytes::from_static(b"evil"), 4, None);
+        let client = VerifiedCas::new(MemoryCas::default()).with_cache(cache);
+        assert!(matches!(client.get(&key), Err(Error::Check { .. })));
+        assert_eq!(CACHE_HASHES.get(), 2);
+        Ok(())
+    }
+
     struct Receipts(Vec<Cid>);
 
     impl Put for Receipts {
@@ -340,8 +499,9 @@ mod tests {
         let b: Cid = Blake3::of(b"b").into();
         let wrong_codec = a.cast::<Bdasl>().unwrap().with_codec(Codec::Drisl).into();
         let values = vec!["a".into(), "b".into(), "a".into()];
-        let client =
-            |keys| VerifiedCas::new(Receipts(keys)).with_cache(MemoryLruCache::new(2, None));
+        let client = |keys| {
+            VerifiedCas::new(Receipts(keys)).with_cache(FactCache(MemoryLruCache::new(2, None)))
+        };
         for keys in [
             vec![a, b],
             vec![a, b, a, b],

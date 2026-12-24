@@ -330,7 +330,9 @@ b'next'
 
 `CachedCas` also accepts a `covalence.cache.Cache[Cid, bytes]` in place of
 the first store. It checks the upstream write receipt before filling the
-cache and verifies every read, including hits. Only a miss falls through.
+cache. With `MemoryLruCache`, it reuses verified blocks and their immutable
+Python bytes on hits. Values written directly to the mapping, custom cache
+responses and SQLite reads still require verification. Only a miss falls through.
 Cache errors propagate even if the upstream write succeeded.
 
 Keep a separate cache for each upstream authority. Hits bypass upstream

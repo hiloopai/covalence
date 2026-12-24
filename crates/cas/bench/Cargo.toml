@@ -17,6 +17,7 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 serde_json.workspace = true
 
 [dev-dependencies]
+covalence-lib-cache.workspace = true
 covalence-cas-client = { workspace = true, features = ["batch"] }
 covalence-cas-memory.workspace = true
 covalence-cas-xorb.workspace = true
@@ -26,3 +27,8 @@ pollster = "1.0.1"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "client"
+harness = false
+test = true

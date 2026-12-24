@@ -161,6 +161,13 @@ impl<K: Eq + Hash + Clone, V: Clone> MemoryLruCache<K, V> {
         Ok(value)
     }
 
+    /// Return a live entry without counting a read or refreshing recency.
+    pub fn peek(&self, key: &K) -> Option<V> {
+        let mut removed = Vec::new();
+        let state = self.live(&mut removed);
+        state.entries.get(key).map(|entry| entry.value.clone())
+    }
+
     /// Test membership without counting a read or refreshing recency.
     pub fn contains(&self, key: &K) -> bool {
         let mut removed = Vec::new();
@@ -286,6 +293,7 @@ mod tests {
         assert_eq!(cache.get(&"old"), None);
         assert_eq!(cache.get(&"keep"), Some(2));
         assert!(cache.contains(&"new"));
+        assert_eq!(cache.peek(&"new"), Some(3));
         cache.set("other", 4, 1, None);
         assert!(!cache.contains(&"new"));
         cache.set("keep", 5, 2, None);
