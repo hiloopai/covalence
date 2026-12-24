@@ -2889,6 +2889,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-oci-build"
+version = "0.1.0-dev.21"
+dependencies = [
+ "async-trait",
+ "covalence-app-sandbox",
+ "covalence-cas-client",
+ "covalence-cas-memory",
+ "covalence-cas-oci",
+ "covalence-cas-oci-registry",
+ "covalence-cas-oci-serve",
+ "covalence-cas-refs",
+ "covalence-cas-trait",
+ "covalence-cas-vfs",
+ "covalence-lib-cid",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-process",
+ "covalence-lib-serde",
+ "covalence-oci-spec",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "covalence-oci-spec"
 version = "0.1.0-dev.21"
 dependencies = [
@@ -2897,6 +2923,7 @@ dependencies = [
  "covalence-lib-serde",
  "data-encoding",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -2957,6 +2984,8 @@ dependencies = [
  "covalence-cas-history",
  "covalence-cas-kv",
  "covalence-cas-memory",
+ "covalence-cas-oci",
+ "covalence-cas-oci-registry",
  "covalence-cas-prolly",
  "covalence-cas-qr",
  "covalence-cas-refs",
@@ -2980,6 +3009,8 @@ dependencies = [
  "covalence-lib-data",
  "covalence-lib-python",
  "covalence-lib-sqlite",
+ "covalence-oci-build",
+ "covalence-oci-spec",
  "covalence-sqlite-cas",
  "pep440_rs",
  "serde_json",

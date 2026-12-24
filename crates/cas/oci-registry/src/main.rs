@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -124,13 +124,7 @@ impl From<PullClosure> for Closure {
 }
 
 fn registry(reference: &RegistryReference, network: Network) -> Result<Registry, BoxError> {
-    let dir = env::var_os("DOCKER_CONFIG")
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".docker")));
-    let credentials = match dir {
-        Some(dir) => DockerCredentials::open(dir.join("config.json"))?,
-        None => DockerCredentials::default(),
-    };
+    let credentials = DockerCredentials::from_env()?;
     let name = reference.registry();
     let mut config = RegistryConfig::default().insecure_http(network.insecure_http);
     if let Some((realm, service)) = network.token_realm.zip(network.token_service) {

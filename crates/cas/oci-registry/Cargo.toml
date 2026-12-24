@@ -8,6 +8,11 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["cli"]
+# What only the covalence-oci command needs.
+cli = ["dep:covalence-cas-mount", "dep:nix"]
+
 [dependencies]
 base64 = "0.23.1"
 covalence-cas-vfs.workspace = true
@@ -29,8 +34,8 @@ ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-covalence-cas-mount = { path = "../mount", features = ["local-basis"] }
-nix = { version = "0.31", features = ["user"] }
+covalence-cas-mount = { path = "../mount", features = ["local-basis"], optional = true }
+nix = { version = "0.31", features = ["user"], optional = true }
 
 [dev-dependencies]
 covalence-cas-oci-serve = { path = "../oci-serve" }
@@ -40,6 +45,7 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 [[bin]]
 name = "covalence-oci"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [lints]
 workspace = true

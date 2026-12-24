@@ -787,9 +787,7 @@ impl NativeProvider {
     fn new(inner: impl SandboxProvider + 'static) -> PyResult<Self> {
         Ok(Self {
             inner: Arc::new(inner),
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
+            runtime: runtime()?,
         })
     }
 
@@ -852,7 +850,13 @@ impl NativeProvider {
     }
 }
 
-fn seconds(seconds: f64) -> PyResult<Duration> {
+/// Runs the calls of one object. Threads take turns at its events.
+pub(crate) fn runtime() -> PyResult<tokio::runtime::Runtime> {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    Ok(runtime.enable_all().build()?)
+}
+
+pub(crate) fn seconds(seconds: f64) -> PyResult<Duration> {
     Duration::try_from_secs_f64(seconds).map_err(fail)
 }
 

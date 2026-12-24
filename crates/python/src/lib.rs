@@ -13,6 +13,8 @@ mod history;
 mod lean;
 mod lean_graph;
 mod maps;
+#[cfg(unix)]
+mod oci;
 mod refs;
 mod sandbox;
 #[cfg(unix)]
@@ -1827,6 +1829,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlobFact>()?;
     sqlite::add(m)?;
     refs::add(m)?;
+    #[cfg(unix)]
+    oci::add(m)?;
     sandbox::add(m)?;
     tasks::add(m)?;
     config::add(m)?;

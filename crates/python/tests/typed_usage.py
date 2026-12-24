@@ -44,6 +44,14 @@ from covalence.cas import (
     walk_blocks,
 )
 from covalence.files import ChunkedFile
+from covalence.oci import (
+    Build,
+    Builder,
+    BuildKit,
+    Builds,
+    pin_image,
+    store_recipe,
+)
 from covalence.refs import Head, MemoryRefs, Refs, S3Refs, SqliteRefs
 from covalence.sandbox import Gateway, Providers, SandboxProvider, SandboxSpec
 from covalence.tasks import Event, Lifecycle, TaskRoot
@@ -285,3 +293,20 @@ async def use_async_cas(store: Cas, cid: Cid) -> None:
     assert_type(await blocks.get_many([cid], max_bytes=1), list[bytes | None])
     assert_type(await blocks.get_typed(cid, TaskRoot), TaskRoot | None)
     assert_type(await blocks.run(store.put, b"block"), Cid)
+
+
+def use_builds(store: CasClient, refs: Refs, context: Path) -> None:
+    base = pin_image("alpine:3.22")
+    recipe = store_recipe(
+        store,
+        f"FROM {base}\n",
+        context,
+        buildkit_version="v0.35.2",
+        frontend=base.partition("@")[2],
+        platform="linux/amd64",
+        bases=[base],
+    )
+    builder: Builder = BuildKit("tcp://builder.example:1234", "ghcr.io/acme/app", timeout=60)
+    builds = Builds(store, refs, "images/")
+    assert_type(builds.find(recipe), Build | None)
+    assert_type(builds.ensure(recipe, builder).image, str)

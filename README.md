@@ -172,6 +172,8 @@ Formats:
 - `crates/git/object`: the Git object model: formats, IDs and read access by ID.
 - `crates/git/pack`: Git packfiles and pack indexes, read in place.
 - `crates/oci/spec`: OCI digests, descriptors, manifests and repository names.
+- [`crates/oci/build`](crates/oci/build/README.md): builds each OCI recipe once,
+  with BuildKit or your own builder. See the [design](docs/spec/oci-build.md).
 - [`crates/cas/oci`](crates/cas/oci/README.md): exact OCI image storage and
   layered filesystem projections.
 

@@ -34,6 +34,10 @@ __all__ = [
     "Blob",
     "BlobFact",
     "BlockTransfer",
+    "Build",
+    "BuildFailedError",
+    "BuildKit",
+    "BuilderUnavailableError",
     "CacheStats",
     "CachedCas",
     "Cas",
@@ -100,6 +104,7 @@ __all__ = [
     "UnavailableError",
     "UnsupportedError",
     "UnsupportedOptionsError",
+    "UnsupportedRecipeError",
     "Value",
     "Verdict",
     "VerifiedCas",
@@ -115,9 +120,11 @@ __all__ = [
     "lean_olean_facts",
     "link",
     "olean_facts",
+    "pin_image",
     "put_export",
     "read_path",
     "sandbox_name",
+    "store_recipe",
     "subject_key",
     "verify_closure",
     "walk_blocks",
@@ -1556,6 +1563,147 @@ class S3Refs(NativeRefs):
     one request for each ref, also for deleted ones.
     """
     def __new__(cls, location: str, prefix: str | None = None, *, region: str | None = None, profile: str | None = None) -> Self: ...
+
+class UnsupportedRecipeError(Error):
+    """The recipe asks for things that this builder does not have.
+
+    requirements names each one. Nothing was built.
+    """
+    requirements: frozenset[str]
+
+class BuildFailedError(Error):
+    """The recipe did not build: it cannot be parsed, or one of its commands failed.
+
+    log has the end of the builder's log. It can repeat whatever the commands
+    printed, so show it only to those who may see the recipe.
+    """
+    log: str
+
+class BuilderUnavailableError(Error):
+    """The builder or a store failed. The build may have finished. Repeat the call."""
+
+def pin_image(image: str, *, insecure: bool = False) -> str:
+    """Return the name of the image that a tag has now, which can never change.
+
+    "alpine:3.22" gives "docker.io/library/alpine@sha256:...". A name with a
+    digest is checked and given back in this form.
+
+    Credentials come from this user's Docker configuration. Set insecure for
+    plain HTTP to a registry on this host.
+    """
+
+def store_recipe(
+    store: _CasClient,
+    dockerfile: str,
+    context: str | PathLike[str],
+    *,
+    buildkit_version: str,
+    frontend: str,
+    platform: str,
+    bases: Sequence[str] = ...,
+    build_args: Mapping[str, str] | None = None,
+    secret_ids: Sequence[str] = ...,
+    source_date_epoch: int = 0,
+    ignore: str | PathLike[str] | None = None,
+    insecure: bool = False,
+) -> Cid:
+    """Store everything that an image is built from, and return its CID.
+
+    The CID is the key of the build. Two checkouts of the same files give the
+    same one. The recipe is public to whoever can read the store.
+
+    - dockerfile is the text of the Dockerfile.
+    - context is a directory, without what its ignore file excludes. The ignore
+      file is .dockerignore in the directory, or the one at the path ignore.
+      Exclude .git, which differs between clones.
+    - buildkit_version and frontend pin the builder: a version such as
+      "v0.35.2", and the digest of a docker/dockerfile image.
+    - platform is the target, such as "linux/amd64".
+    - bases has the name of each image that a FROM uses, exactly as it is
+      written there. Every one needs a digest, as pin_image returns. Their
+      manifests are read from their registries.
+    - secret_ids names the secrets that commands mount. Never put the value of a
+      secret in the Dockerfile, the context or build_args.
+    - source_date_epoch, in Unix seconds, is the latest time that a file which
+      the build writes can have.
+
+    A recipe that is not allowed raises ValueError.
+    """
+
+@final
+class Build:
+    """Record the image that a builder made from a recipe.
+
+    Pass image to SandboxSpec, or use cid() as the image of an Environment.
+    """
+    def __new__(cls, recipe: Cid, image: str, *, size: int, media_type: str = "application/vnd.oci.image.manifest.v1+json") -> Self: ...
+    def cid(self) -> Cid:
+        """The CID of this record's canonical encoding."""
+    def model_dump(self, *, mode: Literal["python"] = "python") -> dict[str, object]:
+        """Return the complete DRISL map with native CID links."""
+    @classmethod
+    def model_validate(cls, obj: object, /, *, strict: bool = True) -> Self:
+        """Validate a complete DRISL map. Unknown fields are errors."""
+    @property
+    def recipe(self) -> Cid:
+        """The recipe that was built."""
+    @property
+    def image(self) -> str:
+        """The image as registry/name@digest, which can never change."""
+    @property
+    def media_type(self) -> str:
+        """The media type of the image's manifest or index."""
+    @property
+    def size(self) -> int:
+        """The size of the image's manifest or index in bytes."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class BuildKit:
+    """Build with a BuildKit daemon, and push to one repository.
+
+    It runs the buildctl command, which finds registry credentials in this
+    user's Docker configuration. The daemon pushes the image itself.
+
+    - address is one that buildctl --addr takes, such as
+      "docker-container://name" or "tcp://builder.example:1234".
+    - repository is where images go, such as "ghcr.io/acme/app".
+    - A build can run for at most timeout seconds.
+    - tls is an absolute directory with ca.pem, cert.pem and key.pem. Use it for
+      every daemon on a network.
+    - secrets maps the IDs that a recipe can mount to their values.
+    - program is the absolute path of buildctl, if it is not on the PATH.
+    - frontend is a repository to pull the Dockerfile frontend from instead of
+      docker/dockerfile.
+    - Set insecure for plain HTTP to a registry on this host.
+
+    Calls block and release the GIL. Threads can share a builder.
+    """
+    def __new__(
+        cls,
+        address: str,
+        repository: str,
+        *,
+        timeout: float,
+        tls: str | PathLike[str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        program: str | PathLike[str] | None = None,
+        frontend: str | None = None,
+        insecure: bool = False,
+    ) -> Self: ...
+    def build(self, store: _CasClient, recipe: Cid) -> Build:
+        """Build a stored recipe, push the image and say where it is.
+
+        store is any CasClient with the recipe and its context. Repeating the
+        call is safe. Use Builds to build each recipe once.
+        """
+    def arguments(self, store: _CasClient, recipe: Cid) -> list[str]:
+        """Return the arguments that build gives buildctl, without building.
+
+        Paths are relative to a scratch directory. No argument has the value of
+        a secret.
+        """
 
 class SandboxRefusedError(Error):
     """The provider will never do this, such as launch a sandbox as described.

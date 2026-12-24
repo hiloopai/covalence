@@ -23,6 +23,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python `covalence.cas.AsyncCas` awaits the verified reads of any store or client without blocking the event loop. It limits how many calls run at once, and `run` awaits other blocking calls under the same limit.
 - Rust `Kv::parallelism` says how many blocking calls a store takes well at once, and `covalence_kv_trait::parallel` makes them.
 - Rust `ChunkedFile::store_batches` and the `window` of Python `ChunkedFile.store` write several blocks at once.
+- Rust `covalence-oci-build` builds each content-addressed OCI recipe once and returns an image reference that can never change. `BuildKit` builds with a local or remote daemon. One test suite checks it and any `Builder` of your own.
+- Python `covalence.oci` stores recipes, pins base images and builds with the same BuildKit builder. Any object with a `build` method is a builder too.
+- Rust `covalence-oci-spec` has `Repository`, `RegistryReference` and `PinnedImage`, which names an image by digest.
+- Rust `covalence-cas-oci::hash_reproducible_build_context` gives two checkouts of the same files one CID.
 
 ### Changed
 

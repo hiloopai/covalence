@@ -627,6 +627,37 @@ fn dockerignore_matches_parents_globs_and_last_rule_wins() {
     assert_ne!(first, hash_build_context(cas, path).unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn checkouts_of_the_same_files_share_a_reproducible_context() {
+    use covalence_cas_oci::{hash_build_context, hash_reproducible_build_context};
+    use std::time::{Duration, SystemTime};
+
+    let cas = MemoryCas::default().into_dyn();
+    let checkout = |seconds| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        fs::write(&path, b"the same").unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+        directory
+    };
+    let (first, second) = (checkout(200), checkout(300));
+    let hash = |directory: &tempfile::TempDir, epoch| {
+        let path = directory.path();
+        let ignore = path.join(".dockerignore");
+        hash_reproducible_build_context(cas.clone(), path, &ignore, epoch).unwrap()
+    };
+    assert_ne!(
+        hash_build_context(cas.clone(), first.path()).unwrap(),
+        hash_build_context(cas.clone(), second.path()).unwrap()
+    );
+    assert_eq!(hash(&first, 100), hash(&second, 100));
+    // A time that the build would see still counts.
+    assert_ne!(hash(&first, 250), hash(&second, 250));
+}
+
 #[test]
 fn canary_encodings_and_compression_are_scanned() {
     use base64::{

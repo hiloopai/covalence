@@ -1,0 +1,45 @@
+[package]
+name = "covalence-oci-build"
+description = "Build content-addressed OCI recipes once, with BuildKit or any other builder"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["buildkit"]
+buildkit = ["covalence-lib-process/host", "dep:serde_json", "dep:tar", "dep:tempfile"]
+
+[dependencies]
+async-trait = "0.1"
+covalence-cas-client = { workspace = true, features = ["records"] }
+covalence-cas-oci = { path = "../../cas/oci" }
+covalence-cas-refs.workspace = true
+covalence-cas-trait.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-process.workspace = true
+covalence-lib-serde.workspace = true
+covalence-oci-spec = { path = "../spec" }
+serde_json = { workspace = true, optional = true }
+tokio = { version = "1.53", features = ["process", "rt"] }
+
+[target.'cfg(unix)'.dependencies]
+tar = { version = "=0.4.46", default-features = false, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
+covalence-app-sandbox.workspace = true
+covalence-cas-memory.workspace = true
+covalence-cas-oci-registry = { path = "../../cas/oci-registry" }
+covalence-cas-oci-serve = { path = "../../cas/oci-serve" }
+covalence-cas-vfs.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-data.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { version = "1.53", features = ["macros", "net", "rt-multi-thread"] }
+
+[lints]
+workspace = true

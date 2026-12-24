@@ -1,0 +1,59 @@
+name: Image builders
+
+# The BuildKit builder needs a daemon, so its tests are ignored elsewhere. They
+# hold it to the suite that every other builder passes in the CI workflow, and
+# take an image from a recipe to files in a CAS.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/oci-build.yml'
+      - 'crates/cas/oci/**'
+      - 'crates/cas/oci-registry/**'
+      - 'crates/cas/oci-serve/**'
+      - 'crates/cas/refs/**'
+      - 'crates/lib/process/**'
+      - 'crates/oci/**'
+      - 'crates/python/python/covalence/oci.py'
+      - 'crates/python/src/oci.rs'
+      - 'crates/python/tests/test_oci.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  buildkit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      COVALENCE_TEST_BUILDKIT: docker-container://buildkitd
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Start a daemon that can reach registries on this host
+        run: |
+          docker run --detach --privileged --network host --name buildkitd "$BUILDKIT_IMAGE"
+          mkdir "$RUNNER_TEMP/bin"
+          docker cp buildkitd:/usr/bin/buildctl "$RUNNER_TEMP/bin/buildctl"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Test the BuildKit builder
+        run: |
+          cargo test --locked --package covalence-oci-build --tests -- --include-ignored
+      - name: Hold the Python builders to the same suite
+        run: |
+          cargo build --locked --package covalence-cas-oci-serve
+          target/debug/covalence-oci-serve --memory --bind 127.0.0.1:5000 &
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install 'pytest>=9,<10' ./crates/python \
+            --config-settings=build-args='--profile dev'
+          python -I -m pytest -c crates/python/pyproject.toml \
+            crates/python/tests/test_oci.py

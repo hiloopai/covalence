@@ -1,8 +1,8 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    env, fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -79,6 +79,18 @@ struct Login {
 }
 
 impl DockerCredentials {
+    /// Read the configuration that this user's `docker` reads: `config.json` in
+    /// the directory that `DOCKER_CONFIG` names, or else in `~/.docker`.
+    pub fn from_env() -> Result<Self, Error> {
+        let directory = env::var_os("DOCKER_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| env::home_dir().map(|home| home.join(".docker")));
+        directory.map_or_else(
+            || Ok(Self::default()),
+            |directory| Self::open(directory.join("config.json")),
+        )
+    }
+
     /// Read a Docker `config.json`; a missing file means no configured login.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         match fs::read(path) {

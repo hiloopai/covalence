@@ -42,6 +42,42 @@ pub fn hash_build_context_with_ignore(
     directory: &HostPath,
     ignore: &HostPath,
 ) -> Result<Cid<Bdasl>, RecipeError> {
+    scan(cas, directory, ignore, &metadata)
+}
+
+/// Store a filtered context so that two checkouts of the same files have one
+/// root.
+///
+/// It leaves out what differs between checkouts and what BuildKit does not
+/// send: owners are 0:0 and there are no extended attributes. Times later than
+/// `source_date_epoch` are set to it, as the canonical tar and BuildKit's
+/// exporter do.
+///
+/// Ignore `.git`, which differs between clones.
+pub fn hash_reproducible_build_context(
+    cas: Arc<dyn Cas>,
+    directory: &HostPath,
+    ignore: &HostPath,
+    source_date_epoch: u64,
+) -> Result<Cid<Bdasl>, RecipeError> {
+    let ceiling = i64::try_from(source_date_epoch).unwrap_or(i64::MAX);
+    scan(cas, directory, ignore, &|_, attrs| {
+        let time = (attrs.mtime(), nanos(attrs)?).min((ceiling, 0));
+        let mut metadata = Metadata::implicit(mode(attrs));
+        (metadata.mtime_seconds, metadata.mtime_nanos) = time;
+        Ok(metadata)
+    })
+}
+
+/// Reads the metadata to keep of one entry.
+type Inspect<'a> = &'a dyn Fn(&HostPath, &fs::Metadata) -> Result<Metadata, RecipeError>;
+
+fn scan(
+    cas: Arc<dyn Cas>,
+    directory: &HostPath,
+    ignore: &HostPath,
+    inspect: Inspect<'_>,
+) -> Result<Cid<Bdasl>, RecipeError> {
     if !fs::symlink_metadata(directory)?.is_dir() {
         return Err(invalid("build context must be a directory"));
     }
@@ -58,6 +94,7 @@ pub fn hash_build_context_with_ignore(
         &Path::root(),
         &rules,
         &mut HashMap::new(),
+        inspect,
     )?;
     Ok(projection.finish()?.root())
 }
@@ -72,6 +109,7 @@ fn capture(
     prefix: &Path,
     rules: &[Rule],
     links: &mut HashMap<(u64, u64), Path>,
+    inspect: Inspect<'_>,
 ) -> Result<bool, RecipeError> {
     let mut included = false;
     for child in fs::read_dir(directory)? {
@@ -102,18 +140,18 @@ fn capture(
         }
         let node = if kind.is_dir() {
             // A restored descendant also restores its directory path.
-            if !capture(projection, &host, &path, rules, links)? && excluded {
+            if !capture(projection, &host, &path, rules, links, inspect)? && excluded {
                 continue;
             }
-            Node::Directory(metadata(&host, &attrs)?)
+            Node::Directory(inspect(&host, &attrs)?)
         } else if kind.is_symlink() {
             symlink(
                 fs::read_link(&host)?.as_os_str().as_bytes(),
-                symlink_metadata(metadata(&host, &attrs)?),
+                symlink_metadata(inspect(&host, &attrs)?),
             )?
         } else if kind.is_file() {
             let inode = (attrs.dev(), attrs.ino());
-            let metadata = metadata(&host, &attrs)?;
+            let metadata = inspect(&host, &attrs)?;
             if let Some(first) = links.get(&inode) {
                 projection.hardlink(&path, first, metadata)?
             } else {
@@ -168,15 +206,21 @@ fn capture_file(
     Ok(writer.finish().map_err(Error::from)?)
 }
 
+fn mode(attrs: &fs::Metadata) -> u16 {
+    (attrs.mode() & 0o7777) as u16
+}
+
+fn nanos(attrs: &fs::Metadata) -> Result<u32, RecipeError> {
+    let nanos = attrs.mtime_nsec().try_into();
+    nanos.map_err(|_| invalid("invalid context mtime"))
+}
+
 fn metadata(_path: &HostPath, attrs: &fs::Metadata) -> Result<Metadata, RecipeError> {
-    let mut metadata = Metadata::implicit((attrs.mode() & 0o7777) as u16);
+    let mut metadata = Metadata::implicit(mode(attrs));
     metadata.uid = attrs.uid();
     metadata.gid = attrs.gid();
     metadata.mtime_seconds = attrs.mtime();
-    metadata.mtime_nanos = attrs
-        .mtime_nsec()
-        .try_into()
-        .map_err(|_| invalid("invalid context mtime"))?;
+    metadata.mtime_nanos = nanos(attrs)?;
     #[cfg(target_os = "linux")]
     if !attrs.is_symlink() {
         metadata.xattrs = user_xattrs(_path)?;

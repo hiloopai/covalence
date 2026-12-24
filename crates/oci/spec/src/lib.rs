@@ -24,7 +24,8 @@
 //!   tags, and the tag or digest a manifest is pulled by
 //!   ([distribution spec, Pulling manifests]).
 //! - [`ImageReference`] is `name[:tag][@digest]`, Docker's [reference] form
-//!   without a registry host.
+//!   without a registry host. [`RegistryReference`] is the same with one, and
+//!   [`PinnedImage`] is `registry/name@digest`, which can never change.
 //! - [`PlatformSelector`] is `os/architecture[/variant]`, and
 //!   [`Index::select`] picks the one image manifest an index or Docker
 //!   manifest list has for it, skipping attestation manifests.
@@ -54,6 +55,7 @@ mod digest;
 mod manifest;
 mod name;
 mod platform;
+mod registry;
 
 use covalence_lib_error::snafu::Snafu;
 
@@ -61,6 +63,7 @@ pub use digest::{Algorithm, Digest};
 pub use manifest::{Descriptor, Extra, Index, Manifest, Platform};
 pub use name::{ImageReference, MAX_NAME_LEN, MAX_TAG_LEN, Name, Reference, Tag};
 pub use platform::{ATTESTATION_MANIFEST, PlatformSelector, REFERENCE_TYPE};
+pub use registry::{PinnedImage, RegistryReference, Repository};
 
 /// Media types of OCI and Docker schema 2 content, from the image spec's
 /// [Media Types](https://github.com/opencontainers/image-spec/blob/v1.1.1/media-types.md)
@@ -162,7 +165,7 @@ pub enum Error {
         /// The text.
         tag: String,
     },
-    /// Not `name[:tag][@digest]`.
+    /// Not an image reference of the expected form.
     #[snafu(display("invalid image reference {reference:?}"))]
     Reference {
         /// The text.

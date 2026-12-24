@@ -18,7 +18,9 @@ use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_error::snafu::Snafu;
 
 #[cfg(unix)]
-pub use build_context::{hash_build_context, hash_build_context_with_ignore};
+pub use build_context::{
+    hash_build_context, hash_build_context_with_ignore, hash_reproducible_build_context,
+};
 pub use canary::{CanaryScanner, scan_secret_canary};
 pub use canonical_tar::{encode_canonical_tar, parse_canonical_tar, write_canonical_tar};
 pub use convergence::{Convergence, TreeVerification, converge, verify_convergence_independently};

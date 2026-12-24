@@ -59,7 +59,11 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 toml = "1.1"
 
 [target.'cfg(unix)'.dependencies]
+covalence-cas-oci = { path = "../cas/oci" }
+covalence-cas-oci-registry = { path = "../cas/oci-registry", default-features = false }
 covalence-cas-vfs = { workspace = true, features = ["sqlite-copy"] }
+covalence-oci-build = { path = "../oci/build" }
+covalence-oci-spec = { path = "../oci/spec" }
 
 [lints]
 workspace = true

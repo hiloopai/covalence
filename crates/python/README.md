@@ -732,6 +732,73 @@ True
 The [contract](https://github.com/hiloopai/covalence/blob/main/crates/cas/refs/README.md#contract)
 is the same in Rust.
 
+### Building an image once
+
+`covalence.oci` turns a Dockerfile and a directory into an image in a registry.
+It stores every input as a recipe, whose CID is the key of the build. `Builds`
+remembers the image under a name in `covalence.refs`. Unix only.
+
+```python
+from covalence.oci import BuildKit, Builds, pin_image, store_recipe
+
+base = pin_image("alpine:3.22")  # docker.io/library/alpine@sha256:...
+recipe = store_recipe(
+    blocks,
+    f"FROM {base}\nCOPY . /app\n",
+    "path/to/app",
+    buildkit_version="v0.35.2",
+    frontend="sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183",
+    platform="linux/amd64",
+    bases=[base],
+)
+builder = BuildKit("docker-container://buildkitd", "ghcr.io/acme/app", timeout=3600)
+build = Builds(blocks, refs, "images/").ensure(recipe, builder)
+build.image  # ghcr.io/acme/app@sha256:..., for SandboxSpec
+```
+
+- Two checkouts of the same files give one recipe. Leave `.git` out of the
+  context with a `.dockerignore`, since it differs between clones.
+- **There is no state for a running or failed build**, so nothing has to be
+  cleaned up. If two callers race, the first to finish decides, and both get its
+  build.
+- To build again, change an input, for example a build argument with the date.
+- `BuildKit` runs the `buildctl` command. The daemon must have the BuildKit
+  version in the recipe, and a secret for each of its `secret_ids`. Otherwise it
+  raises `UnsupportedRecipeError`.
+- `BuildFailedError` has the end of the `log`. After `BuilderUnavailableError`,
+  repeat the call.
+
+Any object with a `build` method is a builder. This one does not need a daemon:
+
+```pycon
+>>> import tempfile
+>>> from covalence import Cas
+>>> from covalence.oci import Build, Builds, store_recipe
+>>> from covalence.refs import MemoryRefs
+>>> class Fixed:
+...     def build(self, store, recipe, /):
+...         return Build(recipe, "registry.example/app@sha256:" + "0" * 64, size=1)
+>>> blocks = Cas.memory()
+>>> with tempfile.TemporaryDirectory() as directory:
+...     recipe = store_recipe(
+...         blocks,
+...         "FROM scratch\n",
+...         directory,
+...         buildkit_version="v0.35.2",
+...         frontend="sha256:" + "0" * 64,
+...         platform="linux/amd64",
+...     )
+>>> builds = Builds(blocks, MemoryRefs(), "images/")
+>>> builds.find(recipe) is None
+True
+>>> builds.ensure(recipe, Fixed()) == builds.find(recipe)
+True
+
+```
+
+The [design](https://github.com/hiloopai/covalence/blob/main/docs/spec/oci-build.md)
+says how images, stores, builders and sandboxes fit together.
+
 ### Launching a sandbox
 
 `covalence.sandbox` runs a command in a sandbox. The caller says what it needs

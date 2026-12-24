@@ -77,7 +77,9 @@ contexts and build arguments free of secret values.
 The capture includes x1 file metadata and hardlinks. Linux captures
 `user.*` extended attributes on regular files and directories. The root
 directory is implicit. The CLI uses a Dockerfile-specific ignore file when
-one is present beside the Dockerfile.
+one is present beside the Dockerfile. The owners and times of a fresh checkout
+differ from those of the last one. Use [`hash_reproducible_build_context`] to
+give both the same root, and so the same recipe CID.
 
 Admission checks literal `FROM` pins, earlier stage aliases, named package
 contexts and `scratch`. For example, `FROM alpine@sha256:… AS base` needs

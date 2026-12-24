@@ -4,7 +4,6 @@
 mod credentials;
 mod layout;
 mod policy;
-mod reference;
 mod transfer;
 mod transport;
 
@@ -13,10 +12,10 @@ use std::{io, sync::Arc};
 use covalence_cas_oci::ImageError;
 use covalence_lib_error::snafu::Snafu;
 
+pub use covalence_oci_spec::RegistryReference;
 pub use credentials::{Anonymous, Credential, Credentials, DockerCredentials};
 pub use layout::{Layout, PushScope};
 pub use policy::RegistryConfig;
-pub use reference::RegistryReference;
 
 /// A registry client with a credential provider and verified transfers.
 pub struct Registry {

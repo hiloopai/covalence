@@ -57,6 +57,7 @@ members = [
     "crates/cas/oci-registry",
     "crates/cas/oci-serve",
     "crates/oci/spec",
+    "crates/oci/build",
     "crates/lib/git",
     "crates/cas/profile",
     "crates/cas/xorb",

@@ -668,9 +668,9 @@ class ThisWorkspace(unittest.TestCase):
         # Packages in the mounted jobs' dependencies mention this area, so
         # every one of them runs.
         self.assertEqual(planned("prototypes/cas-provider-laws/vectors/revocation-delivery.json"), side)
-        self.assertEqual(planned("crates/cas/mount/clients/casctl.c"),
-                         ["independent-client", "mounted-lookup-scale", "mounted-overlayfs",
-                          "mounted-replay"])
+        # The kernel checker uses the Python package, whose registry client has
+        # an optional command that mounts.
+        self.assertEqual(planned("crates/cas/mount/clients/casctl.c"), side)
         self.assertEqual(planned("crates/lib/dasl/src/lib.rs"), side)
         for path in ("vendor/fuser/src/lib.rs", "rust-toolchain.toml", "Cargo.lock", "LICENSE-MIT"):
             self.assertTrue(plan.plan(self.workspace, modified(path))["full"], path)
