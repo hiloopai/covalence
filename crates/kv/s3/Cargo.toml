@@ -25,6 +25,7 @@ aws-smithy-types = "1.3"
 covalence-kv-trait.workspace = true
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
+covalence-lib-rand.workspace = true
 data-encoding = "2.11.1"
 instant-xml = "0.7.6"
 percent-encoding = "2"

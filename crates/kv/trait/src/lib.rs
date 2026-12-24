@@ -77,6 +77,9 @@ use std::{
 };
 
 use covalence_lib_dasl::Value;
+mod parallel;
+pub use parallel::parallel;
+
 use covalence_lib_data::{ByteStream, Bytes, MaybeSend, MaybeSync};
 use covalence_lib_error::{BoxError, snafu::Snafu};
 
@@ -249,6 +252,13 @@ pub trait Kv: MaybeSend + MaybeSync {
         Box::pin(async move { Ok(self.aget(key).await?.is_some()) })
     }
 
+    /// How many blocking calls of `op` a caller with many keys should make at
+    /// once, such as with [`parallel`]. 1 by default. Stores that answer over
+    /// a network return more.
+    fn parallelism(&self, _op: Op) -> usize {
+        1
+    }
+
     /// A DASL value describing the store, for debugging: `null` or a map.
     /// `null` by default; an error if the store cannot answer.
     fn info(&self) -> Result<Value, Error> {
@@ -344,6 +354,9 @@ impl Kv for Arc<dyn Kv> {
     }
     fn aexists<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, bool> {
         (**self).aexists(key)
+    }
+    fn parallelism(&self, op: Op) -> usize {
+        (**self).parallelism(op)
     }
     fn info(&self) -> Result<Value, Error> {
         (**self).info()

@@ -1,9 +1,9 @@
 //! Refs in S3, one object each, moved by conditional writes.
 
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, thread, time::Duration};
 
-use covalence_kv_s3::{ListOptions, S3Kv};
-use covalence_kv_trait::Kv as _;
+use covalence_kv_s3::{ListOptions, ObjectInfo, S3Kv};
+use covalence_kv_trait::{Kv as _, Op, parallel};
 use covalence_lib_dasl::Value;
 
 use crate::{
@@ -15,13 +15,15 @@ use crate::{
 /// Names are stored in hexadecimal: any name is then a valid key, prefixes
 /// stay prefixes, and S3 lists keys in the order of the names.
 const HEX: &[u8; 16] = b"0123456789abcdef";
-/// The largest object read. A record is far smaller.
+/// The largest object read. A record is smaller.
 const MAX_RECORD: u64 = 4096;
-/// How many of the last writes a record names.
-const WRITES: usize = 16;
+/// How many of the last writes a record names, in 9 bytes or less each. S3
+/// takes at least two round trips for a write. At 20 ms each, others make less
+/// than 90 while one waits 3.5 seconds for its last attempt.
+const WRITES: usize = 128;
 /// How often a write starts again when S3 refuses it although its condition
-/// still holds.
-const ATTEMPTS: usize = 4;
+/// still holds, because it is busy with another one.
+const ATTEMPTS: u32 = 8;
 /// The most objects that S3 lists at once.
 const PAGE: usize = 1000;
 
@@ -38,10 +40,15 @@ const PAGE: usize = 1000;
 ///   key without `/` to 255 bytes, such as MinIO, hold names of up to 127
 ///   bytes and refuse longer ones with [`Error::Backend`].
 /// - `list` sends one request for a page of names and one for each ref in it,
-///   also for deleted ones.
+///   also for deleted ones. It reads as many refs at once as
+///   [`S3Kv::concurrency`] says. To list many thousands, raise it together
+///   with [`S3Kv::max_idle_connections`].
+/// - A write reads the ref and then replaces it, so **one ref moves at most
+///   once in two round trips**, however many writers it has. Wait a random time
+///   after a conflict if there are many.
 /// - When a reply is lost, the store reads the ref again to find out if its
 ///   write was applied. It fails with [`Error::Backend`] only if S3 does not
-///   answer, or if 16 other writes hide the answer.
+///   answer, or if 128 other writes hide the answer.
 ///
 /// ```
 /// use covalence_cas_refs::{Error, Refs, s3::S3Refs};
@@ -92,7 +99,7 @@ impl S3Refs {
         let key = encode(name);
         let (epoch, id) = covalence_lib_rand::random::<(u64, i64)>();
         let mut tried: Option<Cell> = None;
-        for _ in 0..ATTEMPTS {
+        for attempt in 0..ATTEMPTS {
             let (record, etag) = self.read(&key)?.unzip();
             let record = record.unwrap_or_else(|| Record {
                 cell: Cell::missing(epoch),
@@ -110,6 +117,8 @@ impl S3Refs {
             // Either another write came first, or an earlier attempt of this
             // request was stored and its reply lost. The next read tells.
             tried = Some(next);
+            let pause = covalence_lib_rand::random_range(0..5 << attempt);
+            thread::sleep(Duration::from_millis(pause));
         }
         Err(backend("S3 kept refusing a write whose condition holds"))
     }
@@ -131,28 +140,34 @@ impl Refs for S3Refs {
         limit: NonZeroUsize,
     ) -> Result<Vec<(String, Head)>, Error> {
         let (prefix, after) = (encode(prefix), encode(after));
+        let read = |object: &ObjectInfo| {
+            let name = decode(&object.key)
+                .ok_or_else(|| backend("an object under the prefix is not a ref"))?;
+            let head = self
+                .read(&object.key)?
+                .and_then(|(record, _)| record.cell.head());
+            Ok(head.map(|head| (name, head)))
+        };
         let mut heads = Vec::new();
         let mut continuation = None;
+        let mut wanted = limit.get().min(PAGE);
         loop {
-            let wanted = (limit.get() - heads.len()).min(PAGE);
             let options = ListOptions {
                 continuation: continuation.as_deref(),
                 start_after: Some(after.as_str()).filter(|after| !after.is_empty()),
                 max_keys: Some(wanted as u16),
             };
             let page = self.0.list_with(&prefix, &options).map_err(backend)?;
-            for object in page.objects {
-                let name = decode(&object.key)
-                    .ok_or_else(|| backend("an object under the prefix is not a ref"))?;
-                let found = self.read(&object.key)?;
-                if let Some(head) = found.and_then(|(record, _)| record.cell.head()) {
-                    heads.push((name, head));
-                }
-            }
+            let found = parallel(&page.objects, self.0.parallelism(Op::Get), read)?;
+            let missing = limit.get() - heads.len();
+            heads.extend(found.into_iter().flatten().take(missing));
             continuation = page.next;
             if continuation.is_none() || heads.len() == limit.get() {
                 return Ok(heads);
             }
+            // Deleted refs left the page short. Look further each time, so
+            // that a small limit does not mean a request for each of them.
+            wanted = (wanted * 2).min(PAGE);
         }
     }
 }

@@ -11,6 +11,9 @@ use crate::{
     fail, s3_store,
 };
 
+/// How many refs `S3Refs.list` reads at once.
+const LIST_READS: usize = 64;
+
 create_exception!(
     covalence.refs,
     RefConflictError,
@@ -227,7 +230,11 @@ impl PyS3Refs {
         region: Option<String>,
         profile: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let store = S3Refs::new(s3_store(py, location, prefix, region, profile)?);
+        // Listing reads one small object for each ref, so many at once fit.
+        let store = s3_store(py, location, prefix, region, profile)?
+            .concurrency(LIST_READS)
+            .max_idle_connections(LIST_READS);
+        let store = S3Refs::new(store);
         Ok(PyClassInitializer::from(NativeRefs::new(store)).add_subclass(Self))
     }
 }

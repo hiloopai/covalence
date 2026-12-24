@@ -164,6 +164,20 @@ fn conforms(longest: usize, open: &(dyn Fn() -> Box<dyn Refs> + Sync)) {
     assert_eq!(after("a/", "A")[0].0, "a/");
     assert_eq!(after("a/", "b"), []);
 
+    // Deleted names between two others do not end a page early.
+    let sparse: Vec<_> = (0..12)
+        .map(|number| format!("sparse/{number:02}"))
+        .collect();
+    for name in &sparse {
+        let head = refs.create(name, root("a")).unwrap();
+        if name != &sparse[0] && name != &sparse[11] {
+            refs.delete(name, head.version).unwrap();
+        }
+    }
+    for limit in [1, 2, 3] {
+        assert_eq!(names(refs, "sparse/", limit), [&*sparse[0], &*sparse[11]]);
+    }
+
     // Of the writers that start from one state, exactly one wins, and no
     // update is lost.
     const WRITERS: usize = 4;

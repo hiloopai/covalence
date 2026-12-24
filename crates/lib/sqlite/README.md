@@ -107,6 +107,12 @@ invalidate them. Incremental blobs preserve reads of small byte ranges.
 A busy database retries for up to five seconds before returning a lock error.
 SQLite skips that wait when connections race to set up a new file. Run such a
 step with `retry_busy`.
+
+Many threads can share a file with a write-ahead log. `Readers` gives them
+read-only connections, which do not wait for commits. `GroupCommit` puts the
+changes that arrive during one commit into the next, so that a disk with slow
+commits still takes many changes a second.
+
 The linked SQLite must support threads and provide a serialized connection
 mutex. Opening rejects compile-time or runtime single-thread mode. One
 process-wide Rust mutex serializes Covalence's opens, including initialization

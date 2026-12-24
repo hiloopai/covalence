@@ -2313,6 +2313,7 @@ dependencies = [
  "covalence-kv-trait",
  "covalence-lib-data",
  "covalence-lib-error",
+ "covalence-lib-rand",
  "data-encoding",
  "futures-util",
  "hyper",

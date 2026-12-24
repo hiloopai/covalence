@@ -41,7 +41,7 @@ use aws_credential_types::provider::{
 };
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use aws_types::service_config::ServiceConfigKey;
-use covalence_kv_trait::{Kv, KvFuture};
+use covalence_kv_trait::{Kv, KvFuture, Op};
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::{OptionExt, ResultExt, Snafu};
 pub use rusty_s3::Credentials;
@@ -429,6 +429,11 @@ pub struct AwsOptions {
     pub accelerate: bool,
 }
 
+/// How long to wait after failed `attempt`, counted from zero.
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_millis(500 << attempt).mul_f64(covalence_lib_rand::random_range(0.5..1.0))
+}
+
 /// The limit on a request attempt moving `bytes` of body.
 fn timeout(bytes: u64) -> Duration {
     TIMEOUT + Duration::from_secs(bytes.min(MAX_TIMEOUT_BYTES) / MIN_RATE)
@@ -748,9 +753,11 @@ fn default_endpoint(region: &str, accelerate: bool) -> (String, UrlStyle) {
 /// - The endpoint is looked up at most once per [`ADDRESS_REUSE`] (unless set
 ///   with [`S3Kv::address_reuse`]). Requests that need it while a lookup is in
 ///   flight wait for that lookup's answer, within their own timeout.
-/// - A request is tried up to 4 times, waiting 0.5, 1 and 2 seconds between
-///   attempts, when it gets status 429 or 5xx, or fails to complete for a
-///   reason other than a bad URL or an oversized response body.
+/// - A request is tried up to 4 times when it gets status 429 or 5xx, or fails
+///   to complete for a reason other than a bad URL or an oversized response
+///   body. The waits between attempts are at most 0.5, 1 and 2 seconds, and at
+///   least half of that. They are random, so that clients that S3 slows down
+///   together do not return together.
 /// - Each attempt may take 30 seconds, plus a second per MiB of the body it
 ///   sends or may receive (per part, when completing a multipart upload).
 /// - Redirects are not followed: the request fails with [`Error::Status`].
@@ -890,6 +897,7 @@ impl S3Kv {
 
     /// Move up to `parts` parts or ranges of a value at once, holding about
     /// that many parts in memory. 1 moves them one at a time, in order.
+    /// [`Kv::parallelism`] returns the same number for reads.
     ///
     /// This does not change the shared connection pool. Configure that with
     /// [`Self::max_idle_connections`] when many values use this store at once.
@@ -1186,7 +1194,7 @@ impl S3Kv {
             if !transient || attempt == RETRIES {
                 return result.context(HttpSnafu);
             }
-            thread::sleep(Duration::from_millis(500 << attempt));
+            thread::sleep(backoff(attempt));
             attempt += 1;
         }
     }
@@ -1270,6 +1278,16 @@ fn body(
 impl Kv for S3Kv {
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>, covalence_kv_trait::Error> {
         Ok(self.read(key)?)
+    }
+
+    /// As [`S3Kv::concurrency`] says, but 1 for writes if there is an upload
+    /// budget: a write that does not fit beside others fails.
+    fn parallelism(&self, op: Op) -> usize {
+        match op {
+            Op::Get => self.concurrency,
+            _ if self.upload_budget.is_some() => 1,
+            _ => self.concurrency,
+        }
     }
 
     /// Query the object size with HEAD.

@@ -22,13 +22,8 @@
 //! ```
 #![deny(missing_docs)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::{
-    collections::VecDeque,
-    path::Path,
-    sync::{Arc, mpsc},
-};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use covalence_cas_trait::{
     AsyncGet, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, map, ready,
@@ -38,7 +33,8 @@ use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
 use covalence_lib_sqlite::{
-    self as sqlite, Blob, Connection, ResultCode, Statement, Transaction, retry_busy,
+    self as sqlite, Blob, Connection, GroupCommit, Readers, ResultCode, Statement, Transaction,
+    retry_busy,
 };
 
 #[path = "scope.rs"]
@@ -96,18 +92,13 @@ mod scope;
 pub struct SimpleSqliteCas {
     // SQLite checkpoints on last close if that handle is writable. Struct
     // fields drop in declaration order, so release our readers first.
-    readers: Vec<Mutex<Connection>>,
+    // An in-memory database has none.
+    readers: Option<Readers>,
     db: Mutex<Connection>,
-    // None while idle; otherwise exactly one caller owns the writer turn.
-    waiting: Mutex<Option<VecDeque<Waiter>>>,
+    writes: GroupCommit<BlockWrite, CommitResult>,
     policy: Sha256Policy,
     read_only: bool,
 }
-
-// Stable affinity keeps SQLite page caches useful.
-// The TLS holds no connections, so dropping the store releases every handle.
-static NEXT_READER: AtomicUsize = AtomicUsize::new(0);
-thread_local! { static READER: usize = NEXT_READER.fetch_add(1, Ordering::Relaxed); }
 
 const SELECT_DATA: &str = "SELECT storage, data FROM hashes JOIN blobs USING (blobid)
                            WHERE digest = ?1 AND hashfn = ?2";
@@ -121,11 +112,6 @@ struct BlockWrite {
 }
 
 type CommitResult = Result<(), Arc<sqlite::Error>>;
-type Waiter = (BlockWrite, mpsc::Sender<Turn>);
-enum Turn {
-    Commit(BlockWrite),
-    Finished(CommitResult),
-}
 
 /// A batch exceeded 128 keys or 16 MiB of payload.
 #[derive(Debug, Snafu)]
@@ -305,23 +291,17 @@ impl SimpleSqliteCas {
         policy: Sha256Policy,
         read_only: bool,
     ) -> Result<Self, Error> {
-        let mut readers = Vec::new();
-        if let Some(path) = db.path() {
-            let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-            for _ in 0..count {
-                let reader = Connection::open_read_only(&path).map_err(backend)?;
-                reader
-                    .execute_batch("PRAGMA cache_size = -512;")
-                    .map_err(backend)?;
+        let readers = db.path().map(|path| {
+            Readers::open(path, |reader| {
+                reader.execute_batch("PRAGMA cache_size = -512;")?;
                 // Load the schema once rather than on a burst of first reads.
-                drop(reader.prepare(SELECT_DATA).map_err(backend)?);
-                readers.push(Mutex::new(reader));
-            }
-        }
+                reader.prepare(SELECT_DATA).map(drop)
+            })
+        });
         Ok(Self {
             db: Mutex::new(db),
-            readers,
-            waiting: Mutex::default(),
+            readers: readers.transpose().map_err(backend)?,
+            writes: GroupCommit::new(|write: &BlockWrite| write.data.len()),
             policy,
             read_only,
         })
@@ -335,10 +315,8 @@ impl SimpleSqliteCas {
     /// SIGBUS instead of returning an error. In-memory stores and writes are
     /// unaffected.
     pub fn set_mmap_size(&self, bytes: u64) -> Result<(), Error> {
-        for reader in &self.readers {
+        for reader in self.readers.iter().flat_map(Readers::iter) {
             reader
-                .lock()
-                .unwrap()
                 .execute_batch(&format!("PRAGMA mmap_size = {bytes};"))
                 .map_err(backend)?;
         }
@@ -351,11 +329,9 @@ impl SimpleSqliteCas {
     }
 
     fn reader(&self) -> MutexGuard<'_, Connection> {
-        if self.readers.is_empty() {
-            self.db()
-        } else {
-            READER.with(|i| self.readers[i % self.readers.len()].lock().unwrap())
-        }
+        self.readers
+            .as_ref()
+            .map_or_else(|| self.db(), Readers::get)
     }
 
     /// When this store gives a block its SHA-256 row.
@@ -624,57 +600,15 @@ impl SimpleSqliteCas {
     /// row if `sha256` is given, in one write transaction.
     fn insert(&self, write: BlockWrite) -> Result<(), Error> {
         self.require_write()?;
-        let mut queue = self.waiting.lock().unwrap();
-        let first = if let Some(pending) = queue.as_mut() {
-            let (tx, rx) = mpsc::channel();
-            pending.push_back((write, tx));
-            drop(queue);
-            match rx.recv().expect("active SQLite writer") {
-                Turn::Finished(result) => return result.map_err(backend),
-                Turn::Commit(write) => write,
-            }
-        } else {
-            *queue = Some(VecDeque::new());
-            drop(queue);
-            write
-        };
-        let mut group = Vec::new();
-        {
-            let mut queue = self.waiting.lock().unwrap();
-            let queue = queue.as_mut().unwrap();
-            let mut bytes = first.data.len();
-            while group.len() < 63
-                && let Some((next, _)) = queue.front()
-            {
-                bytes = bytes.saturating_add(next.data.len());
-                if bytes > 4 << 20 {
-                    break;
-                }
-                group.push(queue.pop_front().unwrap());
-            }
-        }
-        let result = (|| {
+        let commit = |writes: &[BlockWrite]| {
             let db = self.db();
             let tx = Transaction::immediate(&db)?;
-            first.store(&tx)?;
-            for (write, _) in &group {
-                write.store(&tx)?;
-            }
+            writes.iter().try_for_each(|write| write.store(&tx))?;
             tx.commit()
-        })()
-        .map_err(Arc::new);
-        let mut queue = self.waiting.lock().unwrap();
-        if let Some((next, sender)) = queue.as_mut().unwrap().pop_front() {
-            sender.send(Turn::Commit(next)).expect("waiting writer");
-        } else {
-            *queue = None;
-        }
-        drop(queue);
-        for (_, sender) in group {
-            sender
-                .send(Turn::Finished(result.clone()))
-                .expect("waiting writer");
-        }
+        };
+        let result = self.writes.run(write, |writes| {
+            vec![commit(writes).map_err(Arc::new); writes.len()]
+        });
         result.map_err(backend)
     }
 }

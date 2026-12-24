@@ -3,10 +3,11 @@
 use std::{
     num::NonZeroUsize,
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
-use covalence_lib_sqlite::{Connection, Transaction, retry_busy};
+use covalence_lib_error::BoxError;
+use covalence_lib_sqlite::{Connection, GroupCommit, Readers, Transaction, retry_busy};
 
 use crate::{
     Error, Head, Refs, Root, Version, backend,
@@ -24,7 +25,12 @@ const TABLE: &str = "refs";
 /// - It can also hold a SQLite store of `covalence-cas-sqlite`. A ref then
 ///   never survives a power failure without the blocks stored before it. Open
 ///   the block store first, since it chooses the layout of a new file.
-/// - A call that waits more than five seconds for another writer fails with
+/// - Reads do not wait for writes. Writes that arrive during a commit share
+///   the next one, so share one store among the threads of a process.
+/// - List many refs in pages. SQLite cannot shorten its log while it reads
+///   one, so scans of a large table that always overlap let the log grow.
+/// - Writers in different processes, or with a store each, take turns in no
+///   fixed order. One that waits more than five seconds fails with
 ///   [`Error::Backend`].
 ///
 /// ```
@@ -39,14 +45,18 @@ const TABLE: &str = "refs";
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct SqliteRefs {
+    // SQLite removes the log when a connection that can write closes last.
+    // Fields drop in this order.
+    readers: Readers,
     db: Mutex<Connection>,
+    writes: GroupCommit<(String, Write), Result<Cell, Error>>,
     epoch: u64,
 }
 
 impl SqliteRefs {
     /// Open the refs in the file at `path`, creating what is missing.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let db = Connection::open(path).map_err(backend)?;
+        let db = Connection::open(&path).map_err(backend)?;
         let mode: String =
             retry_busy(|| db.query_one_with("PRAGMA journal_mode = WAL", (), |row| row.column(0)))
                 .map_err(backend)?;
@@ -73,28 +83,46 @@ impl SqliteRefs {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(Self {
+            readers: Readers::open(path, |_| Ok(())).map_err(backend)?,
             db: Mutex::new(db),
+            writes: GroupCommit::new(|_| 0),
             epoch: epoch as u64,
         })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
-        // A transaction that a panic interrupted is rolled back when dropped.
-        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    fn write(&self, name: &str, write: Write) -> Result<Cell, Error> {
+        check_name(name)?;
+        self.writes.run((name.to_owned(), write), |writes| {
+            self.commit(writes).unwrap_or_else(|error| {
+                let error: Arc<dyn std::error::Error + Send + Sync> = Arc::from(error);
+                let failed = |_| Err(backend(error.clone()));
+                writes.iter().map(failed).collect()
+            })
+        })
     }
 
-    fn write(&self, name: &str, write: Write) -> Result<Cell, Error> {
-        let db = self.db();
-        let tx = Transaction::immediate(&db).map_err(backend)?;
-        let cell = Table::new(&tx, TABLE, self.epoch).write(name, write)?;
-        tx.commit().map_err(backend)?;
-        Ok(cell)
+    /// Apply each write in turn and commit those that succeed. Fails as a
+    /// whole if SQLite gives up the transaction.
+    fn commit(&self, writes: &[(String, Write)]) -> Result<Vec<Result<Cell, Error>>, BoxError> {
+        // A transaction that a panic interrupted is rolled back when dropped.
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = Transaction::immediate(&db)?;
+        let table = Table::new(&tx, TABLE, self.epoch);
+        let results = writes
+            .iter()
+            .map(|(name, write)| match table.write(name, *write) {
+                Err(Error::Backend { source }) if tx.is_autocommit() => Err(source),
+                result => Ok(result),
+            })
+            .collect::<Result<_, _>>()?;
+        tx.commit()?;
+        Ok(results)
     }
 }
 
 impl Refs for SqliteRefs {
     fn get(&self, name: &str) -> Result<Option<Head>, Error> {
-        Table::new(&self.db(), TABLE, self.epoch).get(name)
+        Table::new(&self.readers.get(), TABLE, self.epoch).get(name)
     }
 
     writes!();
@@ -105,7 +133,7 @@ impl Refs for SqliteRefs {
         after: &str,
         limit: NonZeroUsize,
     ) -> Result<Vec<(String, Head)>, Error> {
-        Table::new(&self.db(), TABLE, self.epoch).list(prefix, after, limit)
+        Table::new(&self.readers.get(), TABLE, self.epoch).list(prefix, after, limit)
     }
 }
 
@@ -244,5 +272,33 @@ impl Refs for Table<'_> {
             }
         }
         Ok(heads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use covalence_lib_cid::{Codec, HashFn};
+
+    use super::*;
+
+    #[test]
+    fn a_damaged_ref_does_not_fail_the_writes_that_share_its_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = SqliteRefs::open(dir.path().join("refs.db")).unwrap();
+        let root = Root::of(Codec::Raw, HashFn::Blake3, b"root");
+        let sql = "INSERT INTO refs VALUES ('bad', x'00', 1)";
+        refs.db.lock().unwrap().execute_batch(sql).unwrap();
+        let create = |name: &str| (name.to_owned(), Write::Create(root));
+        let results = refs.commit(&["a", "bad", "a", "b"].map(create)).unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [
+                Ok(_),
+                Err(Error::Backend { .. }),
+                Err(Error::Conflict { .. }),
+                Ok(_)
+            ]
+        ));
+        assert_eq!(refs.get("b").unwrap(), results[3].as_ref().unwrap().head());
     }
 }

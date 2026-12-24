@@ -1071,7 +1071,7 @@ impl VersionedS3 {
                 return result.map_err(|error| transport(call.operation, &error));
             }
             drop(result);
-            tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            tokio::time::sleep(crate::backoff(attempt)).await;
             attempt += 1;
         }
     }

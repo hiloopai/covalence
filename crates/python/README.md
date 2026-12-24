@@ -711,6 +711,10 @@ True
 
 - `SqliteRefs(path)` keeps refs in a file for any number of processes. It can be
   the file of a `Cas.sqlite`. `S3Refs("s3://bucket/refs/")` keeps them in S3.
+- Share one store among threads. The writes that arrive during a SQLite commit
+  then share the next one, and reads do not wait for them.
+- In S3 one name moves at most once in two round trips, however many writers it
+  has. If there are many, wait a random time after a `RefConflictError`.
 - **A version is never used twice for a name**, even if the name is deleted and
   created again. A version is a `str`, so it can travel in a request.
 - After `StoreError` a write may have been applied. Read the name again before

@@ -92,7 +92,7 @@ impl HttpService for CheckedService {
             }
             failed(&span, status.as_str());
             drop(span);
-            tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
+            tokio::time::sleep(crate::backoff(attempt)).await;
             attempt += 1;
         }
     }
