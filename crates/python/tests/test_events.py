@@ -65,6 +65,31 @@ def test_pages_match_existing_layout_and_keep_pinned_reads() -> None:
     assert list(after.diff(after.root)) == []
 
 
+def test_gapped_pages_preserve_metadata_and_use_real_positions() -> None:
+    cas = Cas.memory()
+    a, b, c = [cas.put_value({"item": "x", "n": i}) for i in range(3)]
+    # Count-like fields have always been valid caller metadata.
+    meta = {"count": 17, "event_count": "demo"}
+    empty = EventIndex(cas, metadata=meta)
+    first = EventIndex(cas, empty.append([(1, a)], project))
+    head = EventIndex(cas, first.append([(8, b), (9, c)], project), metadata=meta)
+    assert head.position == 9
+    assert head.metadata == Value(meta)
+    assert head.append([], project) == head.root
+    assert head.root == empty.append([(1, a), (8, b), (9, c)], project)
+    assert next(head.diff(first.root)) == (
+        b"", Value({**meta, "position": 1}), Value({**meta, "position": [9, 3]}),
+    )
+    head.check_anchor((9, c))
+    with pytest.raises(IntegrityError, match="anchor"):
+        head.check_anchor((3, c))
+    assert list(head.range(2, 8)) == []
+    assert list(head.range(4)) == [(8, b), (9, c)]
+    assert list(head.prefix()) == [("x", c)]
+    assert head.replay(project) == [a, b, c]
+    assert first.replay(project) == [a]
+
+
 def test_cached_index_flushes_only_new_blocks_before_publication() -> None:
     class Origin:
         store = Cas.memory()
@@ -117,6 +142,10 @@ def test_cursor_preserves_and_compares_all_metadata_as_dasl() -> None:
     for invalid in [
         Value(None), Value([]), Value({}),
         Value({"position": -1}), Value({"position": False}), Value({"position": "0"}),
+        Value({"position": [2]}), Value({"position": [2, 1, 1]}),
+        Value({"position": [2, False]}), Value({"position": ["2", 1]}),
+        Value({"position": [2, -1]}), Value({"position": [2, 0]}),
+        Value({"position": [2, 2]}), Value({"position": [2, 3]}),
     ]:
         with pytest.raises(IntegrityError, match="cursor"):
             EventIndex(cas, cas.put_map([(b"", invalid)]))
@@ -128,7 +157,10 @@ def test_append_checks_whole_page_before_applying_edits() -> None:
     cas = Cas.memory()
     a, b = [cas.put_value({"item": k}) for k in ("a", "b")]
     index = EventIndex(cas)
-    for rows in ([(0, a)], [(True, a)], [(2, a)], [(1, a), (3, b)], [(1, a), (2, a)]):
+    for rows in (
+        [(0, a)], [(True, a)], [(2**63, a)], [(5, a), (5, b)],
+        [(5, a), (4, b)], [(1, a), (3, a)],
+    ):
         with pytest.raises(IntegrityError):
             index.append(rows, project)
     cas.put(b"\xff")
@@ -168,7 +200,8 @@ def reader(cas: Cas) -> Callable[[int, Cid, Value], tuple[str, _Row]]:
     return read
 
 
-def test_cold_replay_and_rebuild_with_different_pages(tmp_path: Path) -> None:
+@pytest.mark.parametrize("step", [1, 3])
+def test_cold_replay_and_rebuild_with_different_pages(tmp_path: Path, step: int) -> None:
     source = Cas.memory()
     latest = {}
     expected = []
@@ -177,7 +210,7 @@ def test_cold_replay_and_rebuild_with_different_pages(tmp_path: Path) -> None:
         record = {"tag": tag, "payload": source.put(data), "nonce": i}
         cid = source.put_value(record, profile="bdasl")
         latest[tag] = cid
-        expected.append((i, cid, data))
+        expected.append((i * step, cid, data))
     index = EventIndex(source, metadata={"name": "one"})
     root = index.append(((i, cid) for i, cid, _ in expected), reader(source))
     path = tmp_path / "cold.db"
@@ -191,9 +224,9 @@ def test_cold_replay_and_rebuild_with_different_pages(tmp_path: Path) -> None:
     rows = pinned.replay(reader(cold))
     assert rows == expected
     assert list(pinned.prefix()) == sorted(latest.items())
-    assert list(pinned.range(255)) == [(i, cid) for i, cid, _ in rows[-2:]]
+    assert list(pinned.range(255 * step)) == [(i, cid) for i, cid, _ in rows[-2:]]
     with pytest.raises(UnsupportedError):
-        pinned.append([(257, rows[0][1])], reader(cold))
+        pinned.append([(pinned.position + 1, rows[0][1])], reader(cold))
 
     writable = Cas.sqlite_simple(path)
     rebuilt = EventIndex(writable, metadata={"name": "one"})
@@ -228,15 +261,60 @@ def test_replay_rejects_valid_maps_with_inconsistent_entries() -> None:
             EventIndex(cas, forged.root).replay(project)
 
 
+def test_replay_rejects_duplicate_or_decreasing_positions_in_a_leaf() -> None:
+    cas = Cas.memory()
+    a, b, c = [cas.put_value({"item": "x", "n": i}) for i in range(3)]
+
+    # Bypass the map builder, which already rejects unordered keys.
+    def leaf(middle: int) -> Cid:
+        return cas.put_value({
+            "$type": "vc.cov.prolly.leaf",
+            "entries": [
+                [b"", {"position": [9, 3]}],
+                [event_key(3), a], [event_key(middle), b], [event_key(9), c],
+                [subject_key("x"), c],
+            ],
+        }, profile="bdasl")
+
+    assert EventIndex(cas, leaf(6)).replay(project) == [a, b, c]
+    for middle in (3, 2):
+        with pytest.raises(IntegrityError):
+            EventIndex(cas, leaf(middle)).replay(project)
+
+
+def test_gapped_replay_checks_count_and_last_position_independently() -> None:
+    cas = Cas.memory()
+    a, b, c, extra = [cas.put_value({"item": "x", "n": i}) for i in range(4)]
+    root = EventIndex(cas).append([(3, a), (6, b), (9, c)], project)
+    # All of these maps still have the correct subject head.
+    for edit in [
+        (event_key(6), None),
+        (event_key(7), Value(extra)),
+        (event_key(6), Value(a)),
+        (event_key(0), Value(extra)),
+        (b"", Value({"position": 9})),
+        (b"", Value({"position": [9, 2]})),
+        (b"", Value({"position": [9, 4]})),
+        (b"", Value({"position": [8, 3]})),
+        (b"", Value({"position": [10, 3]})),
+    ]:
+        forged = ProllyMap(cas, root)
+        forged.apply([edit])
+        forged.verify()
+        with pytest.raises(IntegrityError):
+            EventIndex(cas, forged.root).replay(project)
+
+
+@pytest.mark.parametrize("position", [1, 5])
 @pytest.mark.parametrize("target", ["map", "event", "payload"])
-def test_replay_requires_intact_map_and_linked_blocks(target: str) -> None:
+def test_replay_requires_intact_map_and_linked_blocks(target: str, position: int) -> None:
     kv = Kv.memory()
     cas = Cas.kv(kv)
     payload = cas.put(b"payload")
     event = cas.put_value({"tag": "s", "payload": payload}, profile="bdasl")
-    root = EventIndex(cas).append([(1, event)], reader(cas))
+    root = EventIndex(cas).append([(position, event)], reader(cas))
     index = EventIndex(cas, root)
-    assert index.replay(reader(cas)) == [(1, event, b"payload")]
+    assert index.replay(reader(cas)) == [(position, event, b"payload")]
     cid = {"map": root, "event": event, "payload": payload}[target]
     incomplete = Cas.memory()
     for link, block in walk_blocks(cas, [root], max_blocks=3, max_bytes=4096):

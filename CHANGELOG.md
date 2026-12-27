@@ -15,6 +15,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Changed
+
+- Rust and Python `EventIndex` accept strictly increasing positions with gaps. Consecutive histories keep their exact roots. Upgrade readers before writing gapped histories: their cursors include an event count that replay checks.
+
 ### Fixed
 
 - Python `CachedCas` with `MemoryLruCache` no longer hashes and copies a whole block on every warm read. JavaScript `withCache` and Rust `VerifiedCas` with the new `FactCache` adapter also reuse verified blocks. Byte-only caches still check each hit.

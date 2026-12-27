@@ -1271,7 +1271,7 @@ class EventIndex:
     """Read a pinned event index or create an empty one on a native Cas.
 
     Supply metadata when opening a root to require an exact match.
-    Only the field "position" is reserved. Positions start at one.
+    Only "position" is reserved. Positions increase strictly from zero and may have gaps.
 
     Append and replay raise MissingEventError on an absent event block.
     Corrupt records or inconsistent subject heads raise IntegrityError.
@@ -1290,7 +1290,7 @@ class EventIndex:
     def check_anchor(self, anchor: tuple[int, Cid] | None) -> None:
         """Require a matching last (position, CID), or None for an empty history."""
     def append(self, rows: Iterable[tuple[int, Cid]], project: _Project[object]) -> Cid:
-        """Check a contiguous page and return a new root, leaving this one pinned.
+        """Check a page of new events and return a root, leaving this one pinned.
 
         For each verified record, project(position, cid, value) returns
         (subject, result). Only the subject is indexed. The last link for
@@ -1305,7 +1305,7 @@ class EventIndex:
     def replay(self, project: _Project[_Item]) -> list[_Item]:
         """Check the entire index and return projected results in append order.
 
-        Checks every map node, event block, position and subject head.
+        Checks map nodes, event blocks, positions, event count and subject heads.
         Duplicate event CIDs are rejected. Use project to check the event
         schema, application identities and any required linked payloads.
         Keep callback effects local until replay succeeds.

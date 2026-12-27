@@ -93,7 +93,7 @@ pub type Scan<T> = Box<dyn Iterator<Item = Result<T, Error>>>;
 /// A changed key with its previous and current values.
 pub type Change = (Bytes, Option<Value>, Option<Value>);
 
-/// An immutable index of consecutive events and the last event for each subject.
+/// An immutable index of ordered events and the last event for each subject.
 ///
 /// Projections can run before a later check fails. Keep effects local until
 /// append or replay succeeds. The caller checks any required linked payloads.
@@ -106,9 +106,10 @@ pub trait EventIndex {
     fn metadata(&self) -> &BTreeMap<String, Value>;
     /// Require the supplied last event, or no anchor for an empty history.
     fn check_anchor(&self, anchor: Option<(u64, Link)>) -> Result<(), Error>;
-    /// Check one consecutive page of new events and return a new root.
+    /// Check one page of new events and return a new root.
     ///
-    /// Duplicate links within the page fail. Prior history is trusted.
+    /// Positions must increase strictly from the last position, but may skip
+    /// numbers. Duplicate links within the page fail. Prior history is trusted.
     fn append(
         &self,
         rows: &mut dyn Iterator<Item = Result<(u64, Link), Error>>,
@@ -122,7 +123,8 @@ pub trait EventIndex {
     fn diff(&self, previous: Link) -> Result<Scan<Change>, Error>;
     /// Verify the whole index and project each record in order.
     ///
-    /// Reject gaps, duplicate event links and missing, extra or stale subject heads.
+    /// Check the event count and last position. Reject duplicate event links
+    /// and missing, extra or stale subject heads.
     fn replay(&self, project: &mut Project<'_>) -> Result<(), Error>;
 }
 
@@ -143,29 +145,72 @@ fn link(value: Value) -> Result<Link, Error> {
     }
 }
 
-fn cursor(map: &Map) -> Result<(u64, BTreeMap<String, Value>), Error> {
-    let Some(Value::Map(mut fields)) = map.get(b"")? else {
-        return Err(invalid("missing or invalid event cursor"));
-    };
-    match fields.remove("position") {
-        Some(Value::Integer(n)) if n >= 0 => Ok((n as u64, fields)),
-        _ => Err(invalid("invalid cursor position")),
+fn event_position(key: &[u8], last: u64) -> Result<u64, Error> {
+    key.strip_prefix(b"e/")
+        .and_then(|k| k.try_into().ok())
+        .map(u64::from_be_bytes)
+        .filter(|n| (1..=last).contains(n))
+        .ok_or_else(|| invalid("invalid event key"))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Cursor {
+    position: u64,
+    count: u64,
+}
+
+impl Cursor {
+    fn advance(&mut self, position: u64) -> Result<(), Error> {
+        if position <= self.position || position > i64::MAX as u64 {
+            return Err(invalid("non-increasing or out-of-range event position"));
+        }
+        self.position = position;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn value(self, metadata: &BTreeMap<String, Value>) -> Value {
+        let mut fields = metadata.clone();
+        let mut position = Value::Integer(self.position as i64);
+        if self.count != self.position {
+            position = Value::List(vec![position, Value::Integer(self.count as i64)]);
+        }
+        fields.insert("position".into(), position);
+        Value::Map(fields)
     }
 }
 
-fn cursor_value(fields: &BTreeMap<String, Value>, position: i64) -> Value {
-    let mut fields = fields.clone();
-    fields.insert("position".into(), Value::Integer(position));
-    Value::Map(fields)
+fn cursor(map: &Map) -> Result<(Cursor, BTreeMap<String, Value>), Error> {
+    let Some(Value::Map(mut fields)) = map.get(b"")? else {
+        return Err(invalid("missing or invalid event cursor"));
+    };
+    let (position, count) = match fields.remove("position") {
+        Some(Value::Integer(n)) if n >= 0 => (n, n),
+        Some(Value::List(pair)) => match pair.as_slice() {
+            [Value::Integer(n), Value::Integer(count)] if 0 < *count && count < n => (*n, *count),
+            _ => return Err(invalid("invalid cursor position or count")),
+        },
+        _ => return Err(invalid("invalid cursor position")),
+    };
+    Ok((
+        Cursor {
+            position: position as u64,
+            count: count as u64,
+        },
+        fields,
+    ))
 }
 
 /// An event index in a read-through Prolly map.
 ///
-/// The cursor stores positions as nonnegative DASL integers, up to [`i64::MAX`].
+/// Positions range from one to [`i64::MAX`]. For consecutive events starting
+/// at one, the cursor's `position` field is both the last position and the
+/// event count (zero if empty). With gaps it is `[last_position, count]`,
+/// where `0 < count < last_position`. No other metadata keys are reserved.
 pub struct ProllyEventIndex {
     store: Store,
     map: Map,
-    position: u64,
+    cursor: Cursor,
     metadata: BTreeMap<String, Value>,
 }
 
@@ -189,18 +234,22 @@ impl ProllyEventIndex {
             None => {
                 let empty = BTreeMap::new();
                 let fields = metadata.as_ref().unwrap_or(&empty);
-                Map::build(store.clone(), [(Bytes::new(), cursor_value(fields, 0))])?.root()
+                Map::build(
+                    store.clone(),
+                    [(Bytes::new(), Cursor::default().value(fields))],
+                )?
+                .root()
             }
         };
         let map = Map::open_read_through(store.clone(), root);
-        let (position, fields) = cursor(&map)?;
+        let (cursor, fields) = cursor(&map)?;
         if metadata.is_some_and(|expected| expected != fields) {
             return Err(invalid("event index metadata mismatch"));
         }
         Ok(Self {
             store,
             map,
-            position,
+            cursor,
             metadata: fields,
         })
     }
@@ -218,7 +267,7 @@ impl EventIndex for ProllyEventIndex {
     }
 
     fn position(&self) -> u64 {
-        self.position
+        self.cursor.position
     }
 
     fn metadata(&self) -> &BTreeMap<String, Value> {
@@ -227,10 +276,10 @@ impl EventIndex for ProllyEventIndex {
 
     fn check_anchor(&self, anchor: Option<(u64, Link)>) -> Result<(), Error> {
         match anchor {
-            None if self.position == 0 => Ok(()),
+            None if self.cursor.position == 0 => Ok(()),
             Some((n, cid))
                 if n > 0
-                    && n == self.position
+                    && n == self.cursor.position
                     && self.map.get(&event_key(n))?.map(link).transpose()? == Some(cid) =>
             {
                 Ok(())
@@ -244,18 +293,15 @@ impl EventIndex for ProllyEventIndex {
         rows: &mut dyn Iterator<Item = Result<(u64, Link), Error>>,
         project: &mut Project<'_>,
     ) -> Result<Link, Error> {
-        let mut position = self.position;
+        let mut cursor = self.cursor;
         let mut edits = BTreeMap::new();
         let mut seen = HashSet::new();
         for row in rows {
             let (n, cid) = row?;
-            if n != position + 1 || n > i64::MAX as u64 {
-                return Err(invalid("noncontiguous or out-of-range event history"));
-            }
+            cursor.advance(n)?;
             if !seen.insert(cid) {
                 return Err(invalid("duplicate event in page"));
             }
-            position = n;
             let subject = self.subject(n, link(Value::Link(cid))?, project)?;
             edits.insert(event_key(n), Value::Link(cid));
             edits.insert(subject, Value::Link(cid));
@@ -263,7 +309,7 @@ impl EventIndex for ProllyEventIndex {
         if edits.is_empty() {
             return Ok(self.root());
         }
-        edits.insert(Bytes::new(), cursor_value(&self.metadata, position as i64));
+        edits.insert(Bytes::new(), cursor.value(&self.metadata));
         Ok(self
             .map
             .apply(edits.into_iter().map(|(k, v)| Edit::Insert(k, v)))?
@@ -271,7 +317,7 @@ impl EventIndex for ProllyEventIndex {
     }
 
     fn range(&self, start: u64, end: Option<u64>) -> Result<Scan<(u64, Link)>, Error> {
-        let last = self.position;
+        let last = self.cursor.position;
         let lower = event_key(start);
         let upper = event_key(end.unwrap_or(last + 1));
         let entries = self
@@ -279,13 +325,7 @@ impl EventIndex for ProllyEventIndex {
             .range((Included(&lower[..]), Excluded(&upper[..])))?;
         Ok(Box::new(entries.map(move |row| {
             let (key, value) = row?;
-            let number = key
-                .strip_prefix(b"e/")
-                .and_then(|k| k.try_into().ok())
-                .map(u64::from_be_bytes)
-                .filter(|n| (1..=last).contains(n))
-                .ok_or_else(|| invalid("invalid event key"))?;
-            Ok((number, link(value)?))
+            Ok((event_position(&key, last)?, link(value)?))
         })))
     }
 
@@ -316,16 +356,14 @@ impl EventIndex for ProllyEventIndex {
 
     fn replay(&self, project: &mut Project<'_>) -> Result<(), Error> {
         self.map.verify()?;
-        let mut position = 0;
+        let mut cursor = Cursor::default();
         let mut seen = HashSet::new();
         let mut latest = BTreeMap::new();
         for row in self.map.range((Excluded(b"".as_slice()), Unbounded))? {
             let (key, value) = row?;
             if key.starts_with(b"e/") {
-                position += 1;
-                if position > self.position || key != event_key(position) {
-                    return Err(invalid("noncontiguous event history"));
-                }
+                let position = event_position(&key, self.cursor.position)?;
+                cursor.advance(position)?;
                 let cid = link(value)?;
                 if !seen.insert(cid) {
                     return Err(invalid("duplicate event in history"));
@@ -335,7 +373,7 @@ impl EventIndex for ProllyEventIndex {
                 return Err(invalid("subject index disagrees with event history"));
             }
         }
-        if position != self.position || !latest.is_empty() {
+        if cursor != self.cursor || !latest.is_empty() {
             return Err(invalid("incomplete event index"));
         }
         Ok(())
@@ -350,6 +388,62 @@ mod tests {
     use covalence_cas_trait::PutDrisl;
 
     use super::*;
+
+    fn legacy_cursor(position: i64) -> Value {
+        Value::Map(BTreeMap::from([(
+            "position".into(),
+            Value::Integer(position),
+        )]))
+    }
+
+    #[test]
+    fn legacy_roots_are_unchanged_and_can_be_extended_across_gaps() -> Result<(), Error> {
+        let cas = Arc::new(MemoryCas::default());
+        let a = cas.put_drisl(Value::Integer(1).encode().unwrap().into())?;
+        let b = cas.put_drisl(Value::Integer(2).encode().unwrap().into())?;
+        let mut project = |_, _, _| Ok("x".to_owned());
+        let empty = ProllyEventIndex::open(cas.clone(), None, None)?;
+        let legacy = Map::build(
+            cas.clone(),
+            [
+                (Bytes::new(), legacy_cursor(1)),
+                (event_key(1), Value::Link(a)),
+                (subject_key("x"), Value::Link(a)),
+            ],
+        )?;
+        assert_eq!(
+            empty.append(&mut [Ok((1, a))].into_iter(), &mut project)?,
+            legacy.root()
+        );
+        let first = ProllyEventIndex::open(cas.clone(), Some(legacy.root()), None)?;
+        first.replay(&mut project)?;
+        let last = i64::MAX as u64;
+        let root = first.append(&mut [Ok((last, b))].into_iter(), &mut project)?;
+        let head = ProllyEventIndex::open(cas.clone(), Some(root), None)?;
+        head.check_anchor(Some((last, b)))?;
+        let mut rows = Vec::new();
+        head.replay(&mut |n, cid, _| {
+            rows.push((n, cid));
+            Ok("x".to_owned())
+        })?;
+        assert_eq!(rows, [(1, a), (last, b)]);
+        for n in [last - 1, last, last + 1] {
+            assert!(
+                head.append(&mut [Ok((n, a))].into_iter(), &mut project)
+                    .is_err()
+            );
+        }
+
+        // Neither the anchor nor the subject head reveals this deletion.
+        let dropped = head.map.apply([Edit::Remove(event_key(1))])?;
+        let broken = ProllyEventIndex::open(cas, Some(dropped.root()), None)?;
+        broken.check_anchor(Some((last, b)))?;
+        assert!(matches!(
+            broken.replay(&mut project),
+            Err(Error::Invalid { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn an_invalid_page_writes_no_nodes_and_replay_checks_earlier_pages() -> Result<(), Error> {
@@ -381,7 +475,7 @@ mod tests {
         let root = Map::build(
             cas.clone(),
             [
-                (Bytes::new(), cursor_value(&BTreeMap::new(), 2)),
+                (Bytes::new(), legacy_cursor(2)),
                 (event_key(1), Value::Link(cid)),
                 (event_key(2), Value::Null),
                 (Bytes::from_static(b"s/\xff"), Value::Link(cid)),

@@ -651,7 +651,8 @@ the original event link, including its codec.
 
 `covalence.events.EventIndex` binds the Rust Prolly implementation of the
 `EventIndex` trait. It pins a map on a native `Cas`. Each
-page of consecutive `(position, cid)` pairs produces a new root. The
+page of `(position, cid)` pairs produces a new root. Positions must
+increase strictly across and within pages, but may have gaps. The
 original handle stays pinned. A callback receives the position, CID and
 verified DRISL value and returns a subject and a result for replay.
 
@@ -667,7 +668,7 @@ verified DRISL value and returns a subject and a result for replay.
 >>> empty = EventIndex(store, metadata={"log": "temperatures"})
 >>> first = EventIndex(store, empty.append([(1, a)], project))
 >>> first.check_anchor((1, a))
->>> root = first.append([(2, b)], project)
+>>> root = first.append([(5, b)], project)
 >>> ProllyMap(store, root).verify()
 >>> head = EventIndex(store, root, metadata={"log": "temperatures"})
 >>> list(head.range(1, 2)) == [(1, a)]
@@ -675,14 +676,17 @@ True
 >>> list(head.prefix("ea")) == [("east", b)]
 True
 >>> head.replay(project)
-[(1, 21), (2, 22)]
+[(1, 21), (5, 22)]
 
 ```
 
 The wire layout uses three kinds of keys.
 
-- The empty key holds a DASL map with the last `position` (zero when
-  empty) alongside the caller's metadata fields.
+- The empty key holds a DASL map with `position` alongside the caller's
+  metadata. For consecutive positions starting at one, `position` is the
+  last position (zero when empty), which is also the count. With gaps,
+  `position` is `[last_position, count]` with `0 < count < last_position`.
+  The Python `head.position` property always returns an integer.
 - `event_key(position)` is `b"e/"` followed by eight big-endian bytes.
   Positions run from one to `2**63 - 1` to fit the cursor’s DASL integer.
   Each value is a DRISL BLAKE3 event link.
@@ -697,11 +701,13 @@ sorted batch. Use `ProllyMap(store, root).verify()` after the last page
 to check reused map nodes before publishing the CID.
 
 For cold replay, copy reachable blocks as in the preceding example.
-`replay` verifies the map, reads each event, rejects gaps and duplicate
-CIDs, and compares every subject head with the history. It returns a
-list only after all checks pass. The callback decides how to validate
-the schema, compare journal records and check application identities or
-required payloads. Use `VerifiedCas.get` to check a payload by CID.
+`replay` verifies the map, reads each event, rejects duplicate CIDs and
+checks the count, last position and every subject head against the history.
+It returns a list only after all checks pass. The count detects dropped
+index entries, not rows the journal never supplied to `append`. The
+callback decides how to validate the schema, compare journal records and
+check application identities or required payloads. Use `VerifiedCas.get`
+to check a payload by CID.
 
 ### Naming the current root
 
