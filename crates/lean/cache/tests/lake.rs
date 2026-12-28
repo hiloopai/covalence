@@ -1847,12 +1847,16 @@ fn path_without_lean() -> std::ffi::OsString {
 fn a_missing_toolchain_installs_from_its_release_then_from_the_pool() {
     let fixture = Fixture::new();
     // The release archive's layout: the command, its `leantar` and overlays.
-    let tools = fixture.temporary.path().join("tools");
-    fs::create_dir_all(&tools).unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_cov-lake-cache"));
+    // A child forked by another test can hold a copy open for writing until
+    // it execs, making our exec fail with ETXTBSY. A hard link avoids the
+    // writer and, unlike a symlink, keeps current_exe() beside the tools.
+    let tools = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+    let tools = tools.path();
     let command = tools.join("cov-lake-cache");
-    fs::copy(env!("CARGO_BIN_EXE_cov-lake-cache"), &command).unwrap();
+    fs::hard_link(binary, &command).unwrap();
     fs::copy(path_toolchain().join("bin/leantar"), tools.join("leantar")).unwrap();
-    let overlays = Path::new(env!("CARGO_BIN_EXE_cov-lake-cache")).with_file_name("lake-overlay");
+    let overlays = binary.with_file_name("lake-overlay");
     if overlays.is_dir() {
         std::os::unix::fs::symlink(&overlays, tools.join("lake-overlay")).unwrap();
     }
