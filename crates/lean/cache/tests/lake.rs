@@ -2451,9 +2451,12 @@ fn snapshot_packs_collapse_gets_and_fall_back_without_changing_the_root() {
         (report["snapshot"].clone(), files)
     };
     let expected = restore(true);
+    // A level-1 pack from the original writer works under the same key.
+    let mut raw = zstd::decode_all(fs::File::open(&path).unwrap()).unwrap();
+    fs::write(&path, zstd::bulk::compress(&raw, 1).unwrap()).unwrap();
+    assert_eq!(restore(true), expected);
     // Keep the frame valid and the length unchanged. A bad final member
     // must cause every member to fall back, including the first.
-    let mut raw = zstd::decode_all(fs::File::open(&path).unwrap()).unwrap();
     *raw.last_mut().unwrap() ^= 1;
     fs::write(&path, zstd::encode_all(raw.as_slice(), 1).unwrap()).unwrap();
     assert_eq!(restore(false), expected);
@@ -2552,11 +2555,15 @@ fn corrupt_snapshot_falls_back_to_the_same_legacy_records() {
         .into_iter()
         .find(|k| k.contains("/cas/blake3/"))
         .unwrap();
-    fs::write(
-        pool.directory.join(object),
-        zstd::encode_all(&b"{}"[..], 1).unwrap(),
-    )
-    .unwrap();
+    // The original writer used level 1. Re-encoding cannot change the CID.
+    let path = pool.directory.join(object);
+    let raw = zstd::decode_all(fs::File::open(&path).unwrap()).unwrap();
+    fs::write(&path, zstd::encode_all(raw.as_slice(), 1).unwrap()).unwrap();
+    fixture.reset_local();
+    let old = restore();
+    assert!(old.contains("\"status\":\"restored\""), "{old}");
+    assert_eq!(inventory(), expected);
+    fs::write(path, zstd::encode_all(&b"{}"[..], 1).unwrap()).unwrap();
     fixture.reset_local();
     let fallback = restore();
     assert!(fallback.contains("\"status\":\"fallback\""), "{fallback}");

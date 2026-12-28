@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use covalence_cas_kv::Compression;
 use covalence_cas_trait::{Cas, Get, Put};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
@@ -27,6 +28,10 @@ use crate::{
 };
 
 const VERSION: &str = "cov-lake/build-snapshot/v1";
+
+// Spend more CPU once on the root and packs read by many cold clients.
+// The level is a writer choice, not part of either key or the v1 format.
+const ZSTD_LEVEL: i32 = 6;
 
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
@@ -154,7 +159,8 @@ impl BuildSnapshot {
         let key = pointer(&self.scope, &self.workspace)?;
         let bytes = encode(self)?;
         let root = Blake3::of(&bytes);
-        let cas = pool::store(kv.clone(), &self.scope)?;
+        let cas =
+            pool::store(kv.clone(), &self.scope)?.with_compression(Compression::zstd(ZSTD_LEVEL));
         // An identical retry needs no writes. Concurrent publishers can
         // replace the hint but cannot mix two snapshots or change a root.
         if kv.get(key.as_bytes()).map_err(store_error)?.as_deref()

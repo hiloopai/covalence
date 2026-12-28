@@ -101,7 +101,8 @@ impl<'a> Pack<'a> {
         }
         // The shared cache may have changed since publication of the blobs.
         self.verify(&raw)?;
-        let frame = zstd::bulk::compress(&raw, 1).operation("compress snapshot pack")?;
+        let frame =
+            zstd::bulk::compress(&raw, super::ZSTD_LEVEL).operation("compress snapshot pack")?;
         kv.put_new(key.as_bytes(), frame.into())
             .map_err(store_error)?;
         Ok(())

@@ -432,6 +432,10 @@ its artifact table, without another index or pointer:
    every member's SHA-256 CID and Lake hash before placing any of them.
    Only selected files are installed. Up to 16 packs are read at once.
 
+New roots and packs use Zstandard level 6 to trade some publication CPU for
+smaller objects. The level does not affect the keys. Existing objects stay
+in place, and readers can mix old and new frames in the same restore.
+
 Missing, unreadable or corrupt packs fall back to the individual objects
 for those files. This also works on older pools, at the cost of one miss
 per attempted pack. Packs can expire independently. They trade extra storage
