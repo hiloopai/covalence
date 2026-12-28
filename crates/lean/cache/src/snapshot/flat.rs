@@ -186,6 +186,21 @@ impl Record<'_> {
         Self::deserialize(record).map_err(record_error)
     }
 
+    // A spilled record is decoded by itself. Count the root, packages,
+    // package, records and record objects against serde_json's 128 limit.
+    pub(super) fn within_depth(&self) -> bool {
+        fn check(v: &Field, depth: usize) -> bool {
+            match v {
+                Field::Object(map) => {
+                    depth < 127 && map.entries().iter().all(|(_, v)| check(v, depth + 1))
+                }
+                Field::Array(items) => depth < 127 && items.iter().all(|v| check(v, depth + 1)),
+                _ => true,
+            }
+        }
+        self.0.entries().iter().all(|(_, v)| check(v, 5))
+    }
+
     pub(super) fn local(&self) -> bool {
         matches!(self.0.get("service"), None | Some(Field::Null))
     }

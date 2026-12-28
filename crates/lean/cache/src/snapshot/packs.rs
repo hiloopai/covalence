@@ -14,7 +14,7 @@ use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
 use covalence_lib_serde::Serialize;
 
-use super::{Artifact, BuildSnapshot, Placement};
+use super::{Artifact, BuildSnapshot, Placement, Selection};
 use crate::{
     demand,
     error::{Error, IoResult, Result, encode, invalid},
@@ -32,18 +32,46 @@ struct Pack<'a, S> {
     bytes: u64,
 }
 
+#[derive(Default)]
+pub(super) struct Size {
+    files: usize,
+    pub(super) bytes: u64,
+}
+
+impl Size {
+    pub(super) fn eligible(bytes: u64) -> bool {
+        bytes <= MAX_BYTES
+    }
+
+    // Called only for eligible members, including those outside a selection.
+    pub(super) fn push(&mut self, next: u64) -> bool {
+        let split = self.files == MAX_FILES || self.bytes + next > MAX_BYTES;
+        if split {
+            *self = Self::default();
+        }
+        self.files += 1;
+        self.bytes += next;
+        split
+    }
+
+    pub(super) fn worthwhile(&self, total: u64) -> bool {
+        self.files >= 2 && self.bytes * 2 >= total
+    }
+}
+
 fn plan<S: Borrow<str> + Default>(artifacts: &[(S, Artifact<S>)]) -> Vec<Pack<'_, S>> {
     let mut packs = Vec::new();
     let mut pack = Pack::default();
+    let mut size = Size::default();
     for (name, artifact) in artifacts {
-        if artifact.bytes > MAX_BYTES {
+        if !Size::eligible(artifact.bytes) {
             continue;
         }
-        if pack.files.len() == MAX_FILES || pack.bytes + artifact.bytes > MAX_BYTES {
+        if size.push(artifact.bytes) {
             packs.push(std::mem::take(&mut pack));
         }
         pack.files.push((name.borrow(), artifact));
-        pack.bytes += artifact.bytes;
+        pack.bytes = size.bytes;
     }
     packs.push(pack);
     packs.retain(|pack| pack.files.len() > 1);
@@ -127,15 +155,13 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
     }
 
     fn worthwhile(&self, missing: &BTreeSet<&str>) -> bool {
-        let mut files = 0;
-        let mut bytes = 0;
+        let mut size = Size::default();
         for &(name, artifact) in &self.files {
             if missing.contains(name) {
-                files += 1;
-                bytes += artifact.bytes;
+                size.push(artifact.bytes);
             }
         }
-        files >= 2 && bytes * 2 >= self.bytes
+        size.worthwhile(self.bytes)
     }
 }
 
@@ -146,8 +172,8 @@ pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Resu
     Ok(())
 }
 
-pub(super) fn restore<'a>(
-    snapshot: &'a BuildSnapshot<&str>,
+pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
+    snapshot: &'a Selection<S>,
     kv: &dyn Kv,
     dir: &Path,
     selected: &[&str],
@@ -160,7 +186,11 @@ pub(super) fn restore<'a>(
     if missing.len() < 2 {
         return Ok(BTreeMap::new());
     }
-    let mut packs = plan(snapshot.artifacts.entries());
+    let mut packs = snapshot
+        .pack_ranges
+        .iter()
+        .flat_map(|range| plan(&snapshot.artifacts.entries()[range.clone()]))
+        .collect::<Vec<_>>();
     packs.retain(|pack| pack.worthwhile(&missing));
     if packs.is_empty() {
         return Ok(BTreeMap::new());

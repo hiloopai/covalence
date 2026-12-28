@@ -3,6 +3,7 @@
 
 mod flat;
 mod packs;
+mod stream;
 
 use std::{
     borrow::Borrow,
@@ -13,11 +14,11 @@ use std::{
 };
 
 use covalence_cas_kv::Compression;
-use covalence_cas_trait::{Cas, Get, Put};
+use covalence_cas_trait::{Cas, Put};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
-use covalence_lib_data::Bytes;
 use covalence_lib_serde::{Deserialize, Serialize};
+use tempfile::{SpooledData, spooled_tempfile};
 
 use flat::{FlatMap, Record};
 
@@ -30,6 +31,11 @@ use crate::{
     project::{Package, Project},
     storage,
 };
+
+// Keep the zero-copy reader for small roots. Larger decoded blocks spill to
+// a private temporary file. Neither path parses a byte until read_block has
+// checked the entire block against the BLAKE3 address.
+const MEMORY_ROOT: usize = 8 * 1024 * 1024;
 
 const VERSION: &str = "cov-lake/build-snapshot/v1";
 
@@ -135,6 +141,14 @@ impl io::Write for MatchBytes<'_> {
     }
 }
 
+fn check_encoding(bytes: &[u8], value: &impl Serialize) -> Result<()> {
+    let mut canonical = MatchBytes(bytes);
+    if serde_json::to_writer(&mut canonical, value).is_err() || !canonical.0.is_empty() {
+        return Err(invalid("noncanonical build snapshot"));
+    }
+    Ok(())
+}
+
 impl<S: Borrow<str> + Ord> BuildSnapshot<'_, S> {
     // The artifact table is shared. Every name must be accounted for in
     // both directions, before any record or artifact can reach the cache.
@@ -219,7 +233,7 @@ impl BuildSnapshot<'_> {
     }
 }
 
-fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake3, Bytes)>> {
+fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake3, SpooledData)>> {
     let key = pointer(scope, workspace)?;
     let Some(bytes) = kv.get(key.as_bytes()).map_err(store_error)? else {
         return Ok(None);
@@ -229,10 +243,11 @@ fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| invalid("invalid build snapshot pointer"))?;
     let cas = pool::store(kv.clone(), scope)?;
+    let mut bytes = spooled_tempfile(MEMORY_ROOT);
     Ok(cas
-        .get(&root)
+        .read_block(&root, &mut bytes)
         .map_err(cas_error)?
-        .map(|bytes| (root, bytes)))
+        .map(|_| (root, bytes.into_inner())))
 }
 
 impl<'a> BuildSnapshot<'a, &'a str> {
@@ -241,10 +256,7 @@ impl<'a> BuildSnapshot<'a, &'a str> {
             operation: "read build snapshot".into(),
             source,
         })?;
-        let mut canonical = MatchBytes(bytes);
-        if serde_json::to_writer(&mut canonical, &snapshot).is_err() || !canonical.0.is_empty() {
-            return Err(invalid("noncanonical build snapshot"));
-        }
+        check_encoding(bytes, &snapshot)?;
         snapshot.validate(scope, workspace)?;
         Ok(snapshot)
     }
@@ -319,16 +331,16 @@ enum Placement {
 
 /// Install a file only after both its CID and its Lake name check out.
 /// A concurrent writer wins; check its bytes just like a local hit.
-fn materialize(
+fn materialize<S: Borrow<str>>(
     staging: &outputs::Staging,
     dir: &Path,
     name: &str,
-    artifact: &Artifact<&str>,
+    artifact: &Artifact<S>,
 ) -> Result<Placement> {
     let path = dir.join(name);
     let cid = artifact.id()?;
     if !path.exists() {
-        let Some(file) = staging.stage(name, artifact.cid, None)? else {
+        let Some(file) = staging.stage(name, artifact.cid.borrow(), None)? else {
             return Ok(Placement::Missing);
         };
         if file
@@ -352,43 +364,74 @@ fn materialize(
     Ok(Placement::Local)
 }
 
-impl BuildSnapshot<'_, &str> {
+type Closure = BTreeMap<String, BTreeSet<String>>;
+
+fn targets<'a>(
+    index: &'a modules::Index,
+    closure: Option<&'a Closure>,
+    name: &str,
+) -> Option<HashSet<&'a str>> {
+    closure.map(|c| {
+        c.get(name)
+            .into_iter()
+            .flatten()
+            .flat_map(|m| index.inputs(m))
+            .map(String::as_str)
+            .collect()
+    })
+}
+
+// A validated projection is not a publishable BuildSnapshot. Never form
+// packs across gaps left by discarded rows of the original artifact table.
+struct Selection<'a, S> {
+    scope: String,
+    records: BTreeMap<String, BTreeMap<String, Record<'a>>>,
+    artifacts: FlatMap<S, Artifact<S>>,
+    pack_ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl<'a> BuildSnapshot<'a, &'a str> {
+    fn select(self, closure: Option<&Closure>) -> Selection<'a, &'a str> {
+        let mut records = BTreeMap::new();
+        for (name, mut batch) in self.packages {
+            if let Some(inputs) = targets(&batch.index, closure, &name) {
+                batch.records.retain(|key, _| inputs.contains(key.as_str()));
+            }
+            records.insert(name, batch.records);
+        }
+        let pack_ranges = std::iter::once(0..self.artifacts.entries().len()).collect();
+        Selection {
+            scope: self.scope,
+            records,
+            artifacts: self.artifacts,
+            pack_ranges,
+        }
+    }
+}
+
+impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
     fn install(
         &self,
         project: &Project,
         packages: &[Package],
-        closure: Option<&BTreeMap<String, BTreeSet<String>>>,
         kv: &Arc<dyn Kv>,
         cache: &Path,
     ) -> Result<(usize, usize)> {
         let mut records = Vec::new();
         for package in packages {
-            let Some(batch) = self.packages.get(&package.name) else {
+            let Some(batch) = self.records.get(&package.name).filter(|r| !r.is_empty()) else {
                 continue;
             };
-            let inputs = match closure {
-                None => batch.records.keys().collect::<BTreeSet<_>>(),
-                Some(closure) => closure
-                    .get(&package.name)
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|module| batch.index.inputs(module))
-                    .collect(),
-            };
-            if inputs.is_empty() {
-                continue;
-            }
             let dir = cache.join("outputs").join(&package.name);
             fs::create_dir_all(&dir).operation("create snapshot outputs directory")?;
             if dir.canonicalize().operation("locate snapshot outputs")? != dir {
                 return Err(invalid("unsafe snapshot outputs directory"));
             }
-            for input in inputs {
+            for (input, record) in batch {
                 let path = dir.join(format!("{input}.json"));
                 if path.exists() {
                     continue;
                 }
-                let record = &batch.records[input];
                 let names = record.names()?.collect::<Vec<_>>();
                 records.push((&package.name, input, path, record, names));
             }
@@ -460,7 +503,7 @@ pub(crate) fn restore(
     kv: &Arc<dyn Kv>,
     scope: &str,
     packages: &[Package],
-    closure: Option<&BTreeMap<String, BTreeSet<String>>>,
+    closure: Option<&Closure>,
     cache: &Path,
 ) -> Result<Report> {
     // Metadata is a hint; a bad root must not disable a legacy pool. Once
@@ -475,11 +518,24 @@ pub(crate) fn restore(
         Ok(None) => return Ok(Report::Miss),
         Err(error) => return fallback(error),
     };
-    let snapshot = match BuildSnapshot::decode(&bytes, scope, &workspace) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return fallback(error),
+    let (installed, downloaded) = match bytes {
+        SpooledData::InMemory(bytes) => {
+            let snapshot = match BuildSnapshot::decode(bytes.get_ref(), scope, &workspace) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return fallback(error),
+            };
+            snapshot
+                .select(closure)
+                .install(project, packages, kv, cache)?
+        }
+        SpooledData::OnDisk(file) => {
+            let selection = match stream::read(file, scope, &workspace, packages, closure) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return fallback(error),
+            };
+            selection.install(project, packages, kv, cache)?
+        }
     };
-    let (installed, downloaded) = snapshot.install(project, packages, closure, kv, cache)?;
     Ok(Report::Restored {
         root: root.to_string(),
         installed,
@@ -490,8 +546,16 @@ pub(crate) fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use covalence_cas_trait::Get;
     use covalence_kv_memory::MemoryKv;
     use serde_json::json;
+
+    fn memory(data: &SpooledData) -> &[u8] {
+        let SpooledData::InMemory(bytes) = data else {
+            panic!("unexpected spill")
+        };
+        bytes.get_ref()
+    }
 
     fn example() -> BuildSnapshot<'static> {
         BuildSnapshot::deserialize(json!({
@@ -504,6 +568,149 @@ mod tests {
         .unwrap()
     }
 
+    fn spilled(text: &[u8], closure: Option<&Closure>) -> Result<Selection<'static, String>> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(text).unwrap();
+        let demo = Package {
+            name: "demo".into(),
+            dir: Default::default(),
+            source: crate::project::Source::Repository,
+        };
+        stream::read(file, "a/b", "o/r", &[demo], closure)
+    }
+
+    #[test]
+    fn spilled_rows_preserve_canonical_checks_and_nesting_limit() {
+        let text = String::from_utf8(encode(&example()).unwrap()).unwrap();
+        let both = |text: &str, valid| {
+            assert_eq!(
+                BuildSnapshot::decode(text.as_bytes(), "a/b", "o/r").is_ok(),
+                valid
+            );
+            assert_eq!(spilled(text.as_bytes(), None).is_ok(), valid);
+        };
+        both(&text, true);
+        for bad in [
+            text.replace("a/b", "wrong"),
+            text.replace("o/r", "o/other"),
+            text.replace("demo", "../demo"),
+            text.replacen("0123456789abcdef", "0000000000000000", 1),
+            text.replace("null", r#"null,"data":null"#),
+            text.replace("null", r#"null,"service":"other""#),
+            text.replace("null", r#"null,"x":{"z":0,"a":1}"#),
+            text.replace("null", "-1"),
+            text.replace("null", "1"),
+            text.replace("null", " null"),
+            text.replace("null", r#""0123456789abcdef.../file""#),
+            text.replace("null", r#"null,"x":"\u0061""#),
+            text[..text.len() - 1].to_owned(),
+            format!("{text}\n"),
+        ] {
+            both(&bad, false);
+        }
+        for depth in [122, 123] {
+            let data = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+            both(&text.replace("null", &data), depth == 122);
+        }
+    }
+
+    #[test]
+    fn spill_validates_unselected_records_and_retains_original_pack_members() {
+        let mut snapshot = example();
+        let names = (0..10).map(|i| format!("{i:016x}.art")).collect::<Vec<_>>();
+        let cid = Sha256::of(b"x").to_string();
+        let mib = 1024 * 1024;
+        // First pack is sparse, the next is skipped, and the last needs a
+        // non-selected member. The oversized file must not split that pack.
+        let sizes = [
+            1,
+            mib - 1,
+            mib,
+            1,
+            mib - 1,
+            mib / 4,
+            mib + 1,
+            mib / 4,
+            mib / 2,
+            1,
+        ];
+        snapshot.artifacts = artifact_table(
+            names
+                .iter()
+                .zip(sizes)
+                .map(|(k, bytes)| {
+                    (
+                        k.clone(),
+                        Artifact {
+                            cid: cid.clone(),
+                            bytes,
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        let batch = snapshot.packages.get_mut("demo").unwrap();
+        let input = "0123456789abcdef";
+        let record = json!({"data":[0,5,6,7],"extra":{"a\nb":["λ", 1.25]}});
+        batch
+            .records
+            .insert(input.into(), Record::from_output(record.clone()).unwrap());
+        let other = "ffffffffffffffff";
+        batch.records.insert(
+            other.into(),
+            Record::from_output(json!({"data":names})).unwrap(),
+        );
+        let closure = Closure::from([("demo".into(), BTreeSet::from(["Demo".into()]))]);
+        let bytes = encode(&snapshot).unwrap();
+        BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
+        let selected = spilled(&bytes, Some(&closure)).unwrap();
+        assert_eq!(selected.records["demo"].len(), 1);
+        assert_eq!(selected.records["demo"][input].output().unwrap(), record);
+        let files = selected
+            .artifacts
+            .entries()
+            .iter()
+            .map(|(k, _)| k)
+            .collect::<Vec<_>>();
+        assert_eq!(files, [0, 5, 6, 7, 8].map(|i| &names[i]));
+        assert_eq!(selected.pack_ranges.len(), 1);
+        assert_eq!(selected.pack_ranges[0], 1..5);
+        let empty = spilled(&bytes, Some(&Closure::new())).unwrap();
+        assert!(empty.records["demo"].is_empty() && empty.artifacts.entries().is_empty());
+        snapshot.artifacts.0[3].1.cid = Blake3::of(b"x").to_string();
+        assert!(spilled(&encode(&snapshot).unwrap(), Some(&closure)).is_err());
+    }
+
+    #[test]
+    fn verified_large_root_crosses_windows_and_bad_address_fails_before_decode() {
+        let kv = MemoryKv::default().into_dyn();
+        let cas = pool::store(kv.clone(), "a/b").unwrap();
+        let text = String::from_utf8(encode(&example()).unwrap())
+            .unwrap()
+            .replace(
+                "null",
+                &format!(r#"null,"x":"{}""#, "a".repeat(MEMORY_ROOT)),
+            );
+        let root = Put::<Blake3>::put(&cas, text.into()).unwrap();
+        let key = pointer("a/b", "o/r").unwrap();
+        kv.put(key.as_bytes(), root.to_string().into()).unwrap();
+        let (_, SpooledData::OnDisk(file)) = fetch(&kv, "a/b", "o/r").unwrap().unwrap() else {
+            panic!("expected spill")
+        };
+        let empty = stream::read(file, "a/b", "o/r", &[], None).unwrap();
+        assert!(empty.records.is_empty());
+        kv.put(
+            cas.key(&root).as_bytes(),
+            zstd::bulk::compress(&encode(&example()).unwrap(), 1)
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        assert!(fetch(&kv, "a/b", "o/r").is_err());
+    }
+
     #[test]
     fn new_publication_moves_only_the_hint() {
         let kv = MemoryKv::default().into_dyn();
@@ -514,7 +721,7 @@ mod tests {
         snapshot.publish(&kv, Path::new(".")).unwrap();
         let read = || {
             let (id, bytes) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
-            BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
+            BuildSnapshot::decode(memory(&bytes), "a/b", "o/r").unwrap();
             id
         };
         assert_eq!(read(), root);
@@ -532,7 +739,7 @@ mod tests {
         let key = pointer("a/b", "o/r/other").unwrap();
         kv.put(key.as_bytes(), root.to_string().into()).unwrap();
         let (_, bytes) = fetch(&kv, "a/b", "o/r/other").unwrap().unwrap();
-        assert!(BuildSnapshot::decode(&bytes, "a/b", "o/r/other").is_err());
+        assert!(BuildSnapshot::decode(memory(&bytes), "a/b", "o/r/other").is_err());
     }
 
     #[test]
@@ -551,8 +758,10 @@ mod tests {
             let root = Put::<Blake3>::put(&cas, text.into()).unwrap();
             kv.put(key.as_bytes(), root.to_string().into()).unwrap();
             let (_, bytes) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
-            assert!(matches!(BuildSnapshot::decode(&bytes, "a/b", "o/r"),
-                Err(Error::Invalid { message }) if message == "noncanonical build snapshot"));
+            assert!(
+                matches!(BuildSnapshot::decode(memory(&bytes), "a/b", "o/r"),
+                Err(Error::Invalid { message }) if message == "noncanonical build snapshot")
+            );
         }
     }
 
@@ -594,6 +803,7 @@ mod tests {
             text.replace(&cid, &Blake3::of(b"demo").to_string()),
         ] {
             assert!(BuildSnapshot::decode(bad.as_bytes(), "a/b", "o/r").is_err());
+            assert!(spilled(bad.as_bytes(), None).is_err());
         }
     }
 
