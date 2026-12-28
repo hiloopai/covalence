@@ -33,6 +33,8 @@ use crate::{
 
 pub(crate) const WORKERS: usize = 16;
 pub(crate) const PARTS: usize = 2;
+/// S3 existence checks wait for a HEAD response without buffering a body.
+const HEAD_WORKERS: usize = 64;
 /// Archive downloads are single small GETs that a restore decodes as they
 /// arrive, so more of them run at once than transfers do.
 pub(crate) const ARCHIVE_WORKERS: usize = 64;
@@ -425,6 +427,7 @@ struct Publisher<'a> {
     kv: &'a dyn Kv,
     remote: &'a dyn Cas,
     blobs: &'a Blobs,
+    probe_workers: usize,
     local: &'a Local,
     scope: &'a str,
     /// Every commit the manifest pins.
@@ -439,6 +442,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         kv,
         remote,
         blobs,
+        probe_workers,
         local,
         scope,
         ref pins,
@@ -516,7 +520,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         .iter()
         .map(|(name, cid)| (name.clone(), *cid))
         .collect::<Vec<_>>();
-    let present = parallel(&wanted, |_, (_, cid)| blobs.has(cid))?;
+    let present = parallel_with(probe_workers, &wanted, |_, (_, cid)| blobs.has(cid))?;
     let mut missing = wanted
         .into_iter()
         .zip(present)
@@ -620,6 +624,11 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, seed: bool) -> Result
         kv: &**kv,
         remote: &remote,
         blobs: &pool::blobs(kv.clone(), scope)?,
+        probe_workers: if local_pool()?.is_some() {
+            WORKERS
+        } else {
+            HEAD_WORKERS
+        },
         local: &local,
         scope,
         pins,

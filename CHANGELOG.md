@@ -15,6 +15,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Changed
+
+- `cov-lake-cache put` checks up to 64 artifacts at once in S3 when publishing
+  a revision map, without increasing concurrent uploads. `put --seed` uses
+  faster compression for new seed chunks, which may be slightly larger.
+
 ## [0.1.0-dev.23] - 2026-12-28
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.23)

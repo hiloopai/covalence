@@ -44,9 +44,10 @@ use crate::{
 const SLOTS: [&str; 2] = ["a", "b"];
 /// Streams per seed, which a restore downloads and unpacks at once.
 const CHUNKS: usize = 16;
-/// Higher levels and long-distance windows shrink a seed by under 1% more,
-/// and a 2 GiB window takes 25 GB of memory to decode.
-const LEVEL: i32 = 9;
+/// Favor faster compression for the bulk artifact streams.
+const CHUNK_LEVEL: i32 = 6;
+/// Compress the separate upstream mapping lists more densely.
+const REVISIONS_LEVEL: i32 = 9;
 
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
@@ -354,7 +355,8 @@ fn chunks(mut members: Vec<Member>) -> Vec<Vec<Member>> {
 fn write_chunk(members: &[Member], cache: &Path) -> Result<(File, Chunk)> {
     let staged = tempfile::tempfile().operation("stage seed chunk")?;
     let hashing = Hashing::new(staged);
-    let encoder = zstd::stream::write::Encoder::new(hashing, LEVEL).operation("start Zstandard")?;
+    let encoder =
+        zstd::stream::write::Encoder::new(hashing, CHUNK_LEVEL).operation("start Zstandard")?;
     let mut tar = tar::Builder::new(encoder);
     for member in members {
         let mut header = tar::Header::new_ustar();
@@ -498,7 +500,7 @@ fn put(
     kv.put(
         format!("{prefix}/revisions.json.zst").as_bytes(),
         Bytes::from(
-            zstd::encode_all(&encode(&revisions)?[..], LEVEL)
+            zstd::encode_all(&encode(&revisions)?[..], REVISIONS_LEVEL)
                 .operation("compress upstream mapping lists")?,
         ),
     )
