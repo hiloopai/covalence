@@ -36,7 +36,7 @@ use crate::{
     error::{Error, IoResult, Result, encode, invalid, json},
     mapping,
     project::Project,
-    restore::Request,
+    restore::{IndexCache, Request},
     storage,
 };
 
@@ -628,6 +628,7 @@ impl Drop for PairSlot {
 }
 
 struct Socket {
+    index: IndexCache,
     kv: Arc<covalence_kv_s3::S3Kv>,
     artifacts: PathBuf,
 }
@@ -670,7 +671,11 @@ impl Service {
             .operation("locate artifact directory")?;
         let started: &'static Service = Box::leak(Box::new(Service {
             socket,
-            requests: Arc::new(Socket { kv, artifacts }),
+            requests: Arc::new(Socket {
+                kv,
+                artifacts,
+                index: IndexCache::default(),
+            }),
             served: served_list(project),
             _folder: folder,
         }));
@@ -738,7 +743,13 @@ fn answer(pool: Pool<'_>, request: &Request, artifacts: &Path, served: &Path) ->
             }
             None => 22,
         },
-        None => crate::restore::serve(&pool.store(), request, artifacts, &mut stderr)?,
+        None => {
+            let cache = match pool {
+                Pool::Local(_) => None,
+                Pool::Socket(socket) => Some(&socket.index),
+            };
+            crate::restore::serve(&pool.store(), request, artifacts, &mut stderr, cache)?
+        }
     };
     Ok(Answer {
         code,
@@ -1374,6 +1385,7 @@ mod tests {
         let names = files.keys().cloned().collect::<Vec<_>>();
         let record = serde_json::json!({"data": names, "log": ["keep diagnostics"]});
         let socket = Arc::new(Socket {
+            index: IndexCache::default(),
             kv: kv.clone(),
             artifacts: artifacts.path().into(),
         });

@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     error::{Error, IoResult, Result, invalid},
-    modules::{Lookup, Sources, imports, setting},
+    modules::{Lookup, Search, Sources, imports, setting},
     project::{Project, Source, output},
 };
 
@@ -122,7 +122,7 @@ struct Package {
 
 /// The modules reachable from the targets and their imports.
 struct Graph<'s> {
-    sources: &'s Sources,
+    search: Search<'s>,
     imports: BTreeMap<String, Vec<String>>,
     // Many modules share external imports. They are not local graph nodes.
     absent: BTreeSet<String>,
@@ -131,7 +131,7 @@ struct Graph<'s> {
 impl<'s> Graph<'s> {
     fn new(sources: &'s Sources) -> Self {
         Self {
-            sources,
+            search: sources.search(),
             imports: BTreeMap::new(),
             absent: BTreeSet::new(),
         }
@@ -147,7 +147,7 @@ impl<'s> Graph<'s> {
             if self.imports.contains_key(&module) || self.absent.contains(&module) {
                 continue;
             }
-            let path = match self.sources.lookup(&module) {
+            let path = match self.search.lookup(&module) {
                 Lookup::Found(_, path) => path,
                 Lookup::Absent => {
                     self.absent.insert(module);
@@ -210,6 +210,7 @@ fn narrow(
         packages.push(Package { dir, config });
     }
     let sources = Sources::new(project, &ours)?;
+    let mut graph = Graph::new(&sources);
     let root = &packages[0];
     let kinds: Vec<Target> = targets
         .iter()
@@ -222,7 +223,9 @@ fn narrow(
             match section(&root.config, target) {
                 Some("lean_lib") => Target::Library(modules()),
                 Some(_) => Target::Modules(modules()),
-                None if sources.find(target).is_some() => Target::Modules(vec![target.clone()]),
+                None if graph.search.find(target).is_some() => {
+                    Target::Modules(vec![target.clone()])
+                }
                 None => Target::Unknown,
             }
         })
@@ -254,7 +257,6 @@ fn narrow(
             }
         }
     };
-    let mut graph = Graph::new(&sources);
     let mut reread = BTreeMap::new();
     for kind in &kinds {
         if let Target::Library(modules) | Target::Modules(modules) = kind {

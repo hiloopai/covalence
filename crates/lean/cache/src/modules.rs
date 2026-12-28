@@ -194,7 +194,7 @@ pub(crate) fn imports(source: &str) -> Vec<String> {
 pub(crate) enum Lookup<'a> {
     /// The first package and file that match.
     Found(&'a str, PathBuf),
-    /// Every candidate returned `NotFound`.
+    /// Every candidate or a parent returned `NotFound`.
     Absent,
     /// No file matched, but a candidate existed or could not be checked.
     Uncertain,
@@ -204,6 +204,65 @@ pub(crate) enum Lookup<'a> {
 /// its directory and the `srcDir` settings of a `lakefile.toml`.
 pub(crate) struct Sources {
     roots: Vec<(String, PathBuf)>,
+}
+
+/// One import walk over a stable set of sources, in package order.
+pub(crate) struct Search<'s> {
+    roots: &'s [(String, PathBuf)],
+    // Namespace -> first folder that might contain it. Wait for a second
+    // use before probing directories; a unique name needs no extra I/O.
+    starts: BTreeMap<String, Option<usize>>,
+}
+
+impl<'s> Search<'s> {
+    fn start(&mut self, module: &str) -> usize {
+        let Some((namespace, _)) = module.split_once('.') else {
+            return 0;
+        };
+        if self.roots.len() < 2 || namespace.is_empty() || module.contains(['/', '\\', '\0']) {
+            return 0;
+        }
+        let Some(start) = self.starts.get_mut(namespace) else {
+            self.starts.insert(namespace.to_owned(), None);
+            return 0;
+        };
+        // A missing A/B.lean says nothing about A/C.lean. Skip a folder
+        // only if A itself is absent. Stop even at a dangling symlink.
+        *start.get_or_insert_with(|| {
+            self.roots
+                .iter()
+                .take_while(|(_, root)| {
+                    root.join(namespace)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                })
+                .count()
+        })
+    }
+
+    /// The package and file of `module`, if a source folder holds it.
+    pub fn find(&mut self, module: &str) -> Option<(&'s str, PathBuf)> {
+        match self.lookup(module) {
+            Lookup::Found(package, path) => Some((package, path)),
+            _ => None,
+        }
+    }
+
+    /// Like `find`, distinguishing misses that are safe to reuse within a scan.
+    pub fn lookup(&mut self, module: &str) -> Lookup<'s> {
+        let relative = format!("{}.lean", module.replace('.', "/"));
+        let mut miss = Lookup::Absent;
+        let start = self.start(module);
+        for (package, root) in &self.roots[start..] {
+            let path = root.join(&relative);
+            match path.metadata() {
+                Ok(meta) if meta.is_file() => return Lookup::Found(package, path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => miss = Lookup::Uncertain,
+            }
+        }
+        miss
+    }
 }
 
 impl Sources {
@@ -241,27 +300,12 @@ impl Sources {
         &self.roots
     }
 
-    /// The package and file of `module`, if a source folder holds it.
-    pub fn find(&self, module: &str) -> Option<(&str, PathBuf)> {
-        match self.lookup(module) {
-            Lookup::Found(package, path) => Some((package, path)),
-            _ => None,
+    /// Start a search over the source folders for one import walk.
+    pub fn search(&self) -> Search<'_> {
+        Search {
+            roots: &self.roots,
+            starts: BTreeMap::new(),
         }
-    }
-
-    /// Like `find`, distinguishing misses that are safe to reuse within a scan.
-    pub fn lookup(&self, module: &str) -> Lookup<'_> {
-        let relative = format!("{}.lean", module.replace('.', "/"));
-        let mut miss = Lookup::Absent;
-        for (package, root) in &self.roots {
-            let path = root.join(&relative);
-            match path.metadata() {
-                Ok(meta) if meta.is_file() => return Lookup::Found(package, path),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => miss = Lookup::Uncertain,
-            }
-        }
-        miss
     }
 
     /// The modules `targets` name and everything they import, by package.
@@ -282,6 +326,7 @@ impl Sources {
                 });
             }
         };
+        let mut search = self.search();
         let mut queue = VecDeque::new();
         for target in targets.iter().filter(|target| !target.starts_with('-')) {
             let target = target
@@ -289,7 +334,7 @@ impl Sources {
                 .split(':')
                 .next()
                 .unwrap_or_default();
-            if self.find(target).is_some() {
+            if search.find(target).is_some() {
                 queue.push_back(target.to_owned());
             } else {
                 queue.extend(self.target_modules(&config, root, target));
@@ -302,7 +347,7 @@ impl Sources {
                 continue;
             }
             // Lean's own modules come with the toolchain.
-            let Some((package, path)) = self.find(&module) else {
+            let Some((package, path)) = search.find(&module) else {
                 continue;
             };
             let source = fs::read_to_string(&path).operation(format!("read {}", path.display()))?;
@@ -749,6 +794,49 @@ mod tests {
         assert!(!glob_matches("A.*", "AB.C"));
         assert!(glob_matches("A", "A"));
         assert!(!glob_matches("A", "A.B"));
+    }
+
+    #[test]
+    fn namespace_search_keeps_split_packages_and_starts_fresh_each_walk() {
+        let dir = workspace(&[
+            ("first/Space/B.lean", ""),
+            ("last/Space/A.lean", ""),
+            ("last/Space/B.lean", ""),
+            ("last/Space/C.lean", ""),
+            ("early/Space.lean", ""),
+        ]);
+        let sources = Sources {
+            roots: ["early", "first", "last"]
+                .map(|name| (name.to_owned(), dir.path().join(name)))
+                .into(),
+        };
+        let mut search = sources.search();
+        assert_eq!(search.find("Space.A").unwrap().0, "last");
+        assert_eq!(search.find("Space.B").unwrap().0, "first");
+        assert_eq!(search.find("Space.C").unwrap().0, "last");
+        assert_eq!(search.find("Space").unwrap().0, "early");
+        fs::create_dir(dir.path().join("early/Space")).unwrap();
+        fs::write(dir.path().join("early/Space/C.lean"), "").unwrap();
+        let mut next = sources.search();
+        assert_eq!(next.find("Space.A").unwrap().0, "last");
+        assert_eq!(next.find("Space.C").unwrap().0, "early");
+    }
+
+    #[test]
+    fn an_unreadable_namespace_does_not_count_as_absent_or_hide_a_later_match() {
+        let dir = workspace(&[("last/Loop/C.lean", "")]);
+        std::os::unix::fs::symlink("Loop", dir.path().join("Loop")).unwrap();
+        let sources = Sources {
+            roots: vec![
+                ("first".into(), dir.path().to_owned()),
+                ("last".into(), dir.path().join("last")),
+            ],
+        };
+        let mut search = sources.search();
+        for module in ["Loop.A", "Loop.B"] {
+            assert!(matches!(search.lookup(module), Lookup::Uncertain));
+        }
+        assert_eq!(search.find("Loop.C").unwrap().0, "last");
     }
 
     #[test]

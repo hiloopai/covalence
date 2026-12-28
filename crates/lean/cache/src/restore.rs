@@ -557,8 +557,45 @@ fn report(log: &Mutex<Vec<u8>>, index: usize, found: Option<u64>) -> Result<()> 
 }
 
 /// The CIDs of the artifacts this session may serve, by Lake hash.
-fn index(path: &Path) -> Result<BTreeMap<String, Sha256>> {
-    let index: BTreeMap<String, String> = json(&fs::read(path).operation("read artifact index")?)?;
+type Index = BTreeMap<String, Sha256>;
+
+/// One decoded index per socket service. The local stand-in serves just one
+/// request and needs no cache. Never trust the caller's path or file times as
+/// evidence that the set of permitted artifacts is unchanged.
+#[derive(Default)]
+pub(crate) struct IndexCache(Mutex<Option<CachedIndex>>);
+
+struct CachedIndex {
+    bytes: Box<[u8]>,
+    decoded: Arc<Index>,
+}
+
+fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
+    // Retain at most one input of up to 16 MiB (about 200k typical entries).
+    // Larger indexes still work; they are decoded independently as before.
+    const MAX_CACHED_BYTES: usize = 16 << 20;
+    let bytes = fs::read(path).operation("read artifact index")?;
+    let Some(cache) = cache.filter(|_| bytes.len() <= MAX_CACHED_BYTES) else {
+        return decode_index(&bytes).map(Arc::new);
+    };
+    // Decode once even on a burst of initial requests. No file or network
+    // operations run under the lock.
+    let mut saved = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = &*saved
+        && *previous.bytes == bytes
+    {
+        return Ok(previous.decoded.clone());
+    }
+    let decoded = Arc::new(decode_index(&bytes)?);
+    *saved = Some(CachedIndex {
+        bytes: bytes.into_boxed_slice(),
+        decoded: decoded.clone(),
+    });
+    Ok(decoded)
+}
+
+fn decode_index(bytes: &[u8]) -> Result<Index> {
+    let index: BTreeMap<String, String> = json(bytes)?;
     index
         .into_iter()
         .map(|(hash, cid)| {
@@ -606,6 +643,7 @@ fn download_file(
     artifacts: &Path,
     path: &Path,
     log: &mut Vec<u8>,
+    cache: Option<&IndexCache>,
 ) -> Result<u8> {
     let url = request.args.last().map(String::as_str).unwrap_or_default();
     let hash = key(url, &request.scope)?;
@@ -623,7 +661,7 @@ fn download_file(
     {
         return Err(invalid("unsafe artifact destination"));
     }
-    let Some(cid) = index(request.index()?)?.remove(&hash) else {
+    let Some(&cid) = index(request.index()?, cache)?.get(&hash) else {
         log.extend_from_slice(format!("{hash} is not in the installed maps\n").as_bytes());
         // curl's exit status for an HTTP error under `--fail`.
         return Ok(22);
@@ -738,6 +776,7 @@ pub(crate) fn serve(
     request: &Request,
     artifacts: &Path,
     log: &mut Vec<u8>,
+    cache: Option<&IndexCache>,
 ) -> Result<u8> {
     let args = &request.args;
     let store = pool::blobs(kv.clone(), &request.scope)?;
@@ -749,6 +788,7 @@ pub(crate) fn serve(
             artifacts,
             Path::new(&args[file.len()]),
             log,
+            cache,
         );
     }
     let Some(config) = bulk_config(args) else {
@@ -759,7 +799,7 @@ pub(crate) fn serve(
     if lines.is_empty() || !lines.len().is_multiple_of(2) {
         return Err(invalid("incomplete Lake transfer configuration"));
     }
-    let index = index(request.index()?)?;
+    let index = index(request.index()?, cache)?;
     let mut destinations = BTreeSet::new();
     // Validate every requested artifact before starting any downloads.
     let transfers = lines
@@ -879,6 +919,38 @@ mod tests {
     }
 
     #[test]
+    fn only_identical_valid_index_bytes_can_reuse_a_decoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.json");
+        let cache = IndexCache::default();
+        let load = || index(&path, Some(&cache));
+        let hash = "0123456789abcdef";
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        let write = |cid: Sha256| {
+            fs::write(&path, encode(&json!({hash: cid.to_string()})).unwrap()).unwrap();
+        };
+        write(first);
+        let original = load().unwrap();
+        assert!(Arc::ptr_eq(&original, &load().unwrap()));
+        // Same path and size, but a different CID. A reader already in flight
+        // keeps the snapshot it checked.
+        write(second);
+        assert_eq!(load().unwrap()[hash], second);
+        assert_eq!(original[hash], first);
+        fs::write(
+            &path,
+            encode(&json!({hash: second.to_string(), "other": "bad"})).unwrap(),
+        )
+        .unwrap();
+        assert!(load().is_err());
+        fs::write(&path, "{").unwrap();
+        assert!(load().is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
     fn this_process_serves_an_artifact_its_lake_asks_for() {
         use covalence_kv_memory::MemoryKv;
         let kv = MemoryKv::default().into_dyn();
@@ -915,18 +987,34 @@ mod tests {
             ]),
         };
         let mut log = Vec::new();
-        assert_eq!(serve(&kv, &ask(&hash), &artifacts, &mut log).unwrap(), 0);
+        let cache = IndexCache::default();
+        assert_eq!(
+            serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).unwrap(),
+            0
+        );
         assert_eq!(
             fs::read(artifacts.join(format!("{hash}.ltar"))).unwrap(),
             bytes
         );
         // One the installed maps do not name is a miss, as curl's 404.
         let other = "fedcba9876543210";
-        assert_eq!(serve(&kv, &ask(other), &artifacts, &mut log).unwrap(), 22);
         assert_eq!(
-            String::from_utf8(log).unwrap(),
+            serve(&kv, &ask(other), &artifacts, &mut log, Some(&cache)).unwrap(),
+            22
+        );
+        assert_eq!(
+            str::from_utf8(&log).unwrap(),
             format!("{other} is not in the installed maps\n")
         );
+        // Removing permission from a warm index must prevent another download.
+        let destination = artifacts.join(format!("{hash}.ltar"));
+        fs::remove_file(&destination).unwrap();
+        fs::write(&index, "{}").unwrap();
+        assert_eq!(
+            serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).unwrap(),
+            22
+        );
+        assert!(!destination.exists());
         // An outputs lookup is the service's own.
         let lookup = Request {
             args: argv(&[
