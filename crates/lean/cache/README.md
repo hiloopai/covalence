@@ -74,7 +74,7 @@ hash can install a record and all its files before Lake checks for missing
 artifacts. Use `lookups` for output requests, `gets` for artifact reads
 (not individual S3 ranges or retries), and `bytes` for decoded file sizes.
 
-For an output without archives, the socket service can read up to seven
+For an on-demand output without archives, the socket service can read up to seven
 missing files at once. The process allows 32 extra readers. If all are
 busy, a request reads the next file itself instead of waiting. The service
 reuses up to 32 idle threads across requests and file reads. Each reader
@@ -338,6 +338,34 @@ finished. `put` publishes those and no part of the others: a record Lake was
 still writing is left out, and an output with a missing artifact is
 `incomplete`. An artifact whose bytes are not what its name says fails the
 `put`.
+
+### Reading ahead without a seed
+
+For a broad restore from a bucket, you can supply a local copy of a successful
+`put`'s `outputs.json`, including one from `put --outputs-only`:
+
+```sh
+COVALENCE_LAKE_PREFETCH_OUTPUTS=/cache/outputs.json \
+  cov-lake-cache get --repository example/proofs -- MyLibrary
+```
+
+The report suggests input hashes, not output data. The first lookup matching
+a complete row for this platform and toolchain starts one batch for that
+package. Matching lookups wait for the batch. For each missing record the
+service reads the pool's own entry, checks and installs its missing files as
+for a normal lookup, then installs the record only if still absent. Lake
+still checks the build. Unlisted inputs, archives, records of 64 KiB or more
+and unsuccessful prefetches use normal lookups. Invalid reports and reports
+over 32 MiB are ignored. No report is copied between hosts automatically.
+
+Use this only when you expect to need most outputs in the package. The batch
+can transfer files the targets never use. It uses up to 128 workers, each
+reading one file at a time in 2 MiB ranges, without per-file helpers. This
+limits simultaneous artifact range payloads in the batch to 256 MiB, not
+total process memory. Normal demand can run alongside it. Prefetched records
+count toward both the by-input total and the socket demand statistics, even
+if Lake never asks for them. The option also applies to `build` with the
+bundled overlay. Stock Lake and offline pools do not use it.
 
 ## Local pool
 

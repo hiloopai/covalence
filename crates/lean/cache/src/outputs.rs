@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod normalized;
+mod prefetch;
 mod workers;
 
 pub(crate) fn key(scope: &str, package: &str, input: &str) -> Result<String> {
@@ -301,14 +302,14 @@ pub(crate) fn publish(
 }
 
 /// What `put` did with one output, in its [`report`].
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde")]
 struct Reported<'a> {
     package: &'a str,
     input: &'a str,
     /// The pool key of the output's entry.
     key: String,
-    outcome: &'static str,
+    outcome: &'a str,
 }
 
 /// Where `put` writes what it did with each output it found.
@@ -480,7 +481,15 @@ fn serve(
     let key = key(scope, package, input)?;
     let started = Instant::now();
     let kv = pool.store();
-    let response = kv.get(key.as_bytes());
+    let response = if matches!(pool, Pool::Prefetch(_)) {
+        // Don't buffer an unbounded record per speculative worker. Never
+        // parse a prefix: a full range might still have bytes after it.
+        const LIMIT: u64 = 64 * 1024;
+        kv.get_range(key.as_bytes(), 0, LIMIT)
+            .map(|reply| reply.filter(|bytes| bytes.len() < LIMIT as usize))
+    } else {
+        kv.get(key.as_bytes())
+    };
     crate::demand::lookup(started.elapsed());
     let Some(bytes) = response.map_err(store_error("read output"))? else {
         return Ok(false);
@@ -491,6 +500,11 @@ fn serve(
         return Err(invalid(format!(
             "output {key} names other artifacts than it lists"
         )));
+    }
+    // Archive preflight can hold a whole module in memory. Leave those
+    // entries to the usual on-demand path, not the wider prefetch.
+    if matches!(pool, Pool::Prefetch(_)) && names.iter().any(|n| n.ends_with(".ltar")) {
+        return Ok(false);
     }
     let blobs = crate::pool::blobs(kv, scope)?;
     // Check archives before installing any of this entry's artifacts or its
@@ -611,10 +625,19 @@ fn serve(
         .write_all(&encode(&entry.record)?)
         .operation("write Lake outputs")?;
     installed(pending.as_file())?;
-    pending
-        .persist(path)
-        .map_err(|error| error.error)
-        .operation("place Lake outputs")?;
+    if matches!(pool, Pool::Prefetch(_)) {
+        if let Err(error) = pending.persist_noclobber(path) {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(false);
+            }
+            return Err(error.error).operation("place prefetched Lake outputs");
+        }
+    } else {
+        pending
+            .persist(path)
+            .map_err(|error| error.error)
+            .operation("place Lake outputs")?;
+    }
     crate::demand::installed(entry.artifacts.len(), local);
     Ok(true)
 }
@@ -689,6 +712,7 @@ impl Drop for ReaderSlot {
 }
 
 struct Socket {
+    prefetch: Option<prefetch::Plan>,
     index: IndexCache,
     kv: Arc<covalence_kv_s3::S3Kv>,
     artifacts: PathBuf,
@@ -697,13 +721,14 @@ struct Socket {
 #[derive(Clone, Copy)]
 enum Pool<'a> {
     Local(&'a Arc<dyn Kv>),
+    Prefetch(&'a Arc<dyn Kv>),
     Socket(&'a Arc<Socket>),
 }
 
 impl Pool<'_> {
     fn store(self) -> Arc<dyn Kv> {
         match self {
-            Self::Local(kv) => kv.clone(),
+            Self::Local(kv) | Self::Prefetch(kv) => kv.clone(),
             Self::Socket(socket) => socket.kv.clone(),
         }
     }
@@ -711,7 +736,7 @@ impl Pool<'_> {
 
 impl Service {
     /// This process's service, started on first use.
-    fn get(project: &Project) -> Result<&'static Service> {
+    fn get(project: &Project, scope: &str) -> Result<&'static Service> {
         let mut service = SERVICE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -733,6 +758,7 @@ impl Service {
         let started: &'static Service = Box::leak(Box::new(Service {
             socket,
             requests: Arc::new(Socket {
+                prefetch: prefetch::Plan::configured(scope),
                 kv,
                 artifacts,
                 index: IndexCache::default(),
@@ -791,24 +817,16 @@ impl Service {
 fn answer(pool: Pool<'_>, request: &Request, artifacts: &Path, served: &Path) -> Result<Answer> {
     let mut stderr = Vec::new();
     let code = match request.outputs() {
-        Some((rest, path)) => match lookup(pool, rest, path, artifacts)? {
-            Some((package, input)) => {
-                if let Some(folder) = served.parent() {
-                    fs::create_dir_all(folder).operation("create build record folder")?;
-                }
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(served)
-                    .and_then(|mut list| list.write_all(format!("{package}\t{input}\n").as_bytes()))
-                    .operation("note a served output")?;
+        Some((rest, path)) => {
+            if lookup(pool, rest, path, artifacts, served)? {
                 0
+            } else {
+                22
             }
-            None => 22,
-        },
+        }
         None => {
             let cache = match pool {
-                Pool::Local(_) => None,
+                Pool::Local(_) | Pool::Prefetch(_) => None,
                 Pool::Socket(socket) => Some(&socket.index),
             };
             crate::restore::serve(&pool.store(), request, artifacts, &mut stderr, cache)?
@@ -855,7 +873,7 @@ pub(crate) fn lookups(
             }
         }
         None => {
-            command.env(SOCKET, &Service::get(project)?.socket);
+            command.env(SOCKET, &Service::get(project, scope)?.socket);
         }
     }
     command.env(
@@ -900,13 +918,13 @@ pub(crate) fn respond(request: &Request) -> Result<std::process::ExitCode> {
 /// Serve one request of `<os-arch>/<hash>/<package>/<input>.json` into
 /// `path`, which must be Lake's own outputs file for that input beside
 /// `artifacts`. Whether it found the outputs.
-/// The `(package, input)` served, or `None` on a miss.
 fn lookup(
     pool: Pool<'_>,
     rest: &str,
     path: &Path,
     artifacts: &Path,
-) -> Result<Option<(String, String)>> {
+    served: &Path,
+) -> Result<bool> {
     let parts = rest.split('/').collect::<Vec<_>>();
     let [platform, hash, package, file] = parts[..] else {
         return Err(invalid("invalid output request"));
@@ -923,9 +941,10 @@ fn lookup(
     let folder = path
         .parent()
         .ok_or_else(|| invalid("outputs file has no folder"))?;
-    if folder
+    let folder = folder
         .canonicalize()
-        .operation("locate Lake outputs folder")?
+        .operation("locate Lake outputs folder")?;
+    if folder
         != cache
             .canonicalize()
             .operation("locate Lake cache")?
@@ -935,8 +954,29 @@ fn lookup(
     {
         return Err(invalid("unsafe Lake outputs destination"));
     }
-    Ok(serve(pool, &scope, package, input, path, artifacts)?
-        .then(|| (package.to_owned(), input.to_owned())))
+    if let Pool::Socket(socket) = pool
+        && let Some(plan) = &socket.prefetch
+        && plan.hit(&scope, package, input, &folder, artifacts, served)
+    {
+        return Ok(true);
+    }
+    if !serve(pool, &scope, package, input, path, artifacts)? {
+        return Ok(false);
+    }
+    note(served, package, input)?;
+    Ok(true)
+}
+
+fn note(served: &Path, package: &str, input: &str) -> Result<()> {
+    if let Some(folder) = served.parent() {
+        fs::create_dir_all(folder).operation("create build record folder")?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(served)
+        .and_then(|mut list| list.write_all(format!("{package}\t{input}\n").as_bytes()))
+        .operation("note a served output")
 }
 
 /// Dated when this checkout's last `put` read Lake's outputs, or before
@@ -1369,10 +1409,12 @@ mod tests {
         let artifacts = fresh.path().join("artifacts");
         fs::create_dir_all(&artifacts).unwrap();
         let output = fresh.path().join("outputs/demo/output.json");
-        let pool = Pool::Local(&pool);
-        assert!(serve(pool, SCOPE, "demo", input, &output, &artifacts).is_err());
-        assert!(!output.exists());
-        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        for source in [Pool::Local(&pool), Pool::Prefetch(&pool)] {
+            let error = serve(source, SCOPE, "demo", input, &output, &artifacts).unwrap_err();
+            assert!(error.to_string().contains("failed its hash check"));
+            assert!(!output.exists());
+            assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        }
         // Nor does the publisher take a cache file whose bytes are not what
         // its name says.
         let cache = host.path().join("cache");
@@ -1449,6 +1491,7 @@ mod tests {
         let names = files.keys().cloned().collect::<Vec<_>>();
         let record = serde_json::json!({"data": names, "log": ["keep diagnostics"]});
         let socket = Arc::new(Socket {
+            prefetch: None,
             index: IndexCache::default(),
             kv: kv.clone(),
             artifacts: artifacts.path().into(),

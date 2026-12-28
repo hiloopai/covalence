@@ -94,7 +94,7 @@ pub(crate) fn local_pool() -> Result<Option<PathBuf>> {
 }
 
 /// The pool bucket, signing with the AWS credential chain's credentials.
-fn s3() -> Result<S3Kv> {
+pub(crate) fn s3() -> Result<S3Kv> {
     let bucket = env::var("LAKE_CI_BUCKET")
         .map_err(|_| invalid(format!("LAKE_CI_BUCKET or {POOL_DIR} is required")))?;
     let location = S3Location::new(&bucket, "").map_err(|source| Error::S3 { source })?;
