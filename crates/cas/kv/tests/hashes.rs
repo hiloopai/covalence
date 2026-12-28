@@ -69,3 +69,37 @@ fn check(codec: Compression) {
     ));
     assert_eq!(b3.get(&a).unwrap().unwrap(), "hello");
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn compressed_streams_check_both_hashes_after_spilling_to_disk() {
+    let kv = MemoryKv::default().into_dyn();
+    let store = KvCas::new(kv.clone()).with_compression(Compression::zstd(1));
+    let sha = KvCas::new(kv.clone())
+        .with_compression(Compression::zstd(1))
+        .with_hash::<storage::Sha256>();
+    let mut bytes = vec![0; 256 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let len = bytes.len() as u64;
+    let a = Blake3::of(&bytes);
+    let b = Sha256::of(&bytes);
+    bytes[0] ^= 1;
+    assert!(matches!(
+        store.put_stream(&a, &mut bytes.as_slice(), len),
+        Err(Error::Check { .. })
+    ));
+    assert!(matches!(
+        sha.put_stream(&b, &mut bytes.as_slice(), len),
+        Err(Error::Check { .. })
+    ));
+    assert!(!store.contains(&a).unwrap());
+    assert!(!sha.contains(&b).unwrap());
+    bytes[0] ^= 1;
+    store.put_stream(&a, &mut bytes.as_slice(), len).unwrap();
+    sha.put_stream(&b, &mut bytes.as_slice(), len).unwrap();
+    let frame = kv.get(store.key(&a).as_bytes()).unwrap().unwrap();
+    assert!(frame.len() > 64 * 1024);
+    assert_eq!(kv.get(sha.key(&b).as_bytes()).unwrap().unwrap(), frame);
+    assert_eq!(store.get(&a).unwrap().unwrap().as_ref(), bytes);
+    assert_eq!(sha.get(&b).unwrap().unwrap().as_ref(), bytes);
+}

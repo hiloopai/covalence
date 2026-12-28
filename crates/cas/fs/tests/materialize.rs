@@ -105,3 +105,20 @@ fn batch_names_are_flat_and_cannot_replace_another_writer() -> io::Result<()> {
     assert_eq!(fs::read(dir.path().join("block"))?, b"complete");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn named_create_only_writes_through_the_original_descriptor() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("dest");
+    let mut staged = Mode::CreateReadOnly.stage(&dest)?;
+    let temp = fs::read_dir(dir.path())?.next().unwrap()?;
+    assert_eq!(temp.metadata()?.permissions().mode() & 0o377, 0);
+    staged.writer().write_all(b"complete")?;
+    assert!(!dest.exists());
+    assert!(staged.commit()?);
+    assert_eq!(fs::read(&dest)?, b"complete");
+    assert!(fs::metadata(&dest)?.permissions().readonly());
+    Ok(())
+}

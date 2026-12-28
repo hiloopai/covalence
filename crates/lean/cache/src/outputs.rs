@@ -262,18 +262,32 @@ pub(crate) fn publish(
         let key = key(scope, package, input)?;
         let mut artifacts = BTreeMap::new();
         let mut lengths = BTreeMap::new();
+        // Reuse one bounded snapshot of small files for hashing, conditional
+        // upload and both normalization passes. Large files still stream.
+        let mut remaining = 64 * 1024;
+        let mut kept = BTreeMap::new();
         for name in mapping::names(&record["data"])? {
             let path = cache.join("artifacts").join(&name);
-            if !path.is_file() {
+            let Some(meta) = path.metadata().ok().filter(fs::Metadata::is_file) else {
                 // Lake keeps only what it restored or built; another build
                 // supplies this input.
                 return Ok((Published::Incomplete, None));
-            }
-            let (cid, bytes) = crate::blobs::hash_artifact(&name, &path)?;
-            lengths.insert(name.clone(), bytes);
-            if !blobs.has(&cid)? {
-                blobs.put_file(&cid, &path)?;
-            }
+            };
+            let file = fs::File::open(&path).operation("open output constituent")?;
+            let len = meta.len();
+            let cid = if len <= remaining {
+                let mut bytes = Vec::with_capacity(len as usize + 1);
+                file.take(len + 1)
+                    .read_to_end(&mut bytes)
+                    .operation("read output constituent")?;
+                let cid = blobs.publish_artifact(&name, std::io::Cursor::new(&bytes), len)?;
+                remaining -= len;
+                kept.insert(name.clone(), bytes);
+                cid
+            } else {
+                blobs.publish_artifact(&name, file, len)?
+            };
+            lengths.insert(name.clone(), len);
             artifacts.insert(name, cid.to_string());
         }
         let entry = Entry {
@@ -281,6 +295,9 @@ pub(crate) fn publish(
             artifacts,
         };
         let (outcome, entry) = publish_entry(kv.as_ref(), &blobs, &key, input, entry, |name| {
+            if let Some(bytes) = kept.get(name) {
+                return Ok(bytes.clone());
+            }
             fs::read(cache.join("artifacts").join(name)).operation("read output constituent")
         })?;
         Ok((
@@ -474,27 +491,35 @@ impl Staging {
         let cid: Sha256 = cid
             .parse()
             .map_err(|_| invalid(format!("output {} names an invalid CID", self.key)))?;
-        let mut pending =
-            tempfile::NamedTempFile::new_in(&self.artifacts).operation("stage artifact")?;
+        // Create the owner-only staging file read-only, keeping the original
+        // writable descriptor. No stat/chmod pair per artifact.
+        let mut pending = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
+            .tempfile_in(&self.artifacts)
+            .operation("stage artifact")?;
         if let Some(bytes) = self.archives.get(name) {
+            crate::lake_hash::check(name, bytes)?;
             pending
                 .write_all(bytes)
                 .operation("stage checked archive")?;
-        } else if crate::demand::body(|| self.blobs.read_to(&cid, &mut pending, batch))?.is_none() {
-            // Expired before its entry: a miss, and Lake builds.
-            return Ok(None);
+        } else {
+            // Lake needs the decoded length before hashing. If the whole
+            // checked block is still buffered, avoid reopening it to hash it.
+            let mut output = std::io::BufWriter::with_capacity(16 * 1024, pending.as_file_mut());
+            let Some(len) = crate::demand::body(|| self.blobs.read_to(&cid, &mut output, batch))?
+            else {
+                return Ok(None);
+            };
+            let buffered = output.buffer().len() as u64 == len;
+            if buffered {
+                crate::lake_hash::check(name, output.buffer())?;
+            }
+            output.flush().operation("write staged artifact")?;
+            drop(output);
+            if !buffered {
+                crate::lake_hash::check_file(name, pending.path())?;
+            }
         }
-        let mut permissions = pending
-            .as_file()
-            .metadata()
-            .operation("read artifact permissions")?
-            .permissions();
-        permissions.set_readonly(true);
-        pending
-            .as_file()
-            .set_permissions(permissions)
-            .operation("mark artifact read-only")?;
-        crate::lake_hash::check_file(name, pending.path())?;
         Ok(Some(pending))
     }
 }
@@ -1437,6 +1462,45 @@ mod tests {
         );
         assert_eq!(served_lines(&served).unwrap(), 1);
         assert_eq!(served_lines(&fresh.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn buffered_and_streamed_files_require_both_digests_before_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let kv = MemoryKv::default().into_dyn();
+        let scope = "linux-x86_64/s";
+        let stage = Staging::plain(
+            artifacts.clone(),
+            crate::pool::blobs(kv.clone(), scope).unwrap(),
+        );
+        for len in [0, 16_383, 16_384, 65_536, 200_001] {
+            let bytes = vec![7; len];
+            let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+            let path = artifacts.join(&name);
+            let built = vec![(
+                "demo".to_owned(),
+                format!("{len:016x}"),
+                serde_json::json!({"data": name}),
+            )];
+            fs::write(&path, &bytes).unwrap();
+            for outcome in [Published::Created, Published::Held] {
+                let (published, entries) = publish(dir.path(), kv.clone(), scope, &built).unwrap();
+                assert_eq!(published, [outcome]);
+                assert_eq!(entries[0].lengths[&name], len as u64);
+            }
+            fs::remove_file(&path).unwrap();
+            let cid = Sha256::of(&bytes).to_string();
+            assert!(stage.stage("0000000000000000.olean", &cid, None).is_err());
+            assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+            let pending = stage.stage(&name, &cid, None).unwrap().unwrap();
+            assert!(!path.exists());
+            pending.persist_noclobber(&path).unwrap();
+            assert!(path.metadata().unwrap().permissions().readonly());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

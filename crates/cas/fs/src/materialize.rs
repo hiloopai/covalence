@@ -116,10 +116,14 @@ impl Mode {
             Self::ReadOnly => Some(std::os::unix::fs::PermissionsExt::from_mode(0o444)),
             _ => None,
         };
-        let (file, temp) = tempfile::Builder::new()
-            .prefix(".covalence-")
-            .tempfile_in(dir)?
-            .into_parts();
+        let mut builder = tempfile::Builder::new();
+        // The creating descriptor stays writable. Request the final mode
+        // (0600 minus write bits, still subject to umask) at creation.
+        #[cfg(unix)]
+        if matches!(self, Self::CreateReadOnly) {
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400));
+        }
+        let (file, temp) = builder.prefix(".covalence-").tempfile_in(dir)?.into_parts();
         Ok(Staged {
             path: path.to_owned(),
             file,
@@ -134,6 +138,8 @@ pub struct Folder<'a> {
     path: &'a Path,
     #[cfg(target_os = "linux")]
     handle: std::sync::Arc<File>,
+    #[cfg(target_os = "linux")]
+    named_only: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> Folder<'a> {
@@ -143,6 +149,8 @@ impl<'a> Folder<'a> {
             path,
             #[cfg(target_os = "linux")]
             handle: File::open(path)?.into(),
+            #[cfg(target_os = "linux")]
+            named_only: false.into(),
         })
     }
 
@@ -159,7 +167,7 @@ impl<'a> Folder<'a> {
         // Avoid serializing creates in large, flat artifact directories. Link
         // the complete file into the same open directory in one operation.
         #[cfg(target_os = "linux")]
-        {
+        if !self.named_only.load(std::sync::atomic::Ordering::Relaxed) {
             use rustix::fs::{Mode, OFlags, openat};
             match openat(
                 &*self.handle,
@@ -174,7 +182,10 @@ impl<'a> Folder<'a> {
                         target: Target::Unnamed(self.handle.clone()),
                     }));
                 }
-                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::ISDIR) => (),
+                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::ISDIR) => {
+                    self.named_only
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -194,7 +205,9 @@ impl Staged {
             Target::Named(temp, mode, permissions) => {
                 if let Some(permissions) = permissions {
                     self.file.set_permissions(permissions)?;
-                } else if matches!(mode, Mode::ReadOnly | Mode::CreateReadOnly) {
+                }
+                #[cfg(not(unix))]
+                if matches!(mode, Mode::ReadOnly | Mode::CreateReadOnly) {
                     let mut permissions = self.file.metadata()?.permissions();
                     permissions.set_readonly(true);
                     self.file.set_permissions(permissions)?;

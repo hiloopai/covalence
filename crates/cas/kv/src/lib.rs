@@ -217,10 +217,14 @@ impl Compression {
     }
 
     // Check the logical bytes once, independent of the encoder. Only a
-    // complete, verified temporary file can reach put_new_from.
-    fn stage(&self, reader: &mut dyn Read, claim: Expected) -> Result<std::fs::File, Error> {
+    // complete, verified representation can reach put_new_from.
+    fn stage(
+        &self,
+        reader: &mut dyn Read,
+        claim: Expected,
+    ) -> Result<tempfile::SpooledTempFile, Error> {
         self.require(Op::Put)?;
-        let mut file = tempfile::tempfile().map_err(io_error)?;
+        let mut file = tempfile::spooled_tempfile(64 * 1024);
         let mut checked = VerifyingReader::new(reader, claim).require_eof();
         let result = self.encode_stream(&mut checked, &mut file);
         if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) {
@@ -230,7 +234,6 @@ impl Compression {
         if checked.verified().is_none() {
             return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
         }
-        file.rewind().map_err(io_error)?;
         Ok(file)
     }
 
@@ -340,7 +343,7 @@ impl Compression {
 ///   CID before the first byte; they never stage or buffer a block to
 ///   compute it.
 /// - Compression keeps CIDs of the uncompressed bytes. Streaming writes
-///   finish and check a compressed temporary file before publishing it;
+///   finish and check the compressed representation before publishing it;
 ///   streamed reads decode and hash the bytes as they pass. Sizes and ranges
 ///   scan the complete frame, retaining only the requested output. Async
 ///   reads fetch the encoded value whole, and `aput_from` and `aget_stream`
@@ -465,8 +468,9 @@ impl<S: Hashed<Digest = [u8; 32]>> KvCas<S> {
     /// Raw bytes are the default; [`Compression::identity`] also restores that
     /// representation. Each codec selects a separate key suffix, so stores
     /// using different codecs do not read each other's blocks. Compressed
-    /// streaming writes stage on temporary disk before uploading; the
-    /// key-value backend controls transfer buffering.
+    /// streaming writes stage up to 64 KiB of encoded data in memory, spilling
+    /// larger frames to a temporary file before uploading. The key-value
+    /// backend controls transfer buffering.
     ///
     /// ```
     /// use covalence_cas_kv::{Compression, KvCas};
@@ -504,7 +508,8 @@ impl<S: Hashed<Digest = [u8; 32]>> KvCas<S> {
     pub fn put_stream(&self, cid: &Cid<S>, reader: &mut dyn Read, len: u64) -> Result<(), Error> {
         if !self.compression.is_identity() {
             let mut file = self.compression.stage(reader, expected(cid, len))?;
-            let encoded_len = file.metadata().map_err(io_error)?.len();
+            let encoded_len = file.stream_position().map_err(io_error)?;
+            file.rewind().map_err(io_error)?;
             self.kv
                 .put_new_from(self.key(cid).as_bytes(), &mut file, encoded_len)
                 .map_err(backend)?;

@@ -81,11 +81,15 @@ pub(crate) fn hash_artifact(name: &str, path: &Path) -> Result<(Sha256, u64)> {
         .metadata()
         .operation(format!("read {}", path.display()))?
         .len();
-    let mut checking = crate::lake_hash::Checking::new(file, len);
+    Ok((check_artifact(name, file, len)?, len))
+}
+
+fn check_artifact(name: &str, reader: impl io::Read, len: u64) -> Result<Sha256> {
+    let mut checking = crate::lake_hash::Checking::new(reader, len);
     let mut hashing = Hashing::new(io::sink());
     io::copy(&mut checking, &mut hashing).operation("hash Lake artifact")?;
     crate::lake_hash::expect(name, checking.finish())?;
-    Ok((cid(&hashing.hash.finalize())?, hashing.bytes))
+    cid(&hashing.hash.finalize())
 }
 
 /// The SHA-256 CID of a file's bytes, and its length.
@@ -110,6 +114,24 @@ impl Blobs {
 
     pub fn has(&self, cid: &Sha256) -> Result<bool> {
         self.store.contains(cid).map_err(artifact_error(cid))
+    }
+
+    /// Check the Lake name and address the bytes, then reuse the same source
+    /// on a miss. The store checks the CID again before publishing.
+    pub fn publish_artifact(
+        &self,
+        name: &str,
+        mut input: impl io::Read + Seek,
+        len: u64,
+    ) -> Result<Sha256> {
+        let cid = check_artifact(name, &mut input, len)?;
+        if !self.has(&cid)? {
+            input.rewind().operation("rewind Lake artifact")?;
+            self.store
+                .put_stream(&cid, &mut input, len)
+                .map_err(artifact_error(&cid))?;
+        }
+        Ok(cid)
     }
 
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
