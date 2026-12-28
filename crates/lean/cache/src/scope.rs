@@ -120,6 +120,20 @@ struct Package {
     config: String,
 }
 
+/// Keep only edges, not a batch of potentially large source files.
+struct Edges {
+    imports: Vec<String>,
+    includes: Vec<String>,
+}
+
+fn read_edges(path: &Path) -> Result<Edges> {
+    let source = fs::read_to_string(path).operation(format!("read {}", path.display()))?;
+    Ok(Edges {
+        imports: imports(&source),
+        includes: includes(&source),
+    })
+}
+
 /// The modules reachable from the targets and their imports.
 struct Graph<'s> {
     search: Search<'s>,
@@ -140,26 +154,41 @@ impl<'s> Graph<'s> {
     fn add(
         &mut self,
         start: impl IntoIterator<Item = String>,
-        mut on_source: impl FnMut(&str, &Path, &str),
+        mut on_source: impl FnMut(&str, &Path, Vec<String>),
     ) -> Result<()> {
         let mut queue: VecDeque<String> = start.into_iter().collect();
-        while let Some(module) = queue.pop_front() {
-            if self.imports.contains_key(&module) || self.absent.contains(&module) {
-                continue;
-            }
-            let path = match self.search.lookup(&module) {
-                Lookup::Found(_, path) => path,
-                Lookup::Absent => {
-                    self.absent.insert(module);
+        while !queue.is_empty() {
+            // Resolve names in walk order. Reserve each hit immediately so
+            // duplicate imports in the same batch still read one file.
+            let mut batch = Vec::new();
+            for module in queue.drain(..queue.len().min(1024)) {
+                if self.imports.contains_key(&module) || self.absent.contains(&module) {
                     continue;
                 }
-                Lookup::Uncertain => continue,
+                match self.search.lookup(&module) {
+                    Lookup::Found(_, path) => {
+                        self.imports.insert(module.clone(), Vec::new());
+                        batch.push((module, path));
+                    }
+                    Lookup::Absent => {
+                        self.absent.insert(module);
+                    }
+                    Lookup::Uncertain => {}
+                }
+            }
+            // Only fan out wide frontiers. Return read errors as ordered
+            // results, not worker failures: the first in queue order wins.
+            let results = if batch.len() < 64 {
+                batch.iter().map(|(_, path)| read_edges(path)).collect()
+            } else {
+                crate::storage::parallel_with(2, &batch, |_, (_, path)| Ok(read_edges(path)))?
             };
-            let source = fs::read_to_string(&path).operation(format!("read {}", path.display()))?;
-            let found = imports(&source);
-            queue.extend(found.iter().cloned());
-            on_source(&module, &path, &source);
-            self.imports.insert(module, found);
+            for ((module, path), result) in batch.into_iter().zip(results) {
+                let edges = result?;
+                queue.extend(edges.imports.iter().cloned());
+                on_source(&module, &path, edges.includes);
+                self.imports.insert(module, edges.imports);
+            }
         }
         Ok(())
     }
@@ -248,9 +277,9 @@ fn narrow(
             }
         }
     }
-    let mut track_includes = |module: &str, file: &Path, source: &str| {
+    let mut track_includes = |module: &str, file: &Path, paths: Vec<String>| {
         let dir = file.parent().unwrap_or(file);
-        for included in includes(source) {
+        for included in paths {
             if let Some(path) = changed.get(&normal(&dir.join(included))) {
                 seeds.insert(module.to_owned());
                 attributed.insert(path);
@@ -260,20 +289,20 @@ fn narrow(
     let mut reread = BTreeMap::new();
     for kind in &kinds {
         if let Target::Library(modules) | Target::Modules(modules) = kind {
-            graph.add(modules.iter().cloned(), |module, path, source| {
+            graph.add(modules.iter().cloned(), |module, path, paths| {
                 // Removing .. across a symlink can name a different file. Preserve
                 // the normalized include read and its error order for those paths.
                 if path.components().any(|part| part == Component::ParentDir) {
                     reread.insert(module.to_owned(), normal(path));
                 } else {
-                    track_includes(module, path, source);
+                    track_includes(module, path, paths);
                 }
             })?;
         }
     }
     for (module, file) in reread {
         let source = fs::read_to_string(&file).operation(format!("read {}", file.display()))?;
-        track_includes(&module, &file, &source);
+        track_includes(&module, &file, includes(&source));
     }
     for package in &packages {
         for (library, needs) in needs(&package.config, &package.dir) {
@@ -391,19 +420,18 @@ fn needs(config: &str, dir: &Path) -> Vec<(String, Option<Vec<PathBuf>>)> {
 }
 
 /// The paths of the `include_str` and `include_bytes` terms in `source`.
-fn includes(source: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    for keyword in ["include_str", "include_bytes"] {
-        for (at, _) in source.match_indices(keyword) {
-            let rest = source[at + keyword.len()..].trim_start();
-            if let Some(literal) = rest.strip_prefix('"')
-                && let Some(end) = literal.find('"')
-            {
-                found.push(&literal[..end]);
-            }
-        }
-    }
-    found
+fn includes(source: &str) -> Vec<String> {
+    source
+        .match_indices("include_")
+        .filter_map(|(at, prefix)| {
+            let rest = &source[at + prefix.len()..];
+            let arg = rest
+                .strip_prefix("str")
+                .or_else(|| rest.strip_prefix("bytes"))?;
+            let literal = arg.trim_start().strip_prefix('"')?;
+            Some(literal.split_once('"')?.0.to_owned())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -498,6 +526,34 @@ mod tests {
     const ALL: [&str; 3] = ["Demo", "Self", "tool"];
 
     #[test]
+    fn wide_frontier_keeps_imports_includes_and_first_read_error_in_order() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        let mut header = String::from("import Node1099\n");
+        for i in (0..1100).rev() {
+            header.push_str(&format!("import Node{i}\n"));
+            write(root, &format!("Node{i}.lean"), "import Demo.B\n");
+        }
+        write(root, "Parent.lean", &header);
+        write(root, "Node0.lean", r#"def x := include_str "blob""#);
+        let targets = ["+Parent", "+Node0", "+Node1", "+Parent"].map(String::from);
+        let select = |file: &str| narrow(&project, &BTreeSet::from([root.join(file)]), &targets);
+        assert_eq!(select("blob").unwrap().0, ["+Parent", "+Node0"]);
+        assert_eq!(select("Demo/B.lean").unwrap().0, ["+Parent", "+Node1"]);
+
+        // The first queued error wins even if the smaller file finishes first.
+        let first = root.join("Node1099.lean");
+        fs::write(&first, vec![0xff; 100_000]).unwrap();
+        fs::write(root.join("Node1098.lean"), [0xff]).unwrap();
+        let Error::Io { operation, source } = select("blob").unwrap_err() else {
+            panic!("expected an invalid source error");
+        };
+        assert_eq!(operation, format!("read {}", first.display()));
+        assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn a_module_reaches_its_importers_and_no_further() {
         let dir = workspace();
         write(dir.path(), "Demo/Leaf.lean", "import Demo.B\n-- edit\n");
@@ -576,11 +632,14 @@ mod tests {
         write(root, "self/Folder.lean", "later");
         let mut reads = Vec::new();
         graph
-            .add(names.map(String::from), |_, _, text| {
-                reads.push(text.to_owned())
+            .add(names.map(String::from), |_, path, _| {
+                reads.push(path.to_owned())
             })
             .unwrap();
-        assert_eq!(reads, ["first", "later"]);
+        assert_eq!(
+            reads,
+            [root.join("Loop.lean"), root.join("self/Folder.lean")]
+        );
     }
 
     #[test]
@@ -675,6 +734,10 @@ mod tests {
 
     #[test]
     fn include_terms_name_their_paths() {
+        assert_eq!(
+            includes("include_bad include_bytes\n \"a\" include_str \"b\" include_strX \"c\""),
+            ["a", "b"]
+        );
         assert_eq!(
             includes("def a := include_str \"x.txt\"\ndef b := include_bytes  \"../y.bin\""),
             ["x.txt", "../y.bin"]
