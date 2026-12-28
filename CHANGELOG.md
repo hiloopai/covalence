@@ -17,9 +17,10 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
-- `cov-lake-cache put` checks up to 64 artifacts at once in S3 when publishing
-  a revision map, without increasing concurrent uploads. `put --seed` uses
-  faster compression for new seed chunks, which may be slightly larger.
+- `cov-lake-cache put` now checks up to 64 revision-map artifacts at once
+  in S3 by default (`--head-workers`), without increasing concurrent uploads.
+  `put --seed` uses faster Zstandard compression for new seed chunks, which
+  may be slightly larger. Set `--seed-level` to override the new default of 6.
 
 ## [0.1.0-dev.23] - 2026-12-28
 

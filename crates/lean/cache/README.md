@@ -155,6 +155,10 @@ runs.
   this publisher's winning, plus the upstream snapshot Lake fetched for a
   pinned commit, for the artifacts on disk. A pin's map can still lack
   modules no publisher built.
+  `--head-workers N` limits concurrent S3 HEAD requests for the map's
+  artifacts (1–256, default 64). Each worker uses one thread. This does not
+  change uploads or local directory checks. It cannot be combined with
+  `--outputs-only`.
 - `put` then records the targets `build` checked under `lake/src/`, in the
   record `{"tree": <link>, "targets": [...]}` behind the pointer
   `lake/src/rev/<owner>/<repo>/<commit>`. A commit `hiloop prove publish`
@@ -165,7 +169,12 @@ runs.
   record and the pointer, in that order. Blobs the nearest published
   first-parent ancestor's tree holds are not checked again.
 - `put --seed` then publishes the commit's seed (below), unless one of the
-  repository's two seed slots already holds it.
+  repository's two seed slots already holds it. `put --seed --seed-level 3`
+  uses Zstandard level 3 instead of 6 for new seed chunks only. The full
+  range supported by the linked Zstandard library is accepted: negative
+  levels favor speed, 0 selects the library default, and high levels can
+  use substantially more memory across the parallel streams. Readers need
+  no matching option.
 - `put --outputs-only` publishes only outputs by input hash (below). It reads
   no receipt, so it writes nothing keyed by the commit: no revision map,
   module index, build manifest, source tree, Git pack, seed or toolchain

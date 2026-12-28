@@ -36,7 +36,7 @@ use crate::{
     dependencies::{self, Snapshot},
     error::{Error, IoResult, Result, encode, invalid, json},
     mapping,
-    project::{Project, Receipt, package_name},
+    project::{Identity, Project, Receipt, package_name},
     storage::parallel,
 };
 
@@ -44,8 +44,6 @@ use crate::{
 const SLOTS: [&str; 2] = ["a", "b"];
 /// Streams per seed, which a restore downloads and unpacks at once.
 const CHUNKS: usize = 16;
-/// Favor faster compression for the bulk artifact streams.
-const CHUNK_LEVEL: i32 = 6;
 /// Compress the separate upstream mapping lists more densely.
 const REVISIONS_LEVEL: i32 = 9;
 
@@ -352,11 +350,10 @@ fn chunks(mut members: Vec<Member>) -> Vec<Vec<Member>> {
     bins.into_iter().map(|(_, members)| members).collect()
 }
 
-fn write_chunk(members: &[Member], cache: &Path) -> Result<(File, Chunk)> {
+fn write_chunk(members: &[Member], cache: &Path, level: i32) -> Result<(File, Chunk)> {
     let staged = tempfile::tempfile().operation("stage seed chunk")?;
     let hashing = Hashing::new(staged);
-    let encoder =
-        zstd::stream::write::Encoder::new(hashing, CHUNK_LEVEL).operation("start Zstandard")?;
+    let encoder = zstd::stream::write::Encoder::new(hashing, level).operation("start Zstandard")?;
     let mut tar = tar::Builder::new(encoder);
     for member in members {
         let mut header = tar::Header::new_ustar();
@@ -406,18 +403,18 @@ pub(crate) fn publish(
     kv: &dyn Kv,
     receipt: &Receipt,
     cache: &Path,
+    level: i32,
 ) -> Result<Value> {
-    let identity = &receipt.identity;
     let snapshots = dependencies::snapshots(project)?;
     let (files, upstream) = contents(project, receipt, snapshots, cache)?;
     put(
         kv,
-        &identity.scope,
+        &receipt.identity,
         &project.namespace(),
-        &identity.revision,
         files,
         &upstream,
         cache,
+        level,
     )
 }
 
@@ -443,17 +440,19 @@ struct Revisions {
     files: BTreeMap<String, String>,
 }
 
-/// Publish `members` of `cache` as the seed of `commit`, holding every
+/// Publish `members` of `cache` as the seed of `identity`, holding every
 /// mapping of the `upstream` snapshots.
 fn put(
     kv: &dyn Kv,
-    scope: &str,
+    identity: &Identity,
     repository: &str,
-    commit: &str,
     members: Vec<Member>,
     upstream: &[Snapshot],
     cache: &Path,
+    level: i32,
 ) -> Result<Value> {
+    let scope = &identity.scope;
+    let commit = identity.revision.as_str();
     let started = Instant::now();
     let slots = manifests(kv, scope, repository)?;
     if slots
@@ -470,7 +469,7 @@ fn put(
     let prefix = prefix(scope, repository, slot)?;
     let bins = chunks(members);
     let chunks = parallel(&bins, |index, files| {
-        let (mut staged, chunk) = write_chunk(files, cache)?;
+        let (mut staged, chunk) = write_chunk(files, cache, level)?;
         kv.put_from(
             format!("{prefix}/{index}.tar.zst").as_bytes(),
             &mut staged,
@@ -974,7 +973,6 @@ fn walk(directory: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::Identity;
     use covalence_kv_memory::MemoryKv;
 
     use std::sync::Arc;
@@ -1151,12 +1149,12 @@ mod tests {
         let kv = MemoryKv::default().into_dyn();
         put(
             &*kv,
-            SCOPE,
+            &receipt.identity,
             REPOSITORY,
-            &commit(1),
             members,
             &covered,
             &cache,
+            3,
         )
         .unwrap();
         let remote = find(&*kv, SCOPE, REPOSITORY, &commit(1), &[commit(1)])
@@ -1198,7 +1196,7 @@ mod tests {
     fn publish_at(kv: &dyn Kv, n: u8) -> Value {
         let (dir, project, mut receipt) = publisher();
         receipt.identity.revision = commit(n);
-        publish(&project, kv, &receipt, &dir.path().join("cache")).unwrap()
+        publish(&project, kv, &receipt, &dir.path().join("cache"), 6).unwrap()
     }
 
     #[test]
@@ -1273,7 +1271,7 @@ mod tests {
         rows.push_str(&format!("[\"00000000000000dd\",\"{archive}\"]\n"));
         fs::write(&mapping, rows).unwrap();
         let kv = MemoryKv::default().into_dyn();
-        publish(&project, &*kv, &receipt, &cache).unwrap();
+        publish(&project, &*kv, &receipt, &cache, 6).unwrap();
         let host = tempfile::tempdir().unwrap();
         let seeded = fetch(
             &kv,

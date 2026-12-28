@@ -1058,10 +1058,36 @@ fn target_restore_fetches_only_the_target_closure_and_then_works_offline() {
 }
 
 #[test]
+fn publication_options_require_the_corresponding_write() {
+    let fixture = Fixture::new();
+    fixture.build();
+    for (action, args, flag) in [
+        ("put", &[][..], "--seed-level"),
+        ("get", &["--seed"], "--seed-level"),
+        ("put", &["--outputs-only"], "--head-workers"),
+        ("get", &[], "--head-workers"),
+    ] {
+        let output = fixture
+            .cli(action)
+            .args(args)
+            .args([flag, "3"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{}", log(&output));
+        assert!(log(&output).contains(flag), "{}", log(&output));
+    }
+    assert!(fixture.server.writes.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_seeded_fresh_host_fetches_no_artifacts_and_unpacks_nothing() {
     let fixture = Fixture::new();
     fixture.build();
-    checked(fixture.cli("put").arg("--seed"));
+    checked(
+        fixture
+            .cli("put")
+            .args(["--seed", "--seed-level", "-1", "--head-workers", "1"]),
+    );
     let report: Value =
         serde_json::from_slice(&fs::read(fixture.record("publication.json")).unwrap()).unwrap();
     assert!(report["seed"]["files"].as_u64().unwrap() > 0, "{report}");

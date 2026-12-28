@@ -33,8 +33,6 @@ use crate::{
 
 pub(crate) const WORKERS: usize = 16;
 pub(crate) const PARTS: usize = 2;
-/// S3 existence checks wait for a HEAD response without buffering a body.
-const HEAD_WORKERS: usize = 64;
 /// Archive downloads are single small GETs that a restore decodes as they
 /// arrive, so more of them run at once than transfers do.
 pub(crate) const ARCHIVE_WORKERS: usize = 64;
@@ -596,10 +594,17 @@ fn publish_modules(
     index.put(publisher.kv, &key)
 }
 
+pub(crate) struct PublishOptions {
+    /// Zstandard level for the seed chunks, or `None` to omit the seed.
+    pub seed_level: Option<i32>,
+    /// S3 existence checks wait for a HEAD response without buffering a body.
+    pub head_workers: usize,
+}
+
 /// Publish the recorded build of this clean commit: its revision maps,
 /// module indexes, Git packs, build manifest and source tree, and with
-/// `seed`, a seed for hosts that never restored this repository.
-pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, seed: bool) -> Result<()> {
+/// `seed_level`, a seed for hosts that never restored this repository.
+pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, options: PublishOptions) -> Result<()> {
     let started = Instant::now();
     if let Ok(published) = fs::read_to_string(project.published())
         && published == project.commit()?
@@ -627,7 +632,7 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, seed: bool) -> Result
         probe_workers: if local_pool()?.is_some() {
             WORKERS
         } else {
-            HEAD_WORKERS
+            options.head_workers
         },
         local: &local,
         scope,
@@ -645,8 +650,9 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, seed: bool) -> Result
     }
     let git_packs = sources::publish_packs(project, &**kv)?;
     // A seed only shortcuts the maps just published.
-    let seed = seed
-        .then(|| seed::publish(project, &**kv, &receipt, local.directory()))
+    let seed = options
+        .seed_level
+        .map(|level| seed::publish(project, &**kv, &receipt, local.directory(), level))
         .transpose()?;
     let build = match crate::builds::Manifest::load(&project.build_manifest())? {
         Some(manifest) if crate::builds::tree(project)?.as_ref() == Some(&manifest.tree) => {

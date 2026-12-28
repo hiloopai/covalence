@@ -64,6 +64,18 @@ struct Cli {
     /// this build's seed for such hosts.
     #[arg(long)]
     seed: bool,
+    /// With `put --seed`, Zstandard level for new seed chunks (default: 6).
+    /// Negative levels favor speed; 0 uses Zstandard's default.
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i32).range(seed_levels())
+    )]
+    seed_level: Option<i32>,
+    /// With `put`, limit concurrent S3 HEAD checks for revision-map
+    /// artifacts (1–256, default: 64). Does not change uploads.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+    head_workers: Option<u16>,
     /// With `put`, publish only outputs by input hash: nothing keyed by
     /// the commit, even with a recorded build of it.
     #[arg(long)]
@@ -79,7 +91,31 @@ struct Cli {
     targets: Vec<String>,
 }
 
+fn seed_levels() -> std::ops::RangeInclusive<i64> {
+    let (min, max) = zstd::compression_level_range().into_inner();
+    i64::from(min)..=i64::from(max)
+}
+
+impl Cli {
+    fn publish_options(&self) -> Result<storage::PublishOptions> {
+        let put = matches!(self.action, Action::Put);
+        if self.seed_level.is_some() && (!put || !self.seed) {
+            return Err(invalid("--seed-level applies to put --seed"));
+        }
+        if self.head_workers.is_some() && (!put || self.outputs_only) {
+            return Err(invalid(
+                "--head-workers applies to put without --outputs-only",
+            ));
+        }
+        Ok(storage::PublishOptions {
+            seed_level: self.seed.then_some(self.seed_level.unwrap_or(6)),
+            head_workers: usize::from(self.head_workers.unwrap_or(64)),
+        })
+    }
+}
+
 fn execute(cli: Cli) -> Result<()> {
+    let publish_options = cli.publish_options()?;
     let started = std::time::Instant::now();
     let root = cli.root.canonicalize().operation("locate project root")?;
     let record = cli.record.unwrap_or_else(|| root.join("build/lake-cache"));
@@ -190,7 +226,7 @@ fn execute(cli: Cli) -> Result<()> {
                     outputs::report(&project, &scope, &built, &published)?;
                     outputs::published(&project, read)?;
                     if recorded {
-                        storage::publish(&project, &kv, cli.seed)?;
+                        storage::publish(&project, &kv, publish_options)?;
                         project.lean.publish(&kv)
                     } else if cli.outputs_only {
                         println!("Lake cache: published outputs only, as --outputs-only asks");
@@ -245,6 +281,41 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn publication_defaults_and_overrides() {
+        let options = |args: &[&str]| {
+            Cli::try_parse_from(["cov-lake-cache", "put"].iter().chain(args))
+                .unwrap()
+                .publish_options()
+                .unwrap()
+        };
+        assert_eq!(options(&[]).seed_level, None);
+        let defaults = options(&["--seed"]);
+        assert_eq!(defaults.seed_level, Some(6));
+        assert_eq!(defaults.head_workers, 64);
+        let custom = options(&["--seed", "--seed-level", "-1", "--head-workers", "1"]);
+        assert_eq!(custom.seed_level, Some(-1));
+        assert_eq!(custom.head_workers, 1);
+    }
+
+    #[test]
+    fn publication_limits() {
+        let parse = |flag, value: &str| {
+            Cli::try_parse_from(["cov-lake-cache", "put", "--seed", flag, value])
+        };
+        let (min, max) = zstd::compression_level_range().into_inner();
+        for level in [min, 0, max] {
+            assert!(parse("--seed-level", &level.to_string()).is_ok());
+        }
+        for level in [min - 1, max + 1] {
+            assert!(parse("--seed-level", &level.to_string()).is_err());
+        }
+        assert!(parse("--head-workers", "256").is_ok());
+        for count in ["0", "-1", "257"] {
+            assert!(parse("--head-workers", count).is_err());
+        }
+    }
 
     #[test]
     fn command_preserves_lake_target_flags() {
