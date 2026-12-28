@@ -562,7 +562,10 @@ fn unpack(
     artifacts: &Path,
     added: &mut Vec<PathBuf>,
 ) -> Result<usize> {
-    let mut archive = tar::Archive::new(reader);
+    // A tar header, body and padding would each cost a separate pipe
+    // read even for a tiny file. Read across member boundaries instead.
+    let mut archive = tar::Archive::new(io::BufReader::with_capacity(64 * 1024, reader));
+    let mut last_parent = PathBuf::new();
     let mut files = 0;
     fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
     let folder = Folder::open(artifacts).operation("open Lake artifact directory")?;
@@ -584,8 +587,11 @@ fn unpack(
             continue;
         }
         let destination = directory.join(&name);
-        if let Some(parent) = destination.parent() {
+        if let Some(parent) = destination.parent()
+            && parent != last_parent
+        {
             fs::create_dir_all(parent).operation("create seed directory")?;
+            parent.clone_into(&mut last_parent);
         }
         let mut file = File::create_new(&destination).operation("create seed file")?;
         io::copy(&mut entry, &mut file).operation("write seed file")?;
@@ -1268,6 +1274,37 @@ mod tests {
             );
         }
         assert!(!host.path().join("artifacts").join(archive).exists());
+    }
+
+    #[test]
+    fn a_bad_member_after_a_buffer_boundary_rolls_back_only_new_artifacts() {
+        let host = tempfile::tempdir().unwrap();
+        let artifacts = host.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let warm = artifacts.join("6de4304e616908fa.olean");
+        fs::write(&warm, b"first").unwrap();
+
+        // Inline bytes let us build a valid chunk with one misnamed member.
+        let member = |name: &str, bytes: Vec<u8>| Member {
+            name: format!("artifacts/{name}"),
+            bytes: bytes.len() as u64,
+            inline: Some(bytes),
+        };
+        let members = [
+            member("6de4304e616908fa.olean", b"first".to_vec()),
+            member("1c5115b155354754.olean", vec![1; 300_000]),
+            member("a84401232eb136a6.ilean", b"wrong".to_vec()),
+        ];
+        let (mut file, chunk) = write_chunk(&members, host.path(), 1).unwrap();
+        let kv = MemoryKv::default();
+        kv.put_from(b"chunk", &mut file, chunk.bytes).unwrap();
+        let error = fetch_chunk(&kv, "chunk", &chunk, host.path(), &artifacts).unwrap_err();
+        assert!(
+            error.to_string().contains("a84401232eb136a6.ilean"),
+            "{error}"
+        );
+        assert_eq!(fs::read(warm).unwrap(), b"first");
+        assert_eq!(fs::read_dir(artifacts).unwrap().count(), 1);
     }
 
     #[test]

@@ -548,6 +548,12 @@ impl Cached {
 
     /// As [`Cached::lease_async`], blocking on the cache's own runtime.
     fn lease(&self, validity: Duration) -> Result<(Credentials, Option<SystemTime>), Error> {
+        // Only a provider fetch needs the runtime. Starting a thread for
+        // every signed range is expensive even when the provider never runs.
+        if let Some(lease) = self.fresh(validity) {
+            return Ok(lease);
+        }
+        // Recheck there: a concurrent caller may have refreshed the lease.
         block_on(self.runtime.get(), self.lease_async(validity))?
     }
 
@@ -1634,6 +1640,34 @@ mod tests {
         };
         assert_eq!(seeded(REFRESH * 2), ("seed".into(), 0));
         assert_eq!(seeded(REFRESH / 2), ("key0".into(), 1));
+    }
+
+    #[test]
+    fn blocking_hits_need_no_runtime_and_respect_the_requested_validity() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Counting {
+            calls: calls.clone(),
+            lifetime: None,
+        };
+        let expiry = SystemTime::now() + REFRESH * 2;
+        let seed = super::Credentials::new_with_token("seed", "secret", "token");
+        let mut cached = Cached::new(
+            // Any attempt to start a helper on the hot path would panic.
+            Runtime(None),
+            SharedCredentialsProvider::new(provider),
+            Some((seed, Some(expiry))),
+        );
+        let (credentials, until) = cached.lease(REFRESH).unwrap();
+        assert_eq!(credentials.key(), "seed");
+        assert_eq!(until, Some(expiry));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Still fresh for ordinary requests, but not for a longer lease.
+        cached.runtime = Runtime::new().unwrap();
+        let (credentials, until) = cached.lease(REFRESH * 3).unwrap();
+        assert_eq!(credentials.key(), "key0");
+        assert_eq!(until, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
