@@ -514,18 +514,27 @@ impl Manifest {
 
     /// Whether `artifacts` holds every artifact this manifest links.
     pub fn present(&self, artifacts: &Path) -> Result<bool> {
-        let names = self
-            .files
-            .values()
-            .filter_map(|content| match content {
-                Content::Link(name) => Some(name),
-                Content::Text(_) => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let present = parallel_with(METADATA_WORKERS, &names, |_, name| {
-            Ok(artifacts.join(name).is_file())
+        let mut links = self.files.values().filter_map(|content| match content {
+            Content::Link(name) => Some(name),
+            Content::Text(_) => None,
+        });
+        // A cold cache can rule out placement before we index the whole build.
+        let Some(first) = links.next() else {
+            return Ok(true);
+        };
+        if !artifacts.join(first).is_file() {
+            return Ok(false);
+        }
+
+        // Probe each distinct name once. Each batch stops on its first miss
+        // and returns just one result instead of one per file.
+        let mut names = links.filter(|name| *name != first).collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let size = names.len().div_ceil(METADATA_WORKERS).max(1);
+        let batches = names.chunks(size).collect::<Vec<_>>();
+        let present = parallel_with(METADATA_WORKERS, &batches, |_, batch| {
+            Ok(batch.iter().all(|name| artifacts.join(name).is_file()))
         })?;
         Ok(present.into_iter().all(|present| present))
     }
@@ -632,6 +641,40 @@ mod tests {
             record: root.join("record"),
             lean: crate::toolchain::Lean::default(),
         }
+    }
+
+    #[test]
+    fn presence_requires_every_distinct_link_and_ignores_inline_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path();
+        let mut manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: Vec::new(),
+            files: BTreeMap::from([("A.trace".into(), Content::Text("trace".into()))]),
+        };
+        assert!(manifest.present(artifacts).unwrap());
+        for path in ["B", "C"] {
+            manifest
+                .files
+                .insert(path.into(), Content::Link("first".into()));
+        }
+        assert!(!manifest.present(artifacts).unwrap());
+        fs::write(artifacts.join("first"), "").unwrap();
+        assert!(manifest.present(artifacts).unwrap());
+
+        // Leave a short final batch and check its last name too.
+        for i in 0..2 * METADATA_WORKERS {
+            let name = format!("file{i:04}");
+            fs::write(artifacts.join(&name), "").unwrap();
+            manifest.files.insert(name.clone(), Content::Link(name));
+        }
+        assert!(manifest.present(artifacts).unwrap());
+        manifest
+            .files
+            .insert("Z".into(), Content::Link("last".into()));
+        fs::create_dir(artifacts.join("last")).unwrap();
+        assert!(!manifest.present(artifacts).unwrap());
     }
 
     #[test]
