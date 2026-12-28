@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader},
@@ -43,52 +44,56 @@ pub(crate) fn segment_path(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn collect(value: &Value, files: &mut BTreeMap<[u8; 16], String>) -> Result<()> {
-    let name = match value {
-        Value::Null | Value::Bool(_) => return Ok(()),
-        Value::Number(n) => format!(
-            "{:016x}.art",
-            n.as_u64()
-                .ok_or_else(|| invalid("artifact hash is not a UInt64"))?
-        ),
-        Value::String(s) => {
-            if !artifact_name(s) {
-                return Err(invalid("invalid artifact filename"));
-            }
-            s.clone()
+/// The first valid file name per hash, ordered by hash for Lake mappings.
+#[derive(Default)]
+pub(crate) struct Names<'a>(BTreeMap<[u8; 16], Cow<'a, str>>);
+
+impl<'a> Names<'a> {
+    /// Record a numeric hash under its default `.art` name.
+    pub(crate) fn number(&mut self, n: &serde_json::Number) -> Result<()> {
+        let hash = n
+            .as_u64()
+            .ok_or_else(|| invalid("artifact hash is not a UInt64"))?;
+        self.insert(Cow::Owned(format!("{hash:016x}.art")));
+        Ok(())
+    }
+
+    /// Check the entire name, even when its hash has appeared already.
+    pub(crate) fn file(&mut self, name: &'a str) -> Result<()> {
+        if !artifact_name(name) {
+            return Err(invalid("invalid artifact filename"));
         }
-        Value::Array(values) => {
-            for child in values {
-                collect(child, files)?;
-            }
-            return Ok(());
+        self.insert(Cow::Borrowed(name));
+        Ok(())
+    }
+
+    fn insert(&mut self, name: Cow<'a, str>) {
+        // Every accepted name starts with 16 lower-case hex digits.
+        let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
+        self.0.entry(*hash).or_insert(name);
+    }
+
+    /// Yield each retained name in hash order.
+    pub(crate) fn into_files(self) -> impl Iterator<Item = Cow<'a, str>> {
+        self.0.into_values()
+    }
+
+    fn collect(&mut self, value: &'a Value) -> Result<()> {
+        match value {
+            Value::Null | Value::Bool(_) => Ok(()),
+            Value::Number(n) => self.number(n),
+            Value::String(s) => self.file(s),
+            Value::Array(values) => values.iter().try_for_each(|v| self.collect(v)),
+            Value::Object(values) => values.values().try_for_each(|v| self.collect(v)),
         }
-        Value::Object(values) => {
-            for child in values.values() {
-                collect(child, files)?;
-            }
-            return Ok(());
-        }
-    };
-    // Every accepted name starts with 16 lower-case hex digits. Use that
-    // prefix directly: same order and first-name wins as `<hash>.art`.
-    let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
-    files.entry(*hash).or_insert(name);
-    Ok(())
+    }
 }
 
 /// The artifact file names an output descriptor names.
 pub(crate) fn names(output: &Value) -> Result<Vec<String>> {
-    names_in([output])
-}
-
-/// Enumerate descriptor fields together so they share hash deduplication.
-pub(crate) fn names_in<'a>(fields: impl IntoIterator<Item = &'a Value>) -> Result<Vec<String>> {
-    let mut files = BTreeMap::new();
-    for field in fields {
-        collect(field, &mut files)?;
-    }
-    Ok(files.into_values().collect())
+    let mut files = Names::default();
+    files.collect(output)?;
+    Ok(files.into_files().map(Cow::into_owned).collect())
 }
 
 /// The schema of the Lake mapping files this tool reads and writes.

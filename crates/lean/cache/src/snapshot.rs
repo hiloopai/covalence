@@ -42,19 +42,21 @@ const ZSTD_LEVEL: i32 = 6;
 // only ASCII that never needs JSON escaping in canonical v1 bytes.
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-struct BuildSnapshot<S: Ord = String> {
+struct BuildSnapshot<'a, S: Ord = String> {
     format: String,
     scope: String,
     workspace: String,
-    packages: BTreeMap<String, PackageOutputs>,
+    #[serde(borrow)]
+    packages: BTreeMap<String, PackageOutputs<'a>>,
     artifacts: FlatMap<S, Artifact<S>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-struct PackageOutputs {
+struct PackageOutputs<'a> {
     index: modules::Index,
-    records: BTreeMap<String, Record>,
+    #[serde(borrow)]
+    records: BTreeMap<String, Record<'a>>,
 }
 
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
@@ -133,7 +135,7 @@ impl io::Write for MatchBytes<'_> {
     }
 }
 
-impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
+impl<S: Borrow<str> + Ord> BuildSnapshot<'_, S> {
     // The artifact table is shared. Every name must be accounted for in
     // both directions, before any record or artifact can reach the cache.
     fn validate(&self, scope: &str, workspace: &str) -> Result<()> {
@@ -166,7 +168,7 @@ impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
                     return Err(invalid("invalid snapshot input or service"));
                 }
                 for name in record.names()? {
-                    let name = name.as_str();
+                    let name = name.as_ref();
                     if !unused.remove(name) && self.artifacts.get(name).is_none() {
                         return Err(mismatch());
                     }
@@ -187,7 +189,7 @@ impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
     }
 }
 
-impl BuildSnapshot {
+impl BuildSnapshot<'_> {
     fn publish(&self, kv: &Arc<dyn Kv>, artifacts: &Path) -> Result<Report> {
         self.validate(&self.scope, &self.workspace)?;
         // Even an existing v1 root can gain packs without moving the hint.
@@ -233,7 +235,7 @@ fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake
         .map(|bytes| (root, bytes)))
 }
 
-impl<'a> BuildSnapshot<&'a str> {
+impl<'a> BuildSnapshot<'a, &'a str> {
     fn decode(bytes: &'a [u8], scope: &str, workspace: &str) -> Result<Self> {
         let snapshot: Self = serde_json::from_slice(bytes).map_err(|source| Error::Json {
             operation: "read build snapshot".into(),
@@ -305,7 +307,7 @@ fn artifact_table(mut items: Vec<(String, Artifact)>) -> Result<FlatMap<String, 
     if items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(invalid("one Lake name has conflicting snapshot artifacts"));
     }
-    Ok(FlatMap(items))
+    Ok(FlatMap(items.into_boxed_slice()))
 }
 
 #[derive(PartialEq, Eq)]
@@ -350,7 +352,7 @@ fn materialize(
     Ok(Placement::Local)
 }
 
-impl BuildSnapshot<&str> {
+impl BuildSnapshot<'_, &str> {
     fn install(
         &self,
         project: &Project,
@@ -387,7 +389,7 @@ impl BuildSnapshot<&str> {
                     continue;
                 }
                 let record = &batch.records[input];
-                let names = record.names()?;
+                let names = record.names()?.collect::<Vec<_>>();
                 records.push((&package.name, input, path, record, names));
             }
         }
@@ -406,7 +408,7 @@ impl BuildSnapshot<&str> {
         // for the individual reads that pack placement leaves outstanding.
         let mut remaining = records
             .iter()
-            .flat_map(|(_, _, _, _, names)| names.iter().map(String::as_str))
+            .flat_map(|(_, _, _, _, names)| names.iter().map(AsRef::as_ref))
             .collect::<Vec<_>>();
         remaining.sort_unstable();
         remaining.dedup();
@@ -434,7 +436,7 @@ impl BuildSnapshot<&str> {
             // An expired artifact is a miss for its records alone.
             if names
                 .iter()
-                .any(|n| placements[n.as_str()] == Placement::Missing)
+                .any(|n| placements[n.as_ref()] == Placement::Missing)
                 || !outputs::install_record(path, &record.output()?, true)?
             {
                 continue;
@@ -445,7 +447,7 @@ impl BuildSnapshot<&str> {
                 names.len(),
                 names
                     .iter()
-                    .filter(|n| placements[n.as_str()] == Placement::Local)
+                    .filter(|n| placements[n.as_ref()] == Placement::Local)
                     .count(),
             );
         }
@@ -491,8 +493,8 @@ mod tests {
     use covalence_kv_memory::MemoryKv;
     use serde_json::json;
 
-    fn example() -> BuildSnapshot {
-        serde_json::from_value(json!({
+    fn example() -> BuildSnapshot<'static> {
+        BuildSnapshot::deserialize(json!({
             "format": VERSION, "scope": "a/b", "workspace": "o/r",
             "packages": {"demo": {
                 "records": {"0123456789abcdef": {"data": null}},
@@ -543,6 +545,8 @@ mod tests {
             format!("{canonical}\n"),
             canonical.replace(r#""data":null"#, r#""data":null,"data":null"#),
             canonical.replace(r#""data":null"#, r#""data":{"z":true,"a":false}"#),
+            canonical.replace(r#""data":null"#, r#""data":null,"extra":[{"z":1,"a":2}]"#),
+            canonical.replace(r#""data":null"#, r#""data":[{"a":1,"a":1}]"#),
         ] {
             let root = Put::<Blake3>::put(&cas, text.into()).unwrap();
             kv.put(key.as_bytes(), root.to_string().into()).unwrap();

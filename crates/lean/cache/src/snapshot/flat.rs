@@ -1,7 +1,11 @@
 //! Read-only v1 objects in wire order. A flat table avoids a separate tree
 //! node allocation for each short record and an insertion per artifact.
 
-use std::{borrow::Borrow, fmt, marker::PhantomData};
+use std::{
+    borrow::{Borrow, Cow},
+    fmt,
+    marker::PhantomData,
+};
 
 use covalence_lib_serde::serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use serde_json::Value;
@@ -11,7 +15,7 @@ use crate::{
     mapping,
 };
 
-pub(super) struct FlatMap<K, V>(pub(super) Vec<(K, V)>);
+pub(super) struct FlatMap<K, V>(pub(super) Box<[(K, V)]>);
 
 impl<K: Borrow<str>, V> FlatMap<K, V> {
     pub(super) fn entries(&self) -> &[(K, V)] {
@@ -57,66 +61,148 @@ impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> de::Visitor<'de> for Entries
         while let Some(entry) = entries.next_entry()? {
             table.push(entry);
         }
-        Ok(FlatMap(table))
+        Ok(FlatMap(table.into_boxed_slice()))
     }
 }
 
-// Retain the outer record and its object fields (usually just `data`) as
-// flat maps. Deeper extension values use the normal JSON representation.
-#[derive(Deserialize, Serialize)]
+// Borrow unescaped UTF-8 from the verified root. Escaped keys and
+// values (and publisher-owned strings) need owned storage.
+#[derive(Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(crate = "covalence_lib_serde::serde", transparent)]
-pub(super) struct Record(FlatMap<String, Field>);
+struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
 
-#[derive(Deserialize, Serialize)]
-#[serde(crate = "covalence_lib_serde::serde", untagged, from = "Value")]
-enum Field {
-    Object(FlatMap<String, Value>),
-    Other(Value),
+impl Borrow<str> for Key<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
 }
 
-impl From<Value> for Field {
-    fn from(mut value: Value) -> Self {
-        // Feature unification can enable serde_json's preserve_order.
-        value.sort_all_objects();
-        match value {
-            Value::Object(fields) => Self::Object(FlatMap(fields.into_iter().collect())),
-            other => Self::Other(other),
+type Object<'a> = FlatMap<Key<'a>, Field<'a>>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", transparent)]
+pub(super) struct Record<'a>(#[serde(borrow)] Object<'a>);
+
+// Let serde_json parse the tokens and enforce its normal nesting limit.
+// Unlike Value, keep strings borrowed at every depth. Splitting borrowed
+// and owned text avoids carrying a String capacity in every field.
+#[derive(Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", untagged)]
+enum Field<'a> {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    Text(&'a str),
+    Owned(Box<str>),
+    Array(Box<[Field<'a>]>),
+    Object(Object<'a>),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Field<'a> {
+    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        reader.deserialize_any(Fields)
+    }
+}
+
+struct Fields;
+
+impl<'de> de::Visitor<'de> for Fields {
+    type Value = Field<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON field")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Field::Null)
+    }
+
+    fn visit_bool<E>(self, val: bool) -> Result<Self::Value, E> {
+        Ok(Field::Bool(val))
+    }
+
+    fn visit_i64<E>(self, val: i64) -> Result<Self::Value, E> {
+        Ok(Field::Number(val.into()))
+    }
+
+    fn visit_u64<E>(self, val: u64) -> Result<Self::Value, E> {
+        Ok(Field::Number(val.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, val: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(val)
+            .map(Field::Number)
+            .ok_or_else(|| E::custom("non-finite number"))
+    }
+
+    fn visit_str<E>(self, val: &str) -> Result<Self::Value, E> {
+        Ok(Field::Owned(val.into()))
+    }
+
+    fn visit_string<E>(self, val: String) -> Result<Self::Value, E> {
+        Ok(Field::Owned(val.into_boxed_str()))
+    }
+
+    fn visit_borrowed_str<E>(self, val: &'de str) -> Result<Self::Value, E> {
+        Ok(Field::Text(val))
+    }
+
+    fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+        Entries(PhantomData).visit_map(map).map(Field::Object)
+    }
+
+    fn visit_seq<S: de::SeqAccess<'de>>(self, seq: S) -> Result<Self::Value, S::Error> {
+        Deserialize::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Field::Array)
+    }
+}
+
+impl Field<'_> {
+    fn collect<'a>(&'a self, names: &mut mapping::Names<'a>) -> CacheResult<()> {
+        match self {
+            Self::Null | Self::Bool(_) => Ok(()),
+            Self::Number(n) => names.number(n),
+            Self::Text(s) => names.file(s),
+            Self::Owned(s) => names.file(s),
+            Self::Array(items) => items.iter().try_for_each(|v| v.collect(names)),
+            Self::Object(fields) => fields
+                .entries()
+                .iter()
+                .try_for_each(|(_, v)| v.collect(names)),
         }
     }
 }
 
-impl Record {
-    pub(super) fn from_output(record: Value) -> CacheResult<Self> {
-        let Value::Object(mut fields) = record else {
-            return Err(invalid("snapshot record is not an object"));
-        };
-        fields.sort_keys();
-        Ok(Self(FlatMap(
-            fields.into_iter().map(|(k, v)| (k, v.into())).collect(),
-        )))
+fn record_error(source: serde_json::Error) -> Error {
+    Error::Json {
+        operation: "convert snapshot record".into(),
+        source,
+    }
+}
+
+impl Record<'_> {
+    pub(super) fn from_output(mut record: Value) -> CacheResult<Self> {
+        // Feature unification can enable serde_json's preserve_order.
+        record.sort_all_objects();
+        Self::deserialize(record).map_err(record_error)
     }
 
     pub(super) fn local(&self) -> bool {
-        matches!(
-            self.0.get("service"),
-            None | Some(Field::Other(Value::Null))
-        )
+        matches!(self.0.get("service"), None | Some(Field::Null))
     }
 
-    pub(super) fn names(&self) -> CacheResult<Vec<String>> {
-        match self.0.get("data") {
-            Some(Field::Object(fields)) => mapping::names_in(fields.0.iter().map(|(_, v)| v)),
-            Some(Field::Other(data)) => mapping::names(data),
-            None => Err(invalid("snapshot record lacks data")),
-        }
+    pub(super) fn names(&self) -> CacheResult<impl Iterator<Item = Cow<'_, str>>> {
+        let data = self
+            .0
+            .get("data")
+            .ok_or_else(|| invalid("snapshot record lacks data"))?;
+        let mut names = mapping::Names::default();
+        data.collect(&mut names)?;
+        Ok(names.into_files())
     }
 
-    // Rebuild just the next missing record at the existing installer boundary.
+    // Only the installer needs an owned JSON record.
     pub(super) fn output(&self) -> CacheResult<Value> {
-        serde_json::to_value(self).map_err(|source| Error::Json {
-            operation: "restore snapshot record".into(),
-            source,
-        })
+        serde_json::to_value(self).map_err(record_error)
     }
 }
 
@@ -125,6 +211,43 @@ mod tests {
     use super::*;
     use crate::error::encode;
     use serde_json::json;
+
+    #[test]
+    fn record_borrows_keys_and_nested_names_but_decodes_escapes() {
+        let bytes = br#"{"data":{"a\nb":["0123456789abcdef.olean",1]},"extra":["a\tb",-2,1.25]}"#;
+        let record: Record = serde_json::from_slice(bytes).unwrap();
+        let (Key(Cow::Borrowed(key)), _) = &record.0.entries()[0] else {
+            panic!("copied unescaped record key");
+        };
+        let files = record.names().unwrap().collect::<Vec<_>>();
+        let [Cow::Owned(hash), Cow::Borrowed(name)] = files.as_slice() else {
+            panic!("expected a formatted hash and a borrowed name");
+        };
+        assert_eq!(hash, "0000000000000001.art");
+        assert_eq!(*name, "0123456789abcdef.olean");
+        for text in [*key, *name] {
+            assert!(bytes.as_ptr_range().contains(&text.as_ptr()));
+        }
+        let output = record.output().unwrap();
+        assert_eq!(output["data"]["a\nb"][1], 1);
+        assert_eq!(output["extra"][0], "a\tb");
+        assert_eq!(encode(&output).unwrap(), bytes);
+        assert_eq!(
+            encode(&Record::from_output(output).unwrap()).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn invalid_nested_leaves_fail_even_after_a_valid_name() {
+        for bad in [json!(-1), json!(0.5), json!("0123456789abcdef.../outside")] {
+            let data = json!(["0123456789abcdef.olean", {"more": [bad]}]);
+            assert!(mapping::names(&data).is_err());
+            let bytes = encode(&json!({"data": data})).unwrap();
+            let record: Record = serde_json::from_slice(&bytes).unwrap();
+            assert!(record.names().is_err());
+        }
+    }
 
     #[test]
     fn descriptors_keep_field_order_extensions_and_the_first_name_per_hash() {
@@ -142,7 +265,7 @@ mod tests {
             assert_eq!(bytes, encode(&original).unwrap());
             let reader: Record = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
-                reader.names().unwrap(),
+                reader.names().unwrap().collect::<Vec<_>>(),
                 mapping::names(&original["data"]).unwrap()
             );
             assert_eq!(encode(&reader.output().unwrap()).unwrap(), bytes);
