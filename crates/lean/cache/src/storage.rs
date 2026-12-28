@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -255,18 +255,43 @@ pub(crate) fn parallel_with<T: Sync, R: Send>(
     work: impl Fn(usize, &T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
     let next = AtomicUsize::new(0);
+    run_workers(
+        width.min(items.len()),
+        || {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            items.get(index).map(|item| (index, item))
+        },
+        work,
+    )
+}
+
+/// Like [`parallel`], but give each worker ownership of its item.
+pub(crate) fn parallel_owned<T: Send, R: Send>(
+    items: Vec<T>,
+    work: impl Fn(usize, T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let width = WORKERS.min(items.len());
+    // Lock only to move one item out, never while doing the transfer.
+    let items = Mutex::new(items.into_iter().enumerate());
+    run_workers(width, || items.lock().unwrap().next(), work)
+}
+
+fn run_workers<T, R: Send>(
+    width: usize,
+    next: impl Fn() -> Option<(usize, T)> + Sync,
+    work: impl Fn(usize, T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let mut workers = Vec::new();
-        for _ in 0..width.min(items.len()) {
+        for _ in 0..width {
             workers.push(
                 thread::Builder::new()
                     .name("lake-cache-transfer".into())
                     .spawn_scoped(scope, || {
                         let mut results = Vec::new();
                         while !stop.load(Ordering::Relaxed) {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(item) = items.get(index) else {
+                            let Some((index, item)) = next() else {
                                 break;
                             };
                             match work(index, item) {
@@ -854,6 +879,21 @@ mod tests {
     }
 
     #[test]
+    fn owned_jobs_drop_pending_inputs_on_failure() {
+        let held = Arc::new(());
+        let items = vec![held.clone(); WORKERS * 4];
+        let error = parallel_owned(items, |index, item| {
+            if index == 0 {
+                return Err(invalid("failed transfer"));
+            }
+            Ok(item)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "failed transfer");
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    #[test]
     fn parallel_results_keep_input_order() {
         let items = (0..1000u64).collect::<Vec<_>>();
         let results = parallel(&items, |index, item| {
@@ -862,6 +902,10 @@ mod tests {
             Ok((index, *item))
         })
         .unwrap();
+        assert_eq!(
+            parallel_owned(items, |index, item| Ok((index, item))).unwrap(),
+            results
+        );
         assert!(
             results
                 .iter()

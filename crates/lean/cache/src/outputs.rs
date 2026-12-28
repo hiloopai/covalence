@@ -237,6 +237,9 @@ pub(crate) enum Published {
     Conflict(String),
 }
 
+/// The identifiers and result needed after the snapshot consumes the records.
+pub(crate) type Outcome = (String, String, Published);
+
 /// The exact pool entry and measured file lengths for the snapshot. Captured
 /// during publication so building the root needs no more artifact or key reads.
 pub(crate) struct Resolved {
@@ -254,12 +257,14 @@ pub(crate) fn publish(
     cache: &Path,
     kv: Arc<dyn Kv>,
     scope: &str,
-    found: &Built,
-) -> Result<(Vec<Published>, Vec<Resolved>)> {
+    found: Built,
+) -> Result<(Vec<Outcome>, Vec<Resolved>)> {
     let started = Instant::now();
     let blobs = crate::pool::blobs(kv.clone(), scope)?;
-    let results = crate::storage::parallel(found, |_, (package, input, record)| {
-        let key = key(scope, package, input)?;
+    // Move each record into its pool entry. Only names and outcomes are
+    // needed for the report after the snapshot consumes those entries.
+    let results = storage::parallel_owned(found, |_, (package, input, record)| {
+        let key = key(scope, &package, &input)?;
         let mut artifacts = BTreeMap::new();
         let mut lengths = BTreeMap::new();
         // Reuse one bounded snapshot of small files for hashing, conditional
@@ -271,7 +276,7 @@ pub(crate) fn publish(
             let Some(meta) = path.metadata().ok().filter(fs::Metadata::is_file) else {
                 // Lake keeps only what it restored or built; another build
                 // supplies this input.
-                return Ok((Published::Incomplete, None));
+                return Ok(((package, input, Published::Incomplete), None));
             };
             let file = fs::File::open(&path).operation("open output constituent")?;
             let len = meta.len();
@@ -290,12 +295,9 @@ pub(crate) fn publish(
             lengths.insert(name.clone(), len);
             artifacts.insert(name, cid.to_string());
         }
-        let entry = Entry {
-            record: record.clone(),
-            artifacts,
-        };
+        let entry = Entry { record, artifacts };
         let (outcome, entry) =
-            publish_entry(kv.as_ref(), &blobs, &key, input, entry, |name, writer| {
+            publish_entry(kv.as_ref(), &blobs, &key, &input, entry, |name, writer| {
                 if let Some(bytes) = kept.get(name) {
                     return writer.write_all(bytes).operation("hash output constituent");
                 }
@@ -304,43 +306,39 @@ pub(crate) fn publish(
                 std::io::copy(&mut file, writer).operation("read output constituent")?;
                 Ok(())
             })?;
-        Ok((
-            outcome,
-            entry.map(|entry| Resolved {
-                package: package.clone(),
-                input: input.clone(),
-                entry,
-                lengths,
-            }),
-        ))
+        let resolved = entry.map(|entry| Resolved {
+            package: package.clone(),
+            input: input.clone(),
+            entry,
+            lengths,
+        });
+        Ok(((package, input, outcome), resolved))
     })?;
-    let (published, entries): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-    let conflicts = published
-        .iter()
-        .filter_map(|published| match published {
-            Published::Conflict(key) => Some(key),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    for key in &conflicts {
-        println!("Lake cache: kept the pool's other output for {key}");
+    let mut published = Vec::with_capacity(results.len());
+    let mut entries = Vec::with_capacity(results.len());
+    let mut created = 0;
+    let mut conflicts = 0;
+    for (output, resolved) in results {
+        match &output.2 {
+            Published::Created => created += 1,
+            Published::Conflict(key) => {
+                println!("Lake cache: kept the pool's other output for {key}");
+                conflicts += 1;
+            }
+            Published::Held | Published::Incomplete => {}
+        }
+        published.push(output);
+        entries.extend(resolved);
     }
     println!(
-        "Lake cache: published {} of the {} outputs this host built in {:.1} s",
-        published
-            .iter()
-            .filter(|published| **published == Published::Created)
-            .count(),
-        found.len(),
+        "Lake cache: published {created} of the {} outputs this host built in {:.1} s",
+        published.len(),
         started.elapsed().as_secs_f64()
     );
-    if !conflicts.is_empty() {
-        println!(
-            "Lake cache: {} outputs conflicted with the pool's, which keeps its own",
-            conflicts.len()
-        );
+    if conflicts > 0 {
+        println!("Lake cache: {conflicts} outputs conflicted with the pool's, which keeps its own");
     }
-    Ok((published, entries.into_iter().flatten().collect()))
+    Ok((published, entries))
 }
 
 /// What `put` did with one output, in its [`report`].
@@ -370,22 +368,16 @@ pub(crate) fn forget_report(project: &Project) -> Result<()> {
     }
 }
 
-/// Write what [`publish`] did with each output of `found`, in their order,
+/// Write what [`publish`] did with each output, in input order,
 /// to the build record's `outputs.json`: `{"outputs": [{"package", "input",
 /// "key", "outcome"}]}`, where `outcome` is `created`, `held`, `conflict` or
 /// `incomplete` ([`Published`]). The pool holds a complete output under
 /// `key` for every outcome but `incomplete`; after `conflict` it is another
 /// build's.
-pub(crate) fn report(
-    project: &Project,
-    scope: &str,
-    found: &Built,
-    published: &[Published],
-) -> Result<()> {
-    let outputs = found
+pub(crate) fn report(project: &Project, scope: &str, published: &[Outcome]) -> Result<()> {
+    let outputs = published
         .iter()
-        .zip(published)
-        .map(|((package, input, _), published)| {
+        .map(|(package, input, published)| {
             Ok(Reported {
                 package,
                 input,
@@ -1276,15 +1268,13 @@ mod tests {
         let (root, builds) = checkout(&inputs);
         let outputs = cache.path().join("outputs");
         let found = records(&outputs, &builds, None, &BTreeSet::new()).unwrap();
-        let (outcomes, entries) = publish(cache.path(), kv.clone(), "scope", &found).unwrap();
+        let (outcomes, entries) = publish(cache.path(), kv.clone(), "scope", found).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.input != "00000000000000bb"));
-        let created = outcomes
-            .iter()
-            .filter(|outcome| **outcome == Published::Created)
-            .count();
-        assert_eq!(created, 2, "{outcomes:?}");
-        assert!(outcomes.contains(&Published::Conflict(conflicted.clone())));
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0].2, Published::Created);
+        assert_eq!(outcomes[1].2, Published::Conflict(conflicted.clone()));
+        assert_eq!(outcomes[2].2, Published::Created);
         for input in ["00000000000000aa", "00000000000000cc"] {
             let published = key("scope", "demo", input).unwrap();
             assert!(kv.get(published.as_bytes()).unwrap().is_some());
@@ -1352,6 +1342,24 @@ mod tests {
     }
 
     #[test]
+    fn retrying_with_other_diagnostics_keeps_the_first_record_in_the_snapshot() {
+        let input = "00000000000000aa";
+        let (host, _, mut found) = built_on_a_host(&[input], &[]);
+        let cache = host.path().join("cache");
+        let pool = MemoryKv::default().into_dyn();
+        found[0].2["log"] = serde_json::json!([{"message": "first"}]);
+        let (_, first) = publish(&cache, pool.clone(), "scope", found.clone()).unwrap();
+        found[0].2["log"] = serde_json::json!([{"message": "retry"}]);
+        let (outputs, held) = publish(&cache, pool, "scope", found).unwrap();
+        assert_eq!(
+            outputs,
+            [("demo".to_owned(), input.to_owned(), Published::Held)]
+        );
+        assert_eq!(first[0].entry.record["log"][0]["message"], "first");
+        assert_eq!(held[0].entry, first[0].entry);
+    }
+
+    #[test]
     fn a_local_pool_takes_only_complete_outputs_and_serves_them_without_a_map() {
         const SCOPE: &str = "linux-x86_64/s";
         let inputs = ["00000000000000aa", "00000000000000bb", "00000000000000cc"];
@@ -1359,18 +1367,21 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let pool = crate::storage::directory_pool(directory.path().to_owned());
         let cache = host.path().join("cache");
-        let (outcomes, entries) = publish(&cache, pool.clone(), SCOPE, &found).unwrap();
+        let (outcomes, entries) = publish(&cache, pool.clone(), SCOPE, found).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.input != inputs[1]));
         assert_eq!(
-            outcomes,
+            outcomes
+                .iter()
+                .map(|(_, _, output)| output)
+                .collect::<Vec<_>>(),
             [
-                Published::Created,
-                Published::Incomplete,
-                Published::Created
+                &Published::Created,
+                &Published::Incomplete,
+                &Published::Created
             ]
         );
-        report(&project, SCOPE, &found, &outcomes).unwrap();
+        report(&project, SCOPE, &outcomes).unwrap();
         let key = |input: &str| key(SCOPE, "demo", input).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(report_path(&project)).unwrap())
@@ -1401,12 +1412,15 @@ mod tests {
         let second = tempfile::tempdir().unwrap();
         let second_pool = crate::storage::directory_pool(second.path().to_owned());
         let other_cache = other.path().join("cache");
-        publish(&other_cache, second_pool, SCOPE, &other_found).unwrap();
+        publish(&other_cache, second_pool, SCOPE, other_found.clone()).unwrap();
         assert_eq!(files(second.path()), held);
         assert_eq!(
-            publish(&other_cache, pool.clone(), SCOPE, &other_found)
+            publish(&other_cache, pool.clone(), SCOPE, other_found)
                 .unwrap()
-                .0,
+                .0
+                .into_iter()
+                .map(|(_, _, output)| output)
+                .collect::<Vec<_>>(),
             [Published::Held, Published::Held]
         );
         assert_eq!(files(directory.path()), held);
@@ -1489,8 +1503,10 @@ mod tests {
             )];
             fs::write(&path, &bytes).unwrap();
             for outcome in [Published::Created, Published::Held] {
-                let (published, entries) = publish(dir.path(), kv.clone(), scope, &built).unwrap();
-                assert_eq!(published, [outcome]);
+                let (published, entries) =
+                    publish(dir.path(), kv.clone(), scope, built.clone()).unwrap();
+                assert_eq!(published.len(), 1);
+                assert_eq!(published[0].2, outcome);
                 assert_eq!(entries[0].lengths[&name], len as u64);
             }
             fs::remove_file(&path).unwrap();
@@ -1513,7 +1529,8 @@ mod tests {
         let (host, _project, found) = built_on_a_host(&[input], &[]);
         let directory = tempfile::tempdir().unwrap();
         let pool = crate::storage::directory_pool(directory.path().to_owned());
-        publish(&host.path().join("cache"), pool.clone(), SCOPE, &found).unwrap();
+        let cache = host.path().join("cache");
+        publish(&cache, pool.clone(), SCOPE, found.clone()).unwrap();
         // Another artifact's frame under this one's content ID.
         let blob = files(directory.path())
             .into_keys()
@@ -1536,7 +1553,6 @@ mod tests {
         }
         // Nor does the publisher take a cache file whose bytes are not what
         // its name says.
-        let cache = host.path().join("cache");
         let name = fs::read_dir(cache.join("artifacts"))
             .unwrap()
             .next()
@@ -1546,7 +1562,7 @@ mod tests {
         fs::write(&name, b"torn").unwrap();
         let empty = tempfile::tempdir().unwrap();
         let empty_pool = crate::storage::directory_pool(empty.path().to_owned());
-        assert!(publish(&cache, empty_pool, SCOPE, &found).is_err());
+        assert!(publish(&cache, empty_pool, SCOPE, found).is_err());
         assert!(files(empty.path()).is_empty());
     }
 

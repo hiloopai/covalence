@@ -225,15 +225,15 @@ fn execute(cli: Cli) -> Result<()> {
                 if built.is_empty() && !recorded {
                     println!("Lake cache: nothing built since the last put");
                     // No output, so no scope to name.
-                    outputs::report(&project, "", &built, &[])?;
+                    outputs::report(&project, "", &[])?;
                     outputs::published(&project, read)
                 } else {
                     let kv = store()?;
                     let scope = project.identity()?.scope;
                     let (published, entries) =
-                        outputs::publish(&project.cache_dir()?, kv.clone(), &scope, &built)?;
+                        outputs::publish(&project.cache_dir()?, kv.clone(), &scope, built)?;
                     snapshot = snapshot::publish(&project, &kv, &scope, entries)?;
-                    outputs::report(&project, &scope, &built, &published)?;
+                    outputs::report(&project, &scope, &published)?;
                     outputs::published(&project, read)?;
                     if recorded {
                         storage::publish(&project, &kv, publish_options)?;
