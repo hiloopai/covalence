@@ -1,0 +1,512 @@
+//! One immutable batch of by-input outputs. The workspace pointer is a hint,
+//! never evidence that a revision built successfully.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+    sync::Arc,
+};
+
+use covalence_cas_trait::{Cas, Get, Put};
+use covalence_kv_trait::Kv;
+use covalence_lib_cid::{Blake3, Sha256};
+use covalence_lib_serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    blobs, demand,
+    error::{Error, IoResult, Result, encode, invalid, json},
+    mapping, modules, outputs,
+    outputs::prefetch,
+    pool,
+    project::{Package, Project},
+    storage,
+};
+
+const VERSION: &str = "cov-lake/build-snapshot/v1";
+
+#[derive(Deserialize, Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+struct BuildSnapshot {
+    format: String,
+    scope: String,
+    workspace: String,
+    packages: BTreeMap<String, PackageOutputs>,
+    artifacts: BTreeMap<String, Artifact>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+struct PackageOutputs {
+    index: modules::Index,
+    records: BTreeMap<String, Value>,
+}
+
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+struct Artifact {
+    cid: String,
+    bytes: u64,
+}
+
+impl Artifact {
+    fn id(&self) -> Result<Sha256> {
+        self.cid
+            .parse()
+            .map_err(|_| invalid("invalid snapshot artifact CID"))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(
+    crate = "covalence_lib_serde::serde",
+    tag = "status",
+    rename_all = "snake_case"
+)]
+pub(crate) enum Report {
+    Skipped,
+    Published {
+        root: String,
+        records: usize,
+        artifacts: usize,
+    },
+    Restored {
+        root: String,
+        installed: usize,
+        downloaded: usize,
+    },
+    Miss,
+    Fallback,
+}
+
+fn pointer(scope: &str, workspace: &str) -> Result<String> {
+    mapping::segment_path(scope)?;
+    mapping::segment_path(workspace)?;
+    Ok(format!("lake/{scope}/snapshots/{workspace}/latest"))
+}
+
+fn store_error(source: covalence_kv_trait::Error) -> Error {
+    Error::Store {
+        operation: "access build snapshot pointer".into(),
+        source,
+    }
+}
+
+fn cas_error(source: covalence_cas_trait::Error) -> Error {
+    Error::Cas {
+        operation: "access build snapshot".into(),
+        source,
+    }
+}
+
+impl BuildSnapshot {
+    // The artifact table is shared. Every name must be accounted for in
+    // both directions, before any record or artifact can reach the cache.
+    fn validate(&self, scope: &str, workspace: &str) -> Result<()> {
+        if self.format != VERSION || self.scope != scope || self.workspace != workspace {
+            return Err(invalid("incompatible build snapshot"));
+        }
+        let mut names = BTreeSet::new();
+        for (package, outputs) in &self.packages {
+            mapping::segment_path(package)?;
+            if package.contains('/')
+                || outputs.records.is_empty()
+                || outputs
+                    .index
+                    .modules
+                    .values()
+                    .any(|input| !outputs.records.contains_key(input))
+            {
+                return Err(invalid("invalid snapshot package or module index"));
+            }
+            for (input, record) in &outputs.records {
+                if !mapping::hex(input, 16) || !record["service"].is_null() {
+                    return Err(invalid("invalid snapshot input or service"));
+                }
+                let data = record
+                    .get("data")
+                    .ok_or_else(|| invalid("snapshot record lacks data"))?;
+                names.extend(mapping::names(data)?);
+            }
+        }
+        if self.packages.is_empty() || names.iter().ne(self.artifacts.keys()) {
+            return Err(invalid("snapshot artifacts disagree with records"));
+        }
+        for (name, artifact) in &self.artifacts {
+            // Only unpacked outputs. The legacy path checks archive bindings.
+            if name.ends_with(".ltar") {
+                return Err(invalid("unexpected archive in snapshot"));
+            }
+            artifact.id()?;
+        }
+        Ok(())
+    }
+
+    fn publish(&self, kv: &Arc<dyn Kv>) -> Result<Report> {
+        self.validate(&self.scope, &self.workspace)?;
+        let key = pointer(&self.scope, &self.workspace)?;
+        let bytes = encode(self)?;
+        let root = Blake3::of(&bytes);
+        let cas = pool::store(kv.clone(), &self.scope)?;
+        // An identical retry needs no writes. Concurrent publishers can
+        // replace the hint but cannot mix two snapshots or change a root.
+        if kv.get(key.as_bytes()).map_err(store_error)?.as_deref()
+            != Some(root.to_string().as_bytes())
+            || !cas.has(&root.into()).map_err(cas_error)?
+        {
+            Put::<Blake3>::put(&cas, bytes.into()).map_err(cas_error)?;
+            kv.put(key.as_bytes(), root.to_string().into())
+                .map_err(store_error)?;
+        }
+        Ok(Report::Published {
+            root: root.to_string(),
+            records: self.packages.values().map(|p| p.records.len()).sum(),
+            artifacts: self.artifacts.len(),
+        })
+    }
+
+    fn load(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake3, Self)>> {
+        let key = pointer(scope, workspace)?;
+        let Some(bytes) = kv.get(key.as_bytes()).map_err(store_error)? else {
+            return Ok(None);
+        };
+        let root: Blake3 = str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| invalid("invalid build snapshot pointer"))?;
+        let cas = pool::store(kv.clone(), scope)?;
+        let Some(bytes) = cas.get(&root).map_err(cas_error)? else {
+            return Ok(None);
+        };
+        let mut snapshot: Self = json(&bytes)?;
+        snapshot.validate(scope, workspace)?;
+        for batch in snapshot.packages.values_mut() {
+            for record in batch.records.values_mut() {
+                record.sort_all_objects();
+            }
+        }
+        if encode(&snapshot)? != bytes {
+            return Err(invalid("noncanonical build snapshot"));
+        }
+        Ok(Some((root, snapshot)))
+    }
+}
+
+/// Seal the measured entries from this `put` into one immutable object.
+pub(crate) fn publish(
+    project: &Project,
+    kv: &Arc<dyn Kv>,
+    scope: &str,
+    entries: Vec<outputs::Resolved>,
+) -> Result<Report> {
+    if entries.is_empty() {
+        return Ok(Report::Skipped);
+    }
+    let mut snapshot = BuildSnapshot {
+        format: VERSION.into(),
+        scope: scope.into(),
+        workspace: project.namespace(),
+        packages: BTreeMap::new(),
+        artifacts: BTreeMap::new(),
+    };
+    for outputs::Resolved {
+        package,
+        input,
+        mut entry,
+        lengths,
+    } in entries
+    {
+        // Feature unification can enable serde_json's preserve_order.
+        entry.record.sort_all_objects();
+        snapshot
+            .packages
+            .entry(package)
+            .or_default()
+            .records
+            .insert(input, entry.record);
+        for (name, cid) in entry.artifacts {
+            let artifact = Artifact {
+                cid,
+                bytes: lengths[&name],
+            };
+            if snapshot
+                .artifacts
+                .get(&name)
+                .is_some_and(|old| old != &artifact)
+            {
+                return Err(invalid("one Lake name has conflicting snapshot artifacts"));
+            }
+            snapshot.artifacts.insert(name, artifact);
+        }
+    }
+    for package in project.packages()? {
+        if let Some(batch) = snapshot.packages.get_mut(&package.name) {
+            let build = project.root.join(&package.dir).join(".lake/build");
+            batch.index =
+                modules::Index::traced(&build, |input| batch.records.contains_key(input))?;
+        }
+    }
+    snapshot.publish(kv)
+}
+
+#[derive(PartialEq, Eq)]
+enum Placement {
+    Downloaded,
+    Local,
+    Missing,
+}
+
+/// Install a file only after both its CID and its Lake name check out.
+/// A concurrent writer wins; check its bytes just like a local hit.
+fn materialize(
+    staging: &outputs::Staging,
+    dir: &Path,
+    name: &str,
+    artifact: &Artifact,
+) -> Result<Placement> {
+    let path = dir.join(name);
+    let cid = artifact.id()?;
+    if !path.exists() {
+        let Some(file) = staging.stage(name, &artifact.cid, None)? else {
+            return Ok(Placement::Missing);
+        };
+        if file
+            .as_file()
+            .metadata()
+            .operation("stat snapshot artifact")?
+            .len()
+            != artifact.bytes
+        {
+            return Err(invalid("wrong-length snapshot artifact"));
+        }
+        match file.persist_noclobber(&path) {
+            Ok(_) => return Ok(Placement::Downloaded),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error).operation("place snapshot artifact"),
+        }
+    }
+    if blobs::hash_artifact(name, &path)? != (cid, artifact.bytes) {
+        return Err(invalid("local artifact does not match snapshot"));
+    }
+    Ok(Placement::Local)
+}
+
+impl BuildSnapshot {
+    fn install(
+        &self,
+        project: &Project,
+        packages: &[Package],
+        closure: Option<&BTreeMap<String, BTreeSet<String>>>,
+        kv: &Arc<dyn Kv>,
+        cache: &Path,
+    ) -> Result<(usize, usize)> {
+        let mut records = Vec::new();
+        let mut files = BTreeSet::new();
+        for package in packages {
+            let Some(batch) = self.packages.get(&package.name) else {
+                continue;
+            };
+            let inputs = match closure {
+                None => batch.records.keys().collect::<BTreeSet<_>>(),
+                Some(closure) => closure
+                    .get(&package.name)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|module| batch.index.inputs(module))
+                    .collect(),
+            };
+            if inputs.is_empty() {
+                continue;
+            }
+            let dir = cache.join("outputs").join(&package.name);
+            fs::create_dir_all(&dir).operation("create snapshot outputs directory")?;
+            if dir.canonicalize().operation("locate snapshot outputs")? != dir {
+                return Err(invalid("unsafe snapshot outputs directory"));
+            }
+            for input in inputs {
+                let path = dir.join(format!("{input}.json"));
+                if path.exists() {
+                    continue;
+                }
+                let record = &batch.records[input];
+                let names = mapping::names(&record["data"])?;
+                files.extend(names.iter().cloned());
+                records.push((&package.name, input, path, record, names));
+            }
+        }
+        if records.is_empty() {
+            return Ok((0, 0));
+        }
+        // Check the selected files before installing records. Use the same
+        // bounded, single-range readers as report prefetch for bucket I/O.
+        let (store, workers) = if storage::local_pool()?.is_some() {
+            (kv.clone(), storage::WORKERS)
+        } else {
+            (prefetch::bucket()?, prefetch::WORKERS)
+        };
+        let blobs = pool::blobs(store, &self.scope)?;
+        let files = files.into_iter().collect::<Vec<_>>();
+        let artifacts = cache.join("artifacts");
+        let staging = outputs::Staging::plain(artifacts.clone(), blobs);
+        let fetched = storage::parallel_with(workers, &files, |_, name| {
+            materialize(&staging, &artifacts, name, &self.artifacts[name])
+        })?;
+        let downloaded = fetched
+            .iter()
+            .filter(|p| **p == Placement::Downloaded)
+            .count();
+        let placements = files.into_iter().zip(fetched).collect::<BTreeMap<_, _>>();
+        let served = outputs::served_list(project);
+        let mut installed = 0;
+        for (package, input, path, record, names) in records {
+            // An expired artifact is a miss for its records alone.
+            if names.iter().any(|n| placements[n] == Placement::Missing)
+                || !outputs::install_record(&path, record, true)?
+            {
+                continue;
+            }
+            outputs::note(&served, package, input)?;
+            installed += 1;
+            demand::installed(
+                names.len(),
+                names
+                    .iter()
+                    .filter(|n| placements[*n] == Placement::Local)
+                    .count(),
+            );
+        }
+        Ok((installed, downloaded))
+    }
+}
+
+pub(crate) fn restore(
+    project: &Project,
+    kv: &Arc<dyn Kv>,
+    scope: &str,
+    packages: &[Package],
+    closure: Option<&BTreeMap<String, BTreeSet<String>>>,
+    cache: &Path,
+) -> Result<Report> {
+    // Metadata is a hint; a bad root must not disable a legacy pool. Once
+    // we start installing, never mask a corrupt file or a local I/O error.
+    let (root, snapshot) = match BuildSnapshot::load(kv, scope, &project.namespace()) {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Ok(Report::Miss),
+        Err(error) => {
+            eprintln!("Lake cache: restoring without the build snapshot: {error}");
+            return Ok(Report::Fallback);
+        }
+    };
+    let (installed, downloaded) = snapshot.install(project, packages, closure, kv, cache)?;
+    Ok(Report::Restored {
+        root: root.to_string(),
+        installed,
+        downloaded,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use covalence_kv_memory::MemoryKv;
+    use serde_json::json;
+
+    fn example() -> BuildSnapshot {
+        serde_json::from_value(json!({
+            "format": VERSION, "scope": "a/b", "workspace": "o/r",
+            "packages": {"demo": {
+                "records": {"0123456789abcdef": {"data": null}},
+                "index": {"modules": {"Demo": "0123456789abcdef"}}
+            }}, "artifacts": {}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn new_publication_moves_only_the_hint() {
+        let kv = MemoryKv::default().into_dyn();
+        let mut snapshot = example();
+        let first = encode(&snapshot).unwrap();
+        let root = Blake3::of(&first);
+        snapshot.publish(&kv).unwrap();
+        snapshot.publish(&kv).unwrap();
+        let read = || BuildSnapshot::load(&kv, "a/b", "o/r").unwrap().unwrap().0;
+        assert_eq!(read(), root);
+        snapshot
+            .packages
+            .get_mut("demo")
+            .unwrap()
+            .index
+            .modules
+            .clear();
+        snapshot.publish(&kv).unwrap();
+        assert_ne!(read(), root);
+        let cas = pool::store(kv.clone(), "a/b").unwrap();
+        assert_eq!(cas.get(&root).unwrap().unwrap(), first);
+        let key = pointer("a/b", "o/r/other").unwrap();
+        kv.put(key.as_bytes(), root.to_string().into()).unwrap();
+        assert!(BuildSnapshot::load(&kv, "a/b", "o/r/other").is_err());
+    }
+
+    #[test]
+    fn even_a_correctly_addressed_root_requires_a_valid_graph() {
+        let invalid = |s: BuildSnapshot| assert!(s.validate("a/b", "o/r").is_err());
+        let mut s = example();
+        s.format.push('2');
+        invalid(s);
+        let mut s = example();
+        let outputs = s.packages.remove("demo").unwrap();
+        s.packages.insert("../unsafe".into(), outputs);
+        invalid(s);
+        let mut s = example();
+        s.packages
+            .get_mut("demo")
+            .unwrap()
+            .index
+            .modules
+            .insert("Demo".into(), "0000000000000000".into());
+        invalid(s);
+        for name in ["../unsafe", "0123456789abcdef.olean"] {
+            let mut s = example();
+            s.packages
+                .get_mut("demo")
+                .unwrap()
+                .records
+                .insert("0123456789abcdef".into(), json!({"data": name}));
+            invalid(s);
+        }
+    }
+
+    #[test]
+    fn missing_files_and_wrong_lengths_never_install_and_warm_files_are_checked() {
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = pool::blobs(kv.clone(), "a/b").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = b"demo";
+        let name = format!("{:016x}.art", crate::lake_hash::of(bytes));
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join(&name);
+        fs::write(&src, bytes).unwrap();
+        let (cid, len) = blobs::hash_artifact(&name, &src).unwrap();
+        let mut artifact = Artifact {
+            cid: cid.to_string(),
+            bytes: len,
+        };
+        let staging =
+            outputs::Staging::plain(tmp.path().to_owned(), pool::blobs(kv, "a/b").unwrap());
+        let place = |a: &Artifact| materialize(&staging, tmp.path(), &name, a);
+        assert!(place(&artifact).unwrap() == Placement::Missing);
+        blobs.put_file(&cid, &src).unwrap();
+        artifact.bytes += 1;
+        assert!(place(&artifact).is_err());
+        assert!(!dst.exists());
+        artifact.bytes = len;
+        assert!(place(&artifact).unwrap() == Placement::Downloaded);
+        assert!(place(&artifact).unwrap() == Placement::Local);
+        fs::remove_file(&dst).unwrap();
+        fs::write(&dst, b"oops").unwrap();
+        assert!(place(&artifact).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"oops");
+    }
+}

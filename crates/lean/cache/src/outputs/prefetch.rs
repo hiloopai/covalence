@@ -23,7 +23,17 @@ use crate::{
 const REPORT: &str = "COVALENCE_LAKE_PREFETCH_OUTPUTS";
 const LIMIT: u64 = 32 * 1024 * 1024;
 // One 2 MiB range per output, no per-file helpers or parallel parts.
-const WORKERS: usize = 128;
+pub(crate) const WORKERS: usize = 128;
+
+/// Share the same range budget between snapshot and report prefetch.
+pub(crate) fn bucket() -> Result<Arc<dyn Kv>> {
+    Ok(Arc::new(
+        storage::s3()?
+            .concurrency(1)
+            .part_size(2 * 1024 * 1024)
+            .max_idle_connections(WORKERS),
+    ))
+}
 
 #[derive(Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde")]
@@ -129,12 +139,7 @@ impl Plan {
         served: &Path,
         placed: &Mutex<BTreeSet<String>>,
     ) -> Result<()> {
-        let kv: Arc<dyn Kv> = Arc::new(
-            storage::s3()?
-                .concurrency(1)
-                .part_size(2 * 1024 * 1024)
-                .max_idle_connections(WORKERS),
-        );
+        let kv = bucket()?;
         let inputs = inputs.iter().collect::<Vec<_>>();
         storage::parallel_with(WORKERS, &inputs, |_, &input| {
             let path = folder.join(format!("{input}.json"));

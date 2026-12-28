@@ -50,7 +50,13 @@ fn a_partial_put_report_warms_only_missing_outputs_and_lake_still_checks_inputs(
         let mut command = Command::new(env!("CARGO_BIN_EXE_cov-lake-cache"));
         command
             .current_dir(&root)
-            .args([action, "--repository", "t/p"])
+            // By-input keys cross workspaces. Use another publisher so this
+            // still exercises report-driven prefetch without a snapshot.
+            .args([
+                action,
+                "--repository",
+                if action == "put" { "t/q" } else { "t/p" },
+            ])
             .env("LAKE", format!("{}/bin/lake", lake.trim()))
             .env("ELAN_TOOLCHAIN", &toolchain)
             .env("LAKE_CACHE_DIR", &cache)

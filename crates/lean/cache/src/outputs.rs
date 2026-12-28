@@ -42,7 +42,7 @@ use crate::{
 };
 
 mod normalized;
-mod prefetch;
+pub(crate) mod prefetch;
 mod workers;
 
 pub(crate) fn key(scope: &str, package: &str, input: &str) -> Result<String> {
@@ -58,7 +58,7 @@ pub(crate) fn key(scope: &str, package: &str, input: &str) -> Result<String> {
 /// What a build made from one input: Lake's output record, as Lake wrote it to
 /// its cache's `outputs/<package>/<input>.json`, and the content ID of each
 /// artifact it names.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
 pub(crate) struct Entry {
     pub record: serde_json::Value,
@@ -103,7 +103,7 @@ pub(crate) fn built(project: &Project) -> Result<Built> {
 /// rewrites some records it took, as when it unpacks or packs a module's
 /// archive, which dates them like its own builds; the pool already holds
 /// those.
-fn served_list(project: &Project) -> PathBuf {
+pub(crate) fn served_list(project: &Project) -> PathBuf {
     project.record.join("served")
 }
 
@@ -237,6 +237,15 @@ pub(crate) enum Published {
     Conflict(String),
 }
 
+/// The exact pool entry and measured file lengths for the snapshot. Captured
+/// during publication so building the root needs no more artifact or key reads.
+pub(crate) struct Resolved {
+    pub package: String,
+    pub input: String,
+    pub entry: Entry,
+    pub lengths: BTreeMap<String, u64>,
+}
+
 /// Publish what `built` found: each input's record and the artifacts the
 /// pool lacks. An output whose input the pool holds other bytes for keeps
 /// the pool's and is counted, never an error: the incumbent never changes,
@@ -246,20 +255,22 @@ pub(crate) fn publish(
     kv: Arc<dyn Kv>,
     scope: &str,
     found: &Built,
-) -> Result<Vec<Published>> {
+) -> Result<(Vec<Published>, Vec<Resolved>)> {
     let started = Instant::now();
     let blobs = crate::pool::blobs(kv.clone(), scope)?;
-    let published = crate::storage::parallel(found, |_, (package, input, record)| {
+    let results = crate::storage::parallel(found, |_, (package, input, record)| {
         let key = key(scope, package, input)?;
         let mut artifacts = BTreeMap::new();
+        let mut lengths = BTreeMap::new();
         for name in mapping::names(&record["data"])? {
             let path = cache.join("artifacts").join(&name);
             if !path.is_file() {
                 // Lake keeps only what it restored or built; another build
                 // supplies this input.
-                return Ok(Published::Incomplete);
+                return Ok((Published::Incomplete, None));
             }
-            let (cid, _) = crate::blobs::hash_artifact(&name, &path)?;
+            let (cid, bytes) = crate::blobs::hash_artifact(&name, &path)?;
+            lengths.insert(name.clone(), bytes);
             if !blobs.has(&cid)? {
                 blobs.put_file(&cid, &path)?;
             }
@@ -269,10 +280,20 @@ pub(crate) fn publish(
             record: record.clone(),
             artifacts,
         };
-        publish_entry(kv.as_ref(), &blobs, &key, input, &entry, |name| {
+        let (outcome, entry) = publish_entry(kv.as_ref(), &blobs, &key, input, entry, |name| {
             fs::read(cache.join("artifacts").join(name)).operation("read output constituent")
-        })
+        })?;
+        Ok((
+            outcome,
+            entry.map(|entry| Resolved {
+                package: package.clone(),
+                input: input.clone(),
+                entry,
+                lengths,
+            }),
+        ))
     })?;
+    let (published, entries): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let conflicts = published
         .iter()
         .filter_map(|published| match published {
@@ -298,7 +319,7 @@ pub(crate) fn publish(
             conflicts.len()
         );
     }
-    Ok(published)
+    Ok((published, entries.into_iter().flatten().collect()))
 }
 
 /// What `put` did with one output, in its [`report`].
@@ -373,15 +394,15 @@ fn publish_entry(
     blobs: &crate::blobs::Blobs,
     key: &str,
     input: &str,
-    entry: &Entry,
+    entry: Entry,
     mut load: impl FnMut(&str) -> Result<Vec<u8>>,
-) -> Result<Published> {
-    let candidate = normalized::entry(entry, input, &mut load)?;
+) -> Result<(Published, Option<Entry>)> {
+    let candidate = normalized::entry(&entry, input, &mut load)?;
     if kv
-        .put_new(key.as_bytes(), Bytes::from(encode(entry)?))
+        .put_new(key.as_bytes(), Bytes::from(encode(&entry)?))
         .map_err(store_error("create output"))?
     {
-        return Ok(Published::Created);
+        return Ok((Published::Created, Some(entry)));
     }
     let incumbent = kv
         .get(key.as_bytes())
@@ -408,9 +429,12 @@ fn publish_entry(
         Ok(bytes)
     })?;
     if candidate != existing {
-        return Ok(Published::Conflict(key.to_owned()));
+        return Ok((Published::Conflict(key.to_owned()), None));
     }
-    Ok(Published::Held)
+    // Preserve the first publisher's diagnostics. Equivalent archive
+    // packings need not share our measured files: leave those to demand.
+    let measured = incumbent.record["service"].is_null() && incumbent.artifacts == entry.artifacts;
+    Ok((Published::Held, measured.then_some(incumbent)))
 }
 
 fn store_error(
@@ -424,7 +448,7 @@ fn store_error(
 
 /// Immutable state shared by the readers of one output. Only the request
 /// thread installs the staged files, in order.
-struct Staging {
+pub(crate) struct Staging {
     key: String,
     artifacts: PathBuf,
     blobs: crate::blobs::Blobs,
@@ -432,7 +456,16 @@ struct Staging {
 }
 
 impl Staging {
-    fn stage(
+    pub fn plain(artifacts: PathBuf, blobs: crate::blobs::Blobs) -> Self {
+        Self {
+            key: "build snapshot".into(),
+            artifacts,
+            blobs,
+            archives: BTreeMap::new(),
+        }
+    }
+
+    pub fn stage(
         &self,
         name: &str,
         cid: &str,
@@ -616,16 +649,30 @@ fn serve(
             return Ok(false);
         }
     }
+    let placed = install_record(path, &entry.record, matches!(pool, Pool::Prefetch(_)))?;
+    if placed {
+        crate::demand::installed(entry.artifacts.len(), local);
+    }
+    Ok(placed)
+}
+
+/// Publish a complete record atomically. Speculative readers never replace
+/// a record written by Lake or a concurrent restore.
+pub(crate) fn install_record(
+    path: &Path,
+    record: &serde_json::Value,
+    speculative: bool,
+) -> Result<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("outputs file has no folder"))?;
     fs::create_dir_all(parent).operation("create Lake outputs folder")?;
     let mut pending = tempfile::NamedTempFile::new_in(parent).operation("stage Lake outputs")?;
     pending
-        .write_all(&encode(&entry.record)?)
+        .write_all(&encode(record)?)
         .operation("write Lake outputs")?;
     installed(pending.as_file())?;
-    if matches!(pool, Pool::Prefetch(_)) {
+    if speculative {
         if let Err(error) = pending.persist_noclobber(path) {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 return Ok(false);
@@ -638,7 +685,6 @@ fn serve(
             .map_err(|error| error.error)
             .operation("place Lake outputs")?;
     }
-    crate::demand::installed(entry.artifacts.len(), local);
     Ok(true)
 }
 
@@ -967,7 +1013,7 @@ fn lookup(
     Ok(true)
 }
 
-fn note(served: &Path, package: &str, input: &str) -> Result<()> {
+pub(crate) fn note(served: &Path, package: &str, input: &str) -> Result<()> {
     if let Some(folder) = served.parent() {
         fs::create_dir_all(folder).operation("create build record folder")?;
     }
@@ -1202,7 +1248,9 @@ mod tests {
         let (root, builds) = checkout(&inputs);
         let outputs = cache.path().join("outputs");
         let found = records(&outputs, &builds, None, &BTreeSet::new()).unwrap();
-        let outcomes = publish(cache.path(), kv.clone(), "scope", &found).unwrap();
+        let (outcomes, entries) = publish(cache.path(), kv.clone(), "scope", &found).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.input != "00000000000000bb"));
         let created = outcomes
             .iter()
             .filter(|outcome| **outcome == Published::Created)
@@ -1283,7 +1331,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let pool = crate::storage::directory_pool(directory.path().to_owned());
         let cache = host.path().join("cache");
-        let outcomes = publish(&cache, pool.clone(), SCOPE, &found).unwrap();
+        let (outcomes, entries) = publish(&cache, pool.clone(), SCOPE, &found).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.input != inputs[1]));
         assert_eq!(
             outcomes,
             [
@@ -1326,7 +1376,9 @@ mod tests {
         publish(&other_cache, second_pool, SCOPE, &other_found).unwrap();
         assert_eq!(files(second.path()), held);
         assert_eq!(
-            publish(&other_cache, pool.clone(), SCOPE, &other_found).unwrap(),
+            publish(&other_cache, pool.clone(), SCOPE, &other_found)
+                .unwrap()
+                .0,
             [Published::Held, Published::Held]
         );
         assert_eq!(files(directory.path()), held);
@@ -1703,7 +1755,7 @@ mod atomic_tests {
             blobs,
             "test/output",
             "0123456789abcdef",
-            entry,
+            entry.clone(),
             |name| {
                 files
                     .get(name)
@@ -1711,6 +1763,7 @@ mod atomic_tests {
                     .ok_or_else(|| invalid("missing candidate file"))
             },
         )
+        .map(|(outcome, _)| outcome)
     }
 
     #[test]

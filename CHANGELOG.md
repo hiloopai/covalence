@@ -15,6 +15,13 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- `cov-lake-cache put` also publishes an immutable [build snapshot](crates/lean/cache/README.md#build-snapshots).
+  Fresh hosts can restore matching outputs with `get` without looking up
+  each record separately. Existing pools and clients still work. Both
+  commands support `--json` for a snapshot report.
+
 ### Changed
 
 - `cov-lake-cache get` and `build` can fetch up to seven missing files of

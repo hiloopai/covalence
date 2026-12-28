@@ -31,7 +31,8 @@ layout's version (`cov-lake/v1`), `lean --version` and the toolchain's
 | Prefix | Keyed by | Holds | Written by |
 |---|---|---|---|
 | `<scope>/cas/sha2-256/<digest>/bytes.zst` | SHA-256 of the raw bytes | each artifact, as a Zstandard frame; every read checks the hash | any `put` |
-| `<scope>/cas/blake3/<digest>/bytes.zst` | BLAKE3 of the node | the nodes of revision maps (Prolly) | `put` of a recorded build |
+| `<scope>/cas/blake3/<digest>/bytes.zst` | BLAKE3 of the raw bytes | revision map nodes and build snapshots | `put` |
+| `<scope>/snapshots/<repo>/latest` | workspace | the CID of a [build snapshot](#build-snapshots) | `put` with eligible outputs |
 | `<scope>/out/<package>/<input>.json` | Lake input hash | Lake's output record and each artifact's CID | any `put`: what that host's Lake built since the last `put` |
 | `<scope>/rev/<repo>/<commit>/<package>` | commit | the root CID of a map from Lake input to outputs and artifact CIDs | `put` after `build` recorded that clean commit |
 | `<scope>/modules/<repo>/<commit>/<package>` | commit | each module's input in that build, for a targeted `get` to prefetch | the same |
@@ -65,9 +66,12 @@ targeted `get` on stderr every 60 seconds. Idle samples are omitted.
 Each `Lake cache: partial demand v1` replaces the previous sample. Counts,
 decoded bytes and summed request times cover completed operations. `active`
 counts open body reads and `busy_ms` counts their overlapping wall time once,
-including reads still open. `elapsed_ms` starts at socket server startup.
-Only `Lake cache: demand v1` is a final summary. Neither line covers seed
-downloads, upstream transfers or silent local hits.
+including reads still open. `elapsed_ms` starts when the socket service or
+snapshot prefill starts, whichever comes first.
+Only `Lake cache: demand v1` is a final summary. Snapshot installs count
+as records fetched by input hash. On targeted bucket restores, their file
+reads count toward demand but the snapshot itself is not an output lookup.
+Neither line covers seed downloads, upstream transfers or silent local hits.
 
 Lake's `Fetched` steps do not count these reads. A single lookup by input
 hash can install a record and all its files before Lake checks for missing
@@ -189,7 +193,7 @@ runs.
   levels favor speed, 0 selects the library default, and high levels can
   use substantially more memory across the parallel streams. Readers need
   no matching option.
-- `put --outputs-only` publishes only outputs by input hash (below). It reads
+- `put --outputs-only` publishes by-input outputs and their snapshot. It reads
   no receipt, so it writes nothing keyed by the commit: no revision map,
   module index, build manifest, source tree, Git pack, seed or toolchain
   archive. It cannot be combined with `--seed`.
@@ -339,6 +343,72 @@ still writing is left out, and an output with a missing artifact is
 `incomplete`. An artifact whose bytes are not what its name says fails the
 `put`.
 
+### Build snapshots
+
+`put` groups a batch of by-input outputs into one immutable `BuildSnapshot`.
+This works with `--outputs-only` and needs no successful build receipt. It
+is a cache hint, **not** a claim that a commit, target or whole workspace
+built. An incremental `put` can cover only part of a build.
+
+The snapshot is compact UTF-8 JSON in this field order:
+
+```json
+{
+  "format": "cov-lake/build-snapshot/v1",
+  "scope": "<platform>/<toolchain>",
+  "workspace": "<owner>/<repo>",
+  "packages": {
+    "demo": {
+      "index": {"modules": {"Demo": "0123456789abcdef"}},
+      "records": {"0123456789abcdef": {"data": "fedcba9876543210.art", "service": null}}
+    }
+  },
+  "artifacts": {"fedcba9876543210.art": {"cid": "<raw SHA-256 CID>", "bytes": 42}}
+}
+```
+
+The example adds whitespace for readability. Maps and the objects inside
+records have sorted keys. The workspace includes the subfolder, if any.
+Each artifact appears once, with its uncompressed length. The root is the
+raw BLAKE3 content identifier ([CID](https://github.com/multiformats/cid))
+of the JSON bytes before compression. The content-addressed store (CAS)
+keeps the root object alongside revision map nodes.
+
+- `put` writes the usual artifacts and `out/` entries first, then the root,
+  then its CID as text in the workspace's `latest` pointer. Only that pointer
+  can move. Concurrent publishers can replace the hint, not each other's
+  objects. Readers still need to trust pool writers.
+- The snapshot uses the first publisher's record, including diagnostics.
+  Conflicts, incomplete entries and incumbents with other artifact packaging
+  or a cache service stay out. An empty batch leaves the pointer alone.
+- A targeted `get` on a host without the current revision map uses the same
+  import closure for maps and snapshots. After seeds and maps, before the
+  target build, it fills missing records from the snapshot. Without targets,
+  `get` tries all snapshot records for workspace packages only when no
+  searched revision has a map. A build placed without Lake needs no prefill.
+  Snapshot downloads use the same bounded bucket reads as [report
+  prefetch](#reading-ahead-without-a-seed).
+- `get` verifies the root, scope, workspace and references. It checks the
+  selected files' CIDs, sizes and Lake hashes before installing records,
+  without replacing existing files. A missing artifact leaves its records
+  for demand. Corrupt artifacts and local installation errors fail the run.
+- An absent, unreadable or invalid snapshot leaves normal discovery in
+  place. Lake checks the actual inputs and still fetches or builds what it
+  lacks. An older client can ignore both new objects.
+
+Use `put --json` or `get --json` to append one JSON line on success. With
+`--json PATH` the report goes to that file instead. The ordinary lines and
+`outputs.json` keep their formats. For example:
+
+```json
+{"version":1,"action":"get","elapsed_ms":1340,"snapshot":{"status":"restored","root":"<CID>","installed":12,"downloaded":0}}
+```
+
+`published` reports the root, `records` and distinct `artifacts`. `restored`
+reports the root, records installed and files downloaded by the snapshot
+alone. `skipped` means no batch or no prefill needed, `miss` means no pointer
+or root object, and `fallback` means the snapshot metadata could not be used.
+
 ### Reading ahead without a seed
 
 For a broad restore from a bucket, you can supply a local copy of a successful
@@ -395,9 +465,9 @@ as it does a bucket, with the same checks:
 - As with a bucket, the checks say what the bytes are, not which build made
   them. Use only directories whose writers you trust.
 
-A directory that only `put --outputs-only` filled holds outputs and their
-artifacts, and no revision map. `get` with targets still takes each output
-its build needs from it, by input hash.
+A directory that only `put --outputs-only` filled holds outputs, their
+artifacts and any build snapshots, but no revision map. `get` with targets
+still takes each output its build needs from it, by input hash.
 
 A local pool is offline:
 

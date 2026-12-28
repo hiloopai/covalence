@@ -20,6 +20,7 @@ mod project;
 mod restore;
 mod scope;
 mod seed;
+mod snapshot;
 mod sources;
 mod sources_tree;
 mod storage;
@@ -81,6 +82,9 @@ struct Cli {
     /// the commit, even with a recorded build of it.
     #[arg(long)]
     outputs_only: bool,
+    /// With `put` or `get`, append a JSON report to stdout, or write it to PATH.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "-")]
+    json: Option<PathBuf>,
     /// With `scope`, the revision the change starts from.
     #[arg(long)]
     base: Option<String>,
@@ -117,6 +121,10 @@ impl Cli {
 
 fn execute(cli: Cli) -> Result<()> {
     let publish_options = cli.publish_options()?;
+    if cli.json.is_some() && !matches!(cli.action, Action::Put | Action::Get) {
+        return Err(invalid("--json applies to put and get"));
+    }
+    let mut snapshot = snapshot::Report::Skipped;
     let started = std::time::Instant::now();
     let root = cli.root.canonicalize().operation("locate project root")?;
     let record = cli.record.unwrap_or_else(|| root.join("build/lake-cache"));
@@ -222,8 +230,9 @@ fn execute(cli: Cli) -> Result<()> {
                 } else {
                     let kv = store()?;
                     let scope = project.identity()?.scope;
-                    let published =
+                    let (published, entries) =
                         outputs::publish(&project.cache_dir()?, kv.clone(), &scope, &built)?;
+                    snapshot = snapshot::publish(&project, &kv, &scope, entries)?;
                     outputs::report(&project, &scope, &built, &published)?;
                     outputs::published(&project, read)?;
                     if recorded {
@@ -243,7 +252,7 @@ fn execute(cli: Cli) -> Result<()> {
             Action::Get => {
                 project.forget_receipt()?;
                 let fetches = outputs::start(&project)?;
-                restore::restore(&project, &store()?, &cli.targets, cli.seed, started)?;
+                snapshot = restore::restore(&project, &store()?, &cli.targets, cli.seed, started)?;
                 fetches.report()?;
                 drop(in_use);
                 gc::after_restore(&cache)
@@ -258,7 +267,19 @@ fn execute(cli: Cli) -> Result<()> {
         }?;
         // A run that never started Lake still leaves the toolchain ready for
         // the steps after it.
-        project.lean.ready(&project.root)
+        project.lean.ready(&project.root)?;
+        if let Some(path) = cli.json {
+            let report = serde_json::json!({
+                "version": 1, "action": if matches!(cli.action, Action::Put) {"put"} else {"get"},
+                "snapshot": snapshot, "elapsed_ms": started.elapsed().as_millis(),
+            });
+            if path.as_os_str() == "-" {
+                println!("{report}");
+            } else {
+                atomic::write(&path, error::encode(&report)?, "write JSON report")?;
+            }
+        }
+        Ok(())
     })
 }
 

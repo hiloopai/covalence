@@ -33,7 +33,7 @@ use crate::{
     mapping, modules, pool,
     project::{Package, Project, Source, run},
     seed::{self, Seeded},
-    sources, storage,
+    snapshot, sources, storage,
 };
 
 pub(crate) const BASE: &str = "https://covalence-lake.invalid";
@@ -279,7 +279,7 @@ pub(crate) fn restore(
     targets: &[String],
     seed: bool,
     started: Instant,
-) -> Result<()> {
+) -> Result<snapshot::Report> {
     let packages = project.packages()?;
     let commits = project.ancestors()?;
     let lazy = !targets.is_empty();
@@ -325,7 +325,7 @@ pub(crate) fn restore(
                 "Lake cache: restored in {:.1} s without Lake",
                 started.elapsed().as_secs_f64()
             );
-            return Ok(());
+            return Ok(snapshot::Report::Skipped);
         }
         let nearest = storage::nearest(&**kv, project, scope, &packages[0], &commits)?;
         let looked_up = started.elapsed();
@@ -462,9 +462,9 @@ pub(crate) fn restore(
             Some(prefetching) => prefetching
                 .join()
                 .unwrap_or(Err(crate::error::Error::Worker))?,
-            None => BTreeMap::new(),
+            None => modules::Prefetch::default(),
         };
-        session.install(project, &installs, lazy, &seeded, &prefetch)?;
+        session.install(project, &installs, lazy, &seeded, &prefetch.inputs)?;
         drop(seeding_lock);
         println!(
             "Lake cache: installed {} pool maps in {:.1} s",
@@ -481,8 +481,25 @@ pub(crate) fn restore(
                 "Lake cache: restored in {:.1} s without Lake",
                 started.elapsed().as_secs_f64()
             );
-            return Ok(());
+            return Ok(snapshot::Report::Skipped);
         }
+        // Recorded maps and explicit seeds retain precedence. Fill holes
+        // before Lake would discover them one at a time through its overlay.
+        let report = if !current && (lazy || nearest.is_none()) {
+            if lazy && !offline {
+                crate::demand::start();
+            }
+            snapshot::restore(
+                project,
+                kv,
+                scope,
+                &packages,
+                lazy.then_some(&prefetch.closure),
+                &cache,
+            )?
+        } else {
+            snapshot::Report::Skipped
+        };
         if lazy {
             let phase = Instant::now();
             builds::forget(project)?;
@@ -493,7 +510,7 @@ pub(crate) fn restore(
             );
             crate::demand::report();
         }
-        Ok(())
+        Ok(report)
     })
 }
 

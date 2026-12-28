@@ -1584,7 +1584,19 @@ fn any_host_shares_what_its_lake_built_by_input_hash() {
         again.contains("nothing built since the last put"),
         "{again}"
     );
-    // Another host takes those outputs through Lake's lookups.
+    // Hide the new hint to exercise legacy per-input demand on a fresh host.
+    let pointer = written
+        .iter()
+        .find(|key| key.ends_with("/snapshots/t/p/latest"))
+        .unwrap();
+    fs::remove_file(
+        fixture
+            .temporary
+            .path()
+            .join("s3")
+            .join(pointer.trim_start_matches('/')),
+    )
+    .unwrap();
     fixture.reset_local();
     let output = checked(
         fixture
@@ -2080,12 +2092,15 @@ fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
     assert!(!report.exists());
     let published = log(&checked(pool.cli(&fixture, "put").arg("--outputs-only")));
     assert!(published.contains("published outputs only"), "{published}");
-    // The pool holds each output's entry and artifacts, and nothing else.
+    // The snapshot adds just its root and workspace pointer, never a revision.
     let keys = pool.keys();
     let entries = keys.iter().filter(|key| key.contains("/out/demo/")).count();
     assert!(
         keys.iter().all(|key| key.starts_with("lake/")
-            && (key.contains("/out/demo/") || key.contains("/cas/sha2-256/"))),
+            && (key.contains("/out/demo/")
+                || key.contains("/cas/sha2-256/")
+                || key.contains("/cas/blake3/")
+                || key.ends_with("/snapshots/t/p/latest"))),
         "{keys:?}"
     );
     let outputs = outputs_report(&fixture);
@@ -2104,8 +2119,7 @@ fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
     );
     assert!(outputs_report(&fixture).is_empty());
     assert_eq!(pool.keys(), keys);
-    // Another host takes those outputs through Lake's lookups, which no map
-    // names, and writes nothing to the pool.
+    // Another host takes those outputs by input hash and writes nothing to the pool.
     fixture.reset_local();
     let restored = log(&checked(
         pool.cli(&fixture, "get")
@@ -2261,8 +2275,10 @@ fn a_recorded_build_restores_from_a_local_pool_and_outputs_only_keys_nothing_by_
     let keys = pool.keys();
     assert!(!keys.is_empty());
     assert!(
-        keys.iter()
-            .all(|key| key.contains("/out/") || key.contains("/cas/sha2-256/")),
+        keys.iter().all(|key| key.contains("/out/")
+            || key.contains("/cas/sha2-256/")
+            || key.contains("/cas/blake3/")
+            || key.ends_with("/snapshots/t/p/latest")),
         "{keys:?}"
     );
     // The receipt stays for a put that publishes the commit, here with its
@@ -2338,4 +2354,122 @@ fn a_failed_build_leaves_its_completed_outputs_for_the_retry() {
     assert!(outputs_report(&fixture).is_empty());
     assert_eq!(pool.keys(), keys);
     pool.assert_offline(&fixture);
+}
+
+#[test]
+fn snapshot_prefills_only_the_target_closure_without_per_input_reads() {
+    let fixture = Fixture::new();
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    let put = checked(fixture.cli("put").args(["--outputs-only", "--json"]));
+    let stdout = String::from_utf8(put.stdout).unwrap();
+    assert!(stdout.contains("Lake cache: published outputs only, as --outputs-only asks\n"));
+    let report: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(report["snapshot"]["records"], 3);
+    let root = report["snapshot"]["root"].as_str().unwrap();
+    root.parse::<covalence_lib_cid::Blake3>().unwrap();
+    fixture.reset_local();
+    let start = fixture.server.reads.lock().unwrap().len();
+    let path = fixture.temporary.path().join("report.json");
+    let restored = log(&checked(
+        fixture
+            .cli("get")
+            .arg("--json")
+            .arg(&path)
+            .args(["--", "Demo.A"]),
+    ));
+    assert!(!restored.contains("Built Demo"), "{restored}");
+    assert_eq!(fetched_by_input_hash(&restored), 1);
+    let get: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(get["snapshot"]["root"], root);
+    assert_eq!(get["snapshot"]["installed"], 1);
+    let reads = fixture.server.reads.lock().unwrap()[start..].to_vec();
+    assert!(reads.iter().all(|k| !k.contains("/out/")), "{reads:?}");
+    assert_eq!(
+        reads.iter().filter(|k| k.contains("/cas/blake3/")).count(),
+        1
+    );
+    assert_eq!(
+        fs::read_dir(fixture.cache.join("outputs/demo"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let outputs = fixture.root.join(".lake/build/lib/lean/Demo");
+    assert!(outputs.join("A.olean").exists());
+    assert!(!outputs.join("B.olean").exists());
+}
+
+#[test]
+fn corrupt_snapshot_falls_back_to_the_same_legacy_records() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    checked(pool.cli(&fixture, "put").arg("--outputs-only"));
+    let inventory = || {
+        ["artifacts", "outputs/demo"]
+            .into_iter()
+            .flat_map(|dir| {
+                fs::read_dir(fixture.cache.join(dir)).unwrap().map(|file| {
+                    let file = file.unwrap();
+                    (file.file_name(), fs::read(file.path()).unwrap())
+                })
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    fixture.reset_local();
+    let restore = || {
+        log(&checked(
+            pool.cli(&fixture, "get").args(["--json", "--", "Demo"]),
+        ))
+    };
+    let first = restore();
+    assert!(first.contains("\"status\":\"restored\""), "{first}");
+    let expected = inventory();
+    assert!(expected.len() > 3);
+    let object = pool
+        .keys()
+        .into_iter()
+        .find(|k| k.contains("/cas/blake3/"))
+        .unwrap();
+    fs::write(
+        pool.directory.join(object),
+        zstd::encode_all(&b"{}"[..], 1).unwrap(),
+    )
+    .unwrap();
+    fixture.reset_local();
+    let fallback = restore();
+    assert!(fallback.contains("\"status\":\"fallback\""), "{fallback}");
+    assert_eq!(fetched_by_input_hash(&fallback), 3);
+    assert!(!fallback.contains("Built Demo"), "{fallback}");
+    assert_eq!(inventory(), expected);
+    pool.assert_offline(&fixture);
+}
+
+#[test]
+fn a_partial_snapshot_leaves_other_inputs_to_demand_and_changed_targets_to_lake() {
+    let fixture = Fixture::new();
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    checked(fixture.cli("put").arg("--outputs-only"));
+    // An incremental publisher replaces the hint, not the previous outputs.
+    fs::write(
+        fixture.root.join("Demo/A.lean"),
+        "module\npublic def changed : Nat := 42\n",
+    )
+    .unwrap();
+    checked(fixture.lake().args(["build", "--wfail", "Demo.A"]));
+    checked(fixture.cli("put").arg("--outputs-only"));
+    let entries = outputs_report(&fixture);
+    assert_eq!(entries.len(), 1);
+    let covered = entries[0]["key"].as_str().unwrap();
+    fixture.reset_local();
+    fixture.server.reads.lock().unwrap().clear();
+    let restored = log(&checked(fixture.cli("get").args(["--json", "--", "Demo"])));
+    // A came from the snapshot, B from demand, and Demo's input changed.
+    assert!(restored.contains("\"installed\":1"), "{restored}");
+    assert_eq!(fetched_by_input_hash(&restored), 2);
+    assert!(restored.contains("Built Demo "), "{restored}");
+    assert!(!restored.contains("Built Demo."), "{restored}");
+    let reads = fixture.server.reads.lock().unwrap();
+    assert!(reads.iter().any(|k| k.contains("/out/demo/")));
+    assert!(!reads.iter().any(|k| k.ends_with(covered)));
 }

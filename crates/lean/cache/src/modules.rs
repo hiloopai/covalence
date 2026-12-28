@@ -50,6 +50,11 @@ impl Index {
     /// `lib/lean/<A>/<B>.trace` for module `A.B`.
     pub fn record(build: &Path, mapping: &Path) -> Result<Self> {
         let inputs = mapping::rows(mapping)?;
+        Self::traced(build, |input| inputs.contains_key(input))
+    }
+
+    /// Index only traces whose inputs belong to this publication.
+    pub fn traced(build: &Path, contains: impl Fn(&str) -> bool) -> Result<Self> {
         let mut modules = BTreeMap::new();
         // A module `A.B`'s trace is `lib/lean/A/B.trace`; its native objects'
         // are `ir/A/B.c.o.export.trace` and the like, indexed as `A.B:c.o.export`.
@@ -74,7 +79,7 @@ impl Index {
                     continue;
                 };
                 if let Some(input) = trace["depHash"].as_str()
-                    && inputs.contains_key(input)
+                    && contains(input)
                 {
                     modules.insert(name, input.to_owned());
                 }
@@ -84,7 +89,7 @@ impl Index {
     }
 
     /// The inputs of `module` and of its facets, such as its native objects.
-    fn inputs<'a>(&'a self, module: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+    pub fn inputs<'a>(&'a self, module: &'a str) -> impl Iterator<Item = &'a String> + 'a {
         let facets = format!("{module}:");
         self.modules.get(module).into_iter().chain(
             self.modules
@@ -555,6 +560,13 @@ pub(crate) fn one_library(project: &Project, packages: &[Package]) -> Result<()>
     )))
 }
 
+/// One source walk serves both revision maps and the by-input snapshot.
+#[derive(Default)]
+pub(crate) struct Prefetch {
+    pub closure: BTreeMap<String, BTreeSet<String>>,
+    pub inputs: BTreeMap<String, BTreeSet<String>>,
+}
+
 /// The inputs to place before a targeted build, by package: each module of
 /// the `targets`' import closure that the index of the revision restored
 /// (`commit` for this repository's packages, its pin for a Git dependency)
@@ -566,7 +578,7 @@ pub(crate) fn prefetch(
     packages: &[Package],
     commit: Option<&str>,
     targets: &[String],
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
+) -> Result<Prefetch> {
     let closure = Sources::new(project, packages)?.closure(&project.root, targets)?;
     let wanted = packages
         .iter()
@@ -603,7 +615,7 @@ pub(crate) fn prefetch(
         inputs.insert(package.name.clone(), chosen);
     }
     println!("Lake cache: prefetching {found} of the {total} workspace modules the targets import");
-    Ok(inputs)
+    Ok(Prefetch { closure, inputs })
 }
 
 /// The entries of the pool's map of `package` at `commit`, if published.
