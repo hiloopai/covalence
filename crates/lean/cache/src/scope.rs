@@ -163,20 +163,6 @@ impl<'s> Graph<'s> {
         }
         Ok(())
     }
-
-    /// `module` and everything it imports.
-    fn closure<'a>(&'a self, module: &'a str) -> BTreeSet<&'a str> {
-        let mut seen = BTreeSet::new();
-        let mut queue = vec![module];
-        while let Some(module) = queue.pop() {
-            if let Some(found) = self.imports.get(module)
-                && seen.insert(module)
-            {
-                queue.extend(found.iter().map(String::as_str));
-            }
-        }
-        seen
-    }
 }
 
 /// What a target stands for: modules, or a target this cannot read.
@@ -327,15 +313,16 @@ fn narrow(
         }
     }
 
+    // The reverse walk already marked every importer of an affected module.
+    // A deleted seed can mark callers without being a local target itself.
+    let affected_local =
+        |module: &str| affected.contains(module) && graph.imports.contains_key(module);
     let mut narrowed = Vec::new();
     for (target, kind) in targets.iter().zip(&kinds) {
         match kind {
             Target::Unknown => narrowed.push(target.clone()),
             Target::Modules(modules) => {
-                if modules
-                    .iter()
-                    .any(|module| graph.closure(module).iter().any(|m| affected.contains(m)))
-                {
+                if modules.iter().map(String::as_str).any(affected_local) {
                     narrowed.push(target.clone());
                 }
             }
@@ -345,9 +332,7 @@ fn narrow(
                 let hit: BTreeSet<&str> = modules
                     .iter()
                     .map(String::as_str)
-                    .filter(|module| {
-                        affected.contains(module) && graph.imports.contains_key(*module)
-                    })
+                    .filter(|module| affected_local(module))
                     .collect();
                 let implied: BTreeSet<&str> = hit
                     .iter()
@@ -531,6 +516,23 @@ mod tests {
         let dir = workspace();
         fs::remove_file(dir.path().join("Demo/Gone.lean")).unwrap();
         assert_eq!(run(&dir, &[]), ["+Demo", "+Demo.Leaf", "+Self", "tool"]);
+    }
+
+    #[test]
+    fn a_deleted_seed_reaches_module_roots_through_a_cycle() {
+        let dir = workspace();
+        let project = project(&dir);
+        write(
+            &project.root,
+            "Demo/B.lean",
+            "import Demo.A\nimport Demo.Gone\n",
+        );
+        let gone = project.root.join("Demo/Gone.lean");
+        fs::remove_file(&gone).unwrap();
+        let targets = ["+Demo.Gone", "tool", "Demo.A", "+Demo.Data", "+Demo.B"].map(String::from);
+        let (selected, reason) = narrow(&project, &BTreeSet::from([gone]), &targets).unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(selected, ["tool", "Demo.A", "+Demo.B"]);
     }
 
     #[test]
