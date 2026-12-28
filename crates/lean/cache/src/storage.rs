@@ -141,11 +141,10 @@ impl Directory {
         }
     }
 
-    /// Store the next `len` bytes of `reader` under `key`, and return
+    /// Store the next `len` bytes of `reader` at `path`, and return
     /// whether it stored. Without `replace`, a key that holds a value keeps
     /// it.
-    fn write(&self, key: &[u8], reader: &mut dyn Read, len: u64, replace: bool) -> KvResult<bool> {
-        let path = self.path(key)?;
+    fn write(&self, path: &Path, reader: &mut dyn Read, len: u64, replace: bool) -> KvResult<bool> {
         let folder = path.parent().unwrap_or(&self.0);
         fs::create_dir_all(folder).map_err(backend)?;
         let mut pending = tempfile::NamedTempFile::new_in(folder).map_err(backend)?;
@@ -167,9 +166,9 @@ impl Directory {
                 .map_err(backend)?;
         }
         let placed = if replace {
-            pending.persist(&path)
+            pending.persist(path)
         } else {
-            pending.persist_noclobber(&path)
+            pending.persist_noclobber(path)
         };
         match placed {
             Ok(_) => Ok(true),
@@ -195,20 +194,27 @@ impl Kv for Directory {
     }
 
     fn put(&self, key: &[u8], value: Bytes) -> KvResult<()> {
-        self.write(key, &mut &value[..], value.len() as u64, true)
-            .map(drop)
+        self.put_from(key, &mut &value[..], value.len() as u64)
     }
 
     fn put_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> KvResult<()> {
-        self.write(key, reader, len, true).map(drop)
+        self.write(&self.path(key)?, reader, len, true).map(drop)
     }
 
     fn put_new(&self, key: &[u8], value: Bytes) -> KvResult<bool> {
-        self.write(key, &mut &value[..], value.len() as u64, false)
+        // Output retries expect to lose. Skip staging a throwaway file for
+        // each held key; the caller still reads and checks the incumbent.
+        // Keep this probe off put_new_from: artifact uploads already check
+        // for presence. Only persist_noclobber can win a race on a miss.
+        let path = self.path(key)?;
+        if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Ok(false);
+        }
+        self.write(&path, &mut &value[..], value.len() as u64, false)
     }
 
     fn put_new_from(&self, key: &[u8], reader: &mut dyn Read, len: u64) -> KvResult<bool> {
-        self.write(key, reader, len, false)
+        self.write(&self.path(key)?, reader, len, false)
     }
 
     fn get_to(&self, key: &[u8], writer: &mut dyn Write) -> KvResult<Option<u64>> {
@@ -786,6 +792,22 @@ mod tests {
                 (str::from_utf8(pointer).unwrap().to_owned(), b"two".to_vec()),
             ])
         );
+    }
+
+    #[test]
+    fn retrying_an_output_does_not_stage_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = directory_pool(directory.path().to_owned());
+        let key = b"output.json";
+        assert!(pool.put_new(key, Bytes::from_static(b"first")).unwrap());
+
+        // Even creating and removing a temporary file changes the folder.
+        let folder = fs::File::open(directory.path()).unwrap();
+        folder.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let before = folder.metadata().unwrap().modified().unwrap();
+        assert!(!pool.put_new(key, Bytes::from_static(b"other")).unwrap());
+        assert_eq!(folder.metadata().unwrap().modified().unwrap(), before);
+        assert_eq!(pool.get(key).unwrap().unwrap().as_ref(), b"first");
     }
 
     #[test]
