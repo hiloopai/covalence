@@ -52,9 +52,10 @@ pub(crate) fn forget(project: &Project) -> Result<()> {
 /// The largest file a manifest carries inline; Lake's traces and hash files
 /// are far smaller.
 const TEXT_LIMIT: u64 = 1 << 20;
-/// Placement is many small metadata operations, which scale past the
-/// transfer width.
-const WORKERS: usize = 32;
+/// Metadata probes scale wider than transfers.
+const METADATA_WORKERS: usize = 32;
+/// Unlike probes, links and atomic renames contend on the same directories.
+const PLACEMENT_WORKERS: usize = 8;
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
@@ -471,7 +472,7 @@ impl Manifest {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let present = parallel_with(WORKERS, &names, |_, name| {
+        let present = parallel_with(METADATA_WORKERS, &names, |_, name| {
             Ok(artifacts.join(name).is_file())
         })?;
         Ok(present.into_iter().all(|present| present))
@@ -497,12 +498,15 @@ impl Manifest {
             return Ok(false);
         }
         let folders = packages.iter().filter_map(folder).collect::<Vec<_>>();
+        // Paths are sorted, so most consecutive files belong to the same
+        // package. Check that folder first, still validating every path.
+        let mut current = None;
         for path in self.files.keys() {
-            if !folders
-                .iter()
-                .any(|folder| Path::new(path).starts_with(folder))
-                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            {
+            let inside = |folder: &&PathBuf| Path::new(path).starts_with(folder);
+            current = current
+                .filter(inside)
+                .or_else(|| folders.iter().find(inside));
+            if current.is_none() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
                 return Err(invalid(format!(
                     "build manifest names {path}, outside the build folders"
                 )));
@@ -527,11 +531,11 @@ impl Manifest {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        parallel_with(WORKERS, &directories, |_, directory| {
+        parallel_with(METADATA_WORKERS, &directories, |_, directory| {
             fs::create_dir_all(project.root.join(directory)).operation("create build folder")
         })?;
         let files = self.files.iter().collect::<Vec<_>>();
-        parallel_with(WORKERS, &files, |_, (path, content)| {
+        parallel_with(PLACEMENT_WORKERS, &files, |_, (path, content)| {
             let target = project.root.join(path);
             match content {
                 // Lake copies when it cannot link, as across file systems.
@@ -731,6 +735,41 @@ mod tests {
                     .is_err(),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn placement_rechecks_siblings_before_clearing_any_package() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let packages = ["a", "b"].map(|name| Package {
+            name: name.into(),
+            source: Source::Repository,
+            dir: name.into(),
+        });
+        let sentinel = root.join("a/.lake/build/old");
+        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        fs::write(&sentinel, "old").unwrap();
+        for invalid in [
+            "b/.lake/build/Z/../../escape",
+            "b/.lake/build2/Z.trace",
+            "c/.lake/build/Z.trace",
+        ] {
+            let manifest = Manifest {
+                lake: "l".into(),
+                tree: "t".into(),
+                targets: Vec::new(),
+                files: ["a/.lake/build/A.trace", "b/.lake/build/B.trace", invalid]
+                    .into_iter()
+                    .map(|path| (path.to_owned(), Content::Text(String::new())))
+                    .collect(),
+            };
+            assert!(
+                manifest.place(&project(root), &packages, root).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(fs::read(&sentinel).unwrap(), b"old");
+            assert!(!root.join(PLACED).exists());
         }
     }
 
