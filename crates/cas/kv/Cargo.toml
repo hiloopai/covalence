@@ -19,7 +19,6 @@ deflate = ["dep:flate2"]
 brotli = ["dep:brotli"]
 
 [dependencies]
-blake3.workspace = true
 brotli = { version = "9.1", default-features = false, features = ["std"], optional = true }
 covalence-blob-verify.workspace = true
 covalence-cas-trait.workspace = true
@@ -34,6 +33,7 @@ tempfile = "3"
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
+blake3.workspace = true
 futures-util = "0.3"
 covalence-kv-memory.workspace = true
 covalence-kv-s3.workspace = true

@@ -25,6 +25,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+use covalence_cas_fs::materialize::Folder;
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
 use covalence_lib_serde::{Deserialize, Serialize};
@@ -563,7 +564,8 @@ fn unpack(
 ) -> Result<usize> {
     let mut archive = tar::Archive::new(reader);
     let mut files = 0;
-    let folder = Folder::open(artifacts)?;
+    fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
+    let folder = Folder::open(artifacts).operation("open Lake artifact directory")?;
     for entry in archive.entries().operation("read seed chunk")? {
         let mut entry = entry.operation("read seed entry")?;
         let path = entry.path().operation("read seed entry path")?;
@@ -576,7 +578,7 @@ fn unpack(
         files += 1;
         if let Some(artifact) = name.strip_prefix("artifacts/") {
             let len = entry.size();
-            if folder.add(artifact, &mut entry, len)? {
+            if add(&folder, artifact, &mut entry, len)? {
                 added.push(artifacts.join(artifact));
             }
             continue;
@@ -594,97 +596,19 @@ fn unpack(
     Ok(files)
 }
 
-/// Lake's flat artifact folder. Creating a file there takes the folder's
-/// lock for the whole create, so creates run one at a time however many
-/// threads ask (11–13 s for 200k files on a prove node); naming a file that
-/// already has its bytes, by one link, takes it for much less. On Linux each
-/// artifact is written to an unnamed file first, then linked in whole.
-struct Folder<'a> {
-    path: &'a Path,
-    #[cfg(target_os = "linux")]
-    handle: rustix::fd::OwnedFd,
-}
-
-impl<'a> Folder<'a> {
-    fn open(path: &'a Path) -> Result<Self> {
-        fs::create_dir_all(path).operation("create Lake artifact directory")?;
-        Ok(Self {
-            path,
-            #[cfg(target_os = "linux")]
-            handle: rustix::fs::open(
-                path,
-                rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(io::Error::from)
-            .operation("open Lake artifact directory")?,
-        })
-    }
-
-    /// Add `name` with the bytes of `reader`, unless the folder holds it;
-    /// whether it was added. A name always appears with its whole contents.
-    /// Name `len` bytes from `reader` `name` here, checked against the name
-    /// before any build can see them.
-    fn add(&self, name: &str, reader: &mut impl Read, len: u64) -> Result<bool> {
-        if self.path.join(name).exists() {
-            io::copy(reader, &mut io::sink()).operation("skip seed artifact")?;
-            return Ok(false);
-        }
-        let mut checking = crate::lake_hash::Checking::new(reader, len);
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat};
-            use std::os::fd::AsRawFd;
-            match openat(
-                &self.handle,
-                ".",
-                OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o444),
-            ) {
-                Ok(handle) => {
-                    let mut file = File::from(handle);
-                    io::copy(&mut checking, &mut file).operation("write seed artifact")?;
-                    crate::lake_hash::expect(name, checking.finish())?;
-                    let unnamed = format!("/proc/self/fd/{}", file.as_raw_fd());
-                    return match linkat(
-                        CWD,
-                        unnamed.as_str(),
-                        &self.handle,
-                        name,
-                        AtFlags::SYMLINK_FOLLOW,
-                    ) {
-                        Ok(()) => Ok(true),
-                        Err(rustix::io::Errno::EXIST) => Ok(false),
-                        Err(error) => Err(io::Error::from(error)).operation("name seed artifact"),
-                    };
-                }
-                // A file system without unnamed files takes the portable way.
-                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::ISDIR) => {}
-                Err(error) => {
-                    return Err(io::Error::from(error)).operation("create seed artifact");
-                }
-            }
-        }
-        let mut pending =
-            tempfile::NamedTempFile::new_in(self.path).operation("stage seed artifact")?;
-        io::copy(&mut checking, &mut pending).operation("write seed artifact")?;
-        crate::lake_hash::expect(name, checking.finish())?;
-        let mut permissions = pending
-            .as_file()
-            .metadata()
-            .operation("read seed artifact permissions")?
-            .permissions();
-        permissions.set_readonly(true);
-        pending
-            .as_file()
-            .set_permissions(permissions)
-            .operation("mark seed artifact read-only")?;
-        match pending.persist_noclobber(self.path.join(name)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(error.error).operation("name seed artifact"),
-        }
-    }
+/// Drain warm entries too. Only new names belong to the rollback list.
+fn add(folder: &Folder<'_>, name: &str, reader: &mut impl Read, len: u64) -> Result<bool> {
+    let Some(mut staged) = folder
+        .stage_missing(name)
+        .operation("stage seed artifact")?
+    else {
+        io::copy(reader, &mut io::sink()).operation("skip seed artifact")?;
+        return Ok(false);
+    };
+    let mut checking = crate::lake_hash::Checking::new(reader, len);
+    io::copy(&mut checking, staged.writer()).operation("write seed artifact")?;
+    crate::lake_hash::expect(name, checking.finish())?;
+    staged.commit().operation("name seed artifact")
 }
 
 /// Download, check and unpack one chunk: its artifacts into `artifacts`,
@@ -1449,26 +1373,17 @@ mod tests {
     fn artifacts_appear_whole_once_and_read_only() {
         let cache = tempfile::tempdir().unwrap();
         let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
         let folder = Folder::open(&artifacts).unwrap();
-        assert!(
-            folder
-                .add("6de4304e616908fa.olean", &mut &b"first"[..], 5)
-                .unwrap()
-        );
+        assert!(add(&folder, "6de4304e616908fa.olean", &mut &b"first"[..], 5).unwrap());
         // A folder that holds a name keeps its bytes.
-        assert!(
-            !folder
-                .add("6de4304e616908fa.olean", &mut &b"second"[..], 6)
-                .unwrap()
-        );
+        assert!(!add(&folder, "6de4304e616908fa.olean", &mut &b"second"[..], 6).unwrap());
         let path = artifacts.join("6de4304e616908fa.olean");
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert!(fs::metadata(&path).unwrap().permissions().readonly());
         assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
         // Bytes another name's are never named this one.
-        let error = folder
-            .add("1c5115b155354754.olean", &mut &b"first"[..], 5)
-            .unwrap_err();
+        let error = add(&folder, "1c5115b155354754.olean", &mut &b"first"[..], 5).unwrap_err();
         assert!(error.to_string().contains("holds other bytes"), "{error}");
         assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
     }

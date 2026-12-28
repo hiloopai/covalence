@@ -30,7 +30,7 @@ mod vfs;
 
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
-    fs::{File, Permissions},
+    fs::File,
     hash::{Hash, Hasher},
     io::{self, BufReader, Seek},
     path::{Path, PathBuf},
@@ -1547,17 +1547,11 @@ impl PyCas {
     ) -> PyResult<Option<u64>> {
         let cid = cid.key()?;
         let get = || {
-            let (mut temp, permissions) = py.detach(|| temp_beside(&path))?;
-            let len = py
-                .detach(|| self.inner.get_to(&cid, temp.as_file_mut()))
-                .map_err(raise)?;
-            if len.is_some() {
-                py.detach(|| {
-                    temp.as_file().set_permissions(permissions)?;
-                    temp.persist(&path).map_err(|error| error.error)
-                })?;
-            }
-            Ok(len)
+            py.detach(|| covalence_cas_fs::materialize::get_file(&*self.inner, &cid, &path))
+                .map_err(|error| match error {
+                    covalence_cas_trait::Error::Io { source } => source.into(),
+                    other => raise(other),
+                })
         };
         run(py, operation!("cas.get_file", CAS), get, size)
     }
@@ -1870,39 +1864,6 @@ fn hash_file(path: &Path) -> io::Result<(File, Blake3, u64)> {
     Ok((file, cid, len))
 }
 
-/// A temporary file in the directory of `path` that only its owner can read,
-/// and the permissions to give it before it replaces `path`: those of the
-/// file at `path` if there is one, else those the umask gives a new file.
-fn temp_beside(path: &Path) -> io::Result<(tempfile::NamedTempFile, Permissions)> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let permissions = match std::fs::metadata(path) {
-        Ok(existing) => existing.permissions(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => new_file_permissions(dir)?,
-        Err(error) => return Err(error),
-    };
-    let temp = tempfile::Builder::new()
-        .prefix(".covalence-")
-        .tempfile_in(dir)?;
-    Ok((temp, permissions))
-}
-
-/// The permissions the umask gives a new file in `dir`, read from an empty
-/// probe file that is removed at once.
-fn new_file_permissions(dir: &Path) -> io::Result<Permissions> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".covalence-");
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    Ok(builder
-        .tempfile_in(dir)?
-        .as_file()
-        .metadata()?
-        .permissions())
-}
-
 #[pymodule]
 #[pyo3(crate = "covalence_lib_python::pyo3", gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1983,32 +1944,6 @@ mod tests {
     }
 
     impl Cas for Rekeying {}
-
-    /// Downloads are private from the start, whatever the file will become.
-    #[cfg(unix)]
-    #[test]
-    fn temporary_files_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let (temp, new) = temp_beside(&target).unwrap();
-        assert_eq!(
-            temp.as_file().metadata().unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(new.mode() & 0o600, 0o600);
-        drop(temp);
-        std::fs::write(&target, "old").unwrap();
-        std::fs::set_permissions(&target, PermissionsExt::from_mode(0o640)).unwrap();
-        let (temp, existing) = temp_beside(&target).unwrap();
-        assert_eq!(
-            temp.as_file().metadata().unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(existing.mode() & 0o777, 0o640);
-        drop(temp);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
 
     /// A blob whose `read_all` answers differently from its ranges.
     struct Overriding;

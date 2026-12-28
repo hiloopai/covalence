@@ -2,9 +2,10 @@
 //!
 //! [`KvCas`] keeps blocks in any [`Kv`], such as `covalence-kv-memory`'s
 //! `MemoryKv` or `covalence-kv-s3`'s `S3Kv`. Each block lies under
-//! `blake3/<digest>/bytes`, after an optional prefix, where `<digest>` is its
+//! `blake3/<digest>/bytes` by default, after an optional prefix. `<digest>` is its
 //! [BLAKE3](https://github.com/BLAKE3-team/BLAKE3-specs) digest in lowercase,
 //! unpadded [base32](https://www.rfc-editor.org/rfc/rfc4648#section-6).
+//! For SHA-256, [`KvCas::with_hash`] selects `sha2-256/<digest>/bytes`.
 //! [`key_digest`] and [`parse_key_digest`] format and read this component.
 //! A [content identifier (CID)](https://github.com/multiformats/cid)
 //! addresses the uncompressed bytes of a block.
@@ -51,16 +52,19 @@ mod stream;
 mod zstd;
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
+    marker::PhantomData,
     sync::{Arc, LazyLock},
 };
 
-use covalence_blob_verify::{Error as VerifyError, Expected, HashFn, VerifyingReader};
+use covalence_blob_verify::{
+    DigestAccumulator, DigestAlgorithms, Error as VerifyError, Expected, HashFn, VerifyingReader,
+};
 use covalence_cas_trait::{
     AsyncGet, AsyncGetExt, AsyncPut, Cas, CasFuture, Error, Get, GetExt, Op, Put, map,
 };
 use covalence_kv_trait::{Kv, Op as KvOp, parallel};
-use covalence_lib_cid::{Blake3, Cid};
+use covalence_lib_cid::{Blake3, Cid, Hashed, storage};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::{ByteStream, Bytes};
 use covalence_lib_error::snafu::Snafu;
@@ -204,65 +208,92 @@ impl Compression {
     }
 
     fn encode(&self, bytes: Bytes) -> Result<Bytes, Error> {
-        match self.codec {
-            None => Ok(bytes),
+        if self.is_identity() {
+            return Ok(bytes);
+        }
+        let mut encoded = Vec::new();
+        self.encode_stream(&mut bytes.as_ref(), &mut encoded)?;
+        Ok(encoded.into())
+    }
+
+    // Check the logical bytes once, independent of the encoder. Only a
+    // complete, verified temporary file can reach put_new_from.
+    fn stage(&self, reader: &mut dyn Read, claim: Expected) -> Result<std::fs::File, Error> {
+        self.require(Op::Put)?;
+        let mut file = tempfile::tempfile().map_err(io_error)?;
+        let mut checked = VerifyingReader::new(reader, claim).require_eof();
+        let result = self.encode_stream(&mut checked, &mut file);
+        if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) {
+            return Err(corrupt());
+        }
+        result?;
+        if checked.verified().is_none() {
+            return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
+        }
+        file.rewind().map_err(io_error)?;
+        Ok(file)
+    }
+
+    fn encode_stream(&self, reader: &mut dyn Read, writer: &mut dyn Write) -> Result<(), Error> {
+        match (&self.codec, reader, writer) {
             #[cfg(feature = "zstd")]
-            Some(Codec::Zstd { level }) => zstd::encode(bytes, level),
-            #[cfg(not(feature = "zstd"))]
-            Some(Codec::Zstd { .. }) => Err(Op::Put.unsupported()),
+            (Some(Codec::Zstd { level }), reader, writer) => zstd::encode(reader, writer, *level),
             #[cfg(feature = "deflate")]
-            Some(Codec::Deflate { level }) => deflate::encode(bytes, level),
+            (Some(Codec::Deflate { level }), reader, writer) => {
+                deflate::encode(reader, writer, *level)
+            }
             #[cfg(feature = "deflate")]
-            Some(Codec::Gzip { level }) => gzip::encode(bytes, level),
-            #[cfg(not(feature = "deflate"))]
-            Some(Codec::Deflate { .. } | Codec::Gzip { .. }) => Err(Op::Put.unsupported()),
+            (Some(Codec::Gzip { level }), reader, writer) => gzip::encode(reader, writer, *level),
             #[cfg(feature = "brotli")]
-            Some(Codec::Brotli { level }) => brotli::encode(bytes, level),
-            #[cfg(not(feature = "brotli"))]
-            Some(Codec::Brotli { .. }) => Err(Op::Put.unsupported()),
+            (Some(Codec::Brotli { level }), reader, writer) => {
+                brotli::encode(reader, writer, *level)
+            }
+            _ => Err(Op::Put.unsupported()),
         }
     }
 
-    /// Raw streams pass directly to the backend, without staging.
-    #[cfg_attr(
-        not(any(feature = "zstd", feature = "deflate", feature = "brotli")),
-        allow(unused_variables)
-    )]
-    fn stage(
+    /// Decode a stored representation supplied by `read` and check its logical CID.
+    ///
+    /// Use for custom transports or a local copy of an encoded value. Return
+    /// `None` from `read` for absence. Discard the output on failure or absence.
+    /// The result counts decoded bytes, not the encoded length from `read`.
+    pub fn decode_checked<S: Hashed<Digest = [u8; 32]>>(
         &self,
-        reader: &mut dyn Read,
-        len: u64,
-        cid: &Blake3,
-    ) -> Result<Option<std::fs::File>, Error> {
-        match self.codec {
-            None => Ok(None),
-            #[cfg(feature = "zstd")]
-            Some(Codec::Zstd { level }) => zstd::stage(reader, len, cid, level).map(Some),
-            #[cfg(not(feature = "zstd"))]
-            Some(Codec::Zstd { .. }) => Err(Op::Put.unsupported()),
-            #[cfg(feature = "deflate")]
-            Some(Codec::Deflate { level }) => deflate::stage(reader, len, cid, level).map(Some),
-            #[cfg(feature = "deflate")]
-            Some(Codec::Gzip { level }) => gzip::stage(reader, len, cid, level).map(Some),
-            #[cfg(not(feature = "deflate"))]
-            Some(Codec::Deflate { .. } | Codec::Gzip { .. }) => Err(Op::Put.unsupported()),
-            #[cfg(feature = "brotli")]
-            Some(Codec::Brotli { level }) => brotli::stage(reader, len, cid, level).map(Some),
-            #[cfg(not(feature = "brotli"))]
-            Some(Codec::Brotli { .. }) => Err(Op::Put.unsupported()),
+        cid: &Cid<S>,
+        writer: &mut dyn Write,
+        read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>, covalence_kv_trait::Error>,
+    ) -> Result<Option<u64>, Error> {
+        let mut sink = Hashing::new(writer, algorithm::<S>());
+        if self
+            .decode_to(&mut sink, |output| read(output).map_err(backend))?
+            .is_none()
+        {
+            return Ok(None);
         }
+        let digest = sink.digest.finish().map_err(|e| io_error(e.into()))?;
+        if digest.blake3().or(digest.sha256()) != Some(cid.digest()) {
+            return Err(corrupt());
+        }
+        Ok(Some(digest.len()))
+    }
+
+    // Async KV reads return an entire encoded block. Use the same strict
+    // decoders as the streaming path, including for size and range reads.
+    fn decode_bytes(&self, bytes: &Bytes, writer: &mut dyn Write) -> Result<(), Error> {
+        self.decode_to(writer, |sink| {
+            sink.write_all(bytes).map_err(io_error)?;
+            Ok(Some(bytes.len() as u64))
+        })?;
+        Ok(())
     }
 
     fn decode_to(
         &self,
         writer: &mut dyn Write,
         read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>, Error>,
-    ) -> Result<Option<(blake3::Hasher, u64)>, Error> {
+    ) -> Result<Option<()>, Error> {
         match self.codec {
-            None => {
-                let mut hashing = Hashing::new(writer);
-                Ok(read(&mut hashing)?.map(|len| (hashing.hasher, len)))
-            }
+            None => Ok(read(writer)?.map(drop)),
             #[cfg(feature = "zstd")]
             Some(Codec::Zstd { .. }) => zstd::decode_to(writer, read),
             #[cfg(not(feature = "zstd"))]
@@ -282,6 +313,8 @@ impl Compression {
 }
 
 /// A store of blocks in a [`Kv`]; see the [crate] docs for the key layout.
+///
+/// The default store implements [`Cas`]. The following describes that interface:
 ///
 /// - A CID with a 32-byte BLAKE3 digest finds its bytes whatever its codec;
 ///   other CIDs find nothing. [`Put`] returns the raw BLAKE3 CID.
@@ -343,7 +376,8 @@ impl Compression {
 ///
 /// For uncompressed blocks, S3 may consume the source before discovering that
 /// a block already exists. `put_from` then reads and checks the rest.
-pub struct KvCas {
+pub struct KvCas<S = storage::Blake3> {
+    hash: PhantomData<S>,
     kv: Arc<dyn Kv>,
     prefix: String,
     compression: Compression,
@@ -365,6 +399,7 @@ impl KvCas {
             kv,
             prefix: String::new(),
             compression: Compression::default(),
+            hash: PhantomData,
         }
     }
 
@@ -394,9 +429,37 @@ impl KvCas {
             kv,
             prefix: format!("{trimmed}/"),
             compression: Compression::default(),
+            hash: PhantomData,
         })
     }
 
+    /// Select a typed 32-byte hash namespace, preserving the prefix and codec.
+    ///
+    /// The broad [`Cas`] interface requires BLAKE3 for streaming writes and
+    /// erasure. Other namespaces use typed [`Get`] and [`Put`] and the
+    /// streaming methods on this type instead.
+    ///
+    /// ```
+    /// use covalence_cas_kv::KvCas;
+    /// use covalence_cas_trait::Put;
+    /// use covalence_kv_memory::MemoryKv;
+    /// use covalence_kv_trait::Kv;
+    /// use covalence_lib_cid::{Sha256, storage};
+    /// let store = KvCas::new(MemoryKv::default().into_dyn()).with_hash::<storage::Sha256>();
+    /// assert_eq!(store.put("hello".into())?, Sha256::of(b"hello"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_hash<S: Hashed<Digest = [u8; 32]>>(self) -> KvCas<S> {
+        KvCas {
+            hash: PhantomData,
+            kv: self.kv,
+            prefix: self.prefix,
+            compression: self.compression,
+        }
+    }
+}
+
+impl<S: Hashed<Digest = [u8; 32]>> KvCas<S> {
     /// Select the stored representation, keeping CIDs of the uncompressed bytes.
     ///
     /// Raw bytes are the default; [`Compression::identity`] also restores that
@@ -422,36 +485,88 @@ impl KvCas {
         self
     }
 
-    /// Read logical bytes through the backend, optionally checking the CID.
-    fn read_to(
-        &self,
-        cid: &Blake3,
-        writer: &mut dyn Write,
-        check: bool,
-    ) -> Result<Option<u64>, Error> {
+    /// Whether the stored representation exists, without checking its bytes.
+    pub fn contains(&self, cid: &Cid<S>) -> Result<bool, Error> {
         self.compression.require(Op::Get)?;
-        let key = self.key(cid);
-        let result = self.compression.decode_to(writer, |decoding| {
-            self.kv.get_to(key.as_bytes(), decoding).map_err(backend)
-        })?;
-        result
-            .map(|(hasher, len)| {
-                if check && !hashes_to(&hasher, cid) {
-                    return Err(corrupt());
-                }
-                Ok(len)
-            })
-            .transpose()
+        self.kv.exists(self.key(cid).as_bytes()).map_err(backend)
     }
 
-    /// The key for `cid`.
-    fn key(&self, cid: &Blake3) -> String {
+    /// Stream a checked block, returning the decoded length, or `None` if absent.
+    /// Discard the output if the operation fails.
+    pub fn read_block(&self, cid: &Cid<S>, writer: &mut dyn Write) -> Result<Option<u64>, Error> {
+        self.compression.decode_checked(cid, writer, |output| {
+            self.kv.get_to(self.key(cid).as_bytes(), output)
+        })
+    }
+
+    /// Check and store a stream of exactly `len` bytes, requiring EOF.
+    /// Never replaces an existing block. A mismatch fails even on a hit.
+    pub fn put_stream(&self, cid: &Cid<S>, reader: &mut dyn Read, len: u64) -> Result<(), Error> {
+        if !self.compression.is_identity() {
+            let mut file = self.compression.stage(reader, expected(cid, len))?;
+            let encoded_len = file.metadata().map_err(io_error)?.len();
+            self.kv
+                .put_new_from(self.key(cid).as_bytes(), &mut file, encoded_len)
+                .map_err(backend)?;
+            return Ok(());
+        }
+        // No read hands over the last byte of nothing, so check it here.
+        if len == 0 && Cid::<S>::of(&[]) != *cid {
+            return Err(covalence_lib_cid::Error::Mismatch.into());
+        }
+        // The last byte is withheld unless the bytes match, so the store
+        // never completes a write of other bytes.
+        let mut checked = VerifyingReader::new(reader, expected(cid, len)).require_eof();
+        if len == 0 {
+            io::copy(&mut checked, &mut io::sink()).map_err(io_error)?;
+        }
+        let key = self.key(cid);
+        match self.kv.put_new_from(key.as_bytes(), &mut checked, len) {
+            Ok(true) => Ok(()),
+            // A store that finds the block may stop reading. Read and check
+            // the rest anyway, so that success shows the caller had the bytes
+            // rather than only their CID.
+            Ok(false) => match io::copy(&mut checked, &mut io::sink()) {
+                Ok(_) if checked.verified().is_some() => Ok(()),
+                Ok(_) => Err(Error::Io {
+                    source: io::ErrorKind::UnexpectedEof.into(),
+                }),
+                Err(_) if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) => {
+                    Err(corrupt())
+                }
+                Err(source) => Err(Error::Io { source }),
+            },
+            // The store failed as asked; a store error beyond that, such as a
+            // failed cleanup, is the one to report.
+            Err(covalence_kv_trait::Error::Io { .. })
+                if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) =>
+            {
+                Err(covalence_lib_cid::Error::Mismatch.into())
+            }
+            Err(error) => Err(backend(error)),
+        }
+    }
+
+    /// The backend key for this CID, including the prefix and compression suffix.
+    pub fn key(&self, cid: &Cid<S>) -> String {
+        let algorithm = match algorithm::<S>() {
+            HashFn::Blake3 => "blake3",
+            HashFn::Sha256 => "sha2-256",
+        };
         let digest = key_digest(cid.digest());
         format!(
-            "{}blake3/{digest}/bytes{}",
+            "{}{algorithm}/{digest}/bytes{}",
             self.prefix,
             self.compression.suffix()
         )
+    }
+
+    fn decode(&self, cid: &Cid<S>, writer: &mut dyn Write) -> Result<Option<()>, Error> {
+        self.compression.decode_to(writer, |sink| {
+            self.kv
+                .get_to(self.key(cid).as_bytes(), sink)
+                .map_err(backend)
+        })
     }
 }
 
@@ -480,29 +595,28 @@ fn backend(error: covalence_kv_trait::Error) -> Error {
     }
 }
 
-/// Whether `hasher` has hashed exactly the bytes of `cid`.
-fn hashes_to(hasher: &blake3::Hasher, cid: &Blake3) -> bool {
-    hasher.finalize().as_bytes() == cid.digest()
+fn algorithm<S: Hashed<Digest = [u8; 32]>>() -> HashFn {
+    HashFn::from_code(S::FORMAT.hash).expect("sealed 32-byte hashed storage")
 }
 
-/// The next `len` bytes of a stream, which must hash to `cid`.
-fn expected(cid: &Blake3, len: u64) -> Expected {
-    Expected::new(len, HashFn::Blake3, *cid.digest())
+fn expected<S: Hashed<Digest = [u8; 32]>>(cid: &Cid<S>, len: u64) -> Expected {
+    Expected::new(len, algorithm::<S>(), *cid.digest())
 }
 
-/// A writer hashing what it passes on.
 struct Hashing<'a> {
     writer: &'a mut dyn Write,
-    hasher: blake3::Hasher,
-    len: u64,
+    digest: DigestAccumulator,
 }
 
 impl<'a> Hashing<'a> {
-    fn new(writer: &'a mut dyn Write) -> Self {
+    fn new(writer: &'a mut dyn Write, hash: HashFn) -> Self {
+        let algorithms = match hash {
+            HashFn::Blake3 => DigestAlgorithms::Blake3,
+            HashFn::Sha256 => DigestAlgorithms::Sha256,
+        };
         Self {
             writer,
-            hasher: blake3::Hasher::new(),
-            len: 0,
+            digest: DigestAccumulator::new(algorithms, None),
         }
     }
 }
@@ -513,8 +627,7 @@ impl Write for Hashing<'_> {
         if written == 0 && !buf.is_empty() {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        self.hasher.update(&buf[..written]);
-        self.len += written as u64;
+        self.digest.update(&buf[..written])?;
         Ok(written)
     }
 
@@ -525,6 +638,7 @@ impl Write for Hashing<'_> {
 
 /// A slice sink that discards bytes before and after the requested range.
 struct Range {
+    len: u64,
     skip: u64,
     left: u64,
     bytes: Vec<u8>,
@@ -533,6 +647,7 @@ struct Range {
 impl Range {
     fn new(start: u64, len: u64) -> Self {
         Self {
+            len: 0,
             skip: start,
             left: len,
             bytes: Vec::new(),
@@ -542,6 +657,7 @@ impl Range {
 
 impl Write for Range {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.len += bytes.len() as u64;
         let skipped = self.skip.min(bytes.len() as u64) as usize;
         self.skip -= skipped as u64;
         let selected = self.left.min((bytes.len() - skipped) as u64) as usize;
@@ -556,36 +672,38 @@ impl Write for Range {
     }
 }
 
-impl Get<Blake3> for KvCas {
-    fn get_unchecked(&self, key: &Blake3) -> Result<Option<Bytes>, Error> {
+impl<S: Hashed<Digest = [u8; 32]>> Get<Cid<S>> for KvCas<S>
+where
+    Cid<S>: Send + Sync,
+{
+    fn get_unchecked(&self, key: &Cid<S>) -> Result<Option<Bytes>, Error> {
         self.compression.require(Op::Get)?;
         if !self.compression.is_identity() {
             let mut bytes = Vec::new();
-            return Ok(self.read_to(key, &mut bytes, false)?.map(|_| bytes.into()));
+            return Ok(self.decode(key, &mut bytes)?.map(|_| bytes.into()));
         }
         self.kv.get(self.key(key).as_bytes()).map_err(backend)
     }
 
-    fn size_unchecked(&self, key: &Blake3) -> Result<Option<u64>, Error> {
+    fn size_unchecked(&self, key: &Cid<S>) -> Result<Option<u64>, Error> {
         self.compression.require(Op::Get)?;
         if !self.compression.is_identity() {
-            return self.read_to(key, &mut io::sink(), false);
+            let mut count = Range::new(0, 0);
+            return Ok(self.decode(key, &mut count)?.map(|_| count.len));
         }
         self.kv.size(self.key(key).as_bytes()).map_err(backend)
     }
 
     fn get_range_unchecked(
         &self,
-        key: &Blake3,
+        key: &Cid<S>,
         start: u64,
         len: u64,
     ) -> Result<Option<Bytes>, Error> {
         self.compression.require(Op::Get)?;
         if !self.compression.is_identity() {
             let mut range = Range::new(start, len);
-            return Ok(self
-                .read_to(key, &mut range, false)?
-                .map(|_| range.bytes.into()));
+            return Ok(self.decode(key, &mut range)?.map(|_| range.bytes.into()));
         }
         self.kv
             .get_range(self.key(key).as_bytes(), start, len)
@@ -593,7 +711,7 @@ impl Get<Blake3> for KvCas {
     }
 
     /// The bytes under `key`, checked.
-    fn get(&self, key: &Blake3) -> Result<Option<Bytes>, Error> {
+    fn get(&self, key: &Cid<S>) -> Result<Option<Bytes>, Error> {
         Ok(self.get_fact(key)?.map(|fact| fact.bytes().clone()))
     }
 }
@@ -635,13 +753,9 @@ impl AsyncGet for KvCas {
                 let Some(bytes) = self.kv.aget(key.as_bytes()).await.map_err(backend)? else {
                     return Ok(None);
                 };
-                return Ok(self
-                    .compression
-                    .decode_to(&mut io::sink(), |writer| {
-                        writer.write_all(&bytes).map_err(io_error)?;
-                        Ok(Some(bytes.len() as u64))
-                    })?
-                    .map(|(_, len)| len));
+                let mut count = Range::new(0, 0);
+                self.compression.decode_bytes(&bytes, &mut count)?;
+                return Ok(Some(count.len));
             }
             self.kv.asize(key.as_bytes()).await.map_err(backend)
         })
@@ -664,13 +778,8 @@ impl AsyncGet for KvCas {
                     return Ok(None);
                 };
                 let mut range = Range::new(start, len);
-                return Ok(self
-                    .compression
-                    .decode_to(&mut range, |writer| {
-                        writer.write_all(&bytes).map_err(io_error)?;
-                        Ok(Some(bytes.len() as u64))
-                    })?
-                    .map(|_| range.bytes.into()));
+                self.compression.decode_bytes(&bytes, &mut range)?;
+                return Ok(Some(range.bytes.into()));
             }
             self.kv
                 .aget_range(key.as_bytes(), start, len)
@@ -691,13 +800,8 @@ impl AsyncGet for KvCas {
             };
             if !self.compression.is_identity() {
                 let mut decoded = Vec::new();
-                return Ok(self
-                    .compression
-                    .decode_to(&mut decoded, |writer| {
-                        writer.write_all(&bytes).map_err(io_error)?;
-                        Ok(Some(bytes.len() as u64))
-                    })?
-                    .map(|_| decoded.into()));
+                self.compression.decode_bytes(&bytes, &mut decoded)?;
+                return Ok(Some(decoded.into()));
             }
             Ok(Some(bytes))
         })
@@ -709,9 +813,9 @@ impl AsyncGet for KvCas {
     }
 }
 
-impl Put<Blake3> for KvCas {
-    fn put(&self, bytes: Bytes) -> Result<Blake3, Error> {
-        let cid = Blake3::of(&bytes);
+impl<S: Hashed<Digest = [u8; 32]>> Put<Cid<S>> for KvCas<S> {
+    fn put(&self, bytes: Bytes) -> Result<Cid<S>, Error> {
+        let cid = Cid::<S>::of(&bytes);
         self.kv
             .put_new(self.key(&cid).as_bytes(), self.compression.encode(bytes)?)
             .map_err(backend)?;
@@ -748,10 +852,8 @@ impl AsyncPut for KvCas {
 impl Cas for KvCas {
     fn has(&self, key: &Cid) -> Result<bool, Error> {
         self.compression.require(Op::Get)?;
-        key.raw_blake3().map_or(Ok(false), |key| {
-            let key = self.key(&key);
-            self.kv.exists(key.as_bytes()).map_err(backend)
-        })
+        key.raw_blake3()
+            .map_or(Ok(false), |key| self.contains(&key))
     }
 
     fn missing(&self, keys: &[Cid]) -> Result<Vec<Cid>, Error> {
@@ -838,45 +940,8 @@ impl Cas for KvCas {
     }
 
     fn put_from(&self, cid: Blake3, reader: &mut dyn Read, len: u64) -> Result<Cid, Error> {
-        if let Some(mut file) = self.compression.stage(reader, len, &cid)? {
-            let encoded_len = file.metadata().map_err(io_error)?.len();
-            self.kv
-                .put_new_from(self.key(&cid).as_bytes(), &mut file, encoded_len)
-                .map_err(backend)?;
-            return Ok(cid.into());
-        }
-        // No read hands over the last byte of nothing, so check it here.
-        if len == 0 && !hashes_to(&blake3::Hasher::new(), &cid) {
-            return Err(covalence_lib_cid::Error::Mismatch.into());
-        }
-        // The last byte is withheld unless the bytes match, so the store
-        // never completes a write of other bytes.
-        let mut checked = VerifyingReader::new(reader, expected(&cid, len));
-        let key = self.key(&cid);
-        match self.kv.put_new_from(key.as_bytes(), &mut checked, len) {
-            Ok(true) => Ok(cid.into()),
-            // A store that finds the block may stop reading. Read and check
-            // the rest anyway, so that success shows the caller had the bytes
-            // rather than only their CID.
-            Ok(false) => match io::copy(&mut checked, &mut io::sink()) {
-                Ok(_) if checked.verified().is_some() => Ok(cid.into()),
-                Ok(_) => Err(Error::Io {
-                    source: io::ErrorKind::UnexpectedEof.into(),
-                }),
-                Err(_) if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) => {
-                    Err(corrupt())
-                }
-                Err(source) => Err(Error::Io { source }),
-            },
-            // The store failed as asked; a store error beyond that, such as a
-            // failed cleanup, is the one to report.
-            Err(covalence_kv_trait::Error::Io { .. })
-                if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) =>
-            {
-                Err(covalence_lib_cid::Error::Mismatch.into())
-            }
-            Err(error) => Err(backend(error)),
-        }
+        self.put_stream(&cid, &mut reader.take(len), len)?;
+        Ok(cid.into())
     }
 
     fn get_to(&self, key: &Cid, writer: &mut dyn Write) -> Result<Option<u64>, Error> {
@@ -884,7 +949,7 @@ impl Cas for KvCas {
         let Some(cid) = key.raw_blake3() else {
             return Ok(None);
         };
-        self.read_to(&cid, writer, true)
+        self.read_block(&cid, writer)
     }
 
     fn aput_from<'a>(

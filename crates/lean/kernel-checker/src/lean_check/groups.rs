@@ -1,5 +1,6 @@
 //! Proof replacements against a pinned baseline, not full-source equivalence.
 use super::*;
+use covalence_cas_fs::materialize::Mode;
 use covalence_cas_prolly::{Edit, LexiconTree};
 use covalence_lib_dasl::Value as Dasl;
 use std::{
@@ -188,12 +189,9 @@ fn snapshot(cas: &dyn Cas, workspace: &Path, object: &Snapshot) -> Result<PathBu
                 .get_fact(&pack_id)
                 .into_diagnostic()?
                 .ok_or_else(|| miette!("missing group snapshot pack {pack_id}"))?;
-            let mut file = tempfile::NamedTempFile::new_in(&packs).into_diagnostic()?;
-            file.write_all(fact.bytes()).into_diagnostic()?;
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o444))
-                .into_diagnostic()?;
-            file.persist(&pack_path).into_diagnostic()?;
+            let mut file = Mode::ReadOnly.stage(&pack_path).into_diagnostic()?;
+            file.writer().write_all(fact.bytes()).into_diagnostic()?;
+            file.commit().into_diagnostic()?;
         }
         let mut pack = fs::File::open(&pack_path).into_diagnostic()?;
         let size = pack.metadata().into_diagnostic()?.len();
@@ -213,14 +211,11 @@ fn snapshot(cas: &dyn Cas, workspace: &Path, object: &Snapshot) -> Result<PathBu
         if bytes.len() as u64 != object.len || digest(&bytes) != object.source {
             return Err(miette!("snapshot member CID mismatch"));
         }
-        let mut file = tempfile::NamedTempFile::new_in(&dir).into_diagnostic()?;
-        std::io::copy(&mut GzDecoder::new(bytes.as_slice()), file.as_file_mut())
+        let mut file = Mode::ReadOnly.stage(&path).into_diagnostic()?;
+        std::io::copy(&mut GzDecoder::new(bytes.as_slice()), file.writer())
             .into_diagnostic()
             .wrap_err("decode group snapshot")?;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o444))
-            .into_diagnostic()?;
-        file.persist(&path).into_diagnostic()?;
+        file.commit().into_diagnostic()?;
     }
     Ok(path)
 }

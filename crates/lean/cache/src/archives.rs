@@ -16,7 +16,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
     path::Path,
     time::Instant,
 };
@@ -298,26 +297,15 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("artifact has no name"))?;
     crate::lake_hash::check(name, bytes)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("artifact has no parent"))?;
-    let mut pending = tempfile::NamedTempFile::new_in(parent).operation("stage Lake artifact")?;
-    pending.write_all(bytes).operation("write Lake artifact")?;
-    let mut permissions = pending
-        .as_file()
-        .metadata()
-        .operation("read Lake artifact permissions")?
-        .permissions();
-    permissions.set_readonly(true);
-    pending
-        .as_file()
-        .set_permissions(permissions)
-        .operation("mark Lake artifact read-only")?;
-    match pending.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error.error).operation("save Lake artifact"),
-    }
+    let mut staged = covalence_cas_fs::materialize::Mode::CreateReadOnly
+        .stage(path)
+        .operation("stage Lake artifact")?;
+    staged
+        .writer()
+        .write_all(bytes)
+        .operation("write Lake artifact")?;
+    staged.commit().operation("save Lake artifact")?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,10 +1,4 @@
-//! Lake artifacts in the pool, under SHA-256 CIDs of their bytes.
-//!
-//! `KvCas` keys blocks by BLAKE3 only. Artifacts use SHA-256, the hash that
-//! receipts and Lake's planned content hashes use, so this keeps the same
-//! representation under `sha2-256/` instead: a Zstandard frame of the bytes at
-//! `<prefix>sha2-256/<digest>/bytes.zst`, the digest in lowercase unpadded
-//! base32. Retire this when `KvCas` takes a hash function.
+//! Lake artifact checks and transport policy for the pool's SHA-256 KvCas.
 
 use std::{
     fs::File,
@@ -13,16 +7,16 @@ use std::{
     sync::Arc,
 };
 
+use covalence_cas_kv::{Compression, KvCas};
 use covalence_kv_trait::Kv;
-use covalence_lib_cid::{Format, Sha256};
-use data_encoding::BASE32_NOPAD;
+use covalence_lib_cid::{Format, Sha256, storage};
 use sha2::Digest;
 
 use crate::error::{Error, IoResult, Result, invalid};
 
 pub(crate) struct Blobs {
     kv: Arc<dyn Kv>,
-    prefix: String,
+    store: KvCas<storage::Sha256>,
 }
 
 /// A writer that hashes everything it passes on.
@@ -59,8 +53,16 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
-fn store_error(operation: String) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
-    move |source| Error::Store { operation, source }
+fn artifact_error(cid: &Sha256) -> impl FnOnce(covalence_cas_trait::Error) -> Error + '_ {
+    move |source| match source {
+        covalence_cas_trait::Error::Check { .. } => {
+            invalid(format!("artifact {cid} failed its hash check"))
+        }
+        source => Error::Cas {
+            operation: format!("access artifact {cid}"),
+            source,
+        },
+    }
 }
 
 /// The SHA-256 CID of a digest.
@@ -80,11 +82,7 @@ pub(crate) fn hash_artifact(name: &str, path: &Path) -> Result<(Sha256, u64)> {
         .operation(format!("read {}", path.display()))?
         .len();
     let mut checking = crate::lake_hash::Checking::new(file, len);
-    let mut hashing = Hashing {
-        inner: io::sink(),
-        hash: sha2::Sha256::new(),
-        bytes: 0,
-    };
+    let mut hashing = Hashing::new(io::sink());
     io::copy(&mut checking, &mut hashing).operation("hash Lake artifact")?;
     crate::lake_hash::expect(name, checking.finish())?;
     Ok((cid(&hashing.hash.finalize())?, hashing.bytes))
@@ -94,11 +92,7 @@ pub(crate) fn hash_artifact(name: &str, path: &Path) -> Result<(Sha256, u64)> {
 #[cfg(test)]
 pub(crate) fn hash_file(path: &Path) -> Result<(Sha256, u64)> {
     let mut file = File::open(path).operation(format!("open {}", path.display()))?;
-    let mut hashing = Hashing {
-        inner: io::sink(),
-        hash: sha2::Sha256::new(),
-        bytes: 0,
-    };
+    let mut hashing = Hashing::new(io::sink());
     io::copy(&mut file, &mut hashing).operation("hash Lake artifact")?;
     Ok((cid(&hashing.hash.finalize())?, hashing.bytes))
 }
@@ -106,54 +100,24 @@ pub(crate) fn hash_file(path: &Path) -> Result<(Sha256, u64)> {
 impl Blobs {
     /// The artifacts of the pool scope whose CAS lies under `prefix`.
     pub fn new(kv: Arc<dyn Kv>, prefix: &str) -> Self {
-        Self {
-            kv,
-            prefix: format!("{prefix}/sha2-256/"),
-        }
-    }
-
-    fn key(&self, cid: &Sha256) -> String {
-        let digest = BASE32_NOPAD.encode(cid.digest()).to_ascii_lowercase();
-        format!("{}{digest}/bytes.zst", self.prefix)
+        // Callers supply a constant or a validated pool scope.
+        let store = KvCas::with_prefix(kv.clone(), prefix)
+            .expect("valid Lake pool prefix")
+            .with_hash()
+            .with_compression(Compression::zstd(1));
+        Self { kv, store }
     }
 
     pub fn has(&self, cid: &Sha256) -> Result<bool> {
-        self.kv
-            .exists(self.key(cid).as_bytes())
-            .map_err(store_error(format!("inspect artifact {cid}")))
+        self.store.contains(cid).map_err(artifact_error(cid))
     }
 
-    /// Store the file at `path`, which must hash to `cid`; existing blocks
-    /// are kept.
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
         let mut input = File::open(path).operation(format!("open {}", path.display()))?;
-        let mut staged = tempfile::tempfile().operation("stage compressed artifact")?;
-        let encoder =
-            zstd::stream::write::Encoder::new(&mut staged, 1).operation("start Zstandard")?;
-        let mut hashing = Hashing {
-            inner: encoder,
-            hash: sha2::Sha256::new(),
-            bytes: 0,
-        };
-        io::copy(&mut input, &mut hashing).operation("compress Lake artifact")?;
-        if cid != &self::cid(&hashing.hash.finalize())? {
-            return Err(invalid(format!(
-                "{} does not hash to {cid}",
-                path.display()
-            )));
-        }
-        hashing
-            .inner
-            .finish()
-            .operation("finish compressed artifact")?;
-        let len = staged
-            .stream_position()
-            .operation("measure compressed artifact")?;
-        staged.rewind().operation("rewind compressed artifact")?;
-        self.kv
-            .put_new_from(self.key(cid).as_bytes(), &mut staged, len)
-            .map_err(store_error(format!("upload {cid}")))?;
-        Ok(())
+        let len = input.metadata().operation("measure Lake artifact")?.len();
+        self.store
+            .put_stream(cid, &mut input, len)
+            .map_err(artifact_error(cid))
     }
 
     /// Store the Zstandard stream at `path` byte for byte, under the CID of
@@ -173,8 +137,11 @@ impl Blobs {
             .len();
         input.rewind().operation("rewind Zstandard stream")?;
         self.kv
-            .put_new_from(self.key(&cid).as_bytes(), &mut input, len)
-            .map_err(store_error(format!("upload {cid}")))?;
+            .put_new_from(self.store.key(&cid).as_bytes(), &mut input, len)
+            .map_err(|source| Error::Store {
+                operation: format!("upload {cid}"),
+                source,
+            })?;
         Ok((cid, len))
     }
 
@@ -182,7 +149,9 @@ impl Blobs {
     /// `None` if missing. Fails if they do not hash to `cid`; after a failure
     /// `writer` holds unchecked bytes, so discard them.
     pub fn get_to(&self, cid: &Sha256, writer: &mut dyn Write) -> Result<Option<u64>> {
-        self.read_to(cid, writer, None)
+        self.store
+            .read_block(cid, writer)
+            .map_err(artifact_error(cid))
     }
 
     /// Use one range per reader in a batch. Only the last reader can
@@ -193,21 +162,19 @@ impl Blobs {
         writer: &mut dyn Write,
         batch: Option<(&covalence_kv_s3::S3Kv, &std::sync::atomic::AtomicUsize)>,
     ) -> Result<Option<u64>> {
-        let key = self.key(cid);
-        decode_checked(cid, writer, |stored| {
-            match batch {
-                Some((kv, readers)) => {
-                    use std::sync::atomic::Ordering;
-                    let result = kv.get_to_serial_while(key.as_bytes(), stored, || {
-                        readers.load(Ordering::Relaxed) > 1
-                    });
-                    readers.fetch_sub(1, Ordering::Relaxed);
-                    result.map_err(Into::into)
-                }
-                None => self.kv.get_to(key.as_bytes(), stored),
-            }
-            .map_err(store_error(format!("download {cid}")))
-        })
+        use std::sync::atomic::Ordering;
+        let Some((kv, readers)) = batch else {
+            return self.get_to(cid, writer);
+        };
+        let key = self.store.key(cid);
+        let result = Compression::zstd(1).decode_checked(cid, writer, |stored| {
+            kv.get_to_serial_while(key.as_bytes(), stored, || {
+                readers.load(Ordering::Relaxed) > 1
+            })
+            .map_err(Into::into)
+        });
+        readers.fetch_sub(1, Ordering::Relaxed);
+        result.map_err(artifact_error(cid))
     }
 
     /// As [`Blobs::get_to`], also writing the stored Zstandard bytes to
@@ -218,11 +185,12 @@ impl Blobs {
         writer: &mut dyn Write,
         kept: &mut dyn Write,
     ) -> Result<Option<u64>> {
-        decode_checked(cid, writer, |stored| {
-            self.kv
-                .get_to(self.key(cid).as_bytes(), &mut Tee(kept, stored))
-                .map_err(store_error(format!("download {cid}")))
-        })
+        Compression::zstd(1)
+            .decode_checked(cid, writer, |stored| {
+                self.kv
+                    .get_to(self.store.key(cid).as_bytes(), &mut Tee(kept, stored))
+            })
+            .map_err(artifact_error(cid))
     }
 }
 
@@ -241,28 +209,18 @@ impl Write for Tee<'_> {
     }
 }
 
-/// Write what the Zstandard stream `feed` writes decodes to into `writer`,
-/// and return its length, or `None` if `feed` finds no stream. Fails unless
-/// it hashes to `cid`; after a failure `writer` holds unchecked bytes.
-pub(crate) fn decode_checked(
+pub(crate) fn decode_file(
     cid: &Sha256,
     writer: &mut dyn Write,
-    feed: impl FnOnce(&mut dyn Write) -> Result<Option<u64>>,
+    file: &mut File,
 ) -> Result<Option<u64>> {
-    let decoder = zstd::stream::raw::Decoder::new().operation("start artifact decoder")?;
-    let hashing = Hashing::new(writer);
-    let mut decoding = zstd::stream::zio::Writer::new(hashing, decoder);
-    if feed(&mut decoding)?.is_none() {
-        return Ok(None);
-    }
-    decoding
-        .finish()
-        .operation("finish artifact decompression")?;
-    let (_, digest, bytes) = decoding.into_inner().0.finish();
-    if cid != &self::cid(&digest)? {
-        return Err(invalid(format!("artifact {cid} failed its hash check")));
-    }
-    Ok(Some(bytes))
+    Compression::zstd(1)
+        .decode_checked(cid, writer, |stored| {
+            io::copy(file, stored)
+                .map(Some)
+                .map_err(|source| covalence_kv_trait::Error::Io { source })
+        })
+        .map_err(artifact_error(cid))
 }
 
 #[cfg(test)]
@@ -291,7 +249,8 @@ mod tests {
         let mut corrupt = bytes.clone();
         corrupt[0] ^= 1;
         let frame = zstd::stream::encode_all(corrupt.as_slice(), 1).unwrap();
-        kv.put(blobs.key(&cid).as_bytes(), frame.into()).unwrap();
+        kv.put(blobs.store.key(&cid).as_bytes(), frame.into())
+            .unwrap();
         assert!(blobs.get_to(&cid, &mut Vec::new()).is_err());
         assert_eq!(
             blobs
@@ -314,7 +273,7 @@ mod tests {
         assert_eq!(cid, Sha256::of(&bytes));
         assert_eq!(len, frame.len() as u64);
         assert_eq!(
-            &kv.get(blobs.key(&cid).as_bytes()).unwrap().unwrap()[..],
+            &kv.get(blobs.store.key(&cid).as_bytes()).unwrap().unwrap()[..],
             &frame
         );
         let mut out = Vec::new();

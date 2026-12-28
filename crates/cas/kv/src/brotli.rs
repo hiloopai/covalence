@@ -1,15 +1,12 @@
 //! Private single-stream Brotli encoding and decoding for the key-value CAS.
 
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 
 use ::brotli::{BrotliCompress, DecompressorWriter, enc::BrotliEncoderParams};
 
-use covalence_blob_verify::{Error as VerifyError, VerifyingReader};
 use covalence_cas_trait::Error;
-use covalence_lib_cid::Blake3;
-use covalence_lib_data::Bytes;
 
-use super::{Hashing, corrupt, expected, io_error};
+use super::io_error;
 
 fn params(level: u32) -> BrotliEncoderParams {
     BrotliEncoderParams {
@@ -20,36 +17,18 @@ fn params(level: u32) -> BrotliEncoderParams {
     }
 }
 
-pub(super) fn encode(bytes: Bytes, level: u32) -> Result<Bytes, Error> {
-    let mut encoded = Vec::new();
-    BrotliCompress(&mut bytes.as_ref(), &mut encoded, &params(level)).map_err(io_error)?;
-    Ok(encoded.into())
-}
-
-/// Finish the stream and check its logical bytes before storage.
-pub(super) fn stage(
-    reader: &mut dyn Read,
-    len: u64,
-    cid: &Blake3,
+pub(super) fn encode(
+    mut reader: &mut dyn Read,
+    mut writer: &mut dyn Write,
     level: u32,
-) -> Result<std::fs::File, Error> {
-    let mut file = tempfile::tempfile().map_err(io_error)?;
-    let mut checked = VerifyingReader::new(reader, expected(cid, len));
-    let result = BrotliCompress(&mut checked, &mut file, &params(level));
-    if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) {
-        return Err(corrupt());
-    }
-    result.map_err(io_error)?;
-    if checked.verified().is_none() {
-        return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
-    }
-    file.rewind().map_err(io_error)?;
-    Ok(file)
+) -> Result<(), Error> {
+    BrotliCompress(&mut reader, &mut writer, &params(level)).map_err(io_error)?;
+    Ok(())
 }
 
 /// The decoder stops at one stream; additional input is an error here.
 struct SingleStream<'a> {
-    decoder: DecompressorWriter<Hashing<'a>>,
+    decoder: DecompressorWriter<&'a mut dyn Write>,
     first: bool,
 }
 
@@ -88,9 +67,9 @@ impl Write for SingleStream<'_> {
 pub(super) fn decode_to(
     writer: &mut dyn Write,
     read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>, Error>,
-) -> Result<Option<(blake3::Hasher, u64)>, Error> {
+) -> Result<Option<()>, Error> {
     let mut decoding = SingleStream {
-        decoder: DecompressorWriter::new(Hashing::new(writer), 32 * 1024),
+        decoder: DecompressorWriter::new(writer, 32 * 1024),
         first: true,
     };
     let Some(_) = read(&mut decoding)? else {
@@ -99,11 +78,11 @@ pub(super) fn decode_to(
     // close requires ResultSuccess and preserves any sink I/O error during
     // its final drain. into_inner alone would discard that error's details.
     decoding.decoder.close().map_err(io_error)?;
-    let hashing = decoding.decoder.into_inner().map_err(|_| {
+    decoding.decoder.into_inner().map_err(|_| {
         io_error(io::Error::new(
             io::ErrorKind::InvalidData,
             "incomplete or invalid Brotli stream",
         ))
     })?;
-    Ok(Some((hashing.hasher, hashing.len)))
+    Ok(Some(()))
 }

@@ -577,20 +577,20 @@ fn from_pool(kv: &Arc<dyn Kv>, tar: &Sha256, directory: &Path, keep: Option<&Pat
         .parent()
         .ok_or_else(|| invalid("the toolchain archive cache has no parent"))?;
     fs::create_dir_all(parent).operation(format!("create {}", parent.display()))?;
-    let mut staged =
-        tempfile::NamedTempFile::new_in(parent).operation("stage Lean archive copy")?;
+    let mut staged = covalence_cas_fs::materialize::Mode::Private
+        .stage(keep)
+        .operation("stage Lean archive copy")?;
     let bytes = unpack_from(&what, directory, |writer| {
-        blobs.get_keeping(tar, writer, staged.as_file_mut())
+        blobs.get_keeping(tar, writer, staged.writer())
     })?;
     // One archive per toolchain: a record names one. Others' staged copies stay.
     for (path, name) in crate::gc::children(parent)? {
-        if name.ends_with(".tar.zst") {
+        if name.ends_with(".tar.zst") && path != keep {
             fs::remove_file(&path).operation(format!("remove {}", path.display()))?;
         }
     }
     staged
-        .persist(keep)
-        .map_err(|e| e.error)
+        .commit()
         .operation(format!("keep {}", keep.display()))?;
     Ok(bytes)
 }
@@ -600,11 +600,7 @@ fn from_pool(kv: &Arc<dyn Kv>, tar: &Sha256, directory: &Path, keep: Option<&Pat
 fn from_kept(path: &Path, tar: &Sha256, directory: &Path) -> Result<u64> {
     let mut file = File::open(path).operation(format!("open {}", path.display()))?;
     unpack_from(&path.display().to_string(), directory, |writer| {
-        crate::blobs::decode_checked(tar, writer, |stored| {
-            io::copy(&mut file, stored)
-                .map(Some)
-                .operation(format!("read {}", path.display()))
-        })
+        crate::blobs::decode_file(tar, writer, &mut file)
     })
 }
 

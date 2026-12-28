@@ -4,6 +4,8 @@
 mod directory;
 #[cfg(unix)]
 pub mod host;
+#[cfg(not(target_family = "wasm"))]
+pub mod materialize;
 
 use std::sync::Arc;
 

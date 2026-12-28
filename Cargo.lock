@@ -1709,6 +1709,7 @@ dependencies = [
 name = "covalence-cas-fs"
 version = "0.1.0-dev.23"
 dependencies = [
+ "covalence-blob-verify",
  "covalence-cas-memory",
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -2465,6 +2466,7 @@ dependencies = [
 name = "covalence-lean-cache"
 version = "0.1.0-dev.23"
 dependencies = [
+ "covalence-cas-fs",
  "covalence-cas-kv",
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2624,6 +2626,7 @@ name = "covalence-lean-kernel-checker"
 version = "0.1.0-dev.23"
 dependencies = [
  "blake3",
+ "covalence-cas-fs",
  "covalence-cas-kv",
  "covalence-cas-prolly",
  "covalence-cas-sqlite",

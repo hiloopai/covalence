@@ -1,47 +1,28 @@
 //! Private RFC 1950 zlib encoding and decoding for the key-value CAS.
 
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 
 use covalence_cas_trait::Error;
-use covalence_lib_cid::Blake3;
-use covalence_lib_data::Bytes;
 
-use super::{Hashing, corrupt, hashes_to, io_error};
+use super::io_error;
 
-pub(super) fn encode(bytes: Bytes, level: u32) -> Result<Bytes, Error> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
-    encoder.write_all(&bytes).map_err(io_error)?;
-    encoder.finish().map(Into::into).map_err(io_error)
-}
-
-/// Finish the stream and check its logical bytes before storage.
-pub(super) fn stage(
+pub(super) fn encode(
     reader: &mut dyn Read,
-    len: u64,
-    cid: &Blake3,
+    writer: &mut dyn Write,
     level: u32,
-) -> Result<std::fs::File, Error> {
-    let mut file = tempfile::tempfile().map_err(io_error)?;
-    let mut encoder = ZlibEncoder::new(&mut file, Compression::new(level));
-    let mut hashing = Hashing::new(&mut encoder);
-    let read = io::copy(&mut reader.take(len), &mut hashing).map_err(io_error)?;
-    if read != len {
-        return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
-    }
-    if !hashes_to(&hashing.hasher, cid) {
-        return Err(corrupt());
-    }
+) -> Result<(), Error> {
+    let mut encoder = ZlibEncoder::new(writer, Compression::new(level));
+    io::copy(reader, &mut encoder).map_err(io_error)?;
     encoder.finish().map_err(io_error)?;
-    file.rewind().map_err(io_error)?;
-    Ok(file)
+    Ok(())
 }
 
 /// A single zlib stream, explicitly requiring its checksum and end marker.
 struct Decoding<'a> {
     decoder: Decompress,
-    hashing: Hashing<'a>,
+    writer: &'a mut dyn Write,
     complete: bool,
 }
 
@@ -57,7 +38,7 @@ impl Decoding<'_> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let consumed = (self.decoder.total_in() - before_in) as usize;
         let produced = (self.decoder.total_out() - before_out) as usize;
-        self.hashing.write_all(&output[..produced])?;
+        self.writer.write_all(&output[..produced])?;
         self.complete = status == Status::StreamEnd;
         Ok((consumed, produced))
     }
@@ -104,7 +85,7 @@ impl Write for Decoding<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.hashing.flush()
+        self.writer.flush()
     }
 }
 
@@ -112,15 +93,15 @@ impl Write for Decoding<'_> {
 pub(super) fn decode_to(
     writer: &mut dyn Write,
     read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>, Error>,
-) -> Result<Option<(blake3::Hasher, u64)>, Error> {
+) -> Result<Option<()>, Error> {
     let mut decoding = Decoding {
         decoder: Decompress::new(true),
-        hashing: Hashing::new(writer),
+        writer,
         complete: false,
     };
     let Some(_) = read(&mut decoding)? else {
         return Ok(None);
     };
     decoding.finish().map_err(io_error)?;
-    Ok(Some((decoding.hashing.hasher, decoding.hashing.len)))
+    Ok(Some(()))
 }
