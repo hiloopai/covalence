@@ -2,6 +2,7 @@
 //! supplies the order, boundaries and hashes, even for an untrusted pack.
 
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
@@ -11,6 +12,7 @@ use std::{
 use covalence_cas_fs::materialize::Folder;
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
+use covalence_lib_serde::Serialize;
 
 use super::{Artifact, BuildSnapshot, Placement};
 use crate::{
@@ -25,12 +27,12 @@ const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 512;
 
 #[derive(Default)]
-struct Pack<'a> {
-    files: Vec<(&'a str, &'a Artifact)>,
+struct Pack<'a, S> {
+    files: Vec<(&'a str, &'a Artifact<S>)>,
     bytes: u64,
 }
 
-fn plan(artifacts: &BTreeMap<String, Artifact>) -> Vec<Pack<'_>> {
+fn plan<S: Borrow<str> + Default>(artifacts: &BTreeMap<S, Artifact<S>>) -> Vec<Pack<'_, S>> {
     let mut packs = Vec::new();
     let mut pack = Pack::default();
     for (name, artifact) in artifacts {
@@ -40,7 +42,7 @@ fn plan(artifacts: &BTreeMap<String, Artifact>) -> Vec<Pack<'_>> {
         if pack.files.len() == MAX_FILES || pack.bytes + artifact.bytes > MAX_BYTES {
             packs.push(std::mem::take(&mut pack));
         }
-        pack.files.push((name, artifact));
+        pack.files.push((name.borrow(), artifact));
         pack.bytes += artifact.bytes;
     }
     packs.push(pack);
@@ -55,7 +57,7 @@ fn store_error(source: covalence_kv_trait::Error) -> Error {
     }
 }
 
-impl<'a> Pack<'a> {
+impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
     fn key(&self, scope: &str) -> Result<String> {
         let id = Blake3::of(&encode(&self.files)?);
         Ok(format!("lake/{scope}/packs/v1/{id}.zst"))
@@ -64,7 +66,7 @@ impl<'a> Pack<'a> {
     fn slices<'b>(
         &self,
         mut raw: &'b [u8],
-    ) -> impl Iterator<Item = (&'a str, &'a Artifact, &'b [u8])> {
+    ) -> impl Iterator<Item = (&'a str, &'a Artifact<S>, &'b [u8])> {
         self.files.iter().map(move |&(name, artifact)| {
             let (file, rest) = raw.split_at(artifact.bytes as usize);
             raw = rest;
@@ -145,7 +147,7 @@ pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Resu
 }
 
 pub(super) fn restore<'a>(
-    snapshot: &'a BuildSnapshot,
+    snapshot: &'a BuildSnapshot<&str>,
     kv: &dyn Kv,
     dir: &Path,
     selected: &[&str],

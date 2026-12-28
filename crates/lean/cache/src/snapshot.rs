@@ -4,7 +4,8 @@
 mod packs;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    borrow::Borrow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::Path,
     sync::Arc,
@@ -14,12 +15,13 @@ use covalence_cas_kv::Compression;
 use covalence_cas_trait::{Cas, Get, Put};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
+use covalence_lib_data::Bytes;
 use covalence_lib_serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     blobs, demand,
-    error::{Error, IoResult, Result, encode, invalid, json},
+    error::{Error, IoResult, Result, encode, invalid},
     mapping, modules, outputs,
     outputs::prefetch,
     pool,
@@ -33,14 +35,17 @@ const VERSION: &str = "cov-lake/build-snapshot/v1";
 // The level is a writer choice, not part of either key or the v1 format.
 const ZSTD_LEVEL: i32 = 6;
 
+// Writers move the measured Strings into the table. Readers borrow both
+// strings per artifact from the verified root: valid names and CIDs use
+// only ASCII that never needs JSON escaping in canonical v1 bytes.
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-struct BuildSnapshot {
+struct BuildSnapshot<S: Ord = String> {
     format: String,
     scope: String,
     workspace: String,
     packages: BTreeMap<String, PackageOutputs>,
-    artifacts: BTreeMap<String, Artifact>,
+    artifacts: BTreeMap<S, Artifact<S>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -52,14 +57,15 @@ struct PackageOutputs {
 
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-struct Artifact {
-    cid: String,
+struct Artifact<S = String> {
+    cid: S,
     bytes: u64,
 }
 
-impl Artifact {
+impl<S: Borrow<str>> Artifact<S> {
     fn id(&self) -> Result<Sha256> {
         self.cid
+            .borrow()
             .parse()
             .map_err(|_| invalid("invalid snapshot artifact CID"))
     }
@@ -125,20 +131,20 @@ impl io::Write for MatchBytes<'_> {
     }
 }
 
-impl BuildSnapshot {
+impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
     // The artifact table is shared. Every name must be accounted for in
     // both directions, before any record or artifact can reach the cache.
     fn validate(&self, scope: &str, workspace: &str) -> Result<()> {
         if self.format != VERSION || self.scope != scope || self.workspace != workspace {
             return Err(invalid("incompatible build snapshot"));
         }
-        // Borrow the table's keys instead of holding another copy of every
-        // name in the records. Shared artifacts can be referenced repeatedly.
-        let mut referenced = self
+        // Remove names on first use. Only repeated references need another
+        // lookup in the original table to distinguish them from unknowns.
+        let mut unused = self
             .artifacts
             .keys()
-            .map(|name| (name, false))
-            .collect::<HashMap<_, _>>();
+            .map(Borrow::borrow)
+            .collect::<HashSet<&str>>();
         let mismatch = || invalid("snapshot artifacts disagree with records");
         for (package, outputs) in &self.packages {
             mapping::segment_path(package)?;
@@ -160,23 +166,28 @@ impl BuildSnapshot {
                     .get("data")
                     .ok_or_else(|| invalid("snapshot record lacks data"))?;
                 for name in mapping::names(data)? {
-                    *referenced.get_mut(&name).ok_or_else(mismatch)? = true;
+                    let name = name.as_str();
+                    if !unused.remove(name) && !self.artifacts.contains_key(name) {
+                        return Err(mismatch());
+                    }
                 }
             }
         }
-        if self.packages.is_empty() || referenced.values().any(|seen| !seen) {
+        if self.packages.is_empty() || !unused.is_empty() {
             return Err(mismatch());
         }
         for (name, artifact) in &self.artifacts {
             // Only unpacked outputs. The legacy path checks archive bindings.
-            if name.ends_with(".ltar") {
+            if name.borrow().ends_with(".ltar") {
                 return Err(invalid("unexpected archive in snapshot"));
             }
             artifact.id()?;
         }
         Ok(())
     }
+}
 
+impl BuildSnapshot {
     fn publish(&self, kv: &Arc<dyn Kv>, artifacts: &Path) -> Result<Report> {
         self.validate(&self.scope, &self.workspace)?;
         // Even an existing v1 root can gain packs without moving the hint.
@@ -204,33 +215,41 @@ impl BuildSnapshot {
             artifacts: self.artifacts.len(),
         })
     }
+}
 
-    fn load(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake3, Self)>> {
-        let key = pointer(scope, workspace)?;
-        let Some(bytes) = kv.get(key.as_bytes()).map_err(store_error)? else {
-            return Ok(None);
-        };
-        let root: Blake3 = str::from_utf8(&bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| invalid("invalid build snapshot pointer"))?;
-        let cas = pool::store(kv.clone(), scope)?;
-        let Some(bytes) = cas.get(&root).map_err(cas_error)? else {
-            return Ok(None);
-        };
-        let mut snapshot: Self = json(&bytes)?;
+fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake3, Bytes)>> {
+    let key = pointer(scope, workspace)?;
+    let Some(bytes) = kv.get(key.as_bytes()).map_err(store_error)? else {
+        return Ok(None);
+    };
+    let root: Blake3 = str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid("invalid build snapshot pointer"))?;
+    let cas = pool::store(kv.clone(), scope)?;
+    Ok(cas
+        .get(&root)
+        .map_err(cas_error)?
+        .map(|bytes| (root, bytes)))
+}
+
+impl<'a> BuildSnapshot<&'a str> {
+    fn decode(bytes: &'a [u8], scope: &str, workspace: &str) -> Result<Self> {
+        let mut snapshot: Self = serde_json::from_slice(bytes).map_err(|source| Error::Json {
+            operation: "read build snapshot".into(),
+            source,
+        })?;
         for batch in snapshot.packages.values_mut() {
             for record in batch.records.values_mut() {
                 record.sort_all_objects();
             }
         }
-        let mut canonical = MatchBytes(&bytes);
+        let mut canonical = MatchBytes(bytes);
         if serde_json::to_writer(&mut canonical, &snapshot).is_err() || !canonical.0.is_empty() {
             return Err(invalid("noncanonical build snapshot"));
         }
-        drop(bytes);
         snapshot.validate(scope, workspace)?;
-        Ok(Some((root, snapshot)))
+        Ok(snapshot)
     }
 }
 
@@ -304,12 +323,12 @@ fn materialize(
     staging: &outputs::Staging,
     dir: &Path,
     name: &str,
-    artifact: &Artifact,
+    artifact: &Artifact<&str>,
 ) -> Result<Placement> {
     let path = dir.join(name);
     let cid = artifact.id()?;
     if !path.exists() {
-        let Some(file) = staging.stage(name, &artifact.cid, None)? else {
+        let Some(file) = staging.stage(name, artifact.cid, None)? else {
             return Ok(Placement::Missing);
         };
         if file
@@ -333,7 +352,7 @@ fn materialize(
     Ok(Placement::Local)
 }
 
-impl BuildSnapshot {
+impl BuildSnapshot<&str> {
     fn install(
         &self,
         project: &Project,
@@ -442,13 +461,19 @@ pub(crate) fn restore(
 ) -> Result<Report> {
     // Metadata is a hint; a bad root must not disable a legacy pool. Once
     // we start installing, never mask a corrupt file or a local I/O error.
-    let (root, snapshot) = match BuildSnapshot::load(kv, scope, &project.namespace()) {
+    let fallback = |error| {
+        eprintln!("Lake cache: restoring without the build snapshot: {error}");
+        Ok(Report::Fallback)
+    };
+    let workspace = project.namespace();
+    let (root, bytes) = match fetch(kv, scope, &workspace) {
         Ok(Some(loaded)) => loaded,
         Ok(None) => return Ok(Report::Miss),
-        Err(error) => {
-            eprintln!("Lake cache: restoring without the build snapshot: {error}");
-            return Ok(Report::Fallback);
-        }
+        Err(error) => return fallback(error),
+    };
+    let snapshot = match BuildSnapshot::decode(&bytes, scope, &workspace) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return fallback(error),
     };
     let (installed, downloaded) = snapshot.install(project, packages, closure, kv, cache)?;
     Ok(Report::Restored {
@@ -483,7 +508,11 @@ mod tests {
         let root = Blake3::of(&first);
         snapshot.publish(&kv, Path::new(".")).unwrap();
         snapshot.publish(&kv, Path::new(".")).unwrap();
-        let read = || BuildSnapshot::load(&kv, "a/b", "o/r").unwrap().unwrap().0;
+        let read = || {
+            let (id, bytes) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
+            BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
+            id
+        };
         assert_eq!(read(), root);
         snapshot
             .packages
@@ -498,7 +527,8 @@ mod tests {
         assert_eq!(cas.get(&root).unwrap().unwrap(), first);
         let key = pointer("a/b", "o/r/other").unwrap();
         kv.put(key.as_bytes(), root.to_string().into()).unwrap();
-        assert!(BuildSnapshot::load(&kv, "a/b", "o/r/other").is_err());
+        let (_, bytes) = fetch(&kv, "a/b", "o/r/other").unwrap().unwrap();
+        assert!(BuildSnapshot::decode(&bytes, "a/b", "o/r/other").is_err());
     }
 
     #[test]
@@ -514,8 +544,48 @@ mod tests {
         ] {
             let root = Put::<Blake3>::put(&cas, text.into()).unwrap();
             kv.put(key.as_bytes(), root.to_string().into()).unwrap();
-            assert!(matches!(BuildSnapshot::load(&kv, "a/b", "o/r"),
+            let (_, bytes) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
+            assert!(matches!(BuildSnapshot::decode(&bytes, "a/b", "o/r"),
                 Err(Error::Invalid { message }) if message == "noncanonical build snapshot"));
+        }
+    }
+
+    #[test]
+    fn borrowed_table_preserves_v1_bytes_and_rejects_ambiguous_entries() {
+        let mut snapshot = example();
+        let name = "0123456789abcdef.art";
+        let cid = Sha256::of(b"demo").to_string();
+        // Only the artifact table is restricted to unescaped text. Record
+        // keys and module names can still require JSON escapes.
+        let package = snapshot.packages.get_mut("demo").unwrap();
+        let input = "0123456789abcdef";
+        package.index.modules.insert("A.\"B".into(), input.into());
+        package
+            .records
+            .insert(input.into(), json!({"data": {"a\nb": name}}));
+        snapshot.artifacts.insert(
+            name.into(),
+            Artifact {
+                cid: cid.clone(),
+                bytes: 4,
+            },
+        );
+        let text = String::from_utf8(encode(&snapshot).unwrap()).unwrap();
+        let decoded = BuildSnapshot::decode(text.as_bytes(), "a/b", "o/r").unwrap();
+        assert_eq!(encode(&decoded).unwrap(), text.as_bytes());
+        let (key, artifact) = decoded.artifacts.first_key_value().unwrap();
+        for field in [*key, artifact.cid] {
+            assert!(text.as_bytes().as_ptr_range().contains(&field.as_ptr()));
+        }
+
+        let entry = format!(r#""{name}":{{"cid":"{cid}","bytes":4}}"#);
+        for bad in [
+            text.replace(&entry, &format!("{entry},{entry}")),
+            text.replace(&entry, &entry.replace(name, r"\u0030123456789abcdef.art")),
+            text.replace(&cid, &cid.replacen('b', r"\u0062", 1)),
+            text.replace(&cid, &Blake3::of(b"demo").to_string()),
+        ] {
+            assert!(BuildSnapshot::decode(bad.as_bytes(), "a/b", "o/r").is_err());
         }
     }
 
@@ -581,13 +651,14 @@ mod tests {
         let dst = tmp.path().join(&name);
         fs::write(&src, bytes).unwrap();
         let (cid, len) = blobs::hash_artifact(&name, &src).unwrap();
+        let text = cid.to_string();
         let mut artifact = Artifact {
-            cid: cid.to_string(),
+            cid: text.as_str(),
             bytes: len,
         };
         let staging =
             outputs::Staging::plain(tmp.path().to_owned(), pool::blobs(kv, "a/b").unwrap());
-        let place = |a: &Artifact| materialize(&staging, tmp.path(), &name, a);
+        let place = |a: &Artifact<&str>| materialize(&staging, tmp.path(), &name, a);
         assert!(place(&artifact).unwrap() == Placement::Missing);
         blobs.put_file(&cid, &src).unwrap();
         artifact.bytes += 1;
