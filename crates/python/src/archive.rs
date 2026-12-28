@@ -2,7 +2,7 @@
 
 use std::{
     fs::{File, Metadata},
-    io::{BufReader, ErrorKind},
+    io::{BufReader, BufWriter, ErrorKind},
     path::PathBuf,
     sync::Arc,
 };
@@ -221,7 +221,10 @@ impl ArchiveCodec {
                 .parent()
                 .ok_or_else(|| fail("missing destination directory"))?;
             let file = NamedTempFile::new_in(parent)?;
-            CarV2Writer::new(file, &[root], &options).map_err(|e| match e {
+            // Batch small sections, but never reserve a whole large chunk.
+            let capacity = max_bytes.min(128 << 10) as usize;
+            let output = BufWriter::with_capacity(capacity, file);
+            CarV2Writer::new(output, &[root], &options).map_err(|e| match e {
                 Error::Limit { .. } => fail(format!("block {}: {e}", first.inner)),
                 _ => archive_error(e),
             })
@@ -253,6 +256,8 @@ impl ArchiveCodec {
             writer
                 .finish()
                 .map_err(archive_error)?
+                .into_inner()
+                .map_err(|e| PyErr::from(e.into_error()))?
                 .persist(path)
                 .map_err(|e| PyErr::from(e.error))
         })?;

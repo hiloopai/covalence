@@ -1,7 +1,10 @@
 """Single-root CARv2 wire compatibility and streaming failure boundaries."""
 
 import os
+import subprocess
+import sys
 from itertools import chain
+from pathlib import Path
 
 import pytest
 from covalence import ArchiveCodec, Cid, IntegrityError, Value
@@ -102,6 +105,49 @@ def test_empty_and_failed_writes_preserve_destination(tmp_path):
 
     with pytest.raises(RuntimeError, match="source failed"):
         write(path, broken())
+    assert path.read_bytes() == b"keep"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_buffered_sections_and_large_block(tmp_path: Path) -> None:
+    path = tmp_path / "chunk"
+    small = b"a" * 8192
+    large = b"b" * (256 << 10)
+    blocks = [(Cid.of(small), small)] * 20 + [(Cid.of(large), large), RAW]
+    limits = {"max_bytes": 1 << 20, "max_blocks": len(blocks)}
+    assert write(path, blocks, **limits) == ([cid for cid, _ in blocks], None)
+    assert list(read(path, **limits)) == blocks
+
+    # The temporary file already contains complete sections when the last one fails.
+    previous = path.read_bytes()
+    with pytest.raises(IntegrityError):
+        write(path, [*blocks[:-1], (RAW[0], b"bad")], **limits)
+    assert path.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux file size limits")
+def test_failed_final_flush_preserves_destination(tmp_path: Path) -> None:
+    path = tmp_path / "chunk"
+    path.write_bytes(b"keep")
+    # Limit only the child: the section fits in memory but not in the file.
+    script = """
+import resource
+import signal
+from covalence import ArchiveCodec, Cid
+
+data = b"x" * 8192
+cid = Cid.of(data)
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+try:
+    ArchiveCodec.write_chunk("chunk", cid, iter([(cid, data)]), max_bytes=65536, max_blocks=1)
+except OSError:
+    pass
+else:
+    raise AssertionError("expected a write error")
+"""
+    subprocess.run([sys.executable, "-I", "-c", script], cwd=tmp_path, check=True)
     assert path.read_bytes() == b"keep"
     assert list(tmp_path.iterdir()) == [path]
 
