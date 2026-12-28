@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- `cov-lake-cache get` and `build` can fetch up to seven missing files of
+  one non-archive output in parallel from S3, up from two. This reduces
+  round trips on the critical path but can use more CPU and memory.
 - `cov-lake-cache put` now checks up to 64 revision-map artifacts at once
   in S3 by default (`--head-workers`), without increasing concurrent uploads.
   `put --seed` uses faster Zstandard compression for new seed chunks, which

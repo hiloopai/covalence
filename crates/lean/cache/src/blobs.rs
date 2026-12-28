@@ -185,22 +185,23 @@ impl Blobs {
         self.read_to(cid, writer, None)
     }
 
-    /// A pair splits the socket's range budget until either transfer finishes.
+    /// Use one range per reader in a batch. Only the last reader can
+    /// use the socket's normal multipart parallelism.
     pub fn read_to(
         &self,
         cid: &Sha256,
         writer: &mut dyn Write,
-        pair: Option<(&covalence_kv_s3::S3Kv, &std::sync::atomic::AtomicBool)>,
+        batch: Option<(&covalence_kv_s3::S3Kv, &std::sync::atomic::AtomicUsize)>,
     ) -> Result<Option<u64>> {
         let key = self.key(cid);
         decode_checked(cid, writer, |stored| {
-            match pair {
-                Some((kv, shared)) => {
+            match batch {
+                Some((kv, readers)) => {
                     use std::sync::atomic::Ordering;
                     let result = kv.get_to_serial_while(key.as_bytes(), stored, || {
-                        shared.load(Ordering::Acquire)
+                        readers.load(Ordering::Relaxed) > 1
                     });
-                    shared.store(false, Ordering::Release);
+                    readers.fetch_sub(1, Ordering::Relaxed);
                     result.map_err(Into::into)
                 }
                 None => self.kv.get_to(key.as_bytes(), stored),

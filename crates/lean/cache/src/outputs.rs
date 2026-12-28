@@ -470,7 +470,7 @@ fn serve(
         crate::archives::validate_input(&bytes, name, input)?;
         archives.insert(name, bytes);
     }
-    let stage = |(name, cid): (&String, &String), pair: Option<(&_, &_)>| -> Result<_> {
+    let stage = |(name, cid): (&String, &String), batch: Option<(&_, &_)>| -> Result<_> {
         let cid: Sha256 = cid
             .parse()
             .map_err(|_| invalid(format!("output {key} names an invalid CID")))?;
@@ -479,7 +479,7 @@ fn serve(
             pending
                 .write_all(bytes)
                 .operation("stage checked archive")?;
-        } else if crate::demand::body(|| blobs.read_to(&cid, &mut pending, pair))?.is_none() {
+        } else if crate::demand::body(|| blobs.read_to(&cid, &mut pending, batch))?.is_none() {
             // Expired before its entry: a miss, and Lake builds.
             return Ok(None);
         }
@@ -508,39 +508,58 @@ fn serve(
         Ok(true)
     };
 
-    let serial = |file: (&String, &String)| install(file.0, stage(file, None)?);
     let mut local = 0;
-    let mut missing = entry.artifacts.iter().filter(|(name, _)| {
-        let present = artifacts.join(name).is_file();
-        local += usize::from(present);
-        !present
-    });
+    let mut missing = entry
+        .artifacts
+        .iter()
+        .filter(|(name, _)| {
+            let present = artifacts.join(name).is_file();
+            local += usize::from(present);
+            !present
+        })
+        .peekable();
     while let Some(first) = missing.next() {
-        // Use a spare reader without waiting. Stage at most one missing
-        // plain constituent ahead, place in the original order,
-        // and join even on expiry or failure. Archives stay entirely serial.
-        if archives.is_empty()
+        // Only plain socket hits can read ahead. Keep archive and offline
+        // handling serial, including validation before the first install.
+        let complete = if archives.is_empty()
             && let Pool::Socket(socket) = pool
-            && let Some(_slot) = PairSlot::try_acquire()
-            && let Some(second) = missing.next()
+            && missing.peek().is_some()
         {
-            // Split this request's two-range budget; never nest parallel reads.
-            let shared = std::sync::atomic::AtomicBool::new(true);
-            let pair = Some((socket.kv.as_ref(), &shared));
-            let complete = std::thread::scope(|scope| -> Result<bool> {
-                let Ok(next) =
-                    std::thread::Builder::new().spawn_scoped(scope, || stage(second, pair))
-                else {
-                    return Ok(serial(first)? && serial(second)?);
-                };
-                let head = install(first.0, stage(first, pair)?)?;
-                let tail = next.join().unwrap_or(Err(Error::Worker));
-                Ok(head && install(second.0, tail?)?)
-            })?;
-            if !complete {
-                return Ok(false);
-            }
-        } else if !serial(first)? {
+            // Count the caller first. No helper can become the last reader
+            // and start parallel ranges while we are still adding helpers.
+            let readers = AtomicUsize::new(1);
+            let batch = Some((socket.kv.as_ref(), &readers));
+            std::thread::scope(|scope| -> Result<bool> {
+                let mut helpers = Vec::new();
+                while helpers.len() < READ_AHEAD
+                    && let Some(&file) = missing.peek()
+                    && let Some(slot) = ReaderSlot::try_acquire()
+                {
+                    readers.fetch_add(1, Ordering::Relaxed);
+                    let Ok(worker) =
+                        std::thread::Builder::new().spawn_scoped(scope, move || stage(file, batch))
+                    else {
+                        readers.fetch_sub(1, Ordering::Relaxed);
+                        break;
+                    };
+                    missing.next();
+                    helpers.push((slot, file.0, worker));
+                }
+                // Join even after an error, but install only the verified
+                // prefix in order. A failed spawn left its file for later.
+                let mut result = stage(first, batch).and_then(|file| install(first.0, file));
+                for (_slot, name, worker) in helpers {
+                    let staged = worker.join().unwrap_or(Err(Error::Worker));
+                    if let Ok(true) = result {
+                        result = staged.and_then(|file| install(name, file));
+                    }
+                }
+                result
+            })?
+        } else {
+            install(first.0, stage(first, None)?)?
+        };
+        if !complete {
             return Ok(false);
         }
     }
@@ -605,25 +624,28 @@ struct Answer {
 
 static SERVICE: Mutex<Option<&'static Service>> = Mutex::new(None);
 
-// Held until the scoped reader joins, including on failure.
-static PAIRS: AtomicUsize = AtomicUsize::new(0);
+// One wave fits a module's three olean parts, ilean, IR signature, IR and C.
+const READ_AHEAD: usize = 6;
+// Limit extra single-range readers across the process, not per Lake job.
+const MAX_HELPERS: usize = 32;
+static HELPERS: AtomicUsize = AtomicUsize::new(0);
 
-struct PairSlot;
+struct ReaderSlot;
 
-impl PairSlot {
+impl ReaderSlot {
     fn try_acquire() -> Option<Self> {
-        PAIRS
+        HELPERS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < storage::WORKERS / 2).then_some(n + 1)
+                (n < MAX_HELPERS).then_some(n + 1)
             })
             .ok()
             .map(|_| Self)
     }
 }
 
-impl Drop for PairSlot {
+impl Drop for ReaderSlot {
     fn drop(&mut self) {
-        PAIRS.fetch_sub(1, Ordering::Relaxed);
+        HELPERS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1353,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn socket_pairs_install_in_order_and_only_complete_records() {
+    fn socket_batches_install_in_order_and_only_complete_records() {
         use covalence_kv_s3::{Credentials, S3Kv};
         let bucket = tempfile::tempdir().unwrap();
         let server = support::Server::new(bucket.path());
@@ -1374,7 +1396,8 @@ mod tests {
         let input = "0123456789abcdef";
         let key = key("test", "demo", input).unwrap();
         let mut files = BTreeMap::new();
-        for bytes in [b"a", b"b", b"c"] {
+        for byte in 0..(2 * READ_AHEAD + 2) {
+            let bytes = &byte.to_le_bytes();
             let name = format!("{:016x}.art", crate::lake_hash::of(bytes));
             let path = dir.path().join(&name);
             fs::write(&path, bytes).unwrap();
@@ -1407,15 +1430,15 @@ mod tests {
         let missing = crate::blobs::cid(&[0; 32]).unwrap();
         expired.insert(names[0].clone(), missing.to_string());
         // Retain every successful claim until all competing callers return.
-        let attempts: Vec<_> = (0..storage::WORKERS)
-            .map(|_| std::thread::spawn(PairSlot::try_acquire))
+        let attempts: Vec<_> = (0..MAX_HELPERS * 2)
+            .map(|_| std::thread::spawn(ReaderSlot::try_acquire))
             .collect();
         let mut busy: Vec<_> = attempts
             .into_iter()
             .filter_map(|attempt| attempt.join().unwrap())
             .collect();
-        assert_eq!(busy.len(), storage::WORKERS / 2);
-        let requests = vec![socket.clone(); storage::WORKERS / 2];
+        assert_eq!(busy.len(), MAX_HELPERS);
+        let requests = vec![socket.clone(); MAX_HELPERS];
         // No spare slot: an early miss must still read no second file.
         assert!(!take(expired).unwrap());
         let reads = || server.reads.lock().unwrap().len();
@@ -1424,10 +1447,14 @@ mod tests {
         drop(busy.pop());
         assert!(!read().unwrap());
         assert_eq!(reads(), 2 + 3); // record and both bodies
-        // The miss released the slot. A quiet socket can pair again.
+        // The miss released the slot. Even an idle socket stages at most
+        // one module's worth of files ahead, not the whole record.
+        assert!(ReaderSlot::try_acquire().is_some());
         drop(requests);
+        drop(busy);
         assert!(!read().unwrap());
-        assert_eq!(reads(), 2 + 3 + 3);
+        assert_eq!(reads(), 2 + 3 + 2 + READ_AHEAD);
+        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
         assert!(!output.exists());
         assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 0);
         // Valid CID, wrong Lake filename on the helper. Only the verified
@@ -1438,9 +1465,27 @@ mod tests {
         assert!(!output.exists());
         assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 1);
         assert!(artifacts.path().join(&names[0]).is_file());
-        assert!(PairSlot::try_acquire().is_some());
+        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
+        // Skip local holes in a batch. A later expiry keeps the verified
+        // prefix and the existing file but not the successful helpers past it.
+        let warm = &names[3];
+        fs::hard_link(dir.path().join(warm), artifacts.path().join(warm)).unwrap();
+        let mut expired = files.clone();
+        expired.insert(names[5].clone(), missing.to_string());
+        let before = reads();
+        assert!(!take(expired).unwrap());
+        assert_eq!(reads() - before, 2 + READ_AHEAD);
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 5);
+        for name in &names[..5] {
+            assert!(artifacts.path().join(name).is_file());
+        }
+        // A successful retry crosses the batch boundary and fetches only
+        // what the previous attempts left missing.
+        let before = reads();
         assert!(take(files).unwrap());
-        assert!(PairSlot::try_acquire().is_some());
+        assert_eq!(reads() - before, 1 + names.len() - 5);
+        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
         assert_eq!(fs::read(&output).unwrap(), encode(&record).unwrap());
         assert_eq!(server.conditional_writes.lock().unwrap().len(), names.len());
         server

@@ -69,6 +69,19 @@ including reads still open. `elapsed_ms` starts at socket server startup.
 Only `Lake cache: demand v1` is a final summary. Neither line covers seed
 downloads, upstream transfers or silent local hits.
 
+Lake's `Fetched` steps do not count these reads. A single lookup by input
+hash can install a record and all its files before Lake checks for missing
+artifacts. Use `lookups` for output requests, `gets` for artifact reads
+(not individual S3 ranges or retries), and `bytes` for decoded file sizes.
+
+For an output without archives, the socket service can read up to seven
+missing files at once. The process allows 32 extra readers. If all are
+busy, a request reads the next file itself instead of waiting. Each reader
+fetches one range at a time until it is the last in its batch. A missing
+file can cost up to six extra reads. Verified files are installed in order
+before the record appears. Local pools and records with archives still
+use serial reads within each record.
+
 A repository can hold several Lake workspaces. One below the repository's
 root, such as `projects/smt-axioms`, keeps its revision maps, module indexes
 and seeds under `<owner>/<repo>/<folder>` instead of `<owner>/<repo>`, so a
@@ -475,9 +488,9 @@ artifacts named by the maps it installed and passes requests for other
 services, such as Mathlib's cache, to `curl` unchanged, except beside a local
 pool.
 
-Sixteen file transfers run at once, with at most two 8 MiB parts each. Upload
-payload buffers are limited to 256 MiB. Native Lake can use additional memory
-while validating and unpacking.
+Up to sixteen files upload at once, with at most two 8 MiB parts each.
+Upload payload buffers are limited to 256 MiB. Native Lake can use additional
+memory while validating and unpacking.
 
 `--root` and `--record` select a project and record directory. `LAKE` selects the Lake executable. Installation should use
 a pinned prebuilt binary; compiling the storage SDK in every proof CI run
