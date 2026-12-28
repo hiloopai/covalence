@@ -568,9 +568,7 @@ impl Project {
             }
             run("Lake build", command.args(targets))?;
             let artifacts = self.cache_dir()?.join("artifacts");
-            add_traced_outputs(&mapping, &build, &artifacts)?;
-            check_archive_rows(&mapping, &build, &artifacts)?;
-            Index::record(&build, &mapping)?.save(&self.modules(&package.name))?;
+            record_outputs(&mapping, &build, &artifacts)?.save(&self.modules(&package.name))?;
             recorded.insert(package.name.clone(), digest(&mapping)?);
         }
         self.clean()?;
@@ -579,7 +577,7 @@ impl Project {
         }
         let artifacts = self.cache_dir()?.join("artifacts");
         for package in recorded.keys().filter(|package| !pooled.contains(*package)) {
-            mapping::artifacts(&self.mapping(package), &artifacts)?;
+            mapping::check_artifacts(&self.mapping(package), &artifacts)?;
         }
         if let Some(change) = crate::builds::changed(self)? {
             println!("Lake cache: no build manifest: {change} differs from the commit");
@@ -684,45 +682,71 @@ impl Project {
     }
 }
 
-/// Add to the Lake mapping at `mapping` the single-artifact outputs that the
-/// traces under a package's `build` folder record and the mapping lacks.
-///
-/// Lake's `-o` leaves out the platform-dependent outputs, such as the native
-/// objects an executable links, of a package that sets `platformIndependent`,
-/// as Mathlib and Aesop do; every later build then compiles them again. The
-/// pool is per platform, so they belong in its maps. Each output's trace,
-/// beside it, names its input hash and artifact; only artifacts in Lake's
-/// cache in `artifacts` are added, as `-o` adds only cached outputs.
-fn add_traced_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<usize> {
+/// Reconcile Lake's mapping and index its final inputs in one trace walk.
+/// `-o` omits native outputs of platform-independent packages. Add those
+/// present in the cache, and check archives against module traces before
+/// deciding which inputs the index can advertise.
+fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Index> {
+    use serde_json::Value;
+
     let mut rows = mapping::rows(mapping)?
         .into_iter()
         .map(|(input, (output, _))| (input, output))
         .collect::<BTreeMap<_, _>>();
-    let mut added = 0;
-    for trace in files(build, "trace")? {
-        let bytes = fs::read(&trace).operation(format!("read {}", trace.display()))?;
-        // Old trace stubs and outputs of several files carry no single artifact.
-        let Ok(trace) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let original = rows.len();
+    let mut traced = BTreeMap::new();
+    let mut index = Index::default();
+    // Index::record starts inside these roots, while the full walk never
+    // descends through symlinks. Keep that behavior for linked roots.
+    let mut reindex =
+        ["lib", "lib/lean", "ir"]
+            .iter()
+            .any(|dir| match build.join(dir).symlink_metadata() {
+                Ok(meta) => !meta.is_dir(),
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            });
+    for path in files(build, "trace")? {
+        let bytes = fs::read(&path).operation(format!("read {}", path.display()))?;
+        let Ok(Value::Object(mut trace)) = serde_json::from_slice(&bytes) else {
             continue;
         };
-        let (Some(input), Some(name)) = (trace["depHash"].as_str(), trace["outputs"].as_str())
-        else {
+        let Some(Value::String(input)) = trace.remove("depHash") else {
             continue;
         };
-        if !mapping::hex(input, 16)
-            || !mapping::artifact_name(name)
-            || rows.contains_key(input)
-            || !artifacts.join(name).is_file()
-        {
-            continue;
+        if let Some(name) = Index::trace_name(build, &path) {
+            // Ambiguous names need the indexer's original traversal order.
+            reindex |= index.modules.insert(name, input.clone()).is_some();
         }
-        rows.insert(input.to_owned(), serde_json::Value::from(name).to_string());
-        added += 1;
+        match trace.remove("outputs") {
+            Some(Value::String(name))
+                if mapping::hex(&input, 16)
+                    && mapping::artifact_name(&name)
+                    && !rows.contains_key(&input)
+                    && artifacts.join(&name).is_file() =>
+            {
+                rows.insert(input, Value::String(name).to_string());
+            }
+            // Only a string descriptor can be an archive. An absent row
+            // might still be added by another trace for the same input.
+            Some(Value::Object(mut outputs))
+                if rows.get(&input).is_none_or(|row| row.starts_with('"')) =>
+            {
+                outputs.remove("l");
+                traced.insert(input, outputs);
+            }
+            _ => {}
+        }
     }
-    if added > 0 {
+    let added = original != rows.len();
+    let repaired = check_archive_rows(&mut rows, traced, artifacts)?;
+    if added || repaired {
         mapping::write(mapping, &rows)?;
     }
-    Ok(added)
+    if reindex {
+        return Index::record(build, mapping);
+    }
+    index.modules.retain(|_, input| rows.contains_key(input));
+    Ok(index)
 }
 
 /// Hold every archive Lake recorded to the outputs its module's trace names.
@@ -733,40 +757,27 @@ fn add_traced_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<
 /// whose archive holds other outputs than the trace for its input takes the
 /// trace's outputs instead, or is left out when they are not all in Lake's
 /// cache; a row without such a trace stays.
-fn check_archive_rows(mapping: &Path, build: &Path, artifacts: &Path) -> Result<()> {
-    let mut traced = BTreeMap::new();
-    for trace in files(build, "trace")? {
-        let bytes = fs::read(&trace).operation(format!("read {}", trace.display()))?;
-        let Ok(trace) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let (Some(input), serde_json::Value::Object(mut outputs)) =
-            (trace["depHash"].as_str(), trace["outputs"].clone())
-        else {
-            continue;
-        };
-        outputs.remove("l");
-        traced.insert(input.to_owned(), outputs);
-    }
-    let mut rows = BTreeMap::new();
+fn check_archive_rows(
+    rows: &mut BTreeMap<String, String>,
+    traced: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    artifacts: &Path,
+) -> Result<bool> {
     let (mut replaced, mut dropped) = (0, 0);
-    for (input, (output, _)) in mapping::rows(mapping)? {
-        let archive = serde_json::from_str::<serde_json::Value>(&output)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .filter(|name| name.ends_with(".ltar"));
-        let (Some(archive), Some(expected)) = (archive, traced.get(&input)) else {
-            rows.insert(input, output);
+    for (input, expected) in traced {
+        let Some(archive) = rows
+            .get(&input)
+            .and_then(|output| serde_json::from_str::<String>(output).ok())
+            .filter(|name| name.ends_with(".ltar"))
+        else {
             continue;
         };
         let held = fs::read(artifacts.join(&archive))
             .ok()
             .and_then(|bytes| crate::archives::outputs(&bytes, &archive).ok());
-        if held.as_ref() == Some(expected) {
-            rows.insert(input, output);
+        if held.as_ref() == Some(&expected) {
             continue;
         }
-        let expected = serde_json::Value::Object(expected.clone());
+        let expected = serde_json::Value::Object(expected);
         if mapping::names(&expected)?
             .iter()
             .all(|name| artifacts.join(name).is_file())
@@ -774,6 +785,7 @@ fn check_archive_rows(mapping: &Path, build: &Path, artifacts: &Path) -> Result<
             rows.insert(input, expected.to_string());
             replaced += 1;
         } else {
+            rows.remove(&input);
             dropped += 1;
         }
     }
@@ -782,9 +794,8 @@ fn check_archive_rows(mapping: &Path, build: &Path, artifacts: &Path) -> Result<
             "Lake cache: {} recorded archives held other outputs than their module's trace: {replaced} take the trace's outputs, {dropped} are left out",
             replaced + dropped
         );
-        mapping::write(mapping, &rows)?;
     }
-    Ok(())
+    Ok(replaced + dropped > 0)
 }
 
 /// The files with `extension` under `directory`, if it exists.
@@ -804,15 +815,17 @@ pub(crate) fn files(directory: &Path, extension: &str) -> Result<Vec<PathBuf>> {
         };
         for entry in entries {
             let entry = entry.operation("read build folder")?;
-            let path = entry.path();
             if entry
                 .file_type()
                 .operation("read build entry type")?
                 .is_dir()
             {
-                pending.push(path);
-            } else if path.extension().is_some_and(|found| found == extension) {
-                found.push(path);
+                pending.push(entry.path());
+            } else if Path::new(&entry.file_name())
+                .extension()
+                .is_some_and(|found| found == extension)
+            {
+                found.push(entry.path());
             }
         }
     }
@@ -916,21 +929,131 @@ mod tests {
         };
         trace("A.trace", "00000000000000aa", &traced);
         trace("B.trace", "00000000000000bb", &held);
+        // No valid substitute for C's stale archive; neither the mapping nor
+        // the index may advertise it. An unrelated trace cannot add a row.
+        trace(
+            "C.trace",
+            "00000000000000cc",
+            &serde_json::json!({"o": ["00000000000000c1.olean"]}),
+        );
+        trace("D.trace", "00000000000000dd", &held);
         let mapping = dir.path().join("p.jsonl");
         fs::write(
             &mapping,
             format!(
-                "\"2026-03-17\"\n[\"00000000000000aa\",\"{archive}\"]\n[\"00000000000000bb\",\"{archive}\"]\n"
+                "\"2026-03-17\"\n[\"00000000000000aa\",\"{archive}\"]\n[\"00000000000000bb\",\"{archive}\"]\n[\"00000000000000cc\",\"{archive}\"]\n"
             ),
         )
         .unwrap();
-        check_archive_rows(&mapping, &build, &artifacts).unwrap();
+        let index = record_outputs(&mapping, &build, &artifacts).unwrap();
+        assert_eq!(
+            index.modules,
+            Index::record(&build, &mapping).unwrap().modules
+        );
         let rows = mapping::rows(&mapping).unwrap();
         let output =
             |input: &str| -> serde_json::Value { serde_json::from_str(&rows[input].0).unwrap() };
         assert_eq!(output("00000000000000aa"), traced);
         // An archive that holds what its trace names stays.
         assert_eq!(output("00000000000000bb"), serde_json::json!(archive));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(index.modules.len(), 2);
+        assert!(!index.modules.contains_key("C"));
+        assert!(!index.modules.contains_key("D"));
+    }
+
+    #[test]
+    fn newly_added_archives_are_checked_even_outside_the_module_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir_all(build.join("lib/lean")).unwrap();
+        fs::create_dir_all(&artifacts).unwrap();
+        let mapping = dir.path().join("p.jsonl");
+        fs::write(&mapping, "\"2026-03-17\"\n").unwrap();
+        fs::write(artifacts.join("0000000000000001.ltar"), "bad").unwrap();
+        fs::write(
+            build.join("outside.trace"),
+            r#"{"depHash":"00000000000000aa","outputs":"0000000000000001.ltar"}"#,
+        )
+        .unwrap();
+        let trace = build.join("lib/lean/A.trace");
+        fs::write(
+            &trace,
+            r#"{"depHash":"00000000000000aa","outputs":{"o":["../escape"]}}"#,
+        )
+        .unwrap();
+        assert!(record_outputs(&mapping, &build, &artifacts).is_err());
+        fs::write(
+            &trace,
+            r#"{"depHash":"00000000000000aa","outputs":{"o":["0000000000000002.olean"]}}"#,
+        )
+        .unwrap();
+        let index = record_outputs(&mapping, &build, &artifacts).unwrap();
+        assert!(index.modules.is_empty());
+        assert!(mapping::rows(&mapping).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_and_facet_sharing_an_index_key_keep_recorded_inputs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        fs::create_dir_all(build.join("lib/lean")).unwrap();
+        fs::create_dir_all(build.join("ir")).unwrap();
+        fs::write(
+            build.join("lib/lean/A:c.trace"),
+            r#"{"depHash":"00000000000000aa"}"#,
+        )
+        .unwrap();
+        fs::write(
+            build.join("ir/A.c.trace"),
+            r#"{"depHash":"00000000000000bb"}"#,
+        )
+        .unwrap();
+        let mapping = dir.path().join("p.jsonl");
+        for (rows, expected) in [
+            ("[\"00000000000000aa\",null]\n", "00000000000000aa"),
+            (
+                "[\"00000000000000aa\",null]\n[\"00000000000000bb\",null]\n",
+                "00000000000000bb",
+            ),
+        ] {
+            fs::write(&mapping, format!("\"2026-03-17\"\n{rows}")).unwrap();
+            let index = record_outputs(&mapping, &build, dir.path()).unwrap();
+            assert_eq!(index.modules["A:c"], expected);
+            assert_eq!(
+                index.modules,
+                Index::record(&build, &mapping).unwrap().modules
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_trace_root_only_contributes_to_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(build.join("lib")).unwrap();
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&linked, build.join("lib/lean")).unwrap();
+        let mapping = dir.path().join("p.jsonl");
+        let rows = "\"2026-03-17\"\n[\"00000000000000aa\",null]\n";
+        fs::write(&mapping, rows).unwrap();
+        fs::write(linked.join("A.trace"), r#"{"depHash":"00000000000000aa"}"#).unwrap();
+        fs::write(
+            linked.join("B.trace"),
+            r#"{"depHash":"00000000000000bb","outputs":"0000000000000001.o"}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("0000000000000001.o"), "native").unwrap();
+        let index = record_outputs(&mapping, &build, dir.path()).unwrap();
+        assert_eq!(
+            index.modules,
+            BTreeMap::from([("A".into(), "00000000000000aa".into())])
+        );
+        assert_eq!(fs::read_to_string(mapping).unwrap(), rows);
     }
 
     #[test]
@@ -1068,7 +1191,8 @@ mod tests {
             "000000000000000c",
             r#""00000000000000c1.o""#,
         );
-        // A module, whose -o row is already there, and several files: skipped.
+        // The existing row names a corrupt archive and its replacement is
+        // missing. Drop it even though adding the native row offsets the count.
         trace(
             "lib/lean/M/A.trace",
             "000000000000000a",
@@ -1081,9 +1205,15 @@ mod tests {
             r#""00000000000000d1.o""#,
         );
         fs::write(build.join("ir/M/C.c.o.export.trace"), "12345").unwrap();
-        assert_eq!(add_traced_outputs(&mapping, &build, &artifacts).unwrap(), 1);
+        let index = record_outputs(&mapping, &build, &artifacts).unwrap();
+        assert_eq!(
+            index.modules,
+            Index::record(&build, &mapping).unwrap().modules
+        );
         let rows = mapping::rows(&mapping).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows.contains_key("000000000000000a"));
+        assert_eq!(index.modules["M.A:c.o.export"], "000000000000000c");
         assert_eq!(
             rows["000000000000000c"],
             (
@@ -1091,11 +1221,15 @@ mod tests {
                 vec!["00000000000000c1.o".to_owned()]
             )
         );
-        assert_eq!(add_traced_outputs(&mapping, &build, &artifacts).unwrap(), 0);
-        assert_eq!(
-            add_traced_outputs(&mapping, &dir.path().join("absent"), &artifacts).unwrap(),
-            0
+        let again = record_outputs(&mapping, &build, &artifacts).unwrap();
+        assert_eq!(again.modules, index.modules);
+        assert!(
+            record_outputs(&mapping, &dir.path().join("absent"), &artifacts)
+                .unwrap()
+                .modules
+                .is_empty()
         );
+        assert_eq!(mapping::rows(&mapping).unwrap(), rows);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use serde_json::Value;
@@ -130,13 +130,13 @@ pub(crate) fn write<'a>(
     crate::atomic::write(path, text, "write Lake mapping")
 }
 
-/// The artifact files a Lake mapping names, which must exist in `directory`.
-pub(crate) fn artifacts(mapping: &Path, directory: &Path) -> Result<BTreeMap<String, PathBuf>> {
+/// Check that every artifact the final mapping names is a file in `directory`.
+pub(crate) fn check_artifacts(mapping: &Path, directory: &Path) -> Result<()> {
     rows(mapping)?
         .into_values()
         .flat_map(|(_, names)| names)
-        .map(|name| {
-            let path = directory.join(&name);
+        .try_for_each(|name| {
+            let path = directory.join(name);
             if !path
                 .metadata()
                 .operation(format!("read artifact {}", path.display()))?
@@ -144,9 +144,8 @@ pub(crate) fn artifacts(mapping: &Path, directory: &Path) -> Result<BTreeMap<Str
             {
                 return Err(invalid("artifact is not a file"));
             }
-            Ok((name, path))
+            Ok(())
         })
-        .collect()
 }
 
 #[cfg(test)]
@@ -161,10 +160,14 @@ mod tests {
         fs::write(dir.path().join("0000000000000002.ltar"), b"y").unwrap();
         let mapping = dir.path().join("map");
         fs::write(&mapping, "\"2026-03-17\"\n[\"0000000000000000\",{\"metadata\":true,\"nested\":[null,1,\"0000000000000002.ltar\",\"0000000000000002.other\"]}]\n").unwrap();
-        let files = artifacts(&mapping, dir.path()).unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(files.contains_key("0000000000000002.ltar"));
+        check_artifacts(&mapping, dir.path()).unwrap();
         let rows = rows(&mapping).unwrap();
+        assert_eq!(
+            rows["0000000000000000"].1,
+            ["0000000000000001.art", "0000000000000002.ltar"]
+        );
+        fs::remove_file(dir.path().join("0000000000000002.ltar")).unwrap();
+        assert!(check_artifacts(&mapping, dir.path()).is_err());
         let copy = dir.path().join("copy");
         write(
             &copy,
@@ -190,14 +193,14 @@ mod tests {
                 format!("\"2026-03-17\"\n[\"0000000000000000\",{value}]\n"),
             )
             .unwrap();
-            assert!(artifacts(&mapping, dir.path()).is_err());
+            assert!(check_artifacts(&mapping, dir.path()).is_err());
         }
         fs::write(
             &mapping,
             "\"2026-03-17\"\n[\"0000000000000000\",null]\n[\"0000000000000000\",false]\n",
         )
         .unwrap();
-        assert!(artifacts(&mapping, dir.path()).is_err());
+        assert!(check_artifacts(&mapping, dir.path()).is_err());
         for scope in ["../scope", "a//b", "a/./b", "a?secret", "a%2fb", ""] {
             assert!(segment_path(scope).is_err());
         }

@@ -56,22 +56,10 @@ impl Index {
     /// Index only traces whose inputs belong to this publication.
     pub fn traced(build: &Path, contains: impl Fn(&str) -> bool) -> Result<Self> {
         let mut modules = BTreeMap::new();
-        // A module `A.B`'s trace is `lib/lean/A/B.trace`; its native objects'
-        // are `ir/A/B.c.o.export.trace` and the like, indexed as `A.B:c.o.export`.
-        for (folder, facets) in [("lib/lean", false), ("ir", true)] {
-            let root = build.join(folder);
-            for trace in crate::project::files(&root, "trace")? {
-                let Some(relative) = trace
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(|relative| relative.with_extension("").to_str().map(str::to_owned))
-                else {
+        for folder in ["lib/lean", "ir"] {
+            for trace in crate::project::files(&build.join(folder), "trace")? {
+                let Some(name) = Self::trace_name(build, &trace) else {
                     continue;
-                };
-                let name = match relative.split_once('.') {
-                    Some((path, facet)) if facets => format!("{}:{facet}", path.replace('/', ".")),
-                    None if !facets => relative.replace('/', "."),
-                    _ => continue,
                 };
                 let bytes = fs::read(&trace).operation(format!("read {}", trace.display()))?;
                 // Traces of other files, such as old stubs, name no input.
@@ -86,6 +74,23 @@ impl Index {
             }
         }
         Ok(Self { modules })
+    }
+
+    /// The index key of a module or native facet trace, if any.
+    pub fn trace_name(build: &Path, trace: &Path) -> Option<String> {
+        let path = trace.strip_prefix(build).ok()?;
+        let (relative, facets) = match path.strip_prefix("lib/lean") {
+            Ok(path) => (path, false),
+            Err(_) => (path.strip_prefix("ir").ok()?, true),
+        };
+        // lib/lean/A/B.trace records A.B, ir/A/B.c.o.export.trace A.B:c.o.export.
+        let stem = relative.with_extension("");
+        let name = stem.to_str()?;
+        match name.split_once('.') {
+            Some((path, facet)) if facets => Some(format!("{}:{facet}", path.replace('/', "."))),
+            None if !facets => Some(name.replace('/', ".")),
+            _ => None,
+        }
     }
 
     /// The inputs of `module` and of its facets, such as its native objects.
