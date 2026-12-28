@@ -294,12 +294,16 @@ pub(crate) fn publish(
             record: record.clone(),
             artifacts,
         };
-        let (outcome, entry) = publish_entry(kv.as_ref(), &blobs, &key, input, entry, |name| {
-            if let Some(bytes) = kept.get(name) {
-                return Ok(bytes.clone());
-            }
-            fs::read(cache.join("artifacts").join(name)).operation("read output constituent")
-        })?;
+        let (outcome, entry) =
+            publish_entry(kv.as_ref(), &blobs, &key, input, entry, |name, writer| {
+                if let Some(bytes) = kept.get(name) {
+                    return writer.write_all(bytes).operation("hash output constituent");
+                }
+                let mut file = fs::File::open(cache.join("artifacts").join(name))
+                    .operation("open output constituent")?;
+                std::io::copy(&mut file, writer).operation("read output constituent")?;
+                Ok(())
+            })?;
         Ok((
             outcome,
             entry.map(|entry| Resolved {
@@ -412,7 +416,7 @@ fn publish_entry(
     key: &str,
     input: &str,
     entry: Entry,
-    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+    mut load: impl FnMut(&str, &mut dyn Write) -> Result<()>,
 ) -> Result<(Published, Option<Entry>)> {
     let candidate = normalized::entry(&entry, input, &mut load)?;
     if kv
@@ -432,18 +436,17 @@ fn publish_entry(
     let incumbent: Entry = json(&incumbent)?;
     // A constituent whose content ID equals the candidate's is the same
     // bytes, which this host already holds.
-    let existing = normalized::entry(&incumbent, input, |name| {
+    let existing = normalized::entry(&incumbent, input, |name, writer| {
         if incumbent.artifacts.get(name) == entry.artifacts.get(name) {
-            return load(name);
+            return load(name, writer);
         }
         let cid: Sha256 = incumbent.artifacts[name]
             .parse()
             .map_err(|_| invalid("incumbent output names an invalid CID"))?;
-        let mut bytes = Vec::new();
         blobs
-            .get_to(&cid, &mut bytes)?
+            .get_to(&cid, writer)?
             .ok_or_else(|| invalid(format!("incumbent constituent {name} is missing")))?;
-        Ok(bytes)
+        Ok(())
     })?;
     if candidate != existing {
         return Ok((Published::Conflict(key.to_owned()), None));
@@ -1820,14 +1823,53 @@ mod atomic_tests {
             "test/output",
             "0123456789abcdef",
             entry.clone(),
-            |name| {
-                files
+            |name, writer| {
+                let bytes = files
                     .get(name)
-                    .cloned()
-                    .ok_or_else(|| invalid("missing candidate file"))
+                    .ok_or_else(|| invalid("missing candidate file"))?;
+                writer.write_all(bytes).unwrap();
+                Ok(())
             },
         )
         .map(|(outcome, _)| outcome)
+    }
+
+    #[test]
+    fn only_a_complete_matching_stream_can_publish_an_output() {
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
+        let bytes = vec![17; 256 * 1024 + 1];
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let entry = Entry {
+            record: serde_json::json!({"data": name}),
+            artifacts: BTreeMap::from([(name, Sha256::of(&bytes).to_string())]),
+        };
+        let publish = |tail: &[u8], fail: bool| {
+            publish_entry(
+                kv.as_ref(),
+                &blobs,
+                "key",
+                "0123456789abcdef",
+                entry.clone(),
+                |_, writer| {
+                    for chunk in bytes[..bytes.len() - 1].chunks(8191) {
+                        writer.write_all(chunk).unwrap();
+                    }
+                    writer.write_all(tail).unwrap();
+                    if fail {
+                        return Err(invalid("late read failure"));
+                    }
+                    Ok(())
+                },
+            )
+        };
+        for tail in [&[][..], &[18], &[17, 0]] {
+            assert!(publish(tail, false).is_err());
+            assert!(!kv.exists(b"key").unwrap());
+        }
+        assert!(publish(&[17], true).is_err());
+        assert!(!kv.exists(b"key").unwrap());
+        assert_eq!(publish(&[17], false).unwrap().0, Published::Created);
     }
 
     #[test]

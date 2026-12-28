@@ -1,7 +1,10 @@
 //! Output equality revision 1: actual constituent bytes and module mode,
 //! independent of archive packing, routing, trace stamps and diagnostics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
 
 use covalence_lean_ltar::{Archive, Dir};
 use covalence_lib_cid::Sha256;
@@ -9,6 +12,7 @@ use serde_json::Value;
 use sha2::Digest;
 
 use super::Entry;
+use crate::blobs::{self, Hashing};
 use crate::error::{Error, Result, invalid, json};
 use crate::mapping;
 
@@ -64,7 +68,7 @@ fn module_artifact(value: &Value) -> Result<&str> {
 pub(super) fn entry(
     entry: &Entry,
     input: &str,
-    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+    mut load: impl FnMut(&str, &mut dyn Write) -> Result<()>,
 ) -> Result<Normalized> {
     let data = entry
         .record
@@ -79,9 +83,18 @@ pub(super) fn entry(
         let expected: Sha256 = entry.artifacts[&name]
             .parse()
             .map_err(|_| invalid("output names an invalid CID"))?;
-        let bytes = load(&name)?;
-        let digest = digest(&bytes)?;
-        if digest != expected.to_string() {
+        // Only archives need their bytes again for unpacking. Hash every
+        // other constituent to EOF without retaining its payload per worker.
+        let mut archive = name.ends_with(".ltar").then(Vec::new);
+        let mut sink = io::sink();
+        let writer: &mut dyn Write = match &mut archive {
+            Some(bytes) => bytes,
+            None => &mut sink,
+        };
+        let mut hashing = Hashing::new(writer);
+        load(&name, &mut hashing)?;
+        let (_, digest, _) = hashing.finish();
+        if blobs::cid(&digest)? != expected {
             return Err(invalid(format!(
                 "artifact {name} does not hash to {expected}"
             )));
@@ -89,8 +102,8 @@ pub(super) fn entry(
         files.insert(
             name[..16].to_owned(),
             File {
-                digest,
-                archive: name.ends_with(".ltar").then_some(bytes),
+                digest: expected.to_string(),
+                archive,
             },
         );
     }
@@ -328,11 +341,12 @@ mod tests {
     }
 
     fn norm(entry: &Entry, files: &BTreeMap<String, Vec<u8>>) -> Result<Normalized> {
-        super::entry(entry, "0123456789abcdef", |name| {
-            files
+        super::entry(entry, "0123456789abcdef", |name, writer| {
+            let bytes = files
                 .get(name)
-                .cloned()
-                .ok_or_else(|| invalid("missing fixture constituent"))
+                .ok_or_else(|| invalid("missing fixture constituent"))?;
+            writer.write_all(bytes).unwrap();
+            Ok(())
         })
     }
 
