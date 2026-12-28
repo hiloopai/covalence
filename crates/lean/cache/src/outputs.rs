@@ -23,6 +23,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     time::Instant,
 };
@@ -41,6 +42,7 @@ use crate::{
 };
 
 mod normalized;
+mod workers;
 
 pub(crate) fn key(scope: &str, package: &str, input: &str) -> Result<String> {
     for name in [scope, package] {
@@ -419,6 +421,50 @@ fn store_error(
     }
 }
 
+/// Immutable state shared by the readers of one output. Only the request
+/// thread installs the staged files, in order.
+struct Staging {
+    key: String,
+    artifacts: PathBuf,
+    blobs: crate::blobs::Blobs,
+    archives: BTreeMap<String, Vec<u8>>,
+}
+
+impl Staging {
+    fn stage(
+        &self,
+        name: &str,
+        cid: &str,
+        batch: Option<(&covalence_kv_s3::S3Kv, &AtomicUsize)>,
+    ) -> Result<Option<tempfile::NamedTempFile>> {
+        let cid: Sha256 = cid
+            .parse()
+            .map_err(|_| invalid(format!("output {} names an invalid CID", self.key)))?;
+        let mut pending =
+            tempfile::NamedTempFile::new_in(&self.artifacts).operation("stage artifact")?;
+        if let Some(bytes) = self.archives.get(name) {
+            pending
+                .write_all(bytes)
+                .operation("stage checked archive")?;
+        } else if crate::demand::body(|| self.blobs.read_to(&cid, &mut pending, batch))?.is_none() {
+            // Expired before its entry: a miss, and Lake builds.
+            return Ok(None);
+        }
+        let mut permissions = pending
+            .as_file()
+            .metadata()
+            .operation("read artifact permissions")?
+            .permissions();
+        permissions.set_readonly(true);
+        pending
+            .as_file()
+            .set_permissions(permissions)
+            .operation("mark artifact read-only")?;
+        crate::lake_hash::check_file(name, pending.path())?;
+        Ok(Some(pending))
+    }
+}
+
 /// Serve Lake's request for the outputs of `input`: from the pool, with each
 /// artifact the entry names placed in Lake's `artifacts` folder first,
 /// written to `path`, Lake's own outputs file for it. `false` on a miss,
@@ -468,34 +514,14 @@ fn serve(
             bytes
         };
         crate::archives::validate_input(&bytes, name, input)?;
-        archives.insert(name, bytes);
+        archives.insert(name.clone(), bytes);
     }
-    let stage = |(name, cid): (&String, &String), batch: Option<(&_, &_)>| -> Result<_> {
-        let cid: Sha256 = cid
-            .parse()
-            .map_err(|_| invalid(format!("output {key} names an invalid CID")))?;
-        let mut pending = tempfile::NamedTempFile::new_in(artifacts).operation("stage artifact")?;
-        if let Some(bytes) = archives.get(name) {
-            pending
-                .write_all(bytes)
-                .operation("stage checked archive")?;
-        } else if crate::demand::body(|| blobs.read_to(&cid, &mut pending, batch))?.is_none() {
-            // Expired before its entry: a miss, and Lake builds.
-            return Ok(None);
-        }
-        let mut permissions = pending
-            .as_file()
-            .metadata()
-            .operation("read artifact permissions")?
-            .permissions();
-        permissions.set_readonly(true);
-        pending
-            .as_file()
-            .set_permissions(permissions)
-            .operation("mark artifact read-only")?;
-        crate::lake_hash::check_file(name, pending.path())?;
-        Ok(Some(pending))
-    };
+    let staging = Arc::new(Staging {
+        key,
+        artifacts: artifacts.to_owned(),
+        blobs,
+        archives,
+    });
     let install = |name: &str, staged: Option<tempfile::NamedTempFile>| -> Result<bool> {
         let Some(pending) = staged else {
             return Ok(false);
@@ -518,46 +544,59 @@ fn serve(
             !present
         })
         .peekable();
-    while let Some(first) = missing.next() {
+    while let Some((first, first_cid)) = missing.next() {
         // Only plain socket hits can read ahead. Keep archive and offline
         // handling serial, including validation before the first install.
-        let complete = if archives.is_empty()
+        let complete = if staging.archives.is_empty()
             && let Pool::Socket(socket) = pool
             && missing.peek().is_some()
         {
             // Count the caller first. No helper can become the last reader
             // and start parallel ranges while we are still adding helpers.
-            let readers = AtomicUsize::new(1);
-            let batch = Some((socket.kv.as_ref(), &readers));
-            std::thread::scope(|scope| -> Result<bool> {
-                let mut helpers = Vec::new();
-                while helpers.len() < READ_AHEAD
-                    && let Some(&file) = missing.peek()
-                    && let Some(slot) = ReaderSlot::try_acquire()
+            let readers = Arc::new(AtomicUsize::new(1));
+            let mut helpers = Vec::new();
+            while helpers.len() < READ_AHEAD
+                && let Some(&(name, cid)) = missing.peek()
+                && let Some(slot) = ReaderSlot::try_acquire()
+            {
+                readers.fetch_add(1, Ordering::Relaxed);
+                let (send, worker) = mpsc::sync_channel(1);
+                let staging = staging.clone();
+                let active = readers.clone();
+                let kv = socket.kv.clone();
+                let file = name.clone();
+                let cid = cid.clone();
+                if workers::dispatch(move || {
+                    let result = staging.stage(&file, &cid, Some((&kv, &active)));
+                    // Keep the slot until the caller takes this result,
+                    // even if a slower, earlier file is still in flight.
+                    let _ = send.send((slot, result));
+                })
+                .is_err()
                 {
-                    readers.fetch_add(1, Ordering::Relaxed);
-                    let Ok(worker) =
-                        std::thread::Builder::new().spawn_scoped(scope, move || stage(file, batch))
-                    else {
-                        readers.fetch_sub(1, Ordering::Relaxed);
-                        break;
+                    readers.fetch_sub(1, Ordering::Relaxed);
+                    break;
+                }
+                missing.next();
+                helpers.push((name, worker));
+            }
+            // Drain even after an error, but install only the verified
+            // prefix in order. A failed spawn left its file for later.
+            let mut result = staging
+                .stage(first, first_cid, Some((&socket.kv, &readers)))
+                .and_then(|file| install(first, file));
+            for (name, worker) in helpers {
+                let staged = worker.recv();
+                if let Ok(true) = result {
+                    result = match staged {
+                        Ok((_slot, file)) => file.and_then(|file| install(name, file)),
+                        Err(_) => Err(Error::Worker),
                     };
-                    missing.next();
-                    helpers.push((slot, file.0, worker));
                 }
-                // Join even after an error, but install only the verified
-                // prefix in order. A failed spawn left its file for later.
-                let mut result = stage(first, batch).and_then(|file| install(first.0, file));
-                for (_slot, name, worker) in helpers {
-                    let staged = worker.join().unwrap_or(Err(Error::Worker));
-                    if let Ok(true) = result {
-                        result = staged.and_then(|file| install(name, file));
-                    }
-                }
-                result
-            })?
+            }
+            result?
         } else {
-            install(first.0, stage(first, None)?)?
+            install(first, staging.stage(first, first_cid, None)?)?
         };
         if !complete {
             return Ok(false);
@@ -705,7 +744,9 @@ impl Service {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let socket = started.requests.clone();
-                std::thread::spawn(move || started.answer(stream, &socket));
+                if let Err(error) = workers::dispatch(move || started.answer(stream, &socket)) {
+                    eprintln!("Lake cache: start a Lake request: {error}");
+                }
             }
         });
         *service = Some(started);

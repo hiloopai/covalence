@@ -76,7 +76,8 @@ artifacts. Use `lookups` for output requests, `gets` for artifact reads
 
 For an output without archives, the socket service can read up to seven
 missing files at once. The process allows 32 extra readers. If all are
-busy, a request reads the next file itself instead of waiting. Each reader
+busy, a request reads the next file itself instead of waiting. The service
+reuses up to 32 idle threads across requests and file reads. Each reader
 fetches one range at a time until it is the last in its batch. A missing
 file can cost up to six extra reads. Verified files are installed in order
 before the record appears. Local pools and records with archives still
