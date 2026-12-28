@@ -1,6 +1,7 @@
 //! One immutable batch of by-input outputs. The workspace pointer is a hint,
 //! never evidence that a revision built successfully.
 
+mod flat;
 mod packs;
 
 use std::{
@@ -17,7 +18,8 @@ use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
 use covalence_lib_data::Bytes;
 use covalence_lib_serde::{Deserialize, Serialize};
-use serde_json::Value;
+
+use flat::{FlatMap, Record};
 
 use crate::{
     blobs, demand,
@@ -45,14 +47,14 @@ struct BuildSnapshot<S: Ord = String> {
     scope: String,
     workspace: String,
     packages: BTreeMap<String, PackageOutputs>,
-    artifacts: BTreeMap<S, Artifact<S>>,
+    artifacts: FlatMap<S, Artifact<S>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
 struct PackageOutputs {
     index: modules::Index,
-    records: BTreeMap<String, Value>,
+    records: BTreeMap<String, Record>,
 }
 
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
@@ -138,12 +140,13 @@ impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
         if self.format != VERSION || self.scope != scope || self.workspace != workspace {
             return Err(invalid("incompatible build snapshot"));
         }
-        // Remove names on first use. Only repeated references need another
-        // lookup in the original table to distinguish them from unknowns.
+        // Remove first references in constant expected time. Only repeated
+        // names need a binary search to distinguish them from missing ones.
         let mut unused = self
             .artifacts
-            .keys()
-            .map(Borrow::borrow)
+            .entries()
+            .iter()
+            .map(|(k, _)| k.borrow())
             .collect::<HashSet<&str>>();
         let mismatch = || invalid("snapshot artifacts disagree with records");
         for (package, outputs) in &self.packages {
@@ -159,15 +162,12 @@ impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
                 return Err(invalid("invalid snapshot package or module index"));
             }
             for (input, record) in &outputs.records {
-                if !mapping::hex(input, 16) || !record["service"].is_null() {
+                if !mapping::hex(input, 16) || !record.local() {
                     return Err(invalid("invalid snapshot input or service"));
                 }
-                let data = record
-                    .get("data")
-                    .ok_or_else(|| invalid("snapshot record lacks data"))?;
-                for name in mapping::names(data)? {
+                for name in record.names()? {
                     let name = name.as_str();
-                    if !unused.remove(name) && !self.artifacts.contains_key(name) {
+                    if !unused.remove(name) && self.artifacts.get(name).is_none() {
                         return Err(mismatch());
                     }
                 }
@@ -176,7 +176,7 @@ impl<S: Borrow<str> + Ord> BuildSnapshot<S> {
         if self.packages.is_empty() || !unused.is_empty() {
             return Err(mismatch());
         }
-        for (name, artifact) in &self.artifacts {
+        for (name, artifact) in self.artifacts.entries() {
             // Only unpacked outputs. The legacy path checks archive bindings.
             if name.borrow().ends_with(".ltar") {
                 return Err(invalid("unexpected archive in snapshot"));
@@ -212,7 +212,7 @@ impl BuildSnapshot {
         Ok(Report::Published {
             root: root.to_string(),
             records: self.packages.values().map(|p| p.records.len()).sum(),
-            artifacts: self.artifacts.len(),
+            artifacts: self.artifacts.entries().len(),
         })
     }
 }
@@ -235,15 +235,10 @@ fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake
 
 impl<'a> BuildSnapshot<&'a str> {
     fn decode(bytes: &'a [u8], scope: &str, workspace: &str) -> Result<Self> {
-        let mut snapshot: Self = serde_json::from_slice(bytes).map_err(|source| Error::Json {
+        let snapshot: Self = serde_json::from_slice(bytes).map_err(|source| Error::Json {
             operation: "read build snapshot".into(),
             source,
         })?;
-        for batch in snapshot.packages.values_mut() {
-            for record in batch.records.values_mut() {
-                record.sort_all_objects();
-            }
-        }
         let mut canonical = MatchBytes(bytes);
         if serde_json::to_writer(&mut canonical, &snapshot).is_err() || !canonical.0.is_empty() {
             return Err(invalid("noncanonical build snapshot"));
@@ -263,43 +258,35 @@ pub(crate) fn publish(
     if entries.is_empty() {
         return Ok(Report::Skipped);
     }
-    let mut snapshot = BuildSnapshot {
-        format: VERSION.into(),
-        scope: scope.into(),
-        workspace: project.namespace(),
-        packages: BTreeMap::new(),
-        artifacts: BTreeMap::new(),
-    };
+    let mut packages = BTreeMap::<String, PackageOutputs>::new();
+    let mut artifacts = Vec::new();
     for outputs::Resolved {
         package,
         input,
-        mut entry,
+        entry,
         lengths,
     } in entries
     {
-        // Feature unification can enable serde_json's preserve_order.
-        entry.record.sort_all_objects();
-        snapshot
-            .packages
+        packages
             .entry(package)
             .or_default()
             .records
-            .insert(input, entry.record);
+            .insert(input, Record::from_output(entry.record)?);
         for (name, cid) in entry.artifacts {
             let artifact = Artifact {
                 cid,
                 bytes: lengths[&name],
             };
-            if snapshot
-                .artifacts
-                .get(&name)
-                .is_some_and(|old| old != &artifact)
-            {
-                return Err(invalid("one Lake name has conflicting snapshot artifacts"));
-            }
-            snapshot.artifacts.insert(name, artifact);
+            artifacts.push((name, artifact));
         }
     }
+    let mut snapshot = BuildSnapshot {
+        format: VERSION.into(),
+        scope: scope.into(),
+        workspace: project.namespace(),
+        packages,
+        artifacts: artifact_table(artifacts)?,
+    };
     for package in project.packages()? {
         if let Some(batch) = snapshot.packages.get_mut(&package.name) {
             let build = project.root.join(&package.dir).join(".lake/build");
@@ -308,6 +295,17 @@ pub(crate) fn publish(
         }
     }
     snapshot.publish(kv, &project.cache_dir()?.join("artifacts"))
+}
+
+// The v1 order determines pack boundaries and keys. Collapse only exact
+// duplicates; repeated names with different lengths or CIDs must fail.
+fn artifact_table(mut items: Vec<(String, Artifact)>) -> Result<FlatMap<String, Artifact>> {
+    items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    items.dedup();
+    if items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(invalid("one Lake name has conflicting snapshot artifacts"));
+    }
+    Ok(FlatMap(items))
 }
 
 #[derive(PartialEq, Eq)]
@@ -389,7 +387,7 @@ impl BuildSnapshot<&str> {
                     continue;
                 }
                 let record = &batch.records[input];
-                let names = mapping::names(&record["data"])?;
+                let names = record.names()?;
                 records.push((&package.name, input, path, record, names));
             }
         }
@@ -419,7 +417,11 @@ impl BuildSnapshot<&str> {
         let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
         let fetched = storage::parallel_with(workers, &remaining, |_, &name| {
-            materialize(&staging, &artifacts, name, &self.artifacts[name])
+            let artifact = self
+                .artifacts
+                .get(name)
+                .ok_or_else(|| invalid("unknown snapshot artifact"))?;
+            materialize(&staging, &artifacts, name, artifact)
         })?;
         placements.extend(remaining.into_iter().zip(fetched));
         let downloaded = placements
@@ -433,7 +435,7 @@ impl BuildSnapshot<&str> {
             if names
                 .iter()
                 .any(|n| placements[n.as_str()] == Placement::Missing)
-                || !outputs::install_record(path, record, true)?
+                || !outputs::install_record(path, &record.output()?, true)?
             {
                 continue;
             }
@@ -560,20 +562,22 @@ mod tests {
         let package = snapshot.packages.get_mut("demo").unwrap();
         let input = "0123456789abcdef";
         package.index.modules.insert("A.\"B".into(), input.into());
-        package
-            .records
-            .insert(input.into(), json!({"data": {"a\nb": name}}));
-        snapshot.artifacts.insert(
+        package.records.insert(
+            input.into(),
+            Record::from_output(json!({"data": {"a\nb": name}})).unwrap(),
+        );
+        snapshot.artifacts = artifact_table(vec![(
             name.into(),
             Artifact {
                 cid: cid.clone(),
                 bytes: 4,
             },
-        );
+        )])
+        .unwrap();
         let text = String::from_utf8(encode(&snapshot).unwrap()).unwrap();
         let decoded = BuildSnapshot::decode(text.as_bytes(), "a/b", "o/r").unwrap();
         assert_eq!(encode(&decoded).unwrap(), text.as_bytes());
-        let (key, artifact) = decoded.artifacts.first_key_value().unwrap();
+        let (key, artifact) = decoded.artifacts.entries().first().unwrap();
         for field in [*key, artifact.cid] {
             assert!(text.as_bytes().as_ptr_range().contains(&field.as_ptr()));
         }
@@ -590,24 +594,79 @@ mod tests {
     }
 
     #[test]
+    fn publication_sorts_and_shares_only_identical_bindings() {
+        let entry = |name: &str, bytes: &[u8], len| {
+            (
+                name.to_owned(),
+                Artifact {
+                    cid: Sha256::of(bytes).to_string(),
+                    bytes: len,
+                },
+            )
+        };
+        let a = || entry("0000000000000001.art", b"a", 1);
+        let b = || entry("0000000000000002.art", b"b", 1);
+        let table = artifact_table(vec![b(), a(), b(), a()]).unwrap();
+        let legacy = BTreeMap::from([a(), b()]);
+        assert_eq!(encode(&table).unwrap(), encode(&legacy).unwrap());
+        for conflict in [entry(&a().0, b"b", 1), entry(&a().0, b"a", 2)] {
+            assert!(artifact_table(vec![a(), b(), conflict, a()]).is_err());
+        }
+    }
+
+    #[test]
+    fn wire_order_matters_even_when_the_graph_is_valid() {
+        let mut s = example();
+        let a = "0000000000000001.art";
+        let b = "0000000000000002.art";
+        let record = Record::from_output(json!({"data": [a,b], "service": null})).unwrap();
+        s.packages
+            .get_mut("demo")
+            .unwrap()
+            .records
+            .insert("0123456789abcdef".into(), record);
+        let artifact = || Artifact {
+            cid: Sha256::of(b"a").to_string(),
+            bytes: 1,
+        };
+        s.artifacts = artifact_table(vec![(b.into(), artifact()), (a.into(), artifact())]).unwrap();
+        let text = String::from_utf8(encode(&s).unwrap()).unwrap();
+        let decode =
+            |bytes: &str| BuildSnapshot::decode(bytes.as_bytes(), "a/b", "o/r").map(|_| ());
+        decode(&text).unwrap();
+        let (head, tail) = text.split_once(r#""artifacts":"#).unwrap();
+        let swapped = tail.replace(a, "swap").replace(b, a).replace("swap", b);
+        assert!(decode(&format!(r#"{head}"artifacts":{swapped}"#)).is_err());
+        let data = format!(r#""data":["{a}","{b}"]"#);
+        let service = r#""service":null"#;
+        assert!(
+            decode(&text.replace(&format!("{data},{service}"), &format!("{service},{data}")))
+                .is_err()
+        );
+        assert!(decode(&text.replace(service, r#""service":{}"#)).is_err());
+    }
+
+    #[test]
     fn references_may_repeat_but_must_cover_exactly_the_artifact_table() {
         let mut snapshot = example();
         let name = "0123456789abcdef.art";
         let records = &mut snapshot.packages.get_mut("demo").unwrap().records;
         for input in ["0123456789abcdef", "fedcba9876543210"] {
-            records.insert(input.into(), json!({"data": name}));
+            records.insert(
+                input.into(),
+                Record::from_output(json!({"data": name})).unwrap(),
+            );
         }
         let artifact = || Artifact {
             cid: Sha256::of(b"demo").to_string(),
             bytes: 4,
         };
-        snapshot.artifacts.insert(name.into(), artifact());
+        snapshot.artifacts = artifact_table(vec![(name.into(), artifact())]).unwrap();
         snapshot.validate("a/b", "o/r").unwrap();
-        snapshot
-            .artifacts
-            .insert("fedcba9876543210.art".into(), artifact());
+        let extra = || ("fedcba9876543210.art".into(), artifact());
+        snapshot.artifacts = artifact_table(vec![extra(), (name.into(), artifact())]).unwrap();
         assert!(snapshot.validate("a/b", "o/r").is_err());
-        snapshot.artifacts.remove(name);
+        snapshot.artifacts = artifact_table(vec![extra()]).unwrap();
         assert!(snapshot.validate("a/b", "o/r").is_err());
     }
 
@@ -631,11 +690,10 @@ mod tests {
         invalid(s);
         for name in ["../unsafe", "0123456789abcdef.olean"] {
             let mut s = example();
-            s.packages
-                .get_mut("demo")
-                .unwrap()
-                .records
-                .insert("0123456789abcdef".into(), json!({"data": name}));
+            s.packages.get_mut("demo").unwrap().records.insert(
+                "0123456789abcdef".into(),
+                Record::from_output(json!({"data": name})).unwrap(),
+            );
             invalid(s);
         }
     }

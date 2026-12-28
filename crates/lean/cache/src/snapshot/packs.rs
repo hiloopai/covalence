@@ -32,7 +32,7 @@ struct Pack<'a, S> {
     bytes: u64,
 }
 
-fn plan<S: Borrow<str> + Default>(artifacts: &BTreeMap<S, Artifact<S>>) -> Vec<Pack<'_, S>> {
+fn plan<S: Borrow<str> + Default>(artifacts: &[(S, Artifact<S>)]) -> Vec<Pack<'_, S>> {
     let mut packs = Vec::new();
     let mut pack = Pack::default();
     for (name, artifact) in artifacts {
@@ -140,7 +140,7 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
 }
 
 pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Result<()> {
-    storage::parallel(&plan(&snapshot.artifacts), |_, pack| {
+    storage::parallel(&plan(snapshot.artifacts.entries()), |_, pack| {
         pack.publish(kv, &snapshot.scope, dir)
     })?;
     Ok(())
@@ -160,7 +160,7 @@ pub(super) fn restore<'a>(
     if missing.len() < 2 {
         return Ok(BTreeMap::new());
     }
-    let mut packs = plan(&snapshot.artifacts);
+    let mut packs = plan(snapshot.artifacts.entries());
     packs.retain(|pack| pack.worthwhile(&missing));
     if packs.is_empty() {
         return Ok(BTreeMap::new());
@@ -217,18 +217,18 @@ mod tests {
 
     #[test]
     fn planning_bounds_files_and_bytes_and_skips_large_files_and_singletons() {
-        let mut artifacts = BTreeMap::new();
+        let mut artifacts = Vec::new();
         let sizes = [MAX_BYTES, MAX_BYTES + 1, MAX_BYTES - 1, 1]
             .into_iter()
             .chain(std::iter::repeat_n(1, MAX_FILES + 1));
         for (i, bytes) in sizes.enumerate() {
-            artifacts.insert(
+            artifacts.push((
                 format!("{i:016x}"),
                 Artifact {
                     cid: String::new(),
                     bytes,
                 },
-            );
+            ));
         }
         let packs = plan(&artifacts);
         assert_eq!(packs.len(), 2);

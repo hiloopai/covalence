@@ -43,7 +43,7 @@ pub(crate) fn segment_path(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn collect(value: &Value, files: &mut BTreeMap<String, String>) -> Result<()> {
+fn collect(value: &Value, files: &mut BTreeMap<[u8; 16], String>) -> Result<()> {
     let name = match value {
         Value::Null | Value::Bool(_) => return Ok(()),
         Value::Number(n) => format!(
@@ -70,14 +70,24 @@ fn collect(value: &Value, files: &mut BTreeMap<String, String>) -> Result<()> {
             return Ok(());
         }
     };
-    files.entry(format!("{}.art", &name[..16])).or_insert(name);
+    // Every accepted name starts with 16 lower-case hex digits. Use that
+    // prefix directly: same order and first-name wins as `<hash>.art`.
+    let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
+    files.entry(*hash).or_insert(name);
     Ok(())
 }
 
 /// The artifact file names an output descriptor names.
 pub(crate) fn names(output: &Value) -> Result<Vec<String>> {
+    names_in([output])
+}
+
+/// Enumerate descriptor fields together so they share hash deduplication.
+pub(crate) fn names_in<'a>(fields: impl IntoIterator<Item = &'a Value>) -> Result<Vec<String>> {
     let mut files = BTreeMap::new();
-    collect(output, &mut files)?;
+    for field in fields {
+        collect(field, &mut files)?;
+    }
     Ok(files.into_values().collect())
 }
 
@@ -100,18 +110,13 @@ pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, (String, Vec<Strin
     for line in lines {
         let line = line.operation("read mapping entry")?;
         let (input, output): (String, Value) = json(line.as_bytes())?;
-        let mut files = BTreeMap::new();
-        collect(&output, &mut files)?;
+        let files = names(&output)?;
         let output =
             serde_json::to_string(&output).map_err(|source| crate::error::Error::Json {
                 operation: "write Lake output descriptor".into(),
                 source,
             })?;
-        if !hex(&input, 16)
-            || rows
-                .insert(input, (output, files.into_values().collect()))
-                .is_some()
-        {
+        if !hex(&input, 16) || rows.insert(input, (output, files)).is_some() {
             return Err(invalid("invalid or duplicate Lake input mapping"));
         }
     }
