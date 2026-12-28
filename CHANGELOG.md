@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.23] - 2026-12-28
+
+See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.23)
+for Python wheels and the source distribution.
+
 ### Changed
 
 - Rust and Python `EventIndex` accept strictly increasing positions with gaps. Consecutive histories keep their exact roots. Upgrade readers before writing gapped histories: their cursors include an event count that replay checks.
@@ -1028,7 +1033,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.22...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.23...HEAD
+[0.1.0-dev.23]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.22...python-v0.1.0-dev.23
 [0.1.0-dev.22]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.21...python-v0.1.0-dev.22
 [0.1.0-dev.21]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.20...python-v0.1.0-dev.21
 [0.1.0-dev.20]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.19...python-v0.1.0-dev.20

@@ -27,18 +27,18 @@ True
 
 ## Install
 
-Install the dev.22 wheel from GitHub Releases.
+Install the dev.23 wheel from GitHub Releases.
 
 ```sh
 pip install --no-index --only-binary=:all: \
-  --find-links https://github.com/hiloopai/covalence/releases/expanded_assets/python-v0.1.0-dev.22 \
-  covalence==0.1.0.dev22
+  --find-links https://github.com/hiloopai/covalence/releases/expanded_assets/python-v0.1.0-dev.23 \
+  covalence==0.1.0.dev23
 ```
 
 - Wheels cover CPython 3.11 and later on Linux (x86_64 and aarch64, glibc
   2.28 or later) and macOS (arm64).
 - On other platforms, download the source distribution from the
-  [release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.22).
+  [release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.23).
   Building it with pip requires Rust 1.98 or later.
 - Each wheel and the sdist include `THIRD-PARTY-LICENSES.md`, the licenses of
   the Rust crates compiled into the package.
@@ -1514,7 +1514,7 @@ stub; this package writes its stub by hand and checks it against `__doc__`:
 later) for manylinux_2_28 x86_64 and aarch64 and macOS arm64, and an sdist,
 and runs `tests/` against each wheel. Pull requests and pushes keep them as
 workflow artifacts. A release tag must match the workspace version, such as
-`0.1.0-dev.22`. The files carry its PEP 440 form, `0.1.0.dev22`.
+`0.1.0-dev.23`. The files carry its PEP 440 form, `0.1.0.dev23`.
 
 - `v<version>` attaches them to that GitHub release. In the public
   `hiloopai/covalence` repository it also publishes them to PyPI, and
@@ -1525,7 +1525,7 @@ To release the Python files on GitHub only, tag the release commit in
 `hiloopai/covalence`.
 
 ```sh
-git tag python-v0.1.0-dev.22 && git push origin refs/tags/python-v0.1.0-dev.22
+git tag python-v0.1.0-dev.23 && git push origin refs/tags/python-v0.1.0-dev.23
 ```
 
 ## Tree capture and transfer on Unix
