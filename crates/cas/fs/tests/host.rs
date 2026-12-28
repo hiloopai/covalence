@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::{
+    cell::Cell,
     fs,
     os::unix::{
         fs::{MetadataExt, PermissionsExt, symlink},
@@ -17,6 +18,77 @@ use covalence_cas_trait::{Cas, Get, Put};
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, HashFn};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
+
+#[test]
+fn export_shares_verified_bytes_but_not_limits_or_later_reads() {
+    struct Store {
+        cas: MemoryCas,
+        reads: Cell<usize>,
+        corrupt: bool,
+    }
+
+    impl Get for Store {
+        fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, covalence_cas_trait::Error> {
+            if *key == Blake3::of(b"data").into() {
+                self.reads.set(self.reads.get() + 1);
+                if self.corrupt {
+                    return Ok(Some("evil".into()));
+                }
+            }
+            self.cas.get_unchecked(key)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let source = base.join("source");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    fs::write(source.join("a"), b"data").unwrap();
+    fs::write(source.join("sub/b"), b"data").unwrap();
+    let mut store = Store {
+        cas: MemoryCas::default(),
+        reads: Cell::new(0),
+        corrupt: false,
+    };
+    let root = import_snapshot(&store.cas, &source, &[], Limits::default()).unwrap();
+    let limits = Limits {
+        max_files: 2,
+        max_entries: 3,
+        max_file_bytes: 4,
+        max_bytes: 8,
+    };
+    let dest = base.join("out");
+    export_snapshot(&store, root, &dest, limits).unwrap();
+    assert_eq!(store.reads.get(), 1);
+    fs::write(dest.join("a"), b"changed").unwrap();
+    assert_eq!(fs::read(dest.join("sub/b")).unwrap(), b"data");
+
+    let rejected = base.join("rejected");
+    for smaller in [
+        Limits {
+            max_bytes: 7,
+            ..limits
+        },
+        Limits {
+            max_files: 1,
+            ..limits
+        },
+    ] {
+        assert!(matches!(
+            export_snapshot(&store, root, &rejected, smaller),
+            Err(Error::Limit { .. })
+        ));
+        assert!(!rejected.exists());
+    }
+    store.corrupt = true;
+    assert!(matches!(
+        export_snapshot(&store, root, &rejected, limits),
+        Err(Error::Cas {
+            source: covalence_cas_trait::Error::Check { .. }
+        })
+    ));
+    assert!(!rejected.exists());
+}
 
 #[test]
 fn same_bytes_under_different_names_and_roles_round_trip_independently() {

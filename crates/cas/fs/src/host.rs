@@ -1,7 +1,7 @@
 //! Transfer directories of regular files between a Unix filesystem and a block store.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map},
     ffi::OsStr,
     fs::{File, Metadata, Permissions},
     io::{Read, Write},
@@ -267,7 +267,9 @@ fn check_unchanged(file: &File, before: &Metadata, path: &Path) -> Result<(), Er
 ///
 /// Supply a DRISL BLAKE3 root in the v1 directory format with raw BLAKE3
 /// leaves. The parent must exist and remain under the caller's control.
-/// Every file gets its own inode and mode 0644. Directories get mode 0755.
+/// Repeated file links share verified bytes during this export, but each
+/// path counts against the limits and gets its own inode and mode 0644.
+/// Directories get mode 0755.
 ///
 /// Block and limit failures leave the destination untouched. A local I/O
 /// failure after creation can leave a partial directory private to its owner.
@@ -290,7 +292,8 @@ pub fn export_snapshot(
         Err(rustix::io::Errno::NOENT) => {}
         Err(err) => return Err(err.into()),
     }
-    Node::load(cas, root, &mut limits, 0)?.write(&parent, name)
+    let tree = Node::load(cas, root, &mut limits, 0, &mut HashMap::new())?;
+    tree.write(&parent, name)
 }
 
 enum Node {
@@ -304,6 +307,7 @@ impl Node {
         cid: Cid<Bdasl>,
         remaining: &mut Limits,
         depth: usize,
+        files: &mut HashMap<Cid<Bdasl>, Bytes>,
     ) -> Result<Self, Error> {
         let raw = cid.with_codec(Codec::Raw);
         ensure!(
@@ -312,15 +316,18 @@ impl Node {
                 message: "expected a BLAKE3 link"
             }
         );
+        let fetch = || cas.get_fact(&raw.into())?.ok_or(Error::Missing { cid });
         if cid == raw {
             remaining.file()?;
-        }
-        let fact = cas.get_fact(&raw.into())?.ok_or(Error::Missing { cid })?;
-        let bytes = fact.bytes();
-        if cid == raw {
+            let bytes = match files.entry(cid) {
+                hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                hash_map::Entry::Vacant(entry) => entry.insert(fetch()?.bytes().clone()),
+            };
             remaining.bytes(bytes.len() as u64)?;
             return Ok(Self::File(bytes.clone()));
         }
+        let fact = fetch()?;
+        let bytes = fact.bytes();
         // Bound decoding before constructing DRISL values. The v1 tuple head,
         // tag, mode and list head take at most 31 bytes. Each child adds at
         // most 45 bytes of framing and CID in addition to its name.
@@ -350,7 +357,7 @@ impl Node {
                     message: "invalid snapshot name"
                 }
             );
-            let child = Self::load(cas, entry.cid, remaining, depth + 1)?;
+            let child = Self::load(cas, entry.cid, remaining, depth + 1, files)?;
             children.push((entry.name.clone(), child));
         }
         Ok(Self::Directory(children))
