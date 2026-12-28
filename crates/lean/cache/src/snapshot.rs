@@ -4,7 +4,7 @@
 mod packs;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     path::Path,
     sync::Arc,
@@ -107,6 +107,24 @@ fn cas_error(source: covalence_cas_trait::Error) -> Error {
     }
 }
 
+// Compare the serializer's output directly with the verified CAS bytes. A
+// mismatch or bytes left at the end reject the root, just like Vec equality.
+struct MatchBytes<'a>(&'a [u8]);
+
+impl io::Write for MatchBytes<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .strip_prefix(bytes)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl BuildSnapshot {
     // The artifact table is shared. Every name must be accounted for in
     // both directions, before any record or artifact can reach the cache.
@@ -114,7 +132,14 @@ impl BuildSnapshot {
         if self.format != VERSION || self.scope != scope || self.workspace != workspace {
             return Err(invalid("incompatible build snapshot"));
         }
-        let mut names = BTreeSet::new();
+        // Borrow the table's keys instead of holding another copy of every
+        // name in the records. Shared artifacts can be referenced repeatedly.
+        let mut referenced = self
+            .artifacts
+            .keys()
+            .map(|name| (name, false))
+            .collect::<HashMap<_, _>>();
+        let mismatch = || invalid("snapshot artifacts disagree with records");
         for (package, outputs) in &self.packages {
             mapping::segment_path(package)?;
             if package.contains('/')
@@ -134,11 +159,13 @@ impl BuildSnapshot {
                 let data = record
                     .get("data")
                     .ok_or_else(|| invalid("snapshot record lacks data"))?;
-                names.extend(mapping::names(data)?);
+                for name in mapping::names(data)? {
+                    *referenced.get_mut(&name).ok_or_else(mismatch)? = true;
+                }
             }
         }
-        if self.packages.is_empty() || names.iter().ne(self.artifacts.keys()) {
-            return Err(invalid("snapshot artifacts disagree with records"));
+        if self.packages.is_empty() || referenced.values().any(|seen| !seen) {
+            return Err(mismatch());
         }
         for (name, artifact) in &self.artifacts {
             // Only unpacked outputs. The legacy path checks archive bindings.
@@ -192,15 +219,17 @@ impl BuildSnapshot {
             return Ok(None);
         };
         let mut snapshot: Self = json(&bytes)?;
-        snapshot.validate(scope, workspace)?;
         for batch in snapshot.packages.values_mut() {
             for record in batch.records.values_mut() {
                 record.sort_all_objects();
             }
         }
-        if encode(&snapshot)? != bytes {
+        let mut canonical = MatchBytes(&bytes);
+        if serde_json::to_writer(&mut canonical, &snapshot).is_err() || !canonical.0.is_empty() {
             return Err(invalid("noncanonical build snapshot"));
         }
+        drop(bytes);
+        snapshot.validate(scope, workspace)?;
         Ok(Some((root, snapshot)))
     }
 }
@@ -314,7 +343,6 @@ impl BuildSnapshot {
         cache: &Path,
     ) -> Result<(usize, usize)> {
         let mut records = Vec::new();
-        let mut files = BTreeSet::new();
         for package in packages {
             let Some(batch) = self.packages.get(&package.name) else {
                 continue;
@@ -343,7 +371,6 @@ impl BuildSnapshot {
                 }
                 let record = &batch.records[input];
                 let names = mapping::names(&record["data"])?;
-                files.extend(names.iter().cloned());
                 records.push((&package.name, input, path, record, names));
             }
         }
@@ -358,14 +385,18 @@ impl BuildSnapshot {
             (prefetch::bucket()?, prefetch::WORKERS)
         };
         let artifacts = cache.join("artifacts");
-        let mut placements = packs::restore(self, store.as_ref(), &artifacts, &files)?;
+        // Borrow the selected names once. Reuse the same sorted work list
+        // for the individual reads that pack placement leaves outstanding.
+        let mut remaining = records
+            .iter()
+            .flat_map(|(_, _, _, _, names)| names.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        remaining.sort_unstable();
+        remaining.dedup();
+        let mut placements = packs::restore(self, store.as_ref(), &artifacts, &remaining)?;
         // Sparse selections, warm files, concurrent winners and failed packs
         // all use the v1 path, including verification of existing files.
-        let remaining = files
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !placements.contains_key(name))
-            .collect::<Vec<_>>();
+        remaining.retain(|name| !placements.contains_key(name));
         let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
         let fetched = storage::parallel_with(workers, &remaining, |_, &name| {
@@ -378,12 +409,12 @@ impl BuildSnapshot {
             .count();
         let served = outputs::served_list(project);
         let mut installed = 0;
-        for (package, input, path, record, names) in records {
+        for (package, input, path, record, names) in &records {
             // An expired artifact is a miss for its records alone.
             if names
                 .iter()
                 .any(|n| placements[n.as_str()] == Placement::Missing)
-                || !outputs::install_record(&path, record, true)?
+                || !outputs::install_record(path, record, true)?
             {
                 continue;
             }
@@ -468,6 +499,46 @@ mod tests {
         let key = pointer("a/b", "o/r/other").unwrap();
         kv.put(key.as_bytes(), root.to_string().into()).unwrap();
         assert!(BuildSnapshot::load(&kv, "a/b", "o/r/other").is_err());
+    }
+
+    #[test]
+    fn matching_cid_does_not_excuse_noncanonical_json() {
+        let kv = MemoryKv::default().into_dyn();
+        let cas = pool::store(kv.clone(), "a/b").unwrap();
+        let key = pointer("a/b", "o/r").unwrap();
+        let canonical = String::from_utf8(encode(&example()).unwrap()).unwrap();
+        for text in [
+            format!("{canonical}\n"),
+            canonical.replace(r#""data":null"#, r#""data":null,"data":null"#),
+            canonical.replace(r#""data":null"#, r#""data":{"z":true,"a":false}"#),
+        ] {
+            let root = Put::<Blake3>::put(&cas, text.into()).unwrap();
+            kv.put(key.as_bytes(), root.to_string().into()).unwrap();
+            assert!(matches!(BuildSnapshot::load(&kv, "a/b", "o/r"),
+                Err(Error::Invalid { message }) if message == "noncanonical build snapshot"));
+        }
+    }
+
+    #[test]
+    fn references_may_repeat_but_must_cover_exactly_the_artifact_table() {
+        let mut snapshot = example();
+        let name = "0123456789abcdef.art";
+        let records = &mut snapshot.packages.get_mut("demo").unwrap().records;
+        for input in ["0123456789abcdef", "fedcba9876543210"] {
+            records.insert(input.into(), json!({"data": name}));
+        }
+        let artifact = || Artifact {
+            cid: Sha256::of(b"demo").to_string(),
+            bytes: 4,
+        };
+        snapshot.artifacts.insert(name.into(), artifact());
+        snapshot.validate("a/b", "o/r").unwrap();
+        snapshot
+            .artifacts
+            .insert("fedcba9876543210.art".into(), artifact());
+        assert!(snapshot.validate("a/b", "o/r").is_err());
+        snapshot.artifacts.remove(name);
+        assert!(snapshot.validate("a/b", "o/r").is_err());
     }
 
     #[test]

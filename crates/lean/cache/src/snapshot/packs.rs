@@ -148,12 +148,12 @@ pub(super) fn restore<'a>(
     snapshot: &'a BuildSnapshot,
     kv: &dyn Kv,
     dir: &Path,
-    selected: &BTreeSet<String>,
+    selected: &[&str],
 ) -> Result<BTreeMap<&'a str, Placement>> {
     let missing = selected
         .iter()
         .filter(|name| !dir.join(name).exists())
-        .map(String::as_str)
+        .copied()
         .collect::<BTreeSet<_>>();
     if missing.len() < 2 {
         return Ok(BTreeMap::new());

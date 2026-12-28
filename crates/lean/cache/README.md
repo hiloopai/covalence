@@ -392,7 +392,9 @@ keeps the root object alongside revision map nodes.
   searched revision has a map. A build placed without Lake needs no prefill.
   Snapshot downloads use the same bounded bucket reads as [report
   prefetch](#reading-ahead-without-a-seed).
-- `get` verifies the root, scope, workspace and references. It checks the
+- `get` checks the canonical JSON against the verified root bytes without
+  building a second encoded copy. It validates the scope, workspace and
+  references across all packages, even for a narrow target. It checks the
   selected files' CIDs, sizes and Lake hashes before installing records,
   without replacing existing files. A missing artifact leaves its records
   for demand. Corrupt artifacts and local installation errors fail the run.
