@@ -24,7 +24,7 @@ use std::{
 
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
-use covalence_lib_serde::{Deserialize, Serialize};
+use covalence_lib_serde::{Deserialize, Serialize, serde::de};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -74,7 +74,48 @@ pub(crate) struct Manifest {
     /// The Lake targets the build checked.
     pub targets: Vec<String>,
     /// Every file under the build folders, by path from the workspace root.
+    #[serde(deserialize_with = "read_files")]
     pub files: BTreeMap<String, Content>,
+}
+
+// Manifests are written in path order. Let BTreeMap build from the whole
+// run rather than searching from the root for every successive path.
+fn read_files<'de, D: de::Deserializer<'de>>(
+    reader: D,
+) -> std::result::Result<BTreeMap<String, Content>, D::Error> {
+    struct Files;
+
+    impl<'de> de::Visitor<'de> for Files {
+        type Value = BTreeMap<String, Content>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut ordered = Vec::new();
+            while let Some((path, content)) = map.next_entry::<String, Content>()? {
+                if ordered.last().is_some_and(|(prev, _)| prev >= &path) {
+                    // Older readers accept arbitrary order and keep the last
+                    // value for a repeated path. Resume ordinary insertion
+                    // rather than relying on collect's choice of duplicate.
+                    let mut files: BTreeMap<_, _> = ordered.into_iter().collect();
+                    files.insert(path, content);
+                    while let Some((path, content)) = map.next_entry()? {
+                        files.insert(path, content);
+                    }
+                    return Ok(files);
+                }
+                ordered.push((path, content));
+            }
+            Ok(ordered.into_iter().collect())
+        }
+    }
+
+    reader.deserialize_map(Files)
 }
 
 fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
@@ -640,6 +681,30 @@ mod tests {
             repository: "o/r".into(),
             record: root.join("record"),
             lean: crate::toolchain::Lean::default(),
+        }
+    }
+
+    #[test]
+    fn manifest_decoding_keeps_the_last_value_for_each_path() {
+        let decode = |files| {
+            let text = format!(r#"{{"lake":"l","tree":"t","targets":[],"files":{files}}}"#);
+            json::<Manifest>(text.as_bytes())
+        };
+        for files in [
+            r#"{}"#,
+            r#"{"A":{"text":"a"},"B":{"link":"b"}}"#,
+            r#"{"A":{"link":"a"},"\u0041":{"text":"new"}}"#,
+            r#"{"B":{"text":"b"},"C":{"link":"c"},"A":{"link":"a"},"B":{"link":"new"}}"#,
+        ] {
+            let expected: BTreeMap<String, Content> = json(files.as_bytes()).unwrap();
+            assert_eq!(decode(files).unwrap().files, expected);
+        }
+        // Invalid entries must fail even if overwritten or after a key reversal.
+        for files in [
+            r#"{"A":{"link":0},"A":{"text":"new"}}"#,
+            r#"{"B":{"text":"b"},"A":{"link":"a"},"C":{"unknown":"c"}}"#,
+        ] {
+            assert!(decode(files).is_err());
         }
     }
 
