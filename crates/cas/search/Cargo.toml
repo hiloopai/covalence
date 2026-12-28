@@ -1,0 +1,34 @@
+[package]
+name = "covalence-cas-search"
+description = "Full-text search over immutable segments on a CAS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+covalence-cas-client = { workspace = true, features = ["batch", "records"] }
+covalence-cas-trait = { workspace = true, features = ["batch"] }
+covalence-lib-cache.workspace = true
+covalence-lib-cid.workspace = true
+covalence-lib-dasl.workspace = true
+covalence-lib-data.workspace = true
+covalence-lib-error.workspace = true
+covalence-lib-serde.workspace = true
+serde_bytes = "0.11"
+tantivy = { version = "=0.27.0", default-features = false, features = ["zstd-compression"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+covalence-cas-bench = { path = "../bench" }
+covalence-cas-memory.workspace = true
+proptest = "1.11.0"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "search"
+harness = false
+test = true

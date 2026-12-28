@@ -17,6 +17,12 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- `covalence-cas-search` and Python `covalence.search` index pre-split text
+  in immutable segments. Search by word, phrase, prefix or filters, page by
+  score or integer keys, and apply a merge without losing newer deletes.
+  Set the merge policy, compression and memory use, or supply another engine
+  in Rust.
+
 - `cov-lake-cache put` also publishes an immutable [build snapshot](crates/lean/cache/README.md#build-snapshots).
   Fresh hosts can restore matching outputs with `get` without looking up
   each record separately. Existing pools and clients still work. Both
@@ -36,6 +42,13 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   in S3 by default (`--head-workers`), without increasing concurrent uploads.
   `put --seed` uses faster Zstandard compression for new seed chunks, which
   may be slightly larger. Set `--seed-level` to override the new default of 6.
+
+### Removed
+
+- **Breaking:** Removed `covalence-sqlite-search`. Rebuild from source using
+  `SegmentStore`; queries now take words rather than FTS5 syntax. For `lit`,
+  call `Arena::migrate_search` on a trusted old head and publish the returned
+  head before exporting. Read hit IDs from `hit.position.id`.
 
 ## [0.1.0-dev.23] - 2026-12-28
 

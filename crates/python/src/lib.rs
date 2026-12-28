@@ -18,6 +18,7 @@ mod oci;
 mod refs;
 mod repo;
 mod sandbox;
+mod search;
 #[cfg(unix)]
 mod snapshot;
 mod sqlite;
@@ -1868,6 +1869,7 @@ fn hash_file(path: &Path) -> io::Result<(File, Blake3, u64)> {
 #[pyo3(crate = "covalence_lib_python::pyo3", gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lean_graph::register(m)?;
+    search::register(m)?;
     lean::register(m)?;
     // maturin writes the Cargo version in its PEP 440 form, parsed with
     // pep440_rs (0.1.0-dev.2 is 0.1.0.dev2), so match the installed metadata.

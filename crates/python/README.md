@@ -25,6 +25,42 @@ True
 
 ```
 
+## Search
+
+`covalence.search` stores immutable indexes on a `Cas`. Supply words in the
+same form at indexing and query time. Only text fields need declaring.
+Terms and integers filter without affecting scores. IDs and payloads are bytes.
+
+```pycon
+>>> from covalence import Cas
+>>> from covalence.search import Document, Query, SegmentStore, Sort
+>>> store = SegmentStore(Cas.memory())
+>>> empty = store.create(["title"])
+>>> note = Document(b"n", text={"title": ["green", "beans"]}, terms=[("shelf", "food")], payload=b"Green beans")
+>>> root = store.append(empty, add=[note])
+>>> query = Query.word("title", "beans") & Query.term("shelf", "food")
+>>> snapshot = store.open(root)
+>>> hit, = snapshot.search(query, order=[Sort.score()], limit=1)
+>>> hit.payload
+b'Green beans'
+>>> snapshot.search(query, order=[Sort.score()], limit=1, after=hit.position)
+[]
+>>> removed = store.append(root, delete=[query])
+>>> store.open(removed).search(query, order=[], limit=1)
+[]
+
+```
+
+Keep the root with your source position. Publish both with one conditional
+write. `store.compact(root)` returns a new root or `None`. For concurrent
+writers, `store.merge(root)` does the slow work and `store.apply(newer, merge)`
+carries newer deletes forward, returning `None` if an input disappeared.
+Pass `Policy(...)` to either to change when segments merge, and
+`SegmentStore(cas, engine=Engine(...))` to change compression and memory use.
+Keep all blocks of retained roots. A delete does not erase earlier snapshots.
+Only open roots from trusted writers. Calls block and release the GIL during
+index and store operations.
+
 ## Install
 
 Install the dev.23 wheel from GitHub Releases.

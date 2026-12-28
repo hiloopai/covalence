@@ -511,7 +511,7 @@ fn book_collection_search_staleness_and_car_round_trip() {
     let hits = head.search("topology", 30).unwrap();
     let hit_numbers: Vec<_> = hits
         .iter()
-        .map(|hit| u64::from_be_bytes(hit.id.as_bytes().try_into().unwrap()))
+        .map(|hit| u64::from_be_bytes(hit.position.id.as_bytes().try_into().unwrap()))
         .collect();
     assert!(hit_numbers.contains(&1) && hit_numbers.contains(&5) && hit_numbers.contains(&8));
     head.verify(LIMITS).unwrap();

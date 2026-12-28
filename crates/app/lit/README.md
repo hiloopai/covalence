@@ -55,14 +55,21 @@ This gives even self-references and cycles an immutable binding.
 
 The twelve ARENA-G3 indexes are Prolly maps. Their headers link the primary
 object map and relation set. Replay rebuilds each map and verifies its header
-CID, including for empty indexes. Search snapshots use SQLite FTS5 across
-works, notes, and distillations. Verification rebuilds the SQLite file and
-requires its CID to match. A different SQLite version or build configuration
-can produce different bytes for the same data. Search hit IDs encode the
-shared number as eight big-endian bytes.
+CID, including for empty indexes. Search indexes cover the title, summary,
+body, tags and authors of works, notes and distillations. Each whitespace-
+separated piece of the query must match in some field. Punctuation separates
+words within a phrase: `a-b` requires adjacent words. Text and queries use
+Unicode NFD, drop combining marks and lowercase before splitting on characters
+that are not alphanumeric. Hit IDs encode the number as eight big-endian bytes.
+
+Verification rebuilds one segment in number order and compares the manifest
+CID before opening supplied search files. An incompatible segment format
+requires a rebuild. For an old head with `sqlite_index`, call
+`Arena::migrate_search` on its trusted store and publish the returned head.
+It makes a child commit without reading the old search index.
 
 The first commit builds the Prolly indexes from the full cut. Subsequent
-commits edit the affected rows and rebuild the SQLite search snapshot
+commits edit the affected rows and rebuild the search snapshot
 from the full cut. Use `identify_selector` for a point lookup, `lookup_ids`
 for an exact index query, or `search_ids` for a word search, then call
 `get` to read the matching entities.

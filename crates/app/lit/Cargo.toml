@@ -26,7 +26,8 @@ covalence-lib-cid.workspace = true
 covalence-lib-dasl = { workspace = true, features = ["json"] }
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
-covalence-sqlite-search = { path = "../../sqlite/search" }
+covalence-cas-search.workspace = true
+covalence-cas-client = { workspace = true, features = ["records"] }
 
 [lints]
 workspace = true

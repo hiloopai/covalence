@@ -311,7 +311,7 @@ impl Metadata {
                             .collect(),
                     ),
                 ),
-                ("sqlite_index".into(), Value::Link(self.search)),
+                ("search".into(), Value::Link(self.search)),
             ])
             .into_iter()
             .chain(
@@ -335,7 +335,7 @@ impl Metadata {
                 .map_err(|_| invalid("numbering domain length"))?,
         ));
         let relations = take_link(&mut fields, "relations")?;
-        let search = take_link(&mut fields, "sqlite_index")?;
+        let search = take_link(&mut fields, "search")?;
         let Some(Value::Map(mut indexes)) = fields.remove("indexes") else {
             return Err(invalid("derived index links"));
         };
@@ -405,6 +405,35 @@ impl Arena {
             state,
             meta,
         })
+    }
+
+    /// Rebuild search for a trusted legacy head and return a child commit.
+    ///
+    /// The old SQLite index is ignored. Publish the new head separately.
+    pub fn migrate_search(cas: Arc<dyn Cas>, head: Cid<Bdasl>) -> Result<Self, Error> {
+        let mut commit = Commit::open(&*cas, head).context("open legacy arena commit")?;
+        let Value::Map(fields) = &mut commit.metadata else {
+            return Err(invalid("legacy commit metadata"));
+        };
+        let old = take_link(fields, "sqlite_index")?;
+        if fields.insert("search".into(), Value::Link(old)).is_some() {
+            return Err(invalid("ambiguous legacy search"));
+        }
+        let meta = Metadata::from_value(&commit.metadata)?;
+        let state =
+            ObjectIndex::open(cas.clone(), commit.state).context("open legacy object index")?;
+        let mut arena = Self {
+            cas,
+            head,
+            state,
+            meta,
+        };
+        let rows = read_rows(&arena, &bindings::Bindings::new(&arena)?)?;
+        arena.meta.search = build_search(arena.cas.clone(), arena.state.objects_root(), &rows)?;
+        commit.metadata = arena.meta.to_value();
+        commit.parents = vec![head];
+        arena.head = commit.store(&*arena.cas).context("commit rebuilt search")?;
+        Ok(arena)
     }
 
     /// Return the CID of this immutable cut.

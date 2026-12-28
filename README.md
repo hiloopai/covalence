@@ -146,6 +146,10 @@ Stores:
   stores, with read-only access to Fossil repositories.
 - [`crates/cas/redb`](crates/cas/redb/README.md): a local persistent cache.
 - `crates/cas/kv`: a content-addressed store over a key-value store.
+- [`crates/cas/search`](crates/cas/search/README.md): full-text search over
+  immutable segments, not yet usable. See the [design](docs/search-segments.md).
+- [`crates/cas/search`](crates/cas/search/README.md): full-text search over
+  immutable segments, in Rust and Python. Experimental.
 - `crates/cas/prolly`: Prolly maps on a CAS. The [experimental WASM query verifier](experiments/structure-query/README.md) replays lookups and ordered ranges from proof blocks.
 - [`crates/cas/fs`](crates/cas/fs/README.md): immutable filesystem trees by
   CID. Unpublished.
@@ -181,8 +185,6 @@ Formats:
   layered filesystem projections.
 
 - [`crates/sqlite/cas`](crates/sqlite/cas/README.md): read-only SQLite queries over CAS blobs.
-- [`crates/sqlite/search`](crates/sqlite/search/README.md): full-text search
-  over allowlisted fields, with read-only snapshots on a CAS. Experimental.
 
 Agent infrastructure
 

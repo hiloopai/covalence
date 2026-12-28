@@ -21,7 +21,6 @@ members = [
     "crates/lib/sqlite",
     "crates/sqlite/cas",
     "crates/sqlite/formalize",
-    "crates/sqlite/search",
     "crates/lib/dasl",
     "crates/cas/trait",
     "crates/cas/bench",
@@ -37,6 +36,7 @@ members = [
     "crates/cas/sqlite",
     "crates/cas/redb",
     "crates/cas/prolly",
+    "crates/cas/search",
     "crates/kv/trait",
     "crates/kv/memory",
     "crates/kv/object-store",
@@ -192,6 +192,7 @@ covalence-lib-sqlite = { path = "crates/lib/sqlite", version = "=0.1.0-dev.23" }
 covalence-sqlite-cas = { path = "crates/sqlite/cas", version = "=0.1.0-dev.23" }
 
 # Unpublished crates.
+covalence-cas-search = { path = "crates/cas/search" }
 covalence-app-lit = { path = "crates/app/lit" }
 covalence-cas-car = { path = "crates/cas/car" }
 covalence-cas-redb = { path = "crates/cas/redb" }

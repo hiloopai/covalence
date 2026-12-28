@@ -53,6 +53,7 @@ __all__ = [
     "DigestAccumulator",
     "DigestResult",
     "Docker",
+    "Document",
     "Environment",
     "Error",
     "Event",
@@ -62,6 +63,7 @@ __all__ = [
     "Harness",
     "Hash",
     "Head",
+    "Hit",
     "IntegrityError",
     "Item",
     "Kv",
@@ -72,6 +74,7 @@ __all__ = [
     "LtHash",
     "MemoryLruCache",
     "MemoryRefs",
+    "Merge",
     "MissingEventError",
     "Mount",
     "NativeProvider",
@@ -79,8 +82,10 @@ __all__ = [
     "NoopCache",
     "OciChecker",
     "Policy",
+    "Position",
     "ProllyMap",
     "ProviderCapabilities",
+    "Query",
     "RefConflictError",
     "Repo",
     "RepoConflictError",
@@ -92,7 +97,12 @@ __all__ = [
     "SandboxSpec",
     "SandboxUnavailableError",
     "SchemaError",
+    "SearchEngine",
+    "SearchPolicy",
+    "SearchSnapshot",
+    "SegmentStore",
     "Snapshot",
+    "Sort",
     "SqliteConnection",
     "SqliteCursor",
     "SqliteDatabase",
@@ -3246,3 +3256,157 @@ class MemoryLruCache(_Cache[_K, _V]):
 class NoopCache(MemoryLruCache[_K, _V]):
     """A zero-budget cache that always misses."""
     def __new__(cls) -> Self: ...
+
+@final
+class Document:
+    """A document identified by bytes, with pre-split text, filters and an opaque payload.
+
+    Text values are sequences of words numbered from zero or (word, position) pairs.
+    Terms and integers may repeat a name. Appending replaces the same ID."""
+    def __new__(cls, id: bytes, *, text: dict[str, Sequence[str | tuple[str, int]]] | None = ..., terms: Sequence[tuple[str, str]] = ..., ints: Sequence[tuple[str, int]] = ..., payload: bytes = ...) -> Self: ...
+
+@final
+class Query:
+    """A search or deletion predicate. Combine with &, | and ~."""
+    @staticmethod
+    def id(id: bytes) -> Query:
+        """Match a document ID."""
+        ...
+    @staticmethod
+    def term(name: str, value: str) -> Query:
+        """Match an exact filter value."""
+        ...
+    @staticmethod
+    def term_prefix(name: str, prefix: str) -> Query:
+        """Match filter values starting with prefix."""
+        ...
+    @staticmethod
+    def word(field: str, word: str) -> Query:
+        """Match one word in a declared text field."""
+        ...
+    @staticmethod
+    def word_prefix(field: str, prefix: str) -> Query:
+        """Match a word starting with prefix."""
+        ...
+    @staticmethod
+    def phrase(field: str, words: Sequence[str]) -> Query:
+        """Match words at consecutive positions."""
+        ...
+    @staticmethod
+    def int(name: str, low: builtins.int | None = ..., high: builtins.int | None = ..., *, include_low: bool = ..., include_high: bool = ...) -> Query:
+        """Match any integer within the bounds. None means unbounded."""
+        ...
+    @staticmethod
+    def all(queries: Sequence[Query]) -> Query:
+        """Require every predicate. An empty sequence matches everything."""
+        ...
+    @staticmethod
+    def any(queries: Sequence[Query]) -> Query:
+        """Require at least one predicate. An empty sequence matches nothing."""
+        ...
+    @staticmethod
+    def not_(query: Query) -> Query:
+        """Match documents outside the predicate."""
+        ...
+    @staticmethod
+    def boost(query: Query, factor: float) -> Query:
+        """Multiply the score by a positive factor."""
+        ...
+    def __and__(self, other: Query, /) -> Query: ...
+    def __or__(self, other: Query, /) -> Query: ...
+    def __invert__(self) -> Query: ...
+
+@final
+class Sort:
+    """A sort key. Missing values sort last and ties break by ascending ID."""
+    @staticmethod
+    def score() -> Sort:
+        """Highest score first."""
+        ...
+    @staticmethod
+    def asc(name: str) -> Sort:
+        """Smallest integer first, using the minimum per document."""
+        ...
+    @staticmethod
+    def desc(name: str) -> Sort:
+        """Largest integer first, using the maximum per document."""
+        ...
+
+@final
+class Position:
+    """A page cursor. Reuse score cursors only on the same root."""
+    def __new__(cls, keys: Sequence[int | float | None], id: bytes) -> Self: ...
+    @property
+    def id(self) -> bytes:
+        """The document ID as bytes."""
+        ...
+    @property
+    def keys(self) -> list[int | float | None]:
+        """Scores are floats and integer keys are ints or None, in sort order."""
+        ...
+
+@final
+class Hit:
+    """A matching document's position and payload."""
+    @property
+    def position(self) -> Position:
+        """Sort keys and ID for the next page."""
+        ...
+    @property
+    def payload(self) -> bytes:
+        """The bytes supplied by the writer."""
+        ...
+
+@final
+class SearchPolicy:
+    """Merge similarly sized segments or reclaim deleted documents."""
+    def __new__(cls, *, fanout: int = ..., floor_bytes: int = ..., max_bytes: int = ..., max_deleted_percent: int = ...) -> Self: ...
+
+@final
+class SearchEngine:
+    """How a store writes and reads segments. Settings never change answers.
+
+    An index can change them at any time. compression_level (1 to 22) and
+    block_bytes change the bytes of new segments. writer_bytes sizes the table of
+    words while writing, and cached_blocks is how many decompressed payload
+    blocks each open segment keeps."""
+    def __new__(cls, *, writer_bytes: int = ..., compression_level: int = ..., block_bytes: int = ..., cached_blocks: int = ...) -> Self: ...
+
+@final
+class Merge:
+    """A completed merge to apply at the same or a later root."""
+
+@final
+class SearchSnapshot:
+    """One immutable root, open for searches without store I/O."""
+    def search(self, query: Query, *, order: Sequence[Sort], limit: int, after: Position | None = ...) -> list[Hit]:
+        """Return up to limit live hits after the optional position. An empty order sorts by ID."""
+        ...
+
+@final
+class SegmentStore:
+    """Search indexes on a CAS. The caller publishes and retains roots.
+
+    Calls block and release the GIL. Open only roots from trusted writers."""
+    def __new__(cls, cas: Cas, *, cache_bytes: int = ..., engine: SearchEngine | None = ...) -> Self: ...
+    def create(self, text: Sequence[str]) -> Cid:
+        """Create an empty index with these text field names."""
+        ...
+    def append(self, root: Cid, *, add: Sequence[Document] = ..., delete: Sequence[Query] = ...) -> Cid:
+        """Delete matches, then add or replace documents in one new root."""
+        ...
+    def compact(self, root: Cid, policy: SearchPolicy | None = ...) -> Cid | None:
+        """Merge once, returning a new root or None if no merge is needed."""
+        ...
+    def merge(self, root: Cid, policy: SearchPolicy | None = ...) -> Merge | None:
+        """Write a merged segment without publishing it, or return None if not needed."""
+        ...
+    def apply(self, root: Cid, merge: Merge) -> Cid | None:
+        """Carry later deletes across a merge. Return None if an input is gone."""
+        ...
+    def open(self, root: Cid) -> SearchSnapshot:
+        """Open an immutable snapshot for searching."""
+        ...
+    def blocks(self, root: Cid) -> frozenset[Cid]:
+        """List all blocks needed by this root, including its manifest."""
+        ...
