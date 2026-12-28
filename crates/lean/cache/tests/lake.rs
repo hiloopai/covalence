@@ -1120,6 +1120,89 @@ fn a_seeded_fresh_host_fetches_no_artifacts_and_unpacks_nothing() {
 }
 
 #[test]
+fn a_targeted_get_can_seed_once_without_a_matching_revision_map() {
+    let fixture = Fixture::new();
+    fixture.build();
+    let scope = fixture.scope();
+    fixture.publish();
+    fixture.reset_local();
+    // A shallow checkout knows no published ancestor. Change B so that
+    // neither a build manifest nor the seed can satisfy the whole build.
+    fs::write(
+        fixture.root.join("Demo/B.lean"),
+        "module\npublic theorem b (n : Nat) : 0 + n = n := Nat.zero_add n\n",
+    )
+    .unwrap();
+    let get = || {
+        let mut cmd = fixture.cli("get");
+        cmd.env("COVALENCE_LAKE_COMMITS", "1".repeat(40))
+            .arg("--seed");
+        cmd
+    };
+    let start = fixture.server.reads.lock().unwrap().len();
+    checked(&mut get());
+    assert!(
+        fixture.server.reads.lock().unwrap()[start..]
+            .iter()
+            .all(|key| !key.contains("/seed/"))
+    );
+    let first = log(&checked(get().args(["--", "Demo"])));
+    assert!(first.contains("no published build"), "{first}");
+    assert!(first.contains("Lake cache: seeded"), "{first}");
+    assert!(!first.contains("Built Demo.A"), "{first}");
+    assert!(first.contains("Built Demo.B"), "{first}");
+    let mapped = fixture
+        .cache
+        .join("covalence/mapped")
+        .join(scope)
+        .join("demo");
+    assert!(!mapped.exists());
+    let start = fixture.server.reads.lock().unwrap().len();
+    checked(get().args(["--", "Demo"]));
+    assert!(
+        fixture.server.reads.lock().unwrap()[start..]
+            .iter()
+            .all(|key| !key.contains("/seed/"))
+    );
+    // A real map later becomes reachable. The seed is not a diff base.
+    checked(fixture.cli("get").args(["--", "Demo"]));
+    assert!(mapped.is_file());
+}
+
+#[test]
+fn a_failed_seed_with_no_matching_map_can_be_retried() {
+    let fixture = Fixture::new();
+    fixture.build();
+    let scope = fixture.scope();
+    fixture.publish();
+    fixture.reset_local();
+    let chunk = fixture
+        .temporary
+        .path()
+        .join("s3/bucket/lake")
+        .join(scope)
+        .join("seed/t/p/a/0.tar.zst");
+    let saved = fs::read(&chunk).unwrap();
+    fs::write(&chunk, vec![0; saved.len()]).unwrap();
+    let get = || {
+        log(&checked(
+            fixture
+                .cli("get")
+                .env("COVALENCE_LAKE_COMMITS", "1".repeat(40))
+                .args(["--seed", "--", "Demo"]),
+        ))
+    };
+    // Avoid the exact-tree shortcut, including on the second attempt.
+    fs::write(fixture.root.join("new.txt"), "dirty").unwrap();
+    let failed = get();
+    assert!(failed.contains("restoring without the seed"), "{failed}");
+    assert!(!failed.contains("Lake cache: seeded"), "{failed}");
+    fs::write(chunk, saved).unwrap();
+    let retried = get();
+    assert!(retried.contains("Lake cache: seeded"), "{retried}");
+}
+
+#[test]
 fn concurrent_seeded_restores_on_one_host_seed_once() {
     let fixture = Fixture::new();
     fixture.build();

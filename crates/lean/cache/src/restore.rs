@@ -270,8 +270,9 @@ impl Session {
 /// With targets, installs only mappings, for dependencies too, then builds
 /// what the targets need. With `seed`, a host that never installed this
 /// repository's mappings takes a seed, that commit's or else the nearest
-/// (see [`seed::fetch`]), while the Git dependencies check out and upstream
-/// snapshots install; pool maps then add what the seed lacks.
+/// (see [`seed::find`]), while the Git dependencies check out and upstream
+/// snapshots install. A targeted restore can seed even without a matching
+/// revision map: Lake still checks the targets against this checkout.
 pub(crate) fn restore(
     project: &Project,
     kv: &Arc<dyn Kv>,
@@ -329,19 +330,28 @@ pub(crate) fn restore(
         let nearest = storage::nearest(&**kv, project, scope, &packages[0], &commits)?;
         let looked_up = started.elapsed();
         let mut installed = local.installed(Installed::Mappings, scope, &packages[0].name)?;
-        // One run per host seeds a repository; the others wait, then find it
-        // installed and take only the pool maps' differences.
-        let seeding_lock = if seed && installed.is_none() {
+        // Without a matching map there is no installed root to tell the next
+        // waiter that this host took a seed. Remember that separately: it
+        // must never serve as a diff base or suppress a later map install.
+        let seeding_lock = if seed && installed.is_none() && (lazy || nearest.is_some()) {
             let lock = seed_lock(&cache, scope, &project.namespace(), &project.repository)?;
             installed = local.installed(Installed::Mappings, scope, &packages[0].name)?;
-            installed.is_none().then_some(lock)
+            (installed.is_none() && (nearest.is_some() || !lock.marker.is_file())).then_some(lock)
         } else {
             None
         };
-        let fresh = seeding_lock.is_some();
-        let remote = match nearest.as_ref().filter(|_| fresh) {
-            Some((commit, _)) => seed::find(&**kv, scope, &project.namespace(), commit, &commits)?,
-            None => None,
+        let remote = if seeding_lock.is_some() {
+            let commit = nearest.as_ref().map(|(commit, _)| commit.as_str());
+            match seed::find(&**kv, scope, &project.namespace(), commit, &commits) {
+                // A pool that serves outputs alone need not serve seed metadata.
+                Err(error) if commit.is_none() => {
+                    eprintln!("Lake cache: restoring without the seed: {error}");
+                    None
+                }
+                result => result?,
+            }
+        } else {
+            None
         };
         let covered = remote
             .as_ref()
@@ -413,6 +423,11 @@ pub(crate) fn restore(
                         .local
                         .set_upstream_installed(Installed::Mappings, &snapshot.request())?;
                 }
+                if nearest.is_none()
+                    && let Some(lock) = &seeding_lock
+                {
+                    lock.mark_seeded()?;
+                }
                 seeded
             }
             None => {
@@ -482,10 +497,27 @@ pub(crate) fn restore(
     })
 }
 
+struct SeedLock {
+    _file: fs::File,
+    marker: PathBuf,
+}
+
+impl SeedLock {
+    fn mark_seeded(&self) -> Result<()> {
+        let parent = self
+            .marker
+            .parent()
+            .ok_or_else(|| invalid("seed marker has no parent"))?;
+        fs::create_dir_all(parent).operation("create seed marker directory")?;
+        fs::File::create(&self.marker).operation("record seed install")?;
+        Ok(())
+    }
+}
+
 /// Hold this host's seeding of the workspace `namespace` in `scope` until the
 /// lock drops: a `flock`, so a killed holder releases it. Says how long a run
 /// waited.
-fn seed_lock(cache: &Path, scope: &str, namespace: &str, repository: &str) -> Result<fs::File> {
+fn seed_lock(cache: &Path, scope: &str, namespace: &str, repository: &str) -> Result<SeedLock> {
     use sha2::Digest;
     let folder = cache.join("covalence/locks");
     fs::create_dir_all(&folder).operation("create lock folder")?;
@@ -509,7 +541,10 @@ fn seed_lock(cache: &Path, scope: &str, namespace: &str, repository: &str) -> Re
             started.elapsed().as_secs_f64(),
         );
     }
-    Ok(file)
+    Ok(SeedLock {
+        _file: file,
+        marker: cache.join("covalence/seeded").join(scope).join(namespace),
+    })
 }
 
 /// Install a fetched seed into Lake's cache; `None` without one. A seed is

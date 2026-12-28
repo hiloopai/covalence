@@ -540,6 +540,7 @@ pub(crate) type Seeded = BTreeMap<String, BTreeSet<String>>;
 
 /// A seed unpacked beside Lake's cache.
 pub(crate) struct Staged {
+    replace_outputs: bool,
     directory: tempfile::TempDir,
     /// The seed's upstream mapping lists, by path under `revisions/`.
     revisions: BTreeMap<String, String>,
@@ -789,26 +790,32 @@ fn choose(
 
 /// A published seed a restore chose.
 pub(crate) struct Remote {
+    // A seed without a matching revision map is only a cache fill. Keep
+    // local output records, just as a by-input lookup would.
+    replace_outputs: bool,
     slot: &'static str,
     manifest: Manifest,
     /// The upstream snapshots it holds every mapping of.
     pub upstream: BTreeSet<Snapshot>,
 }
 
-/// The seed for restoring `commit`, searching `commits`: its own, else
-/// another's (see [`choose`]). Says which, or that the repository has none.
+/// Pick a seed even if no revision map matched (see [`choose`]). Without
+/// a map, fill only missing outputs; otherwise install ahead of the map.
 pub(crate) fn find(
     kv: &dyn Kv,
     scope: &str,
     repository: &str,
-    commit: &str,
+    commit: Option<&str>,
     commits: &[String],
 ) -> Result<Option<Remote>> {
     let Some((slot, manifest)) = choose(manifests(kv, scope, repository)?, commits) else {
-        println!("Lake cache: no seed for {commit}; falling back to per-artifact restore");
+        let target = commit.unwrap_or(repository);
+        println!("Lake cache: no seed for {target}; falling back to per-artifact restore");
         return Ok(None);
     };
-    if manifest.commit != commit {
+    if let Some(commit) = commit
+        && manifest.commit != commit
+    {
         let distance = commits
             .iter()
             .position(|c| *c == manifest.commit)
@@ -818,6 +825,11 @@ pub(crate) fn find(
             );
         println!(
             "Lake cache: no seed for {commit}; seeding from {} ({distance}), then the pool's maps",
+            manifest.commit
+        );
+    } else if commit.is_none() {
+        println!(
+            "Lake cache: no matching revision map; seeding from {} before checking targets",
             manifest.commit
         );
     }
@@ -831,6 +843,7 @@ pub(crate) fn find(
         .map(|record| record.snapshots.into_iter().collect())
         .unwrap_or_default();
     Ok(Some(Remote {
+        replace_outputs: commit.is_some(),
         slot,
         manifest,
         upstream,
@@ -879,6 +892,7 @@ impl Remote {
                 .unwrap_or_default()
         };
         Ok(Staged {
+            replace_outputs: self.replace_outputs,
             directory,
             revisions,
             files: files.into_iter().sum(),
@@ -930,22 +944,29 @@ impl Staged {
             ) else {
                 return Err(invalid("seed output file outside a package"));
             };
-            seeded
-                .entry(package.to_owned())
-                .or_default()
-                .insert(input.to_owned());
             let to = cache.join("outputs").join(relative);
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent).operation("create Lake cache directory")?;
             }
-            fs::rename(from, &to).operation("install seed file")?;
+            if self.replace_outputs {
+                fs::rename(from, &to).operation("install seed file")?;
+            } else if let Err(error) = fs::hard_link(from, &to) {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(error).operation("link seed file");
+            }
+            seeded
+                .entry(package.to_owned())
+                .or_default()
+                .insert(input.to_owned());
         }
         println!(
             "Lake cache: seeded {} files ({:.1} GB) in {:.1} s, installed {} output files in {:.1} s",
             self.files,
             self.bytes as f64 / 1e9,
             self.seconds,
-            outputs.len(),
+            seeded.values().map(BTreeSet::len).sum::<usize>(),
             started.elapsed().as_secs_f64(),
         );
         Ok(seeded)
@@ -987,7 +1008,7 @@ mod tests {
         commits: &[String],
         cache: &Path,
     ) -> Result<Option<Staged>> {
-        find(&**kv, scope, repository, commit, commits)?
+        find(&**kv, scope, repository, Some(commit), commits)?
             .map(|remote| remote.fetch(&**kv, scope, repository, cache))
             .transpose()
     }
@@ -1157,7 +1178,7 @@ mod tests {
             3,
         )
         .unwrap();
-        let remote = find(&*kv, SCOPE, REPOSITORY, &commit(1), &[commit(1)])
+        let remote = find(&*kv, SCOPE, REPOSITORY, Some(&commit(1)), &[commit(1)])
             .unwrap()
             .unwrap();
         assert_eq!(remote.upstream, BTreeSet::from([snapshot("mathlib")]));
@@ -1187,7 +1208,7 @@ mod tests {
         };
         kv.put(key.as_bytes(), Bytes::from(encode(&record).unwrap()))
             .unwrap();
-        let raced = find(&*kv, SCOPE, REPOSITORY, &commit(1), &[commit(1)])
+        let raced = find(&*kv, SCOPE, REPOSITORY, Some(&commit(1)), &[commit(1)])
             .unwrap()
             .unwrap();
         assert!(raced.upstream.is_empty());
@@ -1197,6 +1218,29 @@ mod tests {
         let (dir, project, mut receipt) = publisher();
         receipt.identity.revision = commit(n);
         publish(&project, kv, &receipt, &dir.path().join("cache"), 6).unwrap()
+    }
+
+    #[test]
+    fn without_a_map_a_seed_only_fills_missing_outputs() {
+        let kv = MemoryKv::default().into_dyn();
+        publish_at(&*kv, 1);
+        let host = tempfile::tempdir().unwrap();
+        let remote = find(&*kv, SCOPE, REPOSITORY, None, &[commit(2)])
+            .unwrap()
+            .unwrap();
+        let staged = remote.fetch(&*kv, SCOPE, REPOSITORY, host.path()).unwrap();
+        // A local record appeared during the download. Do not replace it
+        // or tell the map installer that the seed supplied this input.
+        fs::create_dir_all(host.path().join("outputs/p")).unwrap();
+        fs::write(host.path().join(OUTPUT), b"local").unwrap();
+        let installed = staged.install(host.path()).unwrap();
+        assert_eq!(fs::read(host.path().join(OUTPUT)).unwrap(), b"local");
+        assert_eq!(installed["p"], BTreeSet::from(["00000000000000bb".into()]));
+        assert!(
+            host.path()
+                .join("outputs/p/00000000000000bb.json")
+                .is_file()
+        );
     }
 
     #[test]

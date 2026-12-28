@@ -60,7 +60,8 @@ struct Cli {
     #[arg(long)]
     record: Option<PathBuf>,
     /// With `get`, fill a host that never installed this repository's
-    /// mappings from the restored commit's seed first. With `put`, publish
+    /// mappings from a published seed. With targets, this can fill missing
+    /// outputs even if no searched commit has a map. With `put`, publish
     /// this build's seed for such hosts.
     #[arg(long)]
     seed: bool,

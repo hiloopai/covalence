@@ -467,6 +467,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
         for level in LEVELS {
             remove_dir(&state.join(level).join(scope))?;
         }
+        remove_dir(&state.join("seeded").join(scope))?;
         remove(&state.join("scopes").join(scope))?;
     }
     Ok(Some(Report {
@@ -625,6 +626,11 @@ mod tests {
                 &["000000000000000c.olean", "00000000000000ff.c"],
             )],
         );
+        for scope in [OLD, NEW] {
+            let dir = cache.path.join("covalence/seeded").join(scope);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("workspace"), []).unwrap();
+        }
         // A local build's record, in no map.
         cache.record("pkg", "000000000000000d", &["000000000000000d.olean"]);
         cache.snapshot(
@@ -658,6 +664,7 @@ mod tests {
             "artifacts/000000000000000b.olean",
             "artifacts/00000000000000e1.ltar",
             &format!("covalence/mapped/{OLD}"),
+            &format!("covalence/seeded/{OLD}"),
             &format!("covalence/installed/{OLD}"),
             &format!("covalence/scopes/{OLD}"),
             &format!("revisions/mathlib/{:0>40}.jsonl", 30),
@@ -673,6 +680,7 @@ mod tests {
             "artifacts/00000000000000ff.c",
             "artifacts/00000000000000e2.ltar",
             &format!("covalence/installed/{NEW}/pkg"),
+            &format!("covalence/seeded/{NEW}/workspace"),
             &format!("covalence/scopes/{NEW}"),
             &format!("revisions/mathlib/{:0>40}.jsonl", 20),
         ] {
