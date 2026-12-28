@@ -232,9 +232,20 @@ fn folder(package: &Package) -> Option<PathBuf> {
     Some(folder)
 }
 
+/// Only the metadata needed after the directory walk.
+#[cfg(unix)]
+struct BuildFile {
+    path: PathBuf,
+    id: (u64, u64),
+    len: u64,
+    executable: bool,
+}
+
 /// Every file under `directory`; `None` if it holds anything else, such as a
 /// symbolic link, which a manifest does not describe.
-fn walk(directory: &Path) -> Result<Option<Vec<(PathBuf, fs::Metadata)>>> {
+#[cfg(unix)]
+fn walk(directory: &Path) -> Result<Option<Vec<BuildFile>>> {
+    use std::os::unix::fs::MetadataExt;
     let mut found = Vec::new();
     let mut pending = vec![directory.to_owned()];
     while let Some(directory) = pending.pop() {
@@ -254,13 +265,44 @@ fn walk(directory: &Path) -> Result<Option<Vec<(PathBuf, fs::Metadata)>>> {
             if metadata.is_dir() {
                 pending.push(entry.path());
             } else if metadata.is_file() {
-                found.push((entry.path(), metadata));
+                found.push(BuildFile {
+                    path: entry.path(),
+                    id: (metadata.dev(), metadata.ino()),
+                    len: metadata.len(),
+                    executable: metadata.mode() & 0o111 != 0,
+                });
             } else {
                 return Ok(None);
             }
         }
     }
+    // Each file.hash comes before file. Reuse its recorded text as
+    // the lookup hint instead of opening a possible sidecar for every
+    // unlinked file (including traces and the .hash files themselves).
+    found.sort_unstable_by(|a, b| b.path.as_os_str().cmp(a.path.as_os_str()));
     Ok(Some(found))
+}
+
+/// Compare copies in bounded space, checking both streams through EOF.
+#[cfg(unix)]
+fn same_bytes(path: &Path, candidate: &Path) -> io::Result<bool> {
+    use io::{BufRead, BufReader};
+    const BUFFER: usize = 64 * 1024;
+    let mut a = BufReader::with_capacity(BUFFER, fs::File::open(path)?);
+    let mut b = BufReader::with_capacity(BUFFER, fs::File::open(candidate)?);
+    loop {
+        let left = a.fill_buf()?;
+        let right = b.fill_buf()?;
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return Ok(left.is_empty() && right.is_empty());
+        }
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
 }
 
 impl Manifest {
@@ -276,7 +318,7 @@ impl Manifest {
         tree: String,
         targets: &[String],
     ) -> Result<Option<Self>> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::{cell::OnceCell, collections::HashMap, os::unix::fs::MetadataExt};
         if let Some(package) = packages.iter().find(|package| folder(package).is_none()) {
             println!(
                 "Lake cache: no build manifest: {} lies outside the workspace",
@@ -284,46 +326,43 @@ impl Manifest {
             );
             return Ok(None);
         }
-        let mut cached = BTreeMap::new();
-        let mut by_hash: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut cached = HashMap::new();
+        let mut names = Vec::new();
         for entry in fs::read_dir(artifacts).operation("read Lake artifact cache")? {
             let entry = entry.operation("read Lake artifact cache")?;
             let metadata = entry.metadata().operation("read Lake artifact metadata")?;
-            if let Some(name) = entry.file_name().to_str() {
-                cached.insert((metadata.dev(), metadata.ino()), name.to_owned());
-                if let Some((hash, _)) = name.split_once('.') {
-                    by_hash
-                        .entry(hash.to_owned())
-                        .or_default()
-                        .push(name.to_owned());
-                }
+            if let Ok(name) = entry.file_name().into_string() {
+                cached.insert((metadata.dev(), metadata.ino()), names.len());
+                names.push(name);
             }
         }
-        // Lake links an output it built into its cache only when the cache
-        // lacks that artifact. One rebuilt with the bytes of an artifact the
-        // cache already holds stays a separate file: it is recorded as that
-        // artifact, found by the hash Lake wrote beside it.
-        let same_artifact = |path: &Path, len: u64| -> Result<Option<String>> {
-            let Ok(hash) = fs::read_to_string(format!("{}.hash", path.display())) else {
-                return Ok(None);
-            };
-            let Some(names) = by_hash.get(hash.trim()) else {
-                return Ok(None);
-            };
-            let mut bytes = None;
-            for name in names {
-                let candidate = artifacts.join(name);
-                if fs::metadata(&candidate).is_ok_and(|metadata| metadata.len() == len) {
-                    let built = match &bytes {
-                        Some(built) => built,
-                        None => bytes
-                            .insert(fs::read(path).operation(format!("read {}", path.display()))?),
-                    };
-                    let cached =
-                        fs::read(&candidate).operation(format!("read {}", candidate.display()))?;
-                    if cached == *built {
-                        return Ok(Some(name.clone()));
+        // Lake can leave a copy when an artifact already existed. Only
+        // index names by hash if a copy needs looking up. Keep directory
+        // order, including aliases of the same inode, for ties.
+        let by_hash = OnceCell::new();
+        let same_artifact = |path: &Path, len: u64, hash: &str| -> Result<Option<String>> {
+            let candidates = by_hash.get_or_init(|| {
+                let mut index: HashMap<&str, Vec<&str>> = HashMap::new();
+                for name in &names {
+                    if let Some((hash, _)) = name.split_once('.') {
+                        index.entry(hash).or_default().push(name);
                     }
+                }
+                index
+            });
+            let Some(matches) = candidates.get(hash.trim()) else {
+                return Ok(None);
+            };
+            for &name in matches {
+                let candidate = artifacts.join(name);
+                if fs::metadata(&candidate).is_ok_and(|metadata| metadata.len() == len)
+                    && same_bytes(path, &candidate).operation(format!(
+                        "compare {} with {}",
+                        path.display(),
+                        candidate.display()
+                    ))?
+                {
+                    return Ok(Some(name.to_owned()));
                 }
             }
             Ok(None)
@@ -338,7 +377,14 @@ impl Manifest {
                 );
                 return Ok(None);
             };
-            for (path, metadata) in found {
+            let bin = project.root.join(&folder).join("bin");
+            for BuildFile {
+                path,
+                id,
+                len,
+                executable,
+            } in found
+            {
                 let relative = path
                     .strip_prefix(&project.root)
                     .ok()
@@ -360,21 +406,27 @@ impl Manifest {
                 }
                 // Executables stay out, as seeds leave them to the pool:
                 // Lake links one when a target needs it.
-                if path
-                    .strip_prefix(project.root.join(&folder).join("bin"))
-                    .is_ok()
-                    && metadata.permissions().mode() & 0o111 != 0
-                {
+                if executable && path.starts_with(&bin) {
                     executables += 1;
                     continue;
                 }
-                let linked = match cached.get(&(metadata.dev(), metadata.ino())) {
-                    Some(name) => Some(name.clone()),
-                    None => same_artifact(&path, metadata.len())?,
+                let linked = if let Some(&i) = cached.get(&id) {
+                    Some(names[i].clone())
+                } else {
+                    match files.get(&format!("{relative}.hash")) {
+                        Some(Content::Text(hash)) => same_artifact(&path, len, hash)?,
+                        // Linked sidecars have no inline bytes. In bin a
+                        // sidecar can itself be an omitted executable.
+                        None if !path.starts_with(&bin) => None,
+                        _ => match fs::read_to_string(format!("{}.hash", path.display())) {
+                            Ok(hash) => same_artifact(&path, len, &hash)?,
+                            Err(_) => None,
+                        },
+                    }
                 };
                 let content = match linked {
                     Some(name) => Content::Link(name),
-                    None if metadata.len() <= TEXT_LIMIT => {
+                    None if len <= TEXT_LIMIT => {
                         let bytes = fs::read(&path).operation(format!("read {relative}"))?;
                         match String::from_utf8(bytes) {
                             Ok(text) => Content::Text(text),
@@ -712,6 +764,83 @@ mod tests {
             &[],
         );
         assert!(record.unwrap().is_none());
+    }
+
+    #[test]
+    fn matching_a_copy_checks_both_files_through_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("built");
+        let b = dir.path().join("cached");
+        let mut bytes = vec![42; 256 * 1024 + 1];
+        fs::write(&a, &bytes).unwrap();
+        fs::write(&b, &bytes).unwrap();
+        assert!(same_bytes(&a, &b).unwrap());
+        *bytes.last_mut().unwrap() = 0;
+        fs::write(&b, &bytes).unwrap();
+        assert!(!same_bytes(&a, &b).unwrap());
+        bytes.pop();
+        fs::write(&b, &bytes).unwrap();
+        assert!(!same_bytes(&a, &b).unwrap());
+        assert!(!same_bytes(&b, &a).unwrap());
+    }
+
+    #[test]
+    fn sidecars_select_candidates_but_only_matching_bytes_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("artifacts");
+        let build = dir.path().join(".lake/build");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(build.join("bin")).unwrap();
+        let key = "0123456789abcdef";
+        let candidate = "0123456789abcdef.olean";
+        let sidecar = "fedcba9876543210.art";
+        fs::write(cache.join(candidate), "right").unwrap();
+        fs::write(cache.join("0123456789abcdef.c"), "other").unwrap();
+        fs::write(cache.join(sidecar), key).unwrap();
+        // Ordinary inline hash, linked hash, omitted hash, and a hash
+        // which is itself a rebuilt copy named by a second sidecar.
+        for name in ["A", "B", "bin/C", "D"] {
+            fs::write(build.join(name), "right").unwrap();
+        }
+        fs::write(build.join("A.hash"), format!("{key}\n")).unwrap();
+        fs::hard_link(cache.join(sidecar), build.join("B.hash")).unwrap();
+        fs::write(build.join("bin/C.hash"), key).unwrap();
+        fs::set_permissions(build.join("bin/C.hash"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(build.join("D.hash"), key).unwrap();
+        fs::write(build.join("D.hash.hash"), "fedcba9876543210").unwrap();
+        fs::write(build.join("E"), "wrong").unwrap();
+        fs::write(build.join("E.hash"), key).unwrap();
+        let packages = [Package {
+            name: "root".into(),
+            source: Source::Repository,
+            dir: "".into(),
+        }];
+        let record = || {
+            Manifest::record(
+                &project(dir.path()),
+                &packages,
+                &cache,
+                "l".into(),
+                "t".into(),
+                &[],
+            )
+            .unwrap()
+        };
+        let files = record().unwrap().files;
+        for name in ["A", "B", "bin/C", "D"] {
+            assert_eq!(
+                files[&format!(".lake/build/{name}")],
+                Content::Link(candidate.into())
+            );
+        }
+        assert_eq!(files[".lake/build/D.hash"], Content::Link(sidecar.into()));
+        assert_eq!(files[".lake/build/E"], Content::Text("wrong".into()));
+        assert!(!files.contains_key(".lake/build/bin/C.hash"));
+        fs::write(build.join("E"), [0xff; 5]).unwrap();
+        assert!(record().is_none());
+        fs::remove_file(build.join("E")).unwrap();
+        std::os::unix::fs::symlink(cache.join(candidate), build.join("E")).unwrap();
+        assert!(record().is_none());
     }
 
     #[test]
