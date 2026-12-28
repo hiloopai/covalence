@@ -1,6 +1,8 @@
 //! One immutable batch of by-input outputs. The workspace pointer is a hint,
 //! never evidence that a revision built successfully.
 
+mod packs;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -143,8 +145,12 @@ impl BuildSnapshot {
         Ok(())
     }
 
-    fn publish(&self, kv: &Arc<dyn Kv>) -> Result<Report> {
+    fn publish(&self, kv: &Arc<dyn Kv>, artifacts: &Path) -> Result<Report> {
         self.validate(&self.scope, &self.workspace)?;
+        // Even an existing v1 root can gain packs without moving the hint.
+        if let Err(error) = packs::publish(self, kv.as_ref(), artifacts) {
+            eprintln!("Lake cache: incomplete snapshot packs: {error}");
+        }
         let key = pointer(&self.scope, &self.workspace)?;
         let bytes = encode(self)?;
         let root = Blake3::of(&bytes);
@@ -247,7 +253,7 @@ pub(crate) fn publish(
                 modules::Index::traced(&build, |input| batch.records.contains_key(input))?;
         }
     }
-    snapshot.publish(kv)
+    snapshot.publish(kv, &project.cache_dir()?.join("artifacts"))
 }
 
 #[derive(PartialEq, Eq)]
@@ -345,23 +351,32 @@ impl BuildSnapshot {
         } else {
             (prefetch::bucket()?, prefetch::WORKERS)
         };
-        let blobs = pool::blobs(store, &self.scope)?;
-        let files = files.into_iter().collect::<Vec<_>>();
         let artifacts = cache.join("artifacts");
+        let mut placements = packs::restore(self, store.as_ref(), &artifacts, &files)?;
+        // Sparse selections, warm files, concurrent winners and failed packs
+        // all use the v1 path, including verification of existing files.
+        let remaining = files
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !placements.contains_key(name))
+            .collect::<Vec<_>>();
+        let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
-        let fetched = storage::parallel_with(workers, &files, |_, name| {
+        let fetched = storage::parallel_with(workers, &remaining, |_, &name| {
             materialize(&staging, &artifacts, name, &self.artifacts[name])
         })?;
-        let downloaded = fetched
-            .iter()
+        placements.extend(remaining.into_iter().zip(fetched));
+        let downloaded = placements
+            .values()
             .filter(|p| **p == Placement::Downloaded)
             .count();
-        let placements = files.into_iter().zip(fetched).collect::<BTreeMap<_, _>>();
         let served = outputs::served_list(project);
         let mut installed = 0;
         for (package, input, path, record, names) in records {
             // An expired artifact is a miss for its records alone.
-            if names.iter().any(|n| placements[n] == Placement::Missing)
+            if names
+                .iter()
+                .any(|n| placements[n.as_str()] == Placement::Missing)
                 || !outputs::install_record(&path, record, true)?
             {
                 continue;
@@ -372,7 +387,7 @@ impl BuildSnapshot {
                 names.len(),
                 names
                     .iter()
-                    .filter(|n| placements[*n] == Placement::Local)
+                    .filter(|n| placements[n.as_str()] == Placement::Local)
                     .count(),
             );
         }
@@ -429,8 +444,8 @@ mod tests {
         let mut snapshot = example();
         let first = encode(&snapshot).unwrap();
         let root = Blake3::of(&first);
-        snapshot.publish(&kv).unwrap();
-        snapshot.publish(&kv).unwrap();
+        snapshot.publish(&kv, Path::new(".")).unwrap();
+        snapshot.publish(&kv, Path::new(".")).unwrap();
         let read = || BuildSnapshot::load(&kv, "a/b", "o/r").unwrap().unwrap().0;
         assert_eq!(read(), root);
         snapshot
@@ -440,7 +455,7 @@ mod tests {
             .index
             .modules
             .clear();
-        snapshot.publish(&kv).unwrap();
+        snapshot.publish(&kv, Path::new(".")).unwrap();
         assert_ne!(read(), root);
         let cas = pool::store(kv.clone(), "a/b").unwrap();
         assert_eq!(cas.get(&root).unwrap().unwrap(), first);

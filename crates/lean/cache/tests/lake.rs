@@ -2092,7 +2092,7 @@ fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
     assert!(!report.exists());
     let published = log(&checked(pool.cli(&fixture, "put").arg("--outputs-only")));
     assert!(published.contains("published outputs only"), "{published}");
-    // The snapshot adds just its root and workspace pointer, never a revision.
+    // The snapshot adds packs, a root and a workspace pointer, never a revision.
     let keys = pool.keys();
     let entries = keys.iter().filter(|key| key.contains("/out/demo/")).count();
     assert!(
@@ -2100,6 +2100,7 @@ fn a_local_pool_shares_outputs_by_input_hash_with_no_bucket_or_socket() {
             && (key.contains("/out/demo/")
                 || key.contains("/cas/sha2-256/")
                 || key.contains("/cas/blake3/")
+                || key.contains("/packs/v1/")
                 || key.ends_with("/snapshots/t/p/latest"))),
         "{keys:?}"
     );
@@ -2278,6 +2279,7 @@ fn a_recorded_build_restores_from_a_local_pool_and_outputs_only_keys_nothing_by_
         keys.iter().all(|key| key.contains("/out/")
             || key.contains("/cas/sha2-256/")
             || key.contains("/cas/blake3/")
+            || key.contains("/packs/v1/")
             || key.ends_with("/snapshots/t/p/latest")),
         "{keys:?}"
     );
@@ -2397,6 +2399,125 @@ fn snapshot_prefills_only_the_target_closure_without_per_input_reads() {
     let outputs = fixture.root.join(".lake/build/lib/lean/Demo");
     assert!(outputs.join("A.olean").exists());
     assert!(!outputs.join("B.olean").exists());
+}
+
+#[test]
+fn snapshot_packs_collapse_gets_and_fall_back_without_changing_the_root() {
+    let fixture = Fixture::new();
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    checked(fixture.cli("put").arg("--outputs-only"));
+    let pack = fixture
+        .server
+        .conditional_writes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(key, code)| key.contains("/packs/v1/") && *code == 200)
+        .unwrap()
+        .0
+        .clone();
+    let path = fixture
+        .temporary
+        .path()
+        .join("s3")
+        .join(pack.trim_start_matches('/'));
+    let restore = |packed: bool| {
+        fixture.reset_local();
+        fixture.server.reads.lock().unwrap().clear();
+        let output = checked(fixture.cli("get").args(["--json", "--", "Demo"]));
+        assert!(!log(&output).contains("Built Demo"));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let report: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        let reads = fixture.server.reads.lock().unwrap();
+        assert_eq!(reads.iter().filter(|k| **k == pack).count(), 1);
+        assert!(!reads.iter().any(|k| k.contains("/out/")));
+        let files = fs::read_dir(fixture.cache.join("artifacts"))
+            .unwrap()
+            .map(|f| {
+                let f = f.unwrap();
+                assert!(f.metadata().unwrap().permissions().readonly());
+                (f.file_name(), fs::read(f.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(report["snapshot"]["installed"], 3);
+        assert_eq!(report["snapshot"]["downloaded"], files.len());
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|k| k.contains("/cas/sha2-256/"))
+                .count(),
+            if packed { 0 } else { files.len() }
+        );
+        (report["snapshot"].clone(), files)
+    };
+    let expected = restore(true);
+    // Keep the frame valid and the length unchanged. A bad final member
+    // must cause every member to fall back, including the first.
+    let mut raw = zstd::decode_all(fs::File::open(&path).unwrap()).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&path, zstd::encode_all(raw.as_slice(), 1).unwrap()).unwrap();
+    assert_eq!(restore(false), expected);
+    fs::remove_file(path).unwrap();
+    assert_eq!(restore(false), expected);
+    // Missing records, but warm artifacts: no body reads, not even a probe.
+    fs::remove_dir_all(fixture.cache.join("outputs")).unwrap();
+    fs::remove_dir_all(fixture.root.join(".lake/build")).unwrap();
+    fixture.server.reads.lock().unwrap().clear();
+    let warm = log(&checked(fixture.cli("get").args(["--json", "--", "Demo"])));
+    assert!(warm.contains("\"downloaded\":0"), "{warm}");
+    assert!(
+        fixture
+            .server
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|k| !k.contains("/packs/") && !k.contains("/cas/sha2-256/"))
+    );
+}
+
+#[test]
+fn a_pack_never_repairs_a_bad_local_file_or_masks_a_corrupt_fallback() {
+    let fixture = Fixture::new();
+    let pool = LocalPool::new(&fixture);
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    checked(pool.cli(&fixture, "put").arg("--outputs-only"));
+    let object = |part: &str| {
+        pool.directory
+            .join(pool.keys().into_iter().find(|k| k.contains(part)).unwrap())
+    };
+    let pack = object("/packs/v1/");
+    let blob = object("/cas/sha2-256/");
+    let artifacts = fixture.cache.join("artifacts");
+    let local = fs::read_dir(&artifacts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fails = || {
+        let output = pool
+            .cli(&fixture, "get")
+            .args(["--", "Demo"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{}", log(&output));
+        assert_eq!(
+            fs::read_dir(fixture.cache.join("outputs/demo"))
+                .unwrap()
+                .count(),
+            0
+        );
+    };
+    fixture.reset_local();
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::write(&local, b"wrong").unwrap();
+    fails();
+    assert_eq!(fs::read(local).unwrap(), b"wrong");
+    fixture.reset_local();
+    fs::write(pack, b"truncated").unwrap();
+    fs::write(blob, zstd::encode_all(&b"wrong"[..], 1).unwrap()).unwrap();
+    fails();
 }
 
 #[test]

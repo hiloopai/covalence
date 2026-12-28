@@ -32,6 +32,7 @@ layout's version (`cov-lake/v1`), `lean --version` and the toolchain's
 |---|---|---|---|
 | `<scope>/cas/sha2-256/<digest>/bytes.zst` | SHA-256 of the raw bytes | each artifact, as a Zstandard frame; every read checks the hash | any `put` |
 | `<scope>/cas/blake3/<digest>/bytes.zst` | BLAKE3 of the raw bytes | revision map nodes and build snapshots | `put` |
+| `<scope>/packs/v1/<cid>.zst` | BLAKE3 of an ordered list of snapshot members | optional Zstandard frame of their concatenated bytes | `put` with eligible outputs |
 | `<scope>/snapshots/<repo>/latest` | workspace | the CID of a [build snapshot](#build-snapshots) | `put` with eligible outputs |
 | `<scope>/out/<package>/<input>.json` | Lake input hash | Lake's output record and each artifact's CID | any `put`: what that host's Lake built since the last `put` |
 | `<scope>/rev/<repo>/<commit>/<package>` | commit | the root CID of a map from Lake input to outputs and artifact CIDs | `put` after `build` recorded that clean commit |
@@ -71,6 +72,8 @@ snapshot prefill starts, whichever comes first.
 Only `Lake cache: demand v1` is a final summary. Snapshot installs count
 as records fetched by input hash. On targeted bucket restores, their file
 reads count toward demand but the snapshot itself is not an output lookup.
+One pack counts as one body read, not one per file. A verified pack counts
+its full decoded size, including files not installed.
 Neither line covers seed downloads, upstream transfers or silent local hits.
 
 Lake's `Fetched` steps do not count these reads. A single lookup by input
@@ -374,10 +377,11 @@ raw BLAKE3 content identifier ([CID](https://github.com/multiformats/cid))
 of the JSON bytes before compression. The content-addressed store (CAS)
 keeps the root object alongside revision map nodes.
 
-- `put` writes the usual artifacts and `out/` entries first, then the root,
-  then its CID as text in the workspace's `latest` pointer. Only that pointer
-  can move. Concurrent publishers can replace the hint, not each other's
-  objects. Readers still need to trust pool writers.
+- `put` writes the usual artifacts and `out/` entries first, then optional
+  packs and the root. It writes the root CID as text in the workspace's
+  `latest` pointer last. Only that pointer can move. Concurrent publishers
+  can replace the hint, not each other's objects. Readers still need to trust
+  pool writers.
 - The snapshot uses the first publisher's record, including diagnostics.
   Conflicts, incomplete entries and incumbents with other artifact packaging
   or a cache service stay out. An empty batch leaves the pointer alone.
@@ -394,7 +398,7 @@ keeps the root object alongside revision map nodes.
   for demand. Corrupt artifacts and local installation errors fail the run.
 - An absent, unreadable or invalid snapshot leaves normal discovery in
   place. Lake checks the actual inputs and still fetches or builds what it
-  lacks. An older client can ignore both new objects.
+  lacks. Older clients can ignore snapshots and packs.
 
 Use `put --json` or `get --json` to append one JSON line on success. With
 `--json PATH` the report goes to that file instead. The ordinary lines and
@@ -408,6 +412,31 @@ Use `put --json` or `get --json` to append one JSON line on success. With
 reports the root, records installed and files downloaded by the snapshot
 alone. `skipped` means no batch or no prefill needed, `miss` means no pointer
 or root object, and `fallback` means the snapshot metadata could not be used.
+
+#### Artifact packs
+
+For cold caches, `put` can store many small files in a single extra object.
+The snapshot stays byte-for-byte the same. Readers derive each pack from
+its artifact table, without another index or pointer:
+
+1. In artifact name order, skip files larger than 1 MiB. Start a new pack
+   before exceeding 1 MiB uncompressed or 512 files. Omit singleton packs.
+2. The key uses the raw BLAKE3 CID of the compact JSON array of
+   `[name, {"cid": ..., "bytes": ...}]` pairs in that order. The value is
+   one Zstandard frame of the concatenated files, with no header of its own.
+   `put` re-reads and checks the local bytes for missing packs and never
+   replaces an existing pack. Pack publication failures warn but do not
+   prevent publishing the snapshot.
+3. `get` tries a pack only for at least two missing selected files covering
+   at least half its uncompressed bytes. It checks the frame, length and
+   every member's SHA-256 CID and Lake hash before placing any of them.
+   Only selected files are installed. Up to 16 packs are read at once.
+
+Missing, unreadable or corrupt packs fall back to the individual objects
+for those files. This also works on older pools, at the cost of one miss
+per attempted pack. Packs can expire independently. They trade extra storage
+and publication work for fewer reads; changing the batch can change which
+files share a pack. The JSON report still counts files, not requests.
 
 ### Reading ahead without a seed
 

@@ -24,6 +24,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Changed
 
+- `cov-lake-cache put` stores optional [artifact packs](crates/lean/cache/README.md#artifact-packs)
+  alongside individual files. A cold `get` can fetch many small files in
+  one request, without changing the snapshot or requiring a pool upgrade.
 - `cov-lake-cache get` and `build` can fetch up to seven missing files of
   one non-archive output in parallel from S3, up from two. This reduces
   round trips on the critical path but can use more CPU and memory.
