@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     error::{Error, IoResult, Result, invalid},
-    modules::{Sources, imports, setting},
+    modules::{Lookup, Sources, imports, setting},
     project::{Project, Source, output},
 };
 
@@ -121,26 +121,39 @@ struct Package {
 }
 
 /// The modules reachable from the targets and their imports.
-#[derive(Default)]
-struct Graph {
+struct Graph<'s> {
+    sources: &'s Sources,
     imports: BTreeMap<String, Vec<String>>,
+    // Many modules share external imports. They are not local graph nodes.
+    absent: BTreeSet<String>,
 }
 
-impl Graph {
+impl<'s> Graph<'s> {
+    fn new(sources: &'s Sources) -> Self {
+        Self {
+            sources,
+            imports: BTreeMap::new(),
+            absent: BTreeSet::new(),
+        }
+    }
+
     fn add(
         &mut self,
-        sources: &Sources,
         start: impl IntoIterator<Item = String>,
         mut on_source: impl FnMut(&str, &Path, &str),
     ) -> Result<()> {
         let mut queue: VecDeque<String> = start.into_iter().collect();
         while let Some(module) = queue.pop_front() {
-            if self.imports.contains_key(&module) {
+            if self.imports.contains_key(&module) || self.absent.contains(&module) {
                 continue;
             }
-            // Modules of Git dependencies and of Lean itself are not ours.
-            let Some((_, path)) = sources.find(&module) else {
-                continue;
+            let path = match self.sources.lookup(&module) {
+                Lookup::Found(_, path) => path,
+                Lookup::Absent => {
+                    self.absent.insert(module);
+                    continue;
+                }
+                Lookup::Uncertain => continue,
             };
             let source = fs::read_to_string(&path).operation(format!("read {}", path.display()))?;
             let found = imports(&source);
@@ -255,11 +268,11 @@ fn narrow(
             }
         }
     };
-    let mut graph = Graph::default();
+    let mut graph = Graph::new(&sources);
     let mut reread = BTreeMap::new();
     for kind in &kinds {
         if let Target::Library(modules) | Target::Modules(modules) = kind {
-            graph.add(&sources, modules.iter().cloned(), |module, path, source| {
+            graph.add(modules.iter().cloned(), |module, path, source| {
                 // Removing .. across a symlink can name a different file. Preserve
                 // the normalized include read and its error order for those paths.
                 if path.components().any(|part| part == Component::ParentDir) {
@@ -288,7 +301,7 @@ fn narrow(
                 attributed.extend(reached);
                 let modules = sources.target_modules(&package.config, &package.dir, &library);
                 // Only the original target graph can attribute included files.
-                graph.add(&sources, modules.iter().cloned(), |_, _, _| {})?;
+                graph.add(modules.iter().cloned(), |_, _, _| {})?;
                 seeds.extend(modules);
             }
         }
@@ -518,6 +531,52 @@ mod tests {
         let dir = workspace();
         fs::remove_file(dir.path().join("Demo/Gone.lean")).unwrap();
         assert_eq!(run(&dir, &[]), ["+Demo", "+Demo.Leaf", "+Self", "tool"]);
+    }
+
+    #[test]
+    fn absent_imports_keep_their_callers_but_are_not_targets() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        write(root, "Demo/A.lean", "import «Shared»\nimport Shared\n");
+        write(root, "Demo/B.lean", "import Shared\n");
+        let targets = ["+Demo.B", "+Shared", "+Demo.A", "+Demo.B"].map(String::from);
+        let changed = BTreeSet::from([root.join("self/Shared.lean")]);
+        let select = || narrow(&project, &changed, &targets).unwrap().0;
+        assert_eq!(select(), ["+Demo.B", "+Demo.A"]);
+
+        // A fresh graph must find a new source even under a later root.
+        write(root, "self/Shared.lean", "");
+        assert_eq!(select(), ["+Demo.B", "+Shared", "+Demo.A"]);
+    }
+
+    #[test]
+    fn only_definite_misses_survive_another_add() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        let sources = Sources::new(&project, &project.packages().unwrap()).unwrap();
+        let mut graph = Graph::new(&sources);
+        std::os::unix::fs::symlink("Loop.lean", root.join("Loop.lean")).unwrap();
+        fs::create_dir(root.join("Folder.lean")).unwrap();
+        let names = ["Loop", "Absent", "Folder"];
+        graph
+            .add(names.map(String::from), |_, _, _| panic!("unexpected file"))
+            .unwrap();
+        assert_eq!(graph.absent, BTreeSet::from(["Absent".to_owned()]));
+
+        // Retry after a metadata error. A non-file must not hide a later match.
+        fs::remove_file(root.join("Loop.lean")).unwrap();
+        write(root, "Loop.lean", "first");
+        write(root, "self/Loop.lean", "shadowed");
+        write(root, "self/Folder.lean", "later");
+        let mut reads = Vec::new();
+        graph
+            .add(names.map(String::from), |_, _, text| {
+                reads.push(text.to_owned())
+            })
+            .unwrap();
+        assert_eq!(reads, ["first", "later"]);
     }
 
     #[test]

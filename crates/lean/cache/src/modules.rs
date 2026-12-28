@@ -190,6 +190,16 @@ pub(crate) fn imports(source: &str) -> Vec<String> {
     modules
 }
 
+/// The result of looking for a module in source folder order.
+pub(crate) enum Lookup<'a> {
+    /// The first package and file that match.
+    Found(&'a str, PathBuf),
+    /// Every candidate returned `NotFound`.
+    Absent,
+    /// No file matched, but a candidate existed or could not be checked.
+    Uncertain,
+}
+
 /// Where a workspace's modules live: each package's source folders, from
 /// its directory and the `srcDir` settings of a `lakefile.toml`.
 pub(crate) struct Sources {
@@ -233,11 +243,25 @@ impl Sources {
 
     /// The package and file of `module`, if a source folder holds it.
     pub fn find(&self, module: &str) -> Option<(&str, PathBuf)> {
+        match self.lookup(module) {
+            Lookup::Found(package, path) => Some((package, path)),
+            _ => None,
+        }
+    }
+
+    /// Like `find`, distinguishing misses that are safe to reuse within a scan.
+    pub fn lookup(&self, module: &str) -> Lookup<'_> {
         let relative = format!("{}.lean", module.replace('.', "/"));
-        self.roots.iter().find_map(|(package, root)| {
+        let mut miss = Lookup::Absent;
+        for (package, root) in &self.roots {
             let path = root.join(&relative);
-            path.is_file().then_some((package.as_str(), path))
-        })
+            match path.metadata() {
+                Ok(meta) if meta.is_file() => return Lookup::Found(package, path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => miss = Lookup::Uncertain,
+            }
+        }
+        miss
     }
 
     /// The modules `targets` name and everything they import, by package.
