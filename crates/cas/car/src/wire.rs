@@ -119,6 +119,13 @@ pub(crate) fn varint_len(value: u64) -> u64 {
 }
 
 pub(crate) fn blob(r: &mut impl Read, len: u64) -> Result<Vec<u8>, Error> {
+    // Read common sections in one request, but don't allocate an arbitrarily
+    // large buffer on the strength of an untrusted length prefix alone.
+    if len <= 128 * 1024 {
+        let mut bytes = vec![0; len as usize];
+        r.read_exact(&mut bytes)?;
+        return Ok(bytes);
+    }
     let mut bytes = Vec::new();
     if r.take(len).read_to_end(&mut bytes)? as u64 != len {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -219,5 +226,45 @@ impl<R: Read, W: Write> Read for Capture<'_, R, W> {
         let n = self.input.read(bytes)?;
         self.output.write_all(&bytes[..n])?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_requests_the_whole_small_frame_without_reading_ahead() {
+        struct Requests<'a> {
+            input: &'a [u8],
+            sizes: Vec<usize>,
+        }
+        impl Read for Requests<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.sizes.push(buf.len());
+                self.input.read(buf)
+            }
+        }
+
+        let frame = vec![42; 128 * 1024];
+        let mut input = frame.clone();
+        input.push(99);
+        let mut reader = Requests {
+            input: &input,
+            sizes: Vec::new(),
+        };
+        assert_eq!(blob(&mut reader, frame.len() as u64).unwrap(), frame);
+        assert_eq!(reader.sizes, [frame.len()]);
+        assert_eq!(reader.input, [99]);
+    }
+
+    #[test]
+    fn short_blobs_fail_even_with_an_extreme_length_prefix() {
+        for len in [128 * 1024, 128 * 1024 + 1, u64::MAX] {
+            assert!(matches!(
+                blob(&mut &b"short"[..], len),
+                Err(Error::Io { source }) if source.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        }
     }
 }
