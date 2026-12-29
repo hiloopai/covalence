@@ -52,8 +52,10 @@ pub(crate) fn forget(project: &Project) -> Result<()> {
 /// The largest file a manifest carries inline; Lake's traces and hash files
 /// are far smaller.
 const TEXT_LIMIT: u64 = 1 << 20;
-/// Metadata probes scale wider than transfers.
-const METADATA_WORKERS: usize = 32;
+/// All presence probes contend on one artifact directory.
+const PRESENCE_WORKERS: usize = 4;
+/// Build directories, in contrast, span the whole workspace.
+const DIRECTORY_WORKERS: usize = 32;
 /// Unlike probes, links and atomic renames contend on the same directories.
 const PLACEMENT_WORKERS: usize = 8;
 
@@ -346,6 +348,41 @@ fn same_bytes(path: &Path, candidate: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(open(path, flags, Mode::empty())?.into())
+}
+
+/// The walk sorts siblings together. Keep only the last directory open,
+/// never file contents or a handle across recordings.
+#[cfg(unix)]
+#[derive(Default)]
+struct InlineReader(Option<(PathBuf, fs::File)>);
+
+#[cfg(unix)]
+impl InlineReader {
+    fn read(&mut self, path: &Path, len: u64) -> io::Result<Vec<u8>> {
+        use io::Read;
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let parent = path.parent().expect("walked file has a parent");
+        let name = path.file_name().expect("walked file has a name");
+        let (_, dir) = match &self.0 {
+            Some(pair) if pair.0 == parent => pair,
+            _ => self.0.insert((parent.to_owned(), open_directory(parent)?)),
+        };
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let file = fs::File::from(openat(dir, name, flags, Mode::empty())?);
+        // The walk already measured the file. Use that as a capacity hint,
+        // not an EOF check; detect growth past the limit without a second stat.
+        let mut bytes = Vec::with_capacity(len as usize + 1);
+        file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
 impl Manifest {
     /// The build folders of `packages` under the project root, each output a
     /// hard link into `artifacts`, Lake's artifact cache, and every other file
@@ -410,6 +447,7 @@ impl Manifest {
         };
         let mut files = BTreeMap::new();
         let mut executables = 0;
+        let mut reader = InlineReader::default();
         for folder in packages.iter().filter_map(folder) {
             let Some(found) = walk(&project.root.join(&folder))? else {
                 println!(
@@ -468,7 +506,15 @@ impl Manifest {
                 let content = match linked {
                     Some(name) => Content::Link(name),
                     None if len <= TEXT_LIMIT => {
-                        let bytes = fs::read(&path).operation(format!("read {relative}"))?;
+                        let bytes = reader
+                            .read(&path, len)
+                            .operation(format!("read {relative}"))?;
+                        if bytes.len() as u64 > TEXT_LIMIT {
+                            println!(
+                                "Lake cache: no build manifest: {relative} grew beyond the text limit"
+                            );
+                            return Ok(None);
+                        }
                         match String::from_utf8(bytes) {
                             Ok(text) => Content::Text(text),
                             Err(_) => {
@@ -572,10 +618,22 @@ impl Manifest {
         let mut names = links.filter(|name| *name != first).collect::<Vec<_>>();
         names.sort_unstable();
         names.dedup();
-        let size = names.len().div_ceil(METADATA_WORKERS).max(1);
+        let size = names.len().div_ceil(PRESENCE_WORKERS).max(1);
         let batches = names.chunks(size).collect::<Vec<_>>();
-        let present = parallel_with(METADATA_WORKERS, &batches, |_, batch| {
-            Ok(batch.iter().all(|name| artifacts.join(name).is_file()))
+        // Share one directory lookup, not its contents. Like is_file, statat
+        // follows symlinks. A searchable directory need not be readable.
+        #[cfg(unix)]
+        let dir = open_directory(artifacts).ok();
+        let present = parallel_with(PRESENCE_WORKERS, &batches, |_, batch| {
+            Ok(batch.iter().all(|name| {
+                #[cfg(unix)]
+                if let Some(dir) = &dir {
+                    use rustix::fs::{AtFlags, FileType, statat};
+                    return statat(dir, name.as_str(), AtFlags::empty())
+                        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_file());
+                }
+                artifacts.join(name).is_file()
+            }))
         })?;
         Ok(present.into_iter().all(|present| present))
     }
@@ -633,7 +691,7 @@ impl Manifest {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        parallel_with(METADATA_WORKERS, &directories, |_, directory| {
+        parallel_with(DIRECTORY_WORKERS, &directories, |_, directory| {
             fs::create_dir_all(project.root.join(directory)).operation("create build folder")
         })?;
         let files = self.files.iter().collect::<Vec<_>>();
@@ -729,7 +787,7 @@ mod tests {
         assert!(manifest.present(artifacts).unwrap());
 
         // Leave a short final batch and check its last name too.
-        for i in 0..2 * METADATA_WORKERS {
+        for i in 0..2 * PRESENCE_WORKERS {
             let name = format!("file{i:04}");
             fs::write(artifacts.join(&name), "").unwrap();
             manifest.files.insert(name.clone(), Content::Link(name));
@@ -740,6 +798,50 @@ mod tests {
             .insert("Z".into(), Content::Link("last".into()));
         fs::create_dir(artifacts.join("last")).unwrap();
         assert!(!manifest.present(artifacts).unwrap());
+    }
+
+    #[test]
+    fn presence_rechecks_links_and_their_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path();
+        fs::write(artifacts.join("first"), "file").unwrap();
+        std::os::unix::fs::symlink("target", artifacts.join("other")).unwrap();
+        let manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: Vec::new(),
+            files: BTreeMap::from([
+                ("A".into(), Content::Link("first".into())),
+                ("B".into(), Content::Link("other".into())),
+            ]),
+        };
+        let target = artifacts.join("target");
+        assert!(!manifest.present(artifacts).unwrap());
+        fs::write(&target, "file").unwrap();
+        assert!(manifest.present(artifacts).unwrap());
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(!manifest.present(artifacts).unwrap());
+    }
+
+    #[test]
+    fn inline_reads_reopen_each_name_and_use_the_walked_size_only_as_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("A.trace");
+        let two = dir.path().join("sub/A.trace");
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(&one, b"first").unwrap();
+        fs::write(&two, b"second").unwrap();
+        let mut reader = InlineReader::default();
+        assert_eq!(reader.read(&one, 1).unwrap(), b"first");
+        fs::write(&one, b"next").unwrap();
+        assert_eq!(reader.read(&one, 5).unwrap(), b"next");
+        assert_eq!(reader.read(&two, 6).unwrap(), b"second");
+        fs::write(&two, vec![0; TEXT_LIMIT as usize + 2]).unwrap();
+        assert_eq!(reader.read(&two, 6).unwrap().len() as u64, TEXT_LIMIT + 1);
+        fs::remove_file(&two).unwrap();
+        std::os::unix::fs::symlink(&one, &two).unwrap();
+        assert!(reader.read(&two, 6).is_err());
     }
 
     #[test]
