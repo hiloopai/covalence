@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -34,7 +34,7 @@ use crate::{
     storage::parallel,
 };
 
-/// Blobs asked about, read and sent per round, so memory stays bounded.
+/// Blobs held for upload at once, independent of tree size.
 const BATCH: usize = 256;
 /// First path components a tree may not use.
 const RESERVED: [&str; 3] = [".git", ".lake", ".beam"];
@@ -118,19 +118,19 @@ fn tracked(root: &Path, commit: &str) -> Result<Vec<(String, String)>> {
     Ok(entries)
 }
 
-/// Stream the contents of Git objects, in order, through one
-/// `git cat-file --batch`, passing each to `each`.
-fn read_objects(
+/// Feed one request per object to Git while draining its replies.
+fn cat_file(
     root: &Path,
     objects: &[String],
-    mut each: impl FnMut(usize, Vec<u8>) -> Result<()>,
+    mode: &str,
+    read: impl FnOnce(&mut dyn BufRead) -> Result<()>,
 ) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
     }
     let mut child = Command::new("git")
         .current_dir(root)
-        .args(["cat-file", "--batch"])
+        .args(["cat-file", mode, "--buffer"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -148,34 +148,16 @@ fn read_objects(
             .take()
             .ok_or_else(|| invalid("no cat-file stdout"))?,
     );
-    for (index, object) in objects.iter().enumerate() {
-        let mut header = String::new();
-        stdout
-            .read_line(&mut header)
-            .operation("read git cat-file")?;
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        let [name, _kind, size] = fields[..] else {
-            return Err(invalid(format!("git cat-file did not return {object}")));
-        };
-        if name != object {
-            return Err(invalid(format!("git cat-file did not return {object}")));
-        }
-        let size = size
-            .parse::<usize>()
-            .map_err(|_| invalid("bad git cat-file size"))?;
-        let mut data = vec![0; size];
-        stdout.read_exact(&mut data).operation("read git object")?;
-        let mut newline = [0];
-        stdout
-            .read_exact(&mut newline)
-            .operation("read git object")?;
-        each(index, data)?;
-    }
-    writer
-        .join()
+    // On a malformed reply or a failed upload, close the reader before
+    // joining: Git may still be blocked writing the rest of the batch.
+    let result = read(&mut stdout);
+    drop(stdout);
+    let written = writer.join();
+    let status = child.wait().operation("wait for git cat-file")?;
+    result?;
+    written
         .map_err(|_| Error::Worker)?
         .operation("write git cat-file request")?;
-    let status = child.wait().operation("wait for git cat-file")?;
     if !status.success() {
         return Err(Error::Process {
             program: "git cat-file",
@@ -183,6 +165,102 @@ fn read_objects(
         });
     }
     Ok(())
+}
+
+/// Read packed deltas before their bases. Reconstructing a delta loads
+/// its bases into Git's cache; object-id order can evict them before use.
+/// Base IDs are scheduling hints only, never additional objects to read.
+fn read_order(root: &Path, objects: Vec<String>) -> Result<Vec<String>> {
+    if objects.len() <= BATCH {
+        return Ok(objects);
+    }
+    // Avoid querying the entire tree twice on loose-object checkouts.
+    // IDs are sorted, so the first batch samples across tracked paths.
+    let mut bases = Vec::with_capacity(objects.len());
+    let (sample, rest) = objects.split_at(BATCH);
+    let query = |group: &[String], bases: &mut Vec<Option<usize>>| {
+        cat_file(root, group, "--batch-check=%(deltabase)", |reader| {
+            let mut line = String::new();
+            for _ in group {
+                line.clear();
+                if reader
+                    .read_line(&mut line)
+                    .operation("read Git delta base")?
+                    == 0
+                {
+                    return Err(invalid("missing Git delta base reply"));
+                }
+                let base = line.trim();
+                bases.push(objects.binary_search_by(|id| id.as_str().cmp(base)).ok());
+            }
+            Ok(())
+        })
+    };
+    query(sample, &mut bases)?;
+    if bases.iter().all(Option::is_none) {
+        return Ok(objects);
+    }
+    query(rest, &mut bases)?;
+    Ok(delta_order(objects, &bases))
+}
+
+fn delta_order(objects: Vec<String>, bases: &[Option<usize>]) -> Vec<String> {
+    let mut tip = vec![true; objects.len()];
+    for &base in bases.iter().flatten() {
+        tip[base] = false;
+    }
+    let mut pending: Vec<_> = objects.into_iter().map(Some).collect();
+    let mut order = Vec::with_capacity(pending.len());
+    // Walk from tips, then cover any leftovers. Taking each object once
+    // handles shared bases and keeps even cyclic hints finite.
+    let all = 0..pending.len();
+    for start in all.clone().filter(|&i| tip[i]).chain(all) {
+        let mut next = Some(start);
+        while let Some(i) = next
+            && let Some(object) = pending[i].take()
+        {
+            order.push(object);
+            next = bases[i];
+        }
+    }
+    order
+}
+
+/// Read every requested object in order, checking Git's response even
+/// when the pack or its delta layout changed since the metadata pass.
+fn read_objects(
+    root: &Path,
+    objects: &[String],
+    mut each: impl FnMut(usize, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    cat_file(root, objects, "--batch", |stdout| {
+        let mut header = String::new();
+        for (index, object) in objects.iter().enumerate() {
+            header.clear();
+            stdout
+                .read_line(&mut header)
+                .operation("read git cat-file")?;
+            let mut fields = header.split_whitespace();
+            let size = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(name), Some("blob"), Some(size), None) if name == object => size,
+                _ => return Err(invalid(format!("git cat-file did not return {object}"))),
+            };
+            let size = size
+                .parse::<usize>()
+                .map_err(|_| invalid("bad git cat-file size"))?;
+            let mut data = vec![0; size];
+            stdout.read_exact(&mut data).operation("read git object")?;
+            let mut newline = [0];
+            stdout
+                .read_exact(&mut newline)
+                .operation("read git object")?;
+            if newline != *b"\n" {
+                return Err(invalid("bad git cat-file delimiter"));
+            }
+            each(index, data)?;
+        }
+        Ok(())
+    })
 }
 
 /// The CIDs of a published tree's files.
@@ -305,23 +383,70 @@ fn encode_record(tree: Cid<Bdasl>, targets: &[String]) -> Result<(Vec<u8>, Cid<B
 }
 
 /// Each tracked path with its Git object id, and each object's CID.
-type Snapshot = (Vec<(String, String)>, BTreeMap<String, Cid>);
+type Snapshot = (Vec<(String, String)>, Vec<(String, Cid)>);
 
 /// Every tracked blob of `commit` by path, and each object's CID.
 fn snapshot(root: &Path, commit: &str) -> Result<Snapshot> {
     let entries = tracked(root, commit)?;
     let objects = entries
         .iter()
-        .map(|(_, object)| object.clone())
+        .map(|(_, object)| object)
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .cloned()
         .collect::<Vec<_>>();
+    let objects = read_order(root, objects)?;
     let mut cids = Vec::with_capacity(objects.len());
     read_objects(root, &objects, |_, data| {
         cids.push(Cid::from(covalence_lib_cid::Blake3::of(&data)));
         Ok(())
     })?;
     Ok((entries, objects.into_iter().zip(cids).collect()))
+}
+
+/// Check only new CIDs, retaining Git read order across concurrent probes.
+fn missing(cas: &KvCas, by_object: &[(String, Cid)], held: &BTreeSet<Cid>) -> Result<Vec<String>> {
+    let fresh = by_object
+        .iter()
+        .filter(|(_, cid)| !held.contains(cid))
+        .collect::<Vec<_>>();
+    let present = parallel(&fresh, |_, (_, cid)| {
+        cas.has(cid).map_err(cas_error("inspect source blob"))
+    })?;
+    Ok(fresh
+        .into_iter()
+        .zip(present)
+        .filter(|(_, present)| !present)
+        .map(|((object, _), _)| object.clone())
+        .collect())
+}
+
+/// Keep one Git process (and its delta cache) across upload batches.
+/// Re-read missing blobs and check the stored CIDs against the snapshot.
+fn upload(
+    root: &Path,
+    cas: &KvCas,
+    by_object: &BTreeMap<String, Cid>,
+    missing: &[String],
+) -> Result<()> {
+    let mut batch = Vec::with_capacity(BATCH.min(missing.len()));
+    read_objects(root, missing, |i, data| {
+        batch.push((by_object[&missing[i]], Bytes::from(data)));
+        if batch.len() == BATCH || i + 1 == missing.len() {
+            parallel(&batch, |_, (cid, data)| {
+                let stored: Cid =
+                    Put::<Cid>::put(cas, data.clone()).map_err(cas_error("upload source blob"))?;
+                if stored != *cid {
+                    return Err(invalid(format!(
+                        "a source blob read for {cid} hashes to {stored}"
+                    )));
+                }
+                Ok(())
+            })?;
+            batch.clear();
+        }
+        Ok(())
+    })
 }
 
 /// What a source publication did.
@@ -401,44 +526,9 @@ pub(crate) fn publish(
         Some(tree) => tree_cids(&cas, &tree)?,
         None => BTreeSet::new(),
     };
-    let fresh = by_object
-        .iter()
-        .filter(|(_, cid)| !held.contains(cid))
-        .map(|(object, cid)| (object.clone(), *cid))
-        .collect::<Vec<_>>();
-    let mut uploaded = 0;
-    for batch in fresh.chunks(BATCH) {
-        let present = parallel(batch, |_, (_, cid)| {
-            cas.has(cid).map_err(cas_error("inspect source blob"))
-        })?;
-        let missing = batch
-            .iter()
-            .zip(present)
-            .filter(|(_, present)| !present)
-            .map(|((object, cid), _)| (object.clone(), *cid))
-            .collect::<Vec<_>>();
-        let names = missing
-            .iter()
-            .map(|(object, _)| object.clone())
-            .collect::<Vec<_>>();
-        let mut contents = Vec::with_capacity(missing.len());
-        read_objects(&project.root, &names, |_, data| {
-            contents.push(Bytes::from(data));
-            Ok(())
-        })?;
-        let blobs = missing.iter().zip(contents).collect::<Vec<_>>();
-        parallel(&blobs, |_, ((_, cid), data)| {
-            let stored: Cid =
-                Put::<Cid>::put(&cas, data.clone()).map_err(cas_error("upload source blob"))?;
-            if stored != *cid {
-                return Err(invalid(format!(
-                    "a source blob read for {cid} hashes to {stored}"
-                )));
-            }
-            Ok(())
-        })?;
-        uploaded += missing.len();
-    }
+    let missing = missing(&cas, &by_object, &held)?;
+    let by_object = by_object.into_iter().collect::<BTreeMap<_, _>>();
+    upload(&project.root, &cas, &by_object, &missing)?;
     let (tree_bytes, tree_cid) = encode_tree(&entries, &by_object)?;
     Put::<Cid>::put(&cas, tree_bytes.into()).map_err(cas_error("upload tree"))?;
     let (record_bytes, record_cid) = encode_record(tree_cid, targets)?;
@@ -456,7 +546,7 @@ pub(crate) fn publish(
         record: record_cid.to_string(),
         tree: tree_cid.to_string(),
         files: entries.len(),
-        uploaded,
+        uploaded: missing.len(),
     })
 }
 
@@ -473,6 +563,75 @@ mod tests {
                 .args(args),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn delta_hints_only_reorder_objects_even_with_shared_bases_and_cycles() {
+        let objects = ["base", "left", "right", "tip", "x", "y"].map(String::from);
+        let bases = [None, Some(0), Some(0), Some(1), Some(5), Some(4)];
+        assert_eq!(
+            delta_order(objects.into(), &bases),
+            ["right", "base", "tip", "left", "x", "y"]
+        );
+    }
+
+    #[test]
+    fn a_packed_tree_keeps_every_path_and_uploads_only_missing_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        let content = |i| format!("{}\n-- {i}\n", "-- module\n".repeat(100));
+        // One held object, a full batch, a partial batch and a second path for one blob.
+        for i in 0..BATCH + 2 {
+            std::fs::write(root.join(format!("{i}.lean")), content(i)).unwrap();
+        }
+        std::fs::write(root.join("copy.lean"), content(1)).unwrap();
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "pack"],
+        );
+        let commit = git(root, &["rev-parse", "HEAD"]);
+        let project = Project {
+            root: root.to_owned(),
+            workspace: String::new(),
+            repository: "o/r".into(),
+            record: root.join("record"),
+            lean: Default::default(),
+        };
+        let loose = covalence_kv_memory::MemoryKv::default().into_dyn();
+        let before = publish(&project, &loose, &commit, &[]).unwrap();
+        git(root, &["repack", "-adq"]);
+        let kv = covalence_kv_memory::MemoryKv::default().into_dyn();
+        let cas = KvCas::with_prefix(kv.clone(), "lake/src/cas").unwrap();
+        Put::<Cid>::put(&cas, content(0).into_bytes().into()).unwrap();
+        let after = publish(&project, &kv, &commit, &[]).unwrap();
+        assert_eq!((after.files, after.uploaded), (BATCH + 3, BATCH + 1));
+        assert_eq!((after.tree, after.record), (before.tree, before.record));
+        for i in 0..BATCH + 2 {
+            let bytes = content(i);
+            let cid: Cid = covalence_lib_cid::Blake3::of(bytes.as_bytes()).into();
+            assert_eq!(&cas.get(&cid).unwrap().unwrap()[..], bytes.as_bytes());
+        }
+    }
+
+    #[test]
+    fn an_upload_rechecks_the_snapshot_and_rejects_non_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("A.lean"), "actual").unwrap();
+        git(root, &["add", "."]);
+        let id = git(root, &["rev-parse", ":A.lean"]);
+        let kv = covalence_kv_memory::MemoryKv::default().into_dyn();
+        let cas = KvCas::new(kv);
+        let expected = Cid::from(covalence_lib_cid::Blake3::of(b"other"));
+        let snapshot = BTreeMap::from([(id.clone(), expected)]);
+        let err = upload(root, &cas, &snapshot, &[id]).unwrap_err();
+        assert!(err.to_string().contains("hashes to"));
+        assert!(!cas.has(&expected).unwrap());
+        let tree = git(root, &["write-tree"]);
+        assert!(read_objects(root, &[tree], |_, _| Ok(())).is_err());
     }
 
     #[test]
