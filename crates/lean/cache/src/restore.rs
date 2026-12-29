@@ -7,7 +7,7 @@
 //! offline: there they miss, and upstream's snapshots are not fetched.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -21,7 +21,10 @@ use covalence_cas_kv::KvCas;
 use covalence_cas_prolly::LexiconTree;
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Cid, Sha256};
-use covalence_lib_serde::{Deserialize, Serialize, serde::de};
+use covalence_lib_serde::{
+    Deserialize, Serialize,
+    serde::{Serializer, de, ser::SerializeMap},
+};
 use serde_json::json;
 
 use crate::{
@@ -40,6 +43,33 @@ pub(crate) const BASE: &str = "https://covalence-lake.invalid";
 const SERVICE: &str = "covalence";
 const FORMAT: &str = "%{stderr}%{json}\n";
 
+// Keep the validated Lake hash and CID inline. Only format the final CID
+// for each hash, in hash order, when publishing the download index.
+#[derive(Default)]
+struct SessionIndex(HashMap<[u8; 16], Sha256>);
+
+impl SessionIndex {
+    fn insert(&mut self, name: &str, cid: Sha256) {
+        let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
+        self.0.insert(*hash, cid);
+    }
+}
+
+impl Serialize for SessionIndex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        // Duplicate hashes have already taken the last CID in install order.
+        // Sort just the distinct rows for the ordered reader.
+        let mut rows: Vec<_> = self.0.iter().collect();
+        rows.sort_unstable_by_key(|&(hash, _)| hash);
+        let mut map = serializer.serialize_map(Some(rows.len()))?;
+        for (hash, cid) in rows {
+            let hash = str::from_utf8(hash).expect("validated Lake hash");
+            map.serialize_entry(hash, &format_args!("{cid}"))?;
+        }
+        map.end()
+    }
+}
+
 /// One run of Lake against the pool: its configuration, and the artifacts
 /// this tool may serve to it.
 pub(crate) struct Session {
@@ -48,7 +78,7 @@ pub(crate) struct Session {
     local: Local,
     remote: KvCas,
     blobs: Blobs,
-    index: BTreeMap<String, String>,
+    index: SessionIndex,
     /// Whether a Lake run has loaded the workspace alone.
     configured: bool,
 }
@@ -76,7 +106,7 @@ impl Session {
             local,
             remote: pool::store(kv.clone(), scope)?,
             blobs: pool::blobs(kv.clone(), scope)?,
-            index: BTreeMap::new(),
+            index: SessionIndex::default(),
             configured: false,
         };
         session.save_index()?;
@@ -172,7 +202,7 @@ impl Session {
             }
             for entry in full.as_ref().unwrap_or(&entries).values() {
                 for (name, cid) in &entry.artifacts {
-                    self.index.insert(name[..16].to_owned(), cid.to_string());
+                    self.index.insert(name, *cid);
                 }
             }
             drop(full);
@@ -1164,6 +1194,27 @@ mod tests {
         // An installed root with a missing artifact is not a usable base.
         fs::remove_file(artifacts.join(format!("{}.art", hash(2)))).unwrap();
         assert_eq!(*install(&new, false), expected(&[2, 3]));
+    }
+
+    #[test]
+    fn session_index_keeps_the_last_cid_per_hash_in_order() {
+        let mut index = SessionIndex::default();
+        let mut expected = BTreeMap::new();
+        assert_eq!(encode(&index).unwrap(), b"{}");
+        for (name, byte) in [
+            ("ffffffffffffffff.olean.private", b'a'),
+            ("0000000000000001", b'b'),
+            ("ffffffffffffffff.ir", b'c'),
+            ("0000000000000000.art", b'd'),
+            ("0000000000000000.art", b'e'),
+        ] {
+            let cid = Sha256::of(&[byte]);
+            index.insert(name, cid);
+            expected.insert(&name[..16], cid.to_string());
+            let actual = encode(&index).unwrap();
+            assert_eq!(actual, encode(&expected).unwrap());
+            assert_eq!(json::<OrderedIndex>(&actual).unwrap().0[&name[..16]], cid);
+        }
     }
 
     #[test]
