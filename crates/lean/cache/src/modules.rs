@@ -701,28 +701,6 @@ pub(crate) fn prefetch(
     Ok(Prefetch { closure, inputs })
 }
 
-/// The entries of the pool's map of `package` at `commit`, if published.
-fn pool_entries(
-    project: &Project,
-    kv: &Arc<dyn Kv>,
-    remote: &dyn covalence_cas_trait::Cas,
-    local: &crate::local::Local,
-    scope: &str,
-    package: &Package,
-    commit: &str,
-) -> Result<Option<BTreeMap<String, crate::pool::Entry>>> {
-    let key = project.revision_key(scope, package, commit)?;
-    let Some(root) = crate::storage::pointer(&**kv, &key)? else {
-        return Ok(None);
-    };
-    crate::pool::copy_nodes(remote, &*local.nodes(), root)?;
-    crate::pool::entries(&covalence_cas_prolly::LexiconTree::open(
-        local.nodes(),
-        root,
-    ))
-    .map(Some)
-}
-
 /// The mapping a replay of Git dependency `package` would record, when the
 /// pool's map of its pin already holds every output this build used: the
 /// input of each trace in its build folder, which the root build just
@@ -739,19 +717,32 @@ pub(crate) fn pooled_mapping(
     };
     let remote = crate::pool::store(kv.clone(), scope)?;
     let local = crate::local::Local::open(project)?;
-    let Some(entries) = pool_entries(project, kv, &remote, &local, scope, package, commit)? else {
+    let key = project.revision_key(scope, package, commit)?;
+    let Some(root) = crate::storage::pointer(&**kv, &key)? else {
         return Ok(None);
     };
+    let nodes = local.nodes();
+    crate::pool::download_nodes(&remote, &*nodes, root)?;
+    let outputs = crate::pool::outputs(&covalence_cas_prolly::LexiconTree::open(nodes, root))?;
     let build = project.root.join(&package.dir).join(".lake/build");
+    traced_outputs(&build, outputs)
+}
+
+fn traced_outputs(
+    build: &Path,
+    mut outputs: BTreeMap<String, String>,
+) -> Result<Option<BTreeMap<String, String>>> {
     let mut rows = BTreeMap::new();
-    for trace in crate::project::files(&build, "trace")? {
+    for trace in crate::project::files(build, "trace")? {
         let Some(input) = trace::input(&trace)? else {
             continue;
         };
-        let Some(entry) = entries.get(&input) else {
-            return Ok(None);
-        };
-        rows.insert(input, entry.output.clone());
+        if let std::collections::btree_map::Entry::Vacant(row) = rows.entry(input) {
+            let Some(output) = outputs.remove(row.key()) else {
+                return Ok(None);
+            };
+            row.insert(output);
+        }
     }
     Ok(Some(rows))
 }
@@ -836,6 +827,28 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn replay_moves_each_traced_output_once_and_requires_coverage() {
+        let trace = r#"{"depHash":"0000000000000001"}"#;
+        let dir = workspace(&[
+            ("A.trace", trace),
+            ("ir/B.trace", trace),
+            ("old.trace", "{}"),
+        ]);
+        let used = ("0000000000000001".to_owned(), "null".to_owned());
+        let outputs = BTreeMap::from([used.clone(), ("0000000000000002".into(), "true".into())]);
+        assert_eq!(
+            traced_outputs(dir.path(), outputs.clone()).unwrap(),
+            Some(BTreeMap::from([used]))
+        );
+        fs::write(
+            dir.path().join("C.trace"),
+            r#"{"depHash":"0000000000000003"}"#,
+        )
+        .unwrap();
+        assert_eq!(traced_outputs(dir.path(), outputs).unwrap(), None);
     }
 
     fn check(dir: &tempfile::TempDir) -> Result<()> {

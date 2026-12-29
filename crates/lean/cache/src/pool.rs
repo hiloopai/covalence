@@ -183,18 +183,32 @@ fn read_rows(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, V
 pub(crate) fn scan(
     map: &LexiconTree,
     mut on_input: impl FnMut(String),
-    mut on_link: impl FnMut(&str, Sha256),
+    on_link: impl FnMut(&str, Sha256),
 ) -> Result<()> {
-    for row in read_rows(map)? {
+    for row in checked_outputs(map, on_link)? {
+        on_input(row?.0);
+    }
+    Ok(())
+}
+
+/// Keep Lake's descriptors for replay without retaining the artifact links.
+pub(crate) fn outputs(map: &LexiconTree) -> Result<BTreeMap<String, String>> {
+    checked_outputs(map, |_, _| {})?.collect()
+}
+
+fn checked_outputs(
+    map: &LexiconTree,
+    mut on_link: impl FnMut(&str, Sha256),
+) -> Result<impl Iterator<Item = Result<(String, String)>>> {
+    Ok(read_rows(map)?.map(move |row| {
         let (input, value) = row?;
-        let (_, links) = Entry::decode(value)?;
+        let (output, links) = Entry::decode(value)?;
         for link in links {
             let (name, cid) = link?;
             on_link(&name, cid);
         }
-        on_input(input);
-    }
-    Ok(())
+        Ok((input, output))
+    }))
 }
 
 fn read_entries(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
@@ -493,6 +507,32 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_descriptors_and_checks_even_the_last_link() {
+        let cas = MemoryCas::default().into_dyn();
+        let mut rows = inputs(300);
+        rows.last_entry().unwrap().get_mut().output =
+            r#"{ "o": ["000000000000012b.ltar"] }"#.into();
+        let map = build(cas, &rows).unwrap();
+        let expected: BTreeMap<_, _> = rows.into_iter().map(|(k, v)| (k, v.output)).collect();
+        assert_eq!(outputs(&map).unwrap(), expected);
+
+        // A valid link after a SHA-256 artifact, but not itself SHA-256.
+        let links = BTreeMap::from([
+            (
+                "0000000000000000.ir".into(),
+                Value::Link(Sha256::of(b"ok").into()),
+            ),
+            ("ffffffffffffffff.ir".into(), Value::Link(map.root())),
+        ]);
+        let value = Value::Map(BTreeMap::from([
+            ("output".into(), Value::String("null".into())),
+            ("artifacts".into(), Value::Map(links)),
+        ]));
+        let bad = map.insert("ffffffffffffffff".into(), value).unwrap();
+        assert!(outputs(&bad).is_err());
+    }
+
+    #[test]
     fn a_late_invalid_input_fails_before_storing_any_nodes() {
         let cas = Arc::new(MemoryCas::default());
         let mut all = inputs(3000);
@@ -597,6 +637,7 @@ mod tests {
         let empty = build(cas.clone(), &BTreeMap::new()).unwrap();
         let value = entry("0000000000000001.ir", b"valid").to_value();
         let bad = LexiconTree::build(cas, [(Bytes::from_static(b"not-a-key"), value)]).unwrap();
+        assert!(outputs(&bad).is_err());
         for base in [None, Some(&empty)] {
             assert!(install_plan(base, &bad).is_err());
             assert!(upload_plan(base, &bad).is_err());
@@ -610,6 +651,7 @@ mod tests {
         let mut rows = inputs(300);
         rows.insert("ffffffffffffffff".into(), entry("bad.art", b"bad"));
         let bad = build(cas, &rows).unwrap();
+        assert!(outputs(&bad).is_err());
         assert!(upload_plan(None, &bad).is_err());
         for (from, to) in [(&empty, &bad), (&bad, &empty)] {
             assert!(install_plan(Some(from), to).is_err());
@@ -637,6 +679,7 @@ mod tests {
         }
         let empty = build(partial.clone(), &BTreeMap::new()).unwrap();
         let broken = LexiconTree::open(partial, root);
+        assert!(matches!(outputs(&broken), Err(Error::Map { .. })));
         assert!(empty.diff_iter(&broken).unwrap().next().unwrap().is_ok());
         for base in [None, Some(&empty)] {
             assert!(matches!(
