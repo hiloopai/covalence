@@ -381,24 +381,38 @@ pub(crate) struct UploadPlan {
 /// Count changed rows and move their links straight into the probe queue.
 pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<UploadPlan> {
     let mut plan = UploadPlan::default();
-    let mut add = |_, entry: Entry| {
-        plan.changed += 1;
-        plan.artifacts.extend(entry.artifacts);
-    };
     if let Some(from) = from {
-        let replaced = visit_diff(from, to, add)?;
+        let replaced = visit_diff(from, to, |_, entry| {
+            plan.changed += 1;
+            plan.artifacts.extend(entry.artifacts);
+        })?;
         plan.artifacts.retain(|(_, cid)| !replaced.contains(cid));
     } else {
-        for row in read_entries(to.scan())? {
-            let (key, entry) = row?;
-            add(key, entry);
+        // The checked links can go straight into the queue without building
+        // another name-keyed tree for each output.
+        for row in read_rows(to.scan())? {
+            let (_, value) = row?;
+            let (_, links) = Entry::decode(value)?;
+            plan.changed += 1;
+            for link in links {
+                plan.artifacts.push(link?);
+            }
         }
     }
     let artifacts = &mut plan.artifacts;
-    // Match transfer's last eligible input per name. Stable sorting after
-    // reversal puts that input first in each run of equal names.
+    // Match transfer's last eligible input per name. Both sorts are stable,
+    // so equal names stay in reverse input order. Sort compact prefixes
+    // rather than chasing scattered strings and moving CIDs at every level.
     artifacts.reverse();
-    artifacts.sort_by(|a, b| a.0.cmp(&b.0));
+    let prefix = |(name, _): &Artifact| {
+        u64::from_be_bytes(*name.as_bytes().first_chunk().expect("validated Lake hash"))
+    };
+    artifacts.sort_by_cached_key(prefix);
+    for run in artifacts.chunk_by_mut(|a, b| prefix(a) == prefix(b)) {
+        if run.len() > 1 {
+            run.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
     artifacts.dedup_by(|a, b| a.0 == b.0);
     Ok(plan)
 }
@@ -811,6 +825,39 @@ mod tests {
         let unchanged = upload_plan(Some(&new), &new).unwrap();
         assert_eq!(unchanged.changed, 0);
         assert!(unchanged.artifacts.is_empty());
+    }
+
+    #[test]
+    fn upload_plan_resolves_prefix_ties_by_full_name_then_input_order() {
+        let cas = MemoryCas::default().into_dyn();
+        // Interleave equal prefixes, different suffixes of the same hash,
+        // and exact repeats with different CIDs across many leaves.
+        let rows = (0..2048u64)
+            .map(|i| {
+                let prefix = ["ff000000", "00000001", "00ffffff"][i as usize % 3];
+                let suffix = ["", ".olean.private", ".olean", ".ir.sig"][i as usize % 4];
+                let name = format!("{prefix}{:08x}{suffix}", i % 17);
+                (format!("{i:016x}"), entry(&name, &i.to_le_bytes()))
+            })
+            .collect();
+        let old = build(
+            cas.clone(),
+            &BTreeMap::from([(
+                "ffffffffffffffff".into(),
+                entry("ffffffffffffffff.c", &2047u64.to_le_bytes()),
+            )]),
+        )
+        .unwrap();
+        let new = build(cas, &rows).unwrap();
+        for base in [None, Some(&old)] {
+            let expected = transfer(base, &new).unwrap();
+            let plan = upload_plan(base, &new).unwrap();
+            assert_eq!(plan.changed, rows.len());
+            assert_eq!(
+                plan.artifacts,
+                expected.artifacts.into_iter().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
