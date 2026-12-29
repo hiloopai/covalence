@@ -144,6 +144,7 @@ impl Session {
             let mut base = local
                 .installed(level, &self.scope, &package.name)?
                 .map(|root| target.at(root));
+            let mut full = None;
             if let Some(installed) = &base {
                 let entries = pool::entries(installed)?;
                 if !local.intact(level, &package.name, entries.keys().map(String::as_str))? {
@@ -152,6 +153,8 @@ impl Session {
                         package.name
                     );
                     base = None;
+                } else if lazy && installed.root() == *root {
+                    full = Some(entries);
                 }
             }
             let transfer = pool::transfer(base.as_ref(), &target)?;
@@ -161,14 +164,14 @@ impl Session {
                 transfer.entries.len(),
                 transfer.artifacts.len(),
             );
-            // A lazy build may fetch any artifact whose mapping an earlier lazy
-            // restore installed, so it may be served the whole map.
-            let served = if lazy {
-                pool::entries(&target)?
-            } else {
-                transfer.entries.clone()
-            };
-            for entry in served.values() {
+            drop(transfer.artifacts);
+            // Eager installs serve only the transfer. Lazy installs serve the
+            // whole target: the transfer without a base, the checked map for
+            // an unchanged root, or a separate read only for a delta.
+            if lazy && base.is_some() && full.is_none() {
+                full = Some(pool::entries(&target)?);
+            }
+            for entry in full.as_ref().unwrap_or(&transfer.entries).values() {
                 for (name, cid) in &entry.artifacts {
                     self.index.insert(name[..16].to_owned(), cid.to_string());
                 }
@@ -968,6 +971,72 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, [name.as_str()]);
+    }
+
+    #[test]
+    fn install_indexes_the_lazy_target_but_only_the_eager_transfer() {
+        use covalence_kv_memory::MemoryKv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_owned(),
+            workspace: String::new(),
+            repository: "o/r".into(),
+            record: dir.path().join("record"),
+            lean: crate::toolchain::Lean::default(),
+        };
+        let package = Package {
+            name: "demo".into(),
+            dir: PathBuf::new(),
+            source: Source::Repository,
+        };
+        let cache = dir.path().join("cache");
+        let outputs = cache.join("outputs/demo");
+        let artifacts = cache.join("artifacts");
+        fs::create_dir_all(&outputs).unwrap();
+        fs::create_dir_all(&artifacts).unwrap();
+        let hash = |i| format!("{:016x}", crate::lake_hash::of(&[i]));
+        let row = |i| {
+            let input = format!("{i:016x}");
+            let name = format!("{}.art", hash(i));
+            let record = json!({"data": name}).to_string();
+            fs::write(outputs.join(format!("{input}.json")), record).unwrap();
+            fs::write(artifacts.join(&name), [i]).unwrap();
+            let entry = pool::Entry {
+                output: json!(name).to_string(),
+                artifacts: BTreeMap::from([(name, Sha256::of(&[i]))]),
+            };
+            (input, entry)
+        };
+        let shared = row(2);
+        let old = BTreeMap::from([row(1), shared.clone()]);
+        let new = BTreeMap::from([shared, row(3)]);
+        // Seeded outputs need no Lake process, but must still be indexed.
+        let install = |rows: &BTreeMap<_, _>, lazy| {
+            let local = Local::at(cache.clone()).unwrap();
+            let root = pool::build(local.nodes(), rows).unwrap().root();
+            let installs = [(package.clone(), true, root)];
+            let seeded = Seeded::from([(package.name.clone(), rows.keys().cloned().collect())]);
+            let kv = MemoryKv::default().into_dyn();
+            let mut session = Session::new(&project, &kv, "test", local).unwrap();
+            session
+                .install(&project, &installs, lazy, &seeded, &BTreeMap::new())
+                .unwrap();
+            index(&session.directory.path().join("index.json"), None).unwrap()
+        };
+        let expected =
+            |ids: &[u8]| -> Index { ids.iter().map(|&i| (hash(i), Sha256::of(&[i]))).collect() };
+        assert_eq!(*install(&old, true), expected(&[1, 2]));
+        assert_eq!(*install(&old, false), expected(&[1, 2]));
+        // The lazy index keeps the unchanged row, never the removed one.
+        let delta = install(&new, true);
+        assert_eq!(*delta, expected(&[2, 3]));
+        assert_eq!(install(&new, true), delta);
+        assert_eq!(*install(&new, false), expected(&[3]));
+        assert!(install(&new, false).is_empty());
+        // An installed root with a missing artifact is not a usable base.
+        fs::remove_file(artifacts.join(format!("{}.art", hash(2)))).unwrap();
+        assert_eq!(*install(&new, false), expected(&[2, 3]));
     }
 
     #[test]
