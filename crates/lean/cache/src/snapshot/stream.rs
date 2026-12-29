@@ -173,7 +173,7 @@ pub(super) fn read(
     input.eat(&encode(&workspace)?)?;
     input.eat(br#","packages":"#)?;
     let mut packages = BTreeMap::new();
-    let mut names = Names::default();
+    let mut names = Names::new();
     let count = input.rows(|name, input| {
         let keep = wanted.iter().any(|pkg| pkg.name == name);
         let records = names.package(name, input, keep, closure, cache)?;
@@ -227,15 +227,16 @@ fn confirmed(cache: &Path, name: &str, batch: &Batch) -> bool {
         && hits.all(|(key, _)| dir.join(format!("{key}.json")).exists())
 }
 
-#[derive(Default)]
-struct Names {
-    selected: String,
-    skipped: String,
+// Each indexed input must match a checked 16-digit record key below.
+fn input_key(key: &str) -> Result<[u8; 16]> {
+    key.as_bytes()
+        .try_into()
+        .map_err(|_| invalid("invalid snapshot module input"))
 }
 
 // Reuse the module index coverage check. Bound work on unrelated builds;
 // unindexed inputs and incomplete listings use normal installation.
-fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<&str, bool>, limit: usize) {
+fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<[u8; 16], bool>, limit: usize) {
     let dir = cache.join("outputs").join(package);
     if dir.canonicalize().is_ok_and(|p| p == dir)
         && let Ok(entries) = fs::read_dir(dir)
@@ -244,7 +245,7 @@ fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<&str, bool>, 
             let Ok(entry) = entry else { break };
             if let Some(name) = entry.file_name().to_str()
                 && let Some(key) = name.strip_suffix(".json")
-                && let Some(hit) = required.get_mut(key)
+                && let Some(hit) = required.get_mut(key.as_bytes())
             {
                 *hit = true;
             }
@@ -252,75 +253,13 @@ fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<&str, bool>, 
     }
 }
 
-impl Names {
-    fn package(
-        &mut self,
-        name: &str,
-        input: &mut Window,
-        keep: bool,
-        closure: Option<&Closure>,
-        cache: Option<&Path>,
-    ) -> Result<Batch<'static>> {
-        mapping::segment_path(name)?;
-        if name.contains('/') {
-            return Err(invalid("invalid snapshot package"));
-        }
-        input.eat(br#"{"index":"#)?;
-        let index = input.value(|b| canonical::<modules::Index>(b))?;
-        let mut required = index
-            .modules
-            .values()
-            .map(|key| (key.as_str(), false))
-            .collect::<HashMap<_, _>>();
-        let targets = targets(&index, closure, name);
-        input.eat(br#","records":"#)?;
-        let limit = targets.as_ref().map_or(required.len(), HashSet::len);
-        if keep
-            && limit >= 512
-            && let Some(cache) = cache
-        {
-            mark_listed(cache, name, &mut required, limit);
-        }
-        let mut records = Vec::new();
-        let count = input.rows(|key, input| {
-            if !mapping::hex(key, 16) {
-                return Err(invalid("invalid snapshot input"));
-            }
-            let listed = required.remove(key).unwrap_or(false);
-            let selected = keep && targets.as_ref().is_none_or(|inputs| inputs.contains(key));
-            let retain = selected && !listed;
-            input.value(|bytes| {
-                let (record, len) = canonical::<Record>(bytes)?;
-                if !record.local() || !record.within_depth() {
-                    return Err(invalid("invalid snapshot record"));
-                }
-                // Validated Lake names never contain NUL. Store each reference
-                // once, without a second owned key for the selection index.
-                let names = if retain {
-                    &mut self.selected
-                } else {
-                    &mut self.skipped
-                };
-                for file in record.names()? {
-                    names.push_str(&file);
-                    names.push('\0');
-                }
-                if selected {
-                    records.push((
-                        key.to_owned(),
-                        retain.then(|| Record::spilled(&bytes[..len])),
-                    ));
-                }
-                Ok(((), len))
-            })
-        })?;
-        input.eat(b"}")?;
-        if count == 0 || !required.is_empty() {
-            return Err(invalid("invalid snapshot module index"));
-        }
-        Ok(records)
-    }
+#[derive(Default)]
+struct Bucket {
+    selected: String,
+    skipped: String,
+}
 
+impl Bucket {
     // Merge the two sorted sets in wire order. A shared name consumes one
     // artifact row, and is needed if any selected record references it.
     fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
@@ -337,6 +276,113 @@ impl Names {
             skipped.next_if_eq(&key);
             Some((key, selected.next_if_eq(&key).is_some()))
         })
+    }
+}
+
+// All validated file names start with sixteen lowercase hex digits. Partition
+// by the first two so bucket order is wire order. Sort only one bucket's
+// references at a time, still comparing the entire name (including suffix).
+struct Names(Vec<Bucket>);
+
+impl Names {
+    fn new() -> Self {
+        Self((0..=u8::MAX).map(|_| Bucket::default()).collect())
+    }
+
+    fn push(&mut self, file: &str, retain: bool) {
+        let prefix = u8::from_str_radix(&file[..2], 16).expect("validated Lake hash");
+        let bucket = &mut self.0[usize::from(prefix)];
+        let names = if retain {
+            &mut bucket.selected
+        } else {
+            &mut bucket.skipped
+        };
+        names.push_str(file);
+        names.push('\0');
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.0.iter().flat_map(Bucket::entries)
+    }
+
+    fn package(
+        &mut self,
+        name: &str,
+        input: &mut Window,
+        keep: bool,
+        closure: Option<&Closure>,
+        cache: Option<&Path>,
+    ) -> Result<Batch<'static>> {
+        mapping::segment_path(name)?;
+        if name.contains('/') {
+            return Err(invalid("invalid snapshot package"));
+        }
+        input.eat(br#"{"index":"#)?;
+        // Only a targeted package needs module-to-input lookups. Otherwise
+        // check the canonical index in wire order, keeping just the distinct
+        // inputs required for coverage and the optional listing hints.
+        let mut required = HashMap::new();
+        let index;
+        let targets = if keep && closure.is_some() {
+            index = input.value(|b| canonical::<modules::Index>(b))?;
+            required.reserve(index.modules.len());
+            for key in index.modules.values() {
+                required.insert(input_key(key)?, false);
+            }
+            targets(&index, closure, name)
+        } else {
+            input.eat(br#"{"modules":"#)?;
+            input.rows(|_, input| {
+                let key = input.value(|b| {
+                    let (key, len) = canonical::<&str>(b)?;
+                    Ok((input_key(key)?, len))
+                })?;
+                required.insert(key, false);
+                Ok(())
+            })?;
+            input.eat(b"}")?;
+            None
+        };
+        input.eat(br#","records":"#)?;
+        let limit = targets.as_ref().map_or(required.len(), HashSet::len);
+        if keep
+            && limit >= 512
+            && let Some(cache) = cache
+        {
+            mark_listed(cache, name, &mut required, limit);
+        }
+        let mut records = Vec::new();
+        let count = input.rows(|key, input| {
+            if !mapping::hex(key, 16) {
+                return Err(invalid("invalid snapshot input"));
+            }
+            let listed = required.remove(key.as_bytes()).unwrap_or(false);
+            let selected = keep && targets.as_ref().is_none_or(|inputs| inputs.contains(key));
+            let retain = selected && !listed;
+            input.value(|bytes| {
+                let (record, len) = canonical::<Record>(bytes)?;
+                if !record.local() || !record.within_depth() {
+                    return Err(invalid("invalid snapshot record"));
+                }
+                // Validated Lake names never contain NUL. Store each reference
+                // once, without a second owned key for the selection index.
+                for file in record.names()? {
+                    self.push(&file, retain);
+                }
+                if selected {
+                    records.push((
+                        key.to_owned(),
+                        retain.then(|| Record::spilled(&bytes[..len])),
+                    ));
+                }
+                Ok(((), len))
+            })
+        })?;
+        input.eat(b"}")?;
+        if count == 0 || !required.is_empty() {
+            return Err(invalid("invalid snapshot module index"));
+        }
+        Ok(records)
     }
 
     fn artifacts(&self, input: &mut Window) -> Result<Table<'_>> {
@@ -417,6 +463,60 @@ mod tests {
             buf: row[..split].to_vec(),
             start: 0,
         }
+    }
+
+    #[test]
+    fn streamed_and_targeted_indexes_require_the_same_canonical_coverage() {
+        let closure = Closure::from([("demo".into(), ["B".into()].into())]);
+        let check = |index: &str, valid| {
+            let text =
+                format!(r#"{{"index":{index},"records":{{"0123456789abcdef":{{"data":null}}}}}}"#);
+            for (keep, targets) in [
+                (true, None),
+                (false, Some(&closure)),
+                (true, Some(&closure)),
+            ] {
+                let mut input = window(text.as_bytes(), text.len() / 2);
+                let batch = Names::new().package("demo", &mut input, keep, targets, None);
+                assert_eq!(batch.is_ok(), valid, "{index}");
+                if valid {
+                    assert_eq!(batch.unwrap().len(), usize::from(keep));
+                }
+            }
+        };
+        // Two module names (one escaped) may require the same record.
+        check(
+            r#"{"modules":{"A\n":"0123456789abcdef","B":"0123456789abcdef"}}"#,
+            true,
+        );
+        for bad in [
+            r#"{"modules":{"B":"0123456789abcdef","B":"0123456789abcdef"}}"#,
+            r#"{"modules":{"B":"0123456789abcdef","A":"0123456789abcdef"}}"#,
+            r#"{"modules":{"B":"\u0030123456789abcdef"}}"#,
+            r#"{"modules":{"B":"0123456789abcde"}}"#,
+            r#"{"modules":{"B":"0123456789abcdee"}}"#,
+            r#"{"modules":{},"extra":{}}"#,
+        ] {
+            check(bad, false);
+        }
+    }
+
+    #[test]
+    fn prefix_buckets_preserve_full_names_and_merge_shared_references() {
+        let mut names = Names::new();
+        let mut expected = BTreeMap::<_, bool>::new();
+        for prefix in (0..=u8::MAX).rev() {
+            for (suffix, keep) in [(".z", false), (".a", true), ("", false), (".a", false)] {
+                let key = format!("{prefix:02x}00000000000000{suffix}");
+                names.push(&key, keep);
+                *expected.entry(key).or_default() |= keep;
+            }
+        }
+        assert!(
+            names
+                .entries()
+                .eq(expected.iter().map(|(k, &v)| (k.as_str(), v)))
+        );
     }
 
     #[test]
