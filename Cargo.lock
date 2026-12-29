@@ -1411,7 +1411,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "covalence-app-acp"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-algebra"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "base64 0.23.1",
  "covalence-cas-memory",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-cli"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-profile",
  "covalence-cas-vfs",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-lit"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-car",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-lit-cli"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-app-lit",
  "covalence-cas-car",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-prover"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-car",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-relay"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "axum",
  "covalence-lib-cli",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-sandbox"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "async-trait",
  "axum",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-tasks"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-app-sandbox",
  "covalence-cas-client",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-app-wiki"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-object-index",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-blob-trait"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-data",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-blob-verify"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-lib-cid",
@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-bench"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-client",
  "covalence-cas-memory",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-car"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "cid",
  "covalence-cas-memory",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-checked"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "bao",
  "bao-tree",
@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-checked-test-vectors"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-checked",
  "covalence-lib-cid",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-checker"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-client"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-blob-verify",
  "covalence-cas-memory",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-fs"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-blob-verify",
  "covalence-cas-memory",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-history"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "bzip2",
  "chrono",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-kv"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "brotli",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-memory"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-mount"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-checked",
  "covalence-cas-memory",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-mount-workspace"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-object-index"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-oci"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "base64 0.23.1",
  "covalence-cas-memory",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-oci-registry"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "base64 0.23.1",
  "covalence-cas-mount",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-oci-serve"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "base64 0.23.1",
  "covalence-cas-bench",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-overlay"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "composefs",
  "covalence-cas-checked",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-profile"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-kv",
  "covalence-cas-trait",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-prolly"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-sqlite",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-qr"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-object-index",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-query"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-set",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-redb"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-refs"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-sqlite",
  "covalence-cas-trait",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-repo"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-client",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-rosetta"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-search"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-bench",
  "covalence-cas-client",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-set"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-sqlite"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "anyhow",
  "covalence-cas-memory",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-trait"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-dasl",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-vfs"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-workspace"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-cas-xorb"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-experiments-structure-query-guest"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2265,14 +2265,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-experiments-structure-query-wasm"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-experiments-structure-query-guest",
 ]
 
 [[package]]
 name = "covalence-git-bench"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-git-fs"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-sqlite",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-git-gix"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-git-import"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-git-object"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-git-object",
  "covalence-lib-cid",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-git-pack"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-git-object",
  "covalence-lib-cid",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-git-query"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-bench",
  "covalence-cas-memory",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-ir-wasm"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "anyhow",
  "covalence-lib-error",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-js"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "chrono",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-kernel"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-trait",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-kv-memory"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-kv-trait",
  "covalence-lib-dasl",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-kv-object-store"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-kv-trait",
  "covalence-lib-data",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-kv-s3"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2509,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-kv-trait"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-dasl",
  "covalence-lib-data",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-check",
  "covalence-lean-emit",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-cache"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-fs",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-check"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-export",
  "covalence-lib-cid",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-emit"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "covalence-proof-ir",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-export"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-client",
  "covalence-cas-memory",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-graph-analyze"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-graph-model",
  "covalence-lib-error",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-graph-cli"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "clap",
  "covalence-lean-graph-analyze",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-graph-model"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "rustc-hash",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-graph-session"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-graph-analyze",
  "covalence-lean-graph-model",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-graph-store"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-graph-web"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-graph-model",
  "covalence-lean-graph-session",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-kernel-checker"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-fs",
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-ltar"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "serde_json",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-olean"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-blob-trait",
@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-project"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cli",
  "covalence-lib-error",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-source"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "covalence-proof-inspect",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-translate-assertion"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-emit",
  "covalence-lib-cli",
@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-translate-casl"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cli",
  "covalence-lib-error",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-translate-clif"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-emit",
  "covalence-lib-cid",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-translate-hscore"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cli",
  "covalence-lib-error",
@@ -2809,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-translate-refinedc"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-emit",
  "covalence-lean-translate-assertion",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lean-translate-wasm"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lean-emit",
  "covalence-lib-cli",
@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cache"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "hashlink",
  "web-time",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cid"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "bao",
  "bao-tree",
@@ -2857,14 +2857,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-cli"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "covalence-lib-config"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "covalence-lib-serde",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-dasl"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-lib-cid",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-data"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-error"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "miette",
  "snafu",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-git"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-error",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-num"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "num-bigint",
@@ -2931,14 +2931,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-object"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "object 0.40.0",
 ]
 
 [[package]]
 name = "covalence-lib-process"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
  "covalence-lib-serde",
@@ -2953,14 +2953,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-python"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "pyo3",
 ]
 
 [[package]]
 name = "covalence-lib-rand"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "getrandom 0.3.4",
  "rand 0.9.5",
@@ -2968,14 +2968,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-serde"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "covalence-lib-sqlite"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-data",
  "covalence-lib-error",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-telemetry"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -2993,14 +2993,14 @@ dependencies = [
 
 [[package]]
 name = "covalence-lib-term"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-dasl",
 ]
 
 [[package]]
 name = "covalence-lib-webtransport"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "axum",
  "covalence-lib-error",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-math-bytes"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "base64 0.23.1",
  "covalence-cas-memory",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-math-hol"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-kernel",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-math-list"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-kernel",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-math-nat"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "base64 0.23.1",
  "covalence-cas-memory",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-oci-build"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "async-trait",
  "covalence-app-sandbox",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-oci-spec"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cid",
  "covalence-lib-error",
@@ -3108,18 +3108,18 @@ dependencies = [
 
 [[package]]
 name = "covalence-proof-inspect"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 
 [[package]]
 name = "covalence-proof-ir"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-error",
 ]
 
 [[package]]
 name = "covalence-proof-milawa"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-car",
  "covalence-cas-memory",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-proof-wasm"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-ir-wasm",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-python"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-app-sandbox",
@@ -3204,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-sqlite-cas"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -3222,7 +3222,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-sqlite-formalize"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "blake3",
  "covalence-cas-memory",
@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-tcb-kernel"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-trait",
  "covalence-lib-cid",
@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-tools-glu"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-lib-cli",
  "covalence-lib-error",
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-wasm-analyzer"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-cas-prolly",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "covalence-wasm-runtime"
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 dependencies = [
  "covalence-cas-memory",
  "covalence-kernel",
