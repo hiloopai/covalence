@@ -401,6 +401,28 @@ fn missing_files<'a>(dir: &Path, names: &[&'a str]) -> BTreeSet<&'a str> {
         .collect()
 }
 
+// After pack placement, most remaining downloads can be files too large
+// to pack. Each can hold a 2 MiB range alongside a live decoder. Budget
+// 96 MiB of in-flight ranges for those batches, keeping the wider fanout
+// for small GETs and local checks. The listing only affects scheduling.
+const LARGE_READERS: usize = 48;
+
+fn bucket_readers<S>(pending: &[(&str, &Artifact<S>)], missing: &BTreeSet<&str>) -> usize {
+    let half = pending.len() / 2;
+    if pending.len() <= LARGE_READERS || missing.len() <= half {
+        return prefetch::WORKERS;
+    }
+    let large = pending
+        .iter()
+        .filter(|(name, artifact)| !packs::Size::eligible(artifact.bytes) && missing.contains(name))
+        .count();
+    if large > half {
+        LARGE_READERS
+    } else {
+        prefetch::WORKERS
+    }
+}
+
 /// Install a file only after both its CID and its Lake name check out.
 /// A concurrent writer wins; check its bytes just like a local hit.
 fn materialize<S: Borrow<str>>(
@@ -651,13 +673,10 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                 placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
             }
         }
-        drop(missing);
-        check_hits(&staging, &artifacts, &hits, &mut placements)?;
         // Many small creates in one tmpfs directory contend on metadata.
-        // Keep full parallelism for bucket reads and large-file batches.
         const TMPFS_WRITERS: usize = 10;
         let workers = if !local {
-            prefetch::WORKERS
+            bucket_readers(&pending, &missing)
         } else if pending.len() > TMPFS_WRITERS
             && small_downloads > pending.len() / 2
             && storage::on_tmpfs(&artifacts)
@@ -666,6 +685,8 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         } else {
             storage::WORKERS
         };
+        drop(missing);
+        check_hits(&staging, &artifacts, &hits, &mut placements)?;
         let fetched = storage::parallel_with(workers, &pending, |_, &(name, artifact)| {
             materialize(&staging, &artifacts, name, artifact)
         })?;
@@ -1407,6 +1428,81 @@ mod tests {
         }
         assert_eq!(missing_files(dir, &names), expected);
         assert_eq!(missing_files(dir, &names[..2]), BTreeSet::from([names[1]]));
+    }
+
+    #[test]
+    fn bucket_fanout_only_narrows_for_a_majority_of_large_misses() {
+        let names = (0..128)
+            .map(|i| format!("{i:016x}.art"))
+            .collect::<Vec<_>>();
+        let large = Artifact {
+            cid: "",
+            bytes: 1024 * 1024 + 1,
+        };
+        let packable = Artifact {
+            cid: "",
+            bytes: 1024 * 1024,
+        };
+        let mut pending = names
+            .iter()
+            .map(|n| (n.as_str(), &large))
+            .collect::<Vec<_>>();
+        let mut missing = names
+            .iter()
+            .take(64)
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(bucket_readers(&pending, &missing), prefetch::WORKERS);
+        missing.insert(&names[64]);
+        assert_eq!(bucket_readers(&pending, &missing), LARGE_READERS);
+        pending[64].1 = &packable;
+        assert_eq!(bucket_readers(&pending, &missing), prefetch::WORKERS);
+    }
+
+    #[test]
+    fn oversized_download_checks_both_hashes_and_exact_length_before_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = pool::blobs(kv.clone(), "a/b").unwrap();
+        let staging = outputs::Staging::plain(tmp.path().to_owned(), blobs);
+        let mut bytes = vec![42; 1024 * 1024 + 1];
+        let name = format!("{:016x}.art", lake_hash::of(&bytes));
+        let cid = Sha256::of(&bytes);
+        let key = KvCas::with_prefix(kv.clone(), "lake/a/b/cas")
+            .unwrap()
+            .with_hash()
+            .with_compression(Compression::zstd(1))
+            .key(&cid);
+        let len = bytes.len() as u64;
+        let place = |name: &str, bytes| {
+            materialize(
+                &staging,
+                tmp.path(),
+                name,
+                &Artifact {
+                    cid: cid.to_string(),
+                    bytes,
+                },
+            )
+        };
+        assert!(matches!(place(&name, len), Ok(Placement::Missing)));
+        let put = |data: &[u8]| {
+            kv.put(key.as_bytes(), zstd::encode_all(data, 1).unwrap().into())
+                .unwrap()
+        };
+        *bytes.last_mut().unwrap() ^= 1;
+        let other = format!("{:016x}.art", lake_hash::of(&bytes));
+        put(&bytes);
+        assert!(place(&other, len).is_err()); // matching Lake name, wrong CID
+        *bytes.last_mut().unwrap() ^= 1;
+        put(&bytes);
+        assert!(place(&other, len).is_err()); // matching CID, wrong Lake name
+        assert!(place(&name, len - 1).is_err());
+        assert!(place(&name, len + 1).is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        assert!(matches!(place(&name, len), Ok(Placement::Downloaded)));
+        assert!(matches!(place(&name, len), Ok(Placement::Local)));
+        assert_eq!(fs::read(tmp.path().join(name)).unwrap(), bytes);
     }
 
     #[test]
