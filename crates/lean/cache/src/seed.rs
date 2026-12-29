@@ -21,6 +21,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     thread,
     time::{Instant, SystemTime},
 };
@@ -50,6 +51,9 @@ const CHUNKS: usize = 16;
 const COLD_DISK_STREAMS: usize = 8;
 /// Many small files put more pressure on the directory than on the reader.
 const SMALL_FILE_STREAMS: usize = 4;
+/// Only share readers for long runs of small artifact opens on disk.
+const SMALL_ARTIFACT: u64 = 8 * 1024;
+const MIN_SMALL_FILES: usize = 256;
 /// At least this many files in one range means at most 4 KiB of compressed
 /// data per file on average, and thousands of creates per unpacker.
 const DENSE_CHUNK_FILES: usize = 2048;
@@ -384,11 +388,29 @@ fn chunks(mut members: Vec<Member>) -> Vec<Vec<Member>> {
     bins.into_iter().map(|(_, members)| members).collect()
 }
 
-fn write_chunk(members: &[Member], cache: &Path, level: i32) -> Result<(File, Chunk)> {
+// Each bin is largest first. Count only files we actually have to open,
+// not the output records already in memory.
+fn long_tail(members: &[Member]) -> bool {
+    members
+        .iter()
+        .rev()
+        .take_while(|m| m.bytes <= SMALL_ARTIFACT)
+        .filter(|m| m.inline.is_none())
+        .nth(MIN_SMALL_FILES - 1)
+        .is_some()
+}
+
+fn write_chunk(
+    members: &[Member],
+    cache: &Path,
+    level: i32,
+    mut lane: Option<&Mutex<()>>,
+) -> Result<(File, Chunk)> {
     let staged = tempfile::tempfile().operation("stage seed chunk")?;
     let hashing = Hashing::new(staged);
     let encoder = zstd::stream::write::Encoder::new(hashing, level).operation("start Zstandard")?;
     let mut tar = tar::Builder::new(encoder);
+    let mut reading = None;
     for member in members {
         let mut header = tar::Header::new_ustar();
         header.set_entry_type(tar::EntryType::Regular);
@@ -400,6 +422,13 @@ fn write_chunk(members: &[Member], cache: &Path, level: i32) -> Result<(File, Ch
                 .append_data(&mut header, &member.name, bytes.as_slice())
                 .operation("write seed chunk")?,
             None => {
+                // Acquire once at the first small artifact. Larger bodies
+                // still have all chunk encoders available.
+                if member.bytes <= SMALL_ARTIFACT
+                    && let Some(lane) = lane.take()
+                {
+                    reading = Some(lane.lock().map_err(|_| Error::Worker)?);
+                }
                 let file = File::open(cache.join(&member.name))
                     .operation(format!("open {}", member.name))?;
                 let mut checking = crate::lake_hash::Checking::new(file, member.bytes);
@@ -422,6 +451,7 @@ fn write_chunk(members: &[Member], cache: &Path, level: i32) -> Result<(File, Ch
             }
         }
     }
+    drop(reading);
     let hashing = tar
         .into_inner()
         .operation("finish seed archive")?
@@ -510,8 +540,14 @@ fn put(
         .ok_or_else(|| invalid("no seed slots"))?;
     let prefix = prefix(scope, repository, slot)?;
     let bins = chunks(members);
+    // Sixteen simultaneous opens in one disk directory can spend more
+    // CPU contending than packing. Stripe just the small-file tails across
+    // four lanes. Never hold a lane over a KV call.
+    let lanes = [const { Mutex::new(()) }; SMALL_FILE_STREAMS];
+    let share = !storage::on_tmpfs(&cache.join("artifacts"));
     let chunks = parallel(&bins, |index, files| {
-        let (mut staged, chunk) = write_chunk(files, cache, level)?;
+        let lane = (share && long_tail(files)).then(|| &lanes[index % lanes.len()]);
+        let (mut staged, chunk) = write_chunk(files, cache, level, lane)?;
         kv.put_from(
             format!("{prefix}/{index}.tar.zst").as_bytes(),
             &mut staged,
@@ -1210,6 +1246,53 @@ mod tests {
     }
 
     #[test]
+    fn packing_a_shared_tail_preserves_bytes_and_checks_the_last_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        fs::create_dir(cache.join("artifacts")).unwrap();
+        let artifact = |bytes: &[u8]| {
+            let name = format!("artifacts/{:016x}.ir", crate::lake_hash::of(bytes));
+            fs::write(cache.join(&name), bytes).unwrap();
+            Member {
+                name,
+                bytes: bytes.len() as u64,
+                inline: None,
+            }
+        };
+        let mut members = vec![
+            artifact(&vec![1; SMALL_ARTIFACT as usize + 1]),
+            artifact(&vec![2; SMALL_ARTIFACT as usize]),
+            Member {
+                name: "outputs/p/0000000000000001.json".into(),
+                bytes: 16,
+                inline: Some(vec![0; 16]),
+            },
+        ];
+        members.extend((0..MIN_SMALL_FILES - 2).map(|i| artifact(&i.to_le_bytes())));
+        assert!(!long_tail(&members));
+        members.push(artifact(b"last"));
+        assert!(long_tail(&members));
+
+        let lane = Mutex::new(());
+        let pack = |lane| {
+            let (mut file, chunk) = write_chunk(&members, cache, 3, lane)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            Ok::<_, Error>((bytes, chunk.sha256, chunk.bytes, chunk.files))
+        };
+        let expected = pack(None).unwrap();
+        assert_eq!(pack(Some(&lane)).unwrap(), expected);
+        let last = cache.join(&members.last().unwrap().name);
+        for bad in [b"lost".as_slice(), b"las", b"last!"] {
+            fs::write(&last, bad).unwrap();
+            assert!(pack(Some(&lane)).is_err());
+            assert!(lane.try_lock().is_ok());
+        }
+        fs::write(last, b"last").unwrap();
+        assert_eq!(pack(Some(&lane)).unwrap(), expected);
+    }
+
+    #[test]
     fn a_change_after_planning_cannot_publish_a_seed() {
         let kv = MemoryKv::default();
         publish_at(&kv, 1);
@@ -1601,7 +1684,7 @@ mod tests {
                 (0..200_000_u32).flat_map(u32::to_le_bytes).collect(),
             ),
         ];
-        let (mut file, chunk) = write_chunk(&members, host.path(), 1).unwrap();
+        let (mut file, chunk) = write_chunk(&members, host.path(), 1, None).unwrap();
         assert!(chunk.bytes > 3 * BLOCK_BYTES as u64);
         let kv = MemoryKv::default();
         kv.put_from(b"chunk", &mut file, chunk.bytes).unwrap();
@@ -1638,7 +1721,7 @@ mod tests {
             bytes: 5,
             inline: Some(b"first".to_vec()),
         };
-        let (mut file, _) = write_chunk(&[member], host.path(), 1).unwrap();
+        let (mut file, _) = write_chunk(&[member], host.path(), 1, None).unwrap();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
         bytes.extend(zstd::encode_all(&[0; 512][..], 1).unwrap());
