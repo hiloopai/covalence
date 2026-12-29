@@ -14,7 +14,7 @@ use std::{
 use covalence_kv_trait::Kv;
 use covalence_lib_serde::Deserialize;
 
-use super::{Pool, Reported, key, note, serve};
+use super::{Pool, Reported, key_parts, note, serve, validate_key};
 use crate::{
     error::{Error, IoResult, Result},
     storage,
@@ -71,25 +71,42 @@ impl Plan {
         if bytes.len() as u64 > LIMIT {
             return Err(crate::error::invalid("outputs report exceeds 32 MiB"));
         }
-        let mut packages = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut packages = BTreeMap::<&str, Vec<&str>>::new();
         let report: Report<'_> = serde_json::from_slice(&bytes).map_err(|source| Error::Json {
             operation: "read outputs report".into(),
             source,
         })?;
+        let mut expected = String::new();
         for output in report.outputs {
-            if matches!(output.outcome, "created" | "held" | "conflict")
-                && !output.package.contains('/')
-                && key(scope, output.package, output.input).is_ok_and(|key| key == output.key)
+            if !matches!(output.outcome, "created" | "held" | "conflict")
+                || output.package.contains('/')
+                || validate_key(scope, output.package, output.input).is_err()
             {
+                continue;
+            }
+            expected.clear();
+            expected.extend(key_parts(scope, output.package, output.input));
+            if expected == output.key {
                 packages
-                    .entry(output.package.to_owned())
+                    .entry(output.package)
                     .or_default()
-                    .insert(output.input.to_owned());
+                    .push(output.input);
             }
         }
+        // Only own the selected hints, after dropping the decoded rows.
         Ok(Self {
             scope: scope.into(),
-            packages,
+            packages: packages
+                .into_iter()
+                .map(|(name, mut inputs)| {
+                    inputs.sort_unstable();
+                    inputs.dedup();
+                    (
+                        name.to_owned(),
+                        inputs.into_iter().map(str::to_owned).collect(),
+                    )
+                })
+                .collect(),
             placed: OnceLock::new(),
         })
     }
@@ -169,6 +186,7 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::error::encode;
+    use crate::outputs::key;
     use covalence_kv_memory::MemoryKv;
     use serde_json::json;
 
@@ -204,6 +222,26 @@ mod tests {
         );
         fs::write(&path, "{").unwrap();
         assert!(Plan::load("scope", &path).is_err());
+    }
+
+    #[test]
+    fn prefetch_accepts_escaped_keys_but_checks_the_whole_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outputs.json");
+        let row = r#"{"package":"demo","input":"0123456789abcdef","key":"lake\/scope\/out\/demo\/0123456789abcdef.json","outcome":"held"}"#;
+        fs::write(&path, format!(r#"{{"outputs":[{row},{row}]}}"#)).unwrap();
+        let plan = Plan::load("scope", &path).unwrap();
+        assert_eq!(
+            plan.packages["demo"],
+            BTreeSet::from(["0123456789abcdef".to_owned()])
+        );
+        for bad in [
+            format!(r#"{{"outputs":[{row},{{}}]}}"#),
+            format!(r#"{{"outputs":[{row}]}}!"#),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(Plan::load("scope", &path).is_err());
+        }
     }
 
     #[test]

@@ -15,9 +15,10 @@
 //! - `cas/sha2-256/…`: the artifacts, in the pool's one store.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
@@ -47,13 +48,23 @@ pub(crate) mod prefetch;
 mod workers;
 
 pub(crate) fn key(scope: &str, package: &str, input: &str) -> Result<String> {
+    validate_key(scope, package, input)?;
+    Ok(key_parts(scope, package, input).concat())
+}
+
+// Call after validation. Reports can reuse a single key buffer for all rows.
+fn key_parts<'a>(scope: &'a str, package: &'a str, input: &'a str) -> [&'a str; 7] {
+    ["lake/", scope, "/out/", package, "/", input, ".json"]
+}
+
+fn validate_key(scope: &str, package: &str, input: &str) -> Result<()> {
     for name in [scope, package] {
         mapping::segment_path(name)?;
     }
     if !mapping::hex(input, 16) {
         return Err(invalid("an output is keyed by a 16-digit input hash"));
     }
-    Ok(format!("lake/{scope}/out/{package}/{input}.json"))
+    Ok(())
 }
 
 /// What a build made from one input: Lake's output record, as Lake wrote it to
@@ -502,7 +513,8 @@ struct Reported<'a> {
     package: &'a str,
     input: &'a str,
     /// The pool key of the output's entry.
-    key: String,
+    #[serde(borrow)]
+    key: Cow<'a, str>,
     outcome: &'a str,
 }
 
@@ -529,28 +541,38 @@ pub(crate) fn forget_report(project: &Project) -> Result<()> {
 /// `key` for every outcome but `incomplete`; after `conflict` it is another
 /// build's.
 pub(crate) fn report(project: &Project, scope: &str, published: &[Outcome]) -> Result<()> {
-    let outputs = published
-        .iter()
-        .map(|(package, input, published)| {
-            Ok(Reported {
+    // Check even the final input before creating the report directory.
+    for (package, input, _) in published {
+        validate_key(scope, package, input)?;
+    }
+    fs::create_dir_all(&project.record).operation("create build record folder")?;
+    crate::atomic::write_with(&report_path(project), "write outputs report", |file| {
+        let mut writer = BufWriter::with_capacity(128 * 1024, file);
+        writer.write_all(br#"{"outputs":["#)?;
+        let mut key = String::new();
+        for (i, (package, input, published)) in published.iter().enumerate() {
+            if i != 0 {
+                writer.write_all(b",")?;
+            }
+            key.clear();
+            key.extend(key_parts(scope, package, input));
+            let row = Reported {
                 package,
                 input,
-                key: key(scope, package, input)?,
+                key: Cow::Borrowed(&key),
                 outcome: match published {
                     Published::Created => "created",
                     Published::Held => "held",
                     Published::Incomplete => "incomplete",
                     Published::Conflict(_) => "conflict",
                 },
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    fs::create_dir_all(&project.record).operation("create build record folder")?;
-    crate::atomic::write(
-        &report_path(project),
-        encode(&serde_json::json!({ "outputs": outputs }))?,
-        "write outputs report",
-    )
+            };
+            // Keep serde_json's object key order, but only build one row at a time.
+            serde_json::to_writer(&mut writer, &serde_json::to_value(row)?)?;
+        }
+        writer.write_all(b"]}")?;
+        writer.flush()
+    })
 }
 
 /// Return the immutable winner's bytes, or `None` if we created it.
@@ -1685,6 +1707,40 @@ mod tests {
             lean: crate::toolchain::Lean::default(),
         };
         (host, project, found)
+    }
+
+    #[test]
+    fn output_reports_keep_object_order_and_validate_before_replacing() {
+        let (_host, project, _) = built_on_a_host(&[], &[]);
+        let path = report_path(&project);
+        report(&project, "os/tool", &[]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"outputs":[]}"#);
+
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+        for (i, (status, outcome)) in [
+            (Published::Created, "created"),
+            (Published::Held, "held"),
+            (Published::Incomplete, "incomplete"),
+            (Published::Conflict("other".into()), "conflict"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let package = if i == 0 { "long-package" } else { "p" };
+            let input = format!("{:016x}", 3 - i);
+            expected.push(serde_json::json!({
+                "package": package, "input": input,
+                "key": format!("lake/os/tool/out/{package}/{input}.json"), "outcome": outcome,
+            }));
+            rows.push((package.to_owned(), input, status));
+        }
+        let bytes = encode(&serde_json::json!({"outputs": expected})).unwrap();
+        report(&project, "os/tool", &rows).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        rows.push(("p".into(), "bad".into(), Published::Held));
+        assert!(report(&project, "os/tool", &rows).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
