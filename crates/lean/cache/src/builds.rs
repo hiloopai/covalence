@@ -359,6 +359,137 @@ impl<F> Build<F> {
     }
 }
 
+// A slice lets serde_json scan strings in bulk. Keep that fast path but
+// avoid retaining the entire expanded JSON alongside the placement table.
+type Rows<'a, T> = Vec<(Recorded<'a>, Content<Box<str>, T>)>;
+
+// A comma is only a proposed cut. Require the prefix to parse with the
+// closing braces of `files` (and, on the first cut, the enclosing build).
+// Replacing just the comma with `{` starts the next nonempty file map.
+fn split_files(raw: &mut Vec<u8>, first: bool) -> Option<Vec<u8>> {
+    let comma = raw.windows(3).rposition(|s| s == b"},\"")? + 1;
+    let mut rest = raw.split_off(comma);
+    rest[0] = b'{';
+    raw.push(b'}');
+    if first {
+        raw.push(b'}');
+    }
+    Some(rest)
+}
+
+impl<F: Default> Build<F>
+where
+    Self: de::DeserializeOwned,
+{
+    fn restore<T: de::DeserializeOwned>(
+        frame: &[u8],
+        add: impl Fn(&mut F, Recorded<'_>, Content<Box<str>, T>),
+    ) -> Result<Self> {
+        // Unusual layout, oversized entry, overlapping keys or a bad cut:
+        // retry the original frame for last-key-wins and exact diagnostics.
+        match Self::batches(frame, add)? {
+            Some(build) => Ok(build),
+            None => Self::decode(frame),
+        }
+    }
+
+    fn batches<T: de::DeserializeOwned>(
+        frame: &[u8],
+        add: impl Fn(&mut F, Recorded<'_>, Content<Box<str>, T>),
+    ) -> Result<Option<Self>> {
+        use io::Read;
+        // Leave room for several ordinary inline files (up to TEXT_LIMIT
+        // each before JSON escaping). Never use the batch size as an EOF.
+        const BATCH: usize = 4 * 1024 * 1024;
+        let mut decoder = zstd::Decoder::with_buffer(frame).operation("decode build manifest")?;
+        let mut raw = Vec::new();
+        let mut result: Option<Self> = None;
+        let mut last = String::new();
+        loop {
+            let space = BATCH - raw.len();
+            let n = decoder
+                .by_ref()
+                .take(space as u64)
+                .read_to_end(&mut raw)
+                .operation("decode build manifest")?;
+            let end = n < space;
+            let rest = if end {
+                if result.is_none() {
+                    // Free the Zstandard window before allocating the file table.
+                    drop(decoder);
+                    return json(&raw).map(Some);
+                }
+                // Only the enclosing build's brace is outside the last map.
+                if raw.pop() != Some(b'}') {
+                    break;
+                }
+                Vec::new()
+            } else if let Some(rest) = split_files(&mut raw, result.is_none()) {
+                rest
+            } else {
+                break;
+            };
+
+            let (build, rows) = if let Some(build) = &mut result {
+                let mut de = serde_json::Deserializer::from_slice(&raw);
+                let Ok(rows) = read_files::<_, Rows<'_, T>>(&mut de) else {
+                    break;
+                };
+                // read_entries sorts and resolves duplicates within a batch.
+                // Require disjoint, increasing ranges between batches, even
+                // for paths whose inline text we are about to discard.
+                if de.end().is_err() || rows.first().is_none_or(|(path, _)| *path.0 <= *last) {
+                    break;
+                }
+                (build, rows)
+            } else {
+                let Ok(header) = serde_json::from_slice::<Build<Rows<'_, T>>>(&raw) else {
+                    break;
+                };
+                let build = result.insert(Build {
+                    lake: header.lake,
+                    tree: header.tree,
+                    targets: header.targets,
+                    files: F::default(),
+                });
+                (build, header.files)
+            };
+            let Some((path, _)) = rows.last() else {
+                break;
+            };
+            last.clear();
+            last.push_str(&path.0);
+            for (path, value) in rows {
+                add(&mut build.files, path, value);
+            }
+            if end {
+                return Ok(result);
+            }
+            raw.clear();
+            raw.extend_from_slice(&rest);
+        }
+        Ok(None)
+    }
+}
+
+impl Links {
+    fn for_reuse(frame: &[u8]) -> Result<Self> {
+        Self::restore::<CheckedString>(frame, |links, _, content| {
+            if let Content::Link(name) = content {
+                links.push(name);
+            }
+        })
+    }
+}
+
+impl Placement {
+    fn for_placement(frame: &[u8]) -> Result<Self> {
+        Self::restore(frame, |files, path, content| {
+            files.push((path.0.into_owned().into_boxed_str(), content));
+        })
+    }
+}
+
 fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
     move |source| Error::Store {
         operation: operation.into(),
@@ -546,12 +677,12 @@ impl Restore {
         targets: &[String],
     ) -> Result<Option<Self>> {
         if occupied(project) {
-            let build = Links::decode(&frame)?;
+            let build = Links::for_reuse(&frame)?;
             Ok(build
                 .matches(lake, tree, targets)
                 .then_some(Self::Occupied { build, frame }))
         } else {
-            let build = Placement::decode(&frame)?;
+            let build = Placement::for_placement(&frame)?;
             Ok(build
                 .matches(lake, tree, targets)
                 .then_some(Self::Ready(build)))
@@ -578,7 +709,7 @@ impl Restore {
                 }
                 // The folder check was only a hint. If the build disappeared,
                 // recover the files from the same bytes, not a new store read.
-                Placement::decode(frame)?.place(project, packages, artifacts)
+                Placement::for_placement(frame)?.place(project, packages, artifacts)
             }
         }
     }
@@ -1304,6 +1435,56 @@ mod tests {
             assert!(json::<Manifest>(text.as_bytes()).is_err());
             assert!(json::<Placement>(text.as_bytes()).is_err());
             assert!(json::<Links>(text.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn batched_restores_match_whole_manifests_across_file_and_frame_boundaries() {
+        let mut prefix =
+            String::from(r#"{"lake":"l","tree":"t","targets":[],"files":{"A":{"link":"first"}"#);
+        // Span several batches with escaped inline files and a link between them.
+        let text = format!("λ\\n{}", "x".repeat(512 * 1024));
+        for i in 0..18 {
+            prefix.push_str(&format!(
+                r#", "B{i:02}":{{"text":"{text}"}},"B{i:02}.o":{{"link":"{i}"}}"#
+            ));
+        }
+        let compress = |s: &str| zstd::encode_all(s.as_bytes(), 1).unwrap();
+        let first = compress(&prefix);
+        let ordered = [&first[..], &compress("}}")].concat();
+        let reused = Links::batches::<CheckedString>(&ordered, |_, _, _| {}).unwrap();
+        assert!(reused.is_some());
+        for suffix in [
+            r#","C":{"text":"end"}}}"#,
+            // Overwrite a link in the first batch under an escaped spelling.
+            r#", "\u0041":{"text":"last"}}}"#,
+            r#", "Z":{"text":"before"},"Z":{"link":"after"}}} "#,
+        ] {
+            let frame = [&first[..], &compress(suffix)].concat();
+            assert_eq!(
+                Placement::for_placement(&frame).unwrap(),
+                Placement::decode(&frame).unwrap()
+            );
+            assert_eq!(
+                Links::for_reuse(&frame).unwrap(),
+                Links::decode(&frame).unwrap()
+            );
+        }
+        for tail in [
+            compress(r#","C":{"text":"\ud800"}}}"#),
+            compress(r#"},"files":{}}"#),
+            compress(r#"}}{}"#),
+            compress(r#",}}"#),
+            compress(r#"}"#),
+            [compress(r#"}}"#), first[..4].to_vec()].concat(),
+        ] {
+            let frame = [&first[..], &tail].concat();
+            let error = Placement::decode(&frame).unwrap_err().to_string();
+            assert_eq!(
+                Placement::for_placement(&frame).unwrap_err().to_string(),
+                error
+            );
+            assert_eq!(Links::for_reuse(&frame).unwrap_err().to_string(), error);
         }
     }
 
