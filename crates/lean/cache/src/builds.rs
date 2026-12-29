@@ -215,9 +215,78 @@ impl<'de> FileTable<'de> for CheckedFiles {
     }
 }
 
-/// Whether a published build already checked all the requested targets.
-fn published_covers(kv: &dyn Kv, key: &str, targets: &[String], scratch: Vec<u8>) -> Result<bool> {
-    Ok(Build::<CheckedFiles>::get(kv, key, scratch)?.is_some_and(|build| build.covers(targets)))
+// Compare the entire decoded publication against the immutable recording
+// we just validated. On the first difference, recover the equal prefix
+// from the recording and collect the rest without rereading the store.
+struct Comparison<'a> {
+    recording: &'a [u8],
+    matched: usize,
+    different: Option<Vec<u8>>,
+}
+
+impl io::Write for Comparison<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.different.is_none() && self.recording[self.matched..].starts_with(bytes) {
+            self.matched += bytes.len();
+        } else {
+            let raw = self.different.get_or_insert_with(|| {
+                let mut raw = Vec::with_capacity(self.recording.len());
+                raw.extend_from_slice(&self.recording[..self.matched]);
+                raw
+            });
+            raw.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_published(kv: &dyn Kv, key: &str, destination: impl io::Write) -> Result<bool> {
+    let Some(bytes) = kv
+        .get(key.as_bytes())
+        .map_err(store_error("read build manifest"))?
+    else {
+        return Ok(false);
+    };
+    zstd::stream::copy_decode(&bytes[..], destination).operation("decode build manifest")?;
+    Ok(true)
+}
+
+// Keep the coverage query tied to the bytes whose targets we checked.
+struct Recording<'a> {
+    raw: &'a [u8],
+    manifest: Build<CheckedFiles>,
+}
+
+impl<'a> Recording<'a> {
+    fn parse(raw: &'a [u8]) -> Result<Self> {
+        Ok(Self {
+            raw,
+            manifest: json(raw)?,
+        })
+    }
+
+    fn covered(&self, kv: &dyn Kv, key: &str) -> Result<bool> {
+        let mut comparison = Comparison {
+            recording: self.raw,
+            matched: 0,
+            different: None,
+        };
+        if !read_published(kv, key, &mut comparison)? {
+            return Ok(false);
+        }
+        // Only exact equality through EOF proves both validity and coverage.
+        // A shorter publication can be a valid manifest or truncated JSON.
+        let raw = match &comparison.different {
+            Some(bytes) => bytes.as_slice(),
+            None if comparison.matched == self.raw.len() => return Ok(true),
+            None => &self.raw[..comparison.matched],
+        };
+        Ok(json::<Build<CheckedFiles>>(raw)?.covers(&self.manifest.targets))
+    }
 }
 
 impl<F> Build<F> {
@@ -228,19 +297,14 @@ impl<F> Build<F> {
     }
 
     /// The published manifest at `key`, if any.
-    fn get(kv: &dyn Kv, key: &str, mut raw: Vec<u8>) -> Result<Option<Self>>
+    fn get(kv: &dyn Kv, key: &str) -> Result<Option<Self>>
     where
         Self: de::DeserializeOwned,
     {
-        let Some(bytes) = kv
-            .get(key.as_bytes())
-            .map_err(store_error("read build manifest"))?
-        else {
+        let mut raw = Vec::new();
+        if !read_published(kv, key, &mut raw)? {
             return Ok(None);
-        };
-        raw.clear();
-        zstd::stream::copy_decode(&bytes[..], &mut raw).operation("decode build manifest")?;
-        drop(bytes);
+        }
         json(&raw).map(Some)
     }
 }
@@ -361,13 +425,14 @@ pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Opt
             });
         }
     };
-    let manifest: Build<CheckedFiles> = json(&raw)?;
+    let recording = Recording::parse(&raw)?;
+    let manifest = &recording.manifest;
     if tree(project)?.as_ref() != Some(&manifest.tree) {
         return Ok(None);
     }
     let key = key(project, scope, &manifest.lake, &manifest.tree)?;
     // Any build of the tree serves; one that checked fewer targets gives way.
-    let covered = published_covers(kv, &key, &manifest.targets, Vec::with_capacity(raw.len()))?;
+    let covered = recording.covered(kv, &key)?;
     if covered && let Some(count) = manifest.files.ordered_count {
         return Ok(Some(count));
     }
@@ -405,7 +470,7 @@ pub(crate) fn find(
         return Ok(None);
     };
     Ok(
-        Placement::get(kv, &key(project, scope, &lake, &tree)?, Vec::new())?.filter(|manifest| {
+        Placement::get(kv, &key(project, scope, &lake, &tree)?)?.filter(|manifest| {
             manifest.tree == tree && manifest.lake == lake && manifest.covers(targets)
         }),
     )
@@ -912,10 +977,7 @@ mod tests {
             manifest.put(&kv, "build").unwrap();
             let frame = kv.get(b"build").unwrap().unwrap();
             assert_eq!(&frame[..], zstd::encode_all(&json[..], 9).unwrap());
-            assert_eq!(
-                Manifest::get(&kv, "build", Vec::new()).unwrap().unwrap(),
-                manifest
-            );
+            assert_eq!(Manifest::get(&kv, "build").unwrap().unwrap(), manifest);
         }
     }
 
@@ -949,7 +1011,13 @@ mod tests {
     #[test]
     fn publication_checks_the_whole_manifest_even_when_the_targets_match() {
         let kv = covalence_kv_memory::MemoryKv::default();
-        let covers = |targets: &[String]| published_covers(&kv, "build", targets, vec![0; 1024]);
+        let covers = |targets: &[String]| {
+            let raw = crate::error::encode(&serde_json::json!({
+                "lake": "l", "tree": "t", "targets": targets, "files": {}
+            }))
+            .unwrap();
+            Recording::parse(&raw)?.covered(&kv, "build")
+        };
         let write = |raw: &[u8]| {
             let frame = zstd::encode_all(raw, 1).unwrap();
             kv.put(b"build", Bytes::from(frame.clone())).unwrap();
@@ -958,9 +1026,15 @@ mod tests {
         assert!(!covers(&[]).unwrap());
         let valid = br#"{"lake":"l","tree":"t","targets":["A","B"],"files":{"Z":{"link":"z"},"A":{"text":"\u03bb\n"},"\u0041":{"link":"a"}}}"#;
         let mut frame = write(valid);
-        let full = Manifest::get(&kv, "build", Vec::new()).unwrap().unwrap();
-        // The published file can also outgrow the local buffer.
-        assert!(published_covers(&kv, "build", &["A".into()], vec![0; 1]).unwrap());
+        let full = Manifest::get(&kv, "build").unwrap().unwrap();
+        // Check both an exact retry and a larger published file.
+        assert!(
+            Recording::parse(valid)
+                .unwrap()
+                .covered(&kv, "build")
+                .unwrap()
+        );
+        assert!(covers(&["A".into()]).unwrap());
         for targets in [
             vec![],
             vec!["B".into(), "A".into()],
@@ -993,10 +1067,40 @@ mod tests {
                 serde_json::from_str::<Build<RecordedFiles<'_>>>(&raw).is_err(),
                 "{files}"
             );
-            assert!(Manifest::get(&kv, "build", Vec::new()).is_err(), "{files}");
-            assert!(Placement::get(&kv, "build", Vec::new()).is_err(), "{files}");
+            assert!(Manifest::get(&kv, "build").is_err(), "{files}");
+            assert!(Placement::get(&kv, "build").is_err(), "{files}");
             assert!(covers(&["A".into()]).is_err(), "{files}");
         }
+    }
+
+    #[test]
+    fn a_matching_prefix_never_proves_publication_coverage() {
+        let kv = covalence_kv_memory::MemoryKv::default();
+        // Put the targets after a long shared prefix, across decoder writes.
+        let manifest = |target: &str| {
+            format!(
+                r#"{{"lake":"l","tree":"t","files":{{"A":{{"text":"{}"}}}},"targets":["{target}"]}}"#,
+                "x".repeat(256 * 1024)
+            )
+        };
+        let local = manifest("A");
+        let check = |frame: Vec<u8>| {
+            kv.put(b"build", Bytes::from(frame)).unwrap();
+            Recording::parse(local.as_bytes())?.covered(&kv, "build")
+        };
+        let frame = |bytes: &[u8]| zstd::encode_all(bytes, 1).unwrap();
+        let (left, right) = local.as_bytes().split_at(128 * 1024);
+        assert!(check([frame(left), frame(right)].concat()).unwrap());
+        assert!(!check(frame(manifest("B").as_bytes())).unwrap());
+        assert!(check(frame(left)).is_err());
+        assert!(check(frame(local.replace("[\"A\"]", "[1]").as_bytes())).is_err());
+
+        let equal = frame(local.as_bytes());
+        assert!(check([equal.clone(), frame(b" ")].concat()).unwrap());
+        assert!(check([equal.clone(), frame(b"null")].concat()).is_err());
+        let mut cut = frame(b"extra");
+        cut.pop();
+        assert!(check([equal, cut].concat()).is_err());
     }
 
     #[test]
