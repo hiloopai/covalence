@@ -249,6 +249,112 @@ pub(crate) struct Resolved {
     pub lengths: BTreeMap<String, u64>,
 }
 
+type PendingUpload = (String, mpsc::Receiver<Result<(Sha256, bool)>>);
+
+/// Buffered files share the output's 64 KiB budget. Keep at most two
+/// helpers alongside each of the 16 publishers, and finish them before
+/// streaming a file or publishing a record: either can need the publisher's
+/// entire share of the S3 upload budget.
+#[derive(Default)]
+struct Transfers {
+    pending: Vec<PendingUpload>,
+    lengths: BTreeMap<String, u64>,
+    kept: BTreeMap<String, Bytes>,
+    artifacts: BTreeMap<String, String>,
+    saw_hit: bool,
+}
+
+impl Transfers {
+    /// Use a single snapshot for hashing, conditional upload and both
+    /// normalization passes. Large files still stream, always with a probe.
+    fn upload(
+        &mut self,
+        cache: &Path,
+        blobs: &Arc<crate::blobs::Blobs>,
+        names: Vec<String>,
+        bucket: bool,
+    ) -> Result<bool> {
+        let mut remaining = 64 * 1024;
+        let count = names.len();
+        for (index, name) in names.into_iter().enumerate() {
+            let path = cache.join("artifacts").join(&name);
+            let Some(meta) = path.metadata().ok().filter(fs::Metadata::is_file) else {
+                // Another build supplies this input.
+                return Ok(false);
+            };
+            let file = fs::File::open(&path).operation("open output constituent")?;
+            let len = meta.len();
+            self.lengths.insert(name.clone(), len);
+            if len <= remaining {
+                let mut bytes = Vec::with_capacity(len as usize + 1);
+                file.take(len + 1)
+                    .read_to_end(&mut bytes)
+                    .operation("read output constituent")?;
+                remaining -= len;
+                let bytes = Bytes::from(bytes);
+                self.kept.insert(name.clone(), bytes.clone());
+                // Wait for both probes before deciding whether to skip HEADs.
+                let overlap = bucket && index != 1 && index + 1 < count;
+                self.buffered(blobs, name, bytes, len, overlap)?;
+            } else {
+                self.finish()?;
+                let done = blobs.publish_artifact(&name, file, len, true)?;
+                self.record(name, done);
+            }
+        }
+        Ok(true)
+    }
+
+    fn record(&mut self, name: String, (cid, hit): (Sha256, bool)) {
+        self.saw_hit |= hit;
+        self.artifacts.insert(name, cid.to_string());
+    }
+
+    /// Drain even after failure, returning the first error in Lake hash order.
+    fn finish(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for (name, worker) in std::mem::take(&mut self.pending) {
+            let done = worker.recv().unwrap_or(Err(Error::Worker));
+            result = result.and_then(|()| done.map(|file| self.record(name, file)));
+        }
+        result
+    }
+
+    fn buffered(
+        &mut self,
+        blobs: &Arc<crate::blobs::Blobs>,
+        name: String,
+        bytes: Bytes,
+        len: u64,
+        overlap: bool,
+    ) -> Result<()> {
+        // Probe the first two files together. After two misses only a
+        // streamed file can report a hit and turn probes back on.
+        let probe = self.artifacts.len() < 2 || self.saw_hit;
+        let put = move |store: &crate::blobs::Blobs, file: &str, body: Bytes| {
+            store.publish_artifact(file, std::io::Cursor::new(body), len, probe)
+        };
+        if overlap && self.pending.len() < 2 {
+            let store = blobs.clone();
+            let file = name.clone();
+            let body = bytes.clone();
+            let (send, recv) = mpsc::channel();
+            if workers::dispatch(move || {
+                let _ = send.send(put(&store, &file, body));
+            })
+            .is_ok()
+            {
+                self.pending.push((name, recv));
+                return Ok(());
+            }
+        }
+        let done = put(blobs, &name, bytes);
+        self.finish()?;
+        self.record(name, done?);
+        Ok(())
+    }
+}
+
 /// Publish what `built` found: each input's record and the artifacts the
 /// pool lacks. An output whose input the pool holds other bytes for keeps
 /// the pool's and is counted, never an error: the incumbent never changes,
@@ -260,53 +366,26 @@ pub(crate) fn publish(
     found: Built,
 ) -> Result<(Vec<Outcome>, Vec<Resolved>)> {
     let started = Instant::now();
-    let blobs = crate::pool::blobs(kv.clone(), scope)?;
+    let bucket = storage::local_pool()?.is_none();
+    let blobs = Arc::new(crate::pool::blobs(kv.clone(), scope)?);
     // Move each record into its pool entry. Only names and outcomes are
     // needed for the report after the snapshot consumes those entries.
     let results = storage::parallel_owned(found, |_, (package, input, record)| {
         let key = key(scope, &package, &input)?;
-        let mut artifacts = BTreeMap::new();
-        let mut lengths = BTreeMap::new();
-        // Reuse one bounded snapshot of small files for hashing, conditional
-        // upload and both normalization passes. Large files still stream.
-        let mut remaining = 64 * 1024;
-        let mut kept = BTreeMap::new();
-        let mut saw_hit = false;
-        for name in mapping::names(&record["data"])? {
-            let path = cache.join("artifacts").join(&name);
-            let Some(meta) = path.metadata().ok().filter(fs::Metadata::is_file) else {
-                // Lake keeps only what it restored or built; another build
-                // supplies this input.
-                return Ok(((package, input, Published::Incomplete), None));
-            };
-            let file = fs::File::open(&path).operation("open output constituent")?;
-            let len = meta.len();
-            let (cid, hit) = if len <= remaining {
-                let mut bytes = Vec::with_capacity(len as usize + 1);
-                file.take(len + 1)
-                    .read_to_end(&mut bytes)
-                    .operation("read output constituent")?;
-                // After two misses and no hits in this output, let conditional
-                // creation answer for the remaining buffered files. This saves
-                // a HEAD per cold file. Redundant writes are bounded by the
-                // remaining raw byte budget. Always probe streamed files.
-                let probe = artifacts.len() < 2 || saw_hit;
-                let result =
-                    blobs.publish_artifact(&name, std::io::Cursor::new(&bytes), len, probe)?;
-                remaining -= len;
-                kept.insert(name.clone(), bytes);
-                result
-            } else {
-                blobs.publish_artifact(&name, file, len, true)?
-            };
-            saw_hit |= hit;
-            lengths.insert(name.clone(), len);
-            artifacts.insert(name, cid.to_string());
+        let mut files = Transfers::default();
+        let complete = files.upload(cache, &blobs, mapping::names(&record["data"])?, bucket);
+        // Even a missing file or a local read error can follow a failed PUT.
+        files.finish()?;
+        if !complete? {
+            return Ok(((package, input, Published::Incomplete), None));
         }
-        let entry = Entry { record, artifacts };
+        let entry = Entry {
+            record,
+            artifacts: files.artifacts,
+        };
         let (outcome, entry) =
             publish_entry(kv.as_ref(), &blobs, &key, &input, entry, |name, writer| {
-                if let Some(bytes) = kept.get(name) {
+                if let Some(bytes) = files.kept.get(name) {
                     return writer.write_all(bytes).operation("hash output constituent");
                 }
                 let mut file = fs::File::open(cache.join("artifacts").join(name))
@@ -318,7 +397,7 @@ pub(crate) fn publish(
             package: package.clone(),
             input: input.clone(),
             entry,
-            lengths,
+            lengths: files.lengths,
         });
         Ok(((package, input, outcome), resolved))
     })?;
@@ -1653,6 +1732,51 @@ mod tests {
         assert!(statuses().is_empty());
         assert_eq!(outcomes[0].2, Published::Held);
         assert_eq!(first[0].entry, retry[0].entry);
+    }
+
+    #[test]
+    fn a_failed_helper_precedes_later_errors_or_missing_files_and_blocks_the_record() {
+        let bucket = tempfile::tempdir().unwrap();
+        let (server, kv) = test_bucket(bucket.path());
+        let cache = tempfile::tempdir().unwrap();
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let mut names = Vec::new();
+        for byte in 0..5 {
+            let name = format!("{:016x}.art", crate::lake_hash::of(&[byte]));
+            fs::write(artifacts.join(&name), [byte]).unwrap();
+            names.push(name);
+        }
+        names.sort();
+        let input = "0000000000000001";
+        // The third and fourth files go to helpers, the fifth runs inline.
+        // A later success cannot allow the output through, nor can a missing
+        // fourth file hide the earlier corruption behind `Incomplete`.
+        fs::write(artifacts.join(&names[2]), b"torn").unwrap();
+        fs::write(artifacts.join(&names[3]), b"bad").unwrap();
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(artifacts.join(&names[3])).unwrap();
+            }
+            let record = serde_json::json!({"data": names});
+            let batch = vec![("demo".into(), input.into(), record)];
+            let error = publish(cache.path(), kv.clone(), "test", batch)
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{} holds other bytes", names[2]))
+            );
+            assert!(
+                server
+                    .writes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|key| key.contains("/cas/"))
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! Reuse idle threads for both socket requests and their helpers. A fixed
-//! queue could strand a request waiting for work queued behind itself.
+//! Reuse idle threads for socket requests, their helpers and small uploads.
+//! A fixed queue could strand a request waiting for work behind itself.
 //! Never wait for a thread: reuse one or start one, as before. ReaderSlot
-//! still limits outstanding helpers, including completed but untaken files.
+//! limits outstanding reads, including completed but untaken files. Each
+//! publisher limits its own outstanding transfers.
 
 use std::sync::{Mutex, mpsc};
 
