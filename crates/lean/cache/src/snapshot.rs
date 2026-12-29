@@ -141,9 +141,14 @@ impl io::Write for MatchBytes<'_> {
     }
 }
 
-fn check_encoding(bytes: &[u8], value: &impl Serialize) -> Result<()> {
+/// Whether the complete JSON encoding equals `bytes`, without another buffer.
+pub(crate) fn matches_encoding(bytes: &[u8], value: &impl Serialize) -> bool {
     let mut canonical = MatchBytes(bytes);
-    if serde_json::to_writer(&mut canonical, value).is_err() || !canonical.0.is_empty() {
+    serde_json::to_writer(&mut canonical, value).is_ok() && canonical.0.is_empty()
+}
+
+fn check_encoding(bytes: &[u8], value: &impl Serialize) -> Result<()> {
+    if !matches_encoding(bytes, value) {
         return Err(invalid("noncanonical build snapshot"));
     }
     Ok(())
@@ -277,21 +282,17 @@ pub(crate) fn publish(
     for outputs::Resolved {
         package,
         input,
-        entry,
-        lengths,
+        record,
+        artifacts: measured,
     } in entries
     {
         packages
             .entry(package)
             .or_default()
             .records
-            .insert(input, Record::from_output(entry.record)?);
-        for (name, cid) in entry.artifacts {
-            let artifact = Artifact {
-                cid,
-                bytes: lengths[&name],
-            };
-            artifacts.push((name, artifact));
+            .insert(input, Record::from_output(record)?);
+        for (name, cid, bytes) in measured {
+            artifacts.push((name, Artifact { cid, bytes }));
         }
     }
     let mut snapshot = BuildSnapshot {

@@ -242,11 +242,13 @@ pub(crate) type Outcome = (String, String, Published);
 
 /// The exact pool entry and measured file lengths for the snapshot. Captured
 /// during publication so building the root needs no more artifact or key reads.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
     pub package: String,
     pub input: String,
-    pub entry: Entry,
-    pub lengths: BTreeMap<String, u64>,
+    pub record: serde_json::Value,
+    /// Each verified file's Lake name, content ID and byte length.
+    pub artifacts: Box<[(String, String, u64)]>,
 }
 
 // Spend the same 48 requests on independent outputs instead of waiting
@@ -293,8 +295,7 @@ fn bucket_probes() -> [AtomicBool; 16] {
 
 #[derive(Default)]
 struct Transfers {
-    lengths: BTreeMap<String, u64>,
-    kept: BTreeMap<String, Vec<u8>>,
+    local: BTreeMap<String, (u64, Option<Vec<u8>>)>,
     artifacts: BTreeMap<String, String>,
 }
 
@@ -318,8 +319,7 @@ impl Transfers {
             };
             let file = fs::File::open(&path).operation("open output constituent")?;
             let len = meta.len();
-            self.lengths.insert(name.clone(), len);
-            let (cid, hit) = if len <= remaining {
+            let (cid, hit, kept) = if len <= remaining {
                 let mut bytes = Vec::with_capacity(len as usize + 1);
                 file.take(len + 1)
                     .read_to_end(&mut bytes)
@@ -337,13 +337,14 @@ impl Transfers {
                 if let Some(next) = hint {
                     next.store(hit, Ordering::Relaxed);
                 }
-                self.kept.insert(name.clone(), bytes);
-                (cid, hit)
+                (cid, hit, Some(bytes))
             } else {
                 let _slot = large.map(LargeTransfers::acquire);
-                blobs.publish_artifact(&name, file, len, true)?
+                let (cid, hit) = blobs.publish_artifact(&name, file, len, true)?;
+                (cid, hit, None)
             };
             saw_hit |= hit;
+            self.local.insert(name.clone(), (len, kept));
             self.artifacts.insert(name, cid.to_string());
         }
         Ok(true)
@@ -388,7 +389,7 @@ pub(crate) fn publish(
         let _slot = large.as_ref().map(LargeTransfers::acquire);
         let (outcome, entry) =
             publish_entry(kv.as_ref(), &blobs, &key, &input, entry, |name, writer| {
-                if let Some(bytes) = files.kept.get(name) {
+                if let Some((_, Some(bytes))) = files.local.get(name) {
                     return writer.write_all(bytes).operation("hash output constituent");
                 }
                 let mut file = fs::File::open(cache.join("artifacts").join(name))
@@ -399,8 +400,17 @@ pub(crate) fn publish(
         let resolved = entry.map(|entry| Resolved {
             package: package.clone(),
             input: input.clone(),
-            entry,
-            lengths: files.lengths,
+            record: entry.record,
+            // Keep one row per measured artifact, not two name-keyed
+            // trees per output until all the publishers have finished.
+            artifacts: entry
+                .artifacts
+                .into_iter()
+                .map(|(name, cid)| {
+                    let len = files.local[&name].0;
+                    (name, cid, len)
+                })
+                .collect(),
         });
         Ok(((package, input, outcome), resolved))
     };
@@ -512,8 +522,12 @@ fn publish_entry(
     mut load: impl FnMut(&str, &mut dyn Write) -> Result<()>,
 ) -> Result<(Published, Option<Entry>)> {
     let candidate = normalized::entry(&entry, input, &mut load)?;
+    let encoded = Bytes::from(encode(&entry)?);
+    // Keep a shared handle only for small candidates. Don't pin an
+    // unbounded upload buffer across the incumbent read.
+    let comparison = (encoded.len() <= BUFFER_BYTES as usize).then(|| encoded.clone());
     if kv
-        .put_new(key.as_bytes(), Bytes::from(encode(&entry)?))
+        .put_new(key.as_bytes(), encoded)
         .map_err(store_error("create output"))?
     {
         return Ok((Published::Created, Some(entry)));
@@ -547,7 +561,16 @@ fn publish_entry(
     // Preserve the first publisher's diagnostics. Equivalent archive
     // packings need not share our measured files: leave those to demand.
     let measured = incumbent.record["service"].is_null() && incumbent.artifacts == entry.artifacts;
-    Ok((Published::Held, measured.then_some(incumbent)))
+    if !measured {
+        return Ok((Published::Held, None));
+    }
+    // On exact retries keep the tree already allocated by discovery. Let
+    // workers reuse their incumbent allocations instead of retaining them
+    // until the snapshot. Compare the decoded winner's full encoding: even
+    // numerically equal diagnostics (e.g. signed zero) can differ on wire.
+    let exact =
+        comparison.is_some_and(|bytes| crate::snapshot::matches_encoding(&bytes, &incumbent));
+    Ok((Published::Held, Some(if exact { entry } else { incumbent })))
 }
 
 fn store_error(
@@ -1456,8 +1479,22 @@ mod tests {
             outputs,
             [("demo".to_owned(), input.to_owned(), Published::Held)]
         );
-        assert_eq!(first[0].entry.record["log"][0]["message"], "first");
-        assert_eq!(held[0].entry, first[0].entry);
+        assert_eq!(first[0].record["log"][0]["message"], "first");
+        assert_eq!(held[0], first[0]);
+    }
+
+    #[test]
+    fn a_retry_preserves_the_winners_exact_numbers_even_when_values_compare_equal() {
+        let (host, _, mut found) = built_on_a_host(&["00000000000000aa"], &[]);
+        let cache = host.path().join("cache");
+        let pool = MemoryKv::default().into_dyn();
+        found[0].2["log"] = serde_json::json!([{"offset": -0.0}]);
+        let first = encode(&found[0].2).unwrap();
+        publish(&cache, pool.clone(), "scope", found.clone()).unwrap();
+        found[0].2["log"] = serde_json::json!([{"offset": 0.0}]);
+        assert_ne!(first, encode(&found[0].2).unwrap());
+        let (_, held) = publish(&cache, pool, "scope", found).unwrap();
+        assert_eq!(encode(&held[0].record).unwrap(), first);
     }
 
     #[test]
@@ -1608,7 +1645,10 @@ mod tests {
                     publish(dir.path(), kv.clone(), scope, built.clone()).unwrap();
                 assert_eq!(published.len(), 1);
                 assert_eq!(published[0].2, outcome);
-                assert_eq!(entries[0].lengths[&name], len as u64);
+                assert_eq!(
+                    entries[0].artifacts.as_ref(),
+                    &[(name.clone(), Sha256::of(&bytes).to_string(), len as u64)]
+                );
             }
             fs::remove_file(&path).unwrap();
             let cid = Sha256::of(&bytes).to_string();
@@ -1745,7 +1785,7 @@ mod tests {
         let (outcomes, retry) = put(input, &names).unwrap();
         assert!(statuses().is_empty());
         assert_eq!(outcomes[0].2, Published::Held);
-        assert_eq!(first[0].entry, retry[0].entry);
+        assert_eq!(first[0], retry[0]);
     }
 
     #[test]
@@ -1826,7 +1866,7 @@ mod tests {
                     assert_eq!(result, &expected);
                     let entry = entries.next().unwrap();
                     assert_eq!(&entry.input, input);
-                    assert_eq!(entry.entry.record, batch[i].2);
+                    assert_eq!(entry.record, batch[i].2);
                 }
             }
             assert!(entries.next().is_none());
@@ -2161,6 +2201,32 @@ mod atomic_tests {
         assert!(publish(&[17], true).is_err());
         assert!(!kv.exists(b"key").unwrap());
         assert_eq!(publish(&[17], false).unwrap().0, Published::Created);
+    }
+
+    #[test]
+    fn even_an_exact_retry_checks_constituents_again_for_the_incumbent() {
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
+        let (entry, files) = artifact_entry(1);
+        let first = encode(&entry).unwrap();
+        kv.put(b"key", first.clone().into()).unwrap();
+        let mut reads = 0;
+        let result = publish_entry(
+            kv.as_ref(),
+            &blobs,
+            "key",
+            "0123456789abcdef",
+            entry,
+            |name, writer| {
+                reads += 1;
+                let bytes: &[u8] = if reads == 1 { &files[name] } else { b"changed" };
+                writer.write_all(bytes).unwrap();
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("does not hash"));
+        assert_eq!(reads, 2);
+        assert_eq!(kv.get(b"key").unwrap().unwrap().as_ref(), first);
     }
 
     #[test]
