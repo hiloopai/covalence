@@ -47,9 +47,15 @@ const SLOTS: [&str; 2] = ["a", "b"];
 const CHUNKS: usize = 16;
 /// Concurrent unpackers creating files in a fresh disk cache.
 const COLD_DISK_STREAMS: usize = 8;
+/// Many small files put more pressure on the directory than on the reader.
+const SMALL_FILE_STREAMS: usize = 4;
+/// At least this many files in one range means at most 4 KiB of compressed
+/// data per file on average, and thousands of creates per unpacker.
+const DENSE_CHUNK_FILES: usize = 2048;
 /// The bucket reads 8 MiB first, then up to two ranges in parallel. Only
 /// count on that parallelism when every chunk needs at least three ranges.
-const TWO_RANGES: u64 = 16 * 1024 * 1024;
+const ONE_RANGE: u64 = 8 * 1024 * 1024;
+const TWO_RANGES: u64 = 2 * ONE_RANGE;
 /// Block size for seed artifact reads and the decoded tar stream.
 const BLOCK_BYTES: usize = 64 * 1024;
 /// Compress the separate upstream mapping lists more densely.
@@ -830,12 +836,24 @@ fn empty_artifacts(path: &Path) -> bool {
 }
 
 // On a fresh disk cache the streams contend to create files in one folder.
-// Keep the full width for short bucket requests, tmpfs and potentially warm
-// caches. Sizes and directory contents only affect scheduling, never checks.
+// For thousands of files per single-range chunk, favor fewer writers even
+// at the cost of extra request rounds. Manifest hints only affect scheduling.
 fn unpack_width(chunks: &[Chunk], offline: bool, target: Destination<'_>) -> usize {
-    let multipart = || chunks.iter().all(|chunk| chunk.bytes > TWO_RANGES);
-    if !target.tmpfs && (offline || multipart()) && empty_artifacts(target.artifacts) {
+    if target.tmpfs {
+        return storage::WORKERS;
+    }
+    let width = if offline || chunks.iter().all(|chunk| chunk.bytes > TWO_RANGES) {
         COLD_DISK_STREAMS
+    } else if chunks
+        .iter()
+        .all(|chunk| chunk.files >= DENSE_CHUNK_FILES && chunk.bytes <= ONE_RANGE)
+    {
+        SMALL_FILE_STREAMS
+    } else {
+        return storage::WORKERS;
+    };
+    if empty_artifacts(target.artifacts) {
+        width
     } else {
         storage::WORKERS
     }
@@ -1482,6 +1500,43 @@ mod tests {
     }
 
     #[test]
+    fn only_dense_single_range_bucket_chunks_use_four_writers_on_cold_disk() {
+        let host = tempfile::tempdir().unwrap();
+        let artifacts = host.path().join("artifacts");
+        let disk = Destination {
+            directory: host.path(),
+            artifacts: &artifacts,
+            tmpfs: false,
+        };
+        let mut chunks: Vec<_> = (0..CHUNKS)
+            .map(|_| Chunk {
+                sha256: "0".repeat(64),
+                bytes: ONE_RANGE,
+                files: DENSE_CHUNK_FILES,
+            })
+            .collect();
+        let ram = Destination {
+            tmpfs: true,
+            ..disk
+        };
+        assert_eq!(unpack_width(&chunks, false, disk), SMALL_FILE_STREAMS);
+        assert_eq!(unpack_width(&chunks, true, disk), COLD_DISK_STREAMS);
+        assert_eq!(unpack_width(&chunks, false, ram), storage::WORKERS);
+        fs::create_dir(&artifacts).unwrap();
+        chunks[0].bytes += 1;
+        assert_eq!(unpack_width(&chunks, false, disk), storage::WORKERS);
+        assert_eq!(unpack_width(&chunks, true, disk), COLD_DISK_STREAMS);
+        chunks[0].bytes -= 1;
+        chunks[0].files -= 1;
+        assert_eq!(unpack_width(&chunks, false, disk), storage::WORKERS);
+        chunks[0].files += 1;
+        assert_eq!(unpack_width(&chunks, false, disk), SMALL_FILE_STREAMS);
+        fs::write(artifacts.join("existing"), b"warm").unwrap();
+        assert_eq!(unpack_width(&chunks, false, disk), storage::WORKERS);
+        assert_eq!(unpack_width(&chunks, true, disk), storage::WORKERS);
+    }
+
+    #[test]
     fn a_bad_final_chunk_on_a_fresh_host_rolls_back_and_can_be_retried() {
         let kv = MemoryKv::default();
         let host = tempfile::tempdir().unwrap();
@@ -1518,6 +1573,20 @@ mod tests {
         assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
         for chunk in &mut remote.manifest.chunks {
             chunk.bytes -= TWO_RANGES;
+        }
+
+        // Counts that select the small-file schedule still have to match
+        // the number of members unpacked, even with a valid digest.
+        for chunk in &mut remote.manifest.chunks {
+            chunk.files += DENSE_CHUNK_FILES;
+        }
+        let Err(error) = remote.fetch(&kv, SCOPE, REPOSITORY, host.path(), false) else {
+            panic!("accepted inflated file counts");
+        };
+        assert!(error.to_string().contains("wrong number of files"));
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        for chunk in &mut remote.manifest.chunks {
+            chunk.files -= DENSE_CHUNK_FILES;
         }
 
         let last = remote.manifest.chunks.last_mut().unwrap();
