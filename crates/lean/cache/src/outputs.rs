@@ -302,6 +302,13 @@ struct Transfers {
     artifacts: BTreeMap<String, String>,
 }
 
+// Batch reads for the four directory workers. The wider bucket pool
+// retains too much scratch across workers. Use the length only to size
+// the buffer: each pass must still read through EOF.
+fn directory_reader(file: fs::File, len: u64) -> BufReader<fs::File> {
+    BufReader::with_capacity(len.clamp(8 * 1024, 128 * 1024) as usize, file)
+}
+
 impl Transfers {
     /// Use one snapshot for hashing, conditional upload and both
     /// normalization passes. Stream larger files, always with a probe.
@@ -342,8 +349,12 @@ impl Transfers {
                 }
                 (cid, hit, Some(bytes))
             } else {
-                let _slot = large.map(LargeTransfers::acquire);
-                let (cid, hit) = blobs.publish_artifact(&name, file, len, true)?;
+                let (cid, hit) = if let Some(large) = large {
+                    let _slot = large.acquire();
+                    blobs.publish_artifact(&name, file, len, true)?
+                } else {
+                    blobs.publish_artifact(&name, directory_reader(file, len), len, true)?
+                };
                 (cid, hit, None)
             };
             saw_hit |= hit;
@@ -351,6 +362,25 @@ impl Transfers {
             self.artifacts.insert(name, cid.to_string());
         }
         Ok(true)
+    }
+
+    fn load(&self, cache: &Path, name: &str, writer: &mut dyn Write, bucket: bool) -> Result<()> {
+        let (len, kept) = self
+            .local
+            .get(name)
+            .ok_or_else(|| invalid(format!("unmeasured output constituent {name}")))?;
+        if let Some(bytes) = kept {
+            return writer.write_all(bytes).operation("hash output constituent");
+        }
+        let mut file = fs::File::open(cache.join("artifacts").join(name))
+            .operation("open output constituent")?;
+        if bucket {
+            std::io::copy(&mut file, writer)
+        } else {
+            std::io::copy(&mut directory_reader(file, *len), writer)
+        }
+        .operation("read output constituent")?;
+        Ok(())
     }
 }
 
@@ -387,7 +417,7 @@ pub(crate) fn publish(
         }
         let entry = Entry {
             record,
-            artifacts: files.artifacts,
+            artifacts: std::mem::take(&mut files.artifacts),
         };
         // Include unbounded incumbent reads in the same limit as streams.
         let _slot = large.as_ref().map(LargeTransfers::acquire);
@@ -398,15 +428,7 @@ pub(crate) fn publish(
             &input,
             entry,
             losses.as_ref(),
-            |name, writer| {
-                if let Some((_, Some(bytes))) = files.local.get(name) {
-                    return writer.write_all(bytes).operation("hash output constituent");
-                }
-                let mut file = fs::File::open(cache.join("artifacts").join(name))
-                    .operation("open output constituent")?;
-                std::io::copy(&mut file, writer).operation("read output constituent")?;
-                Ok(())
-            },
+            |name, writer| files.load(cache, name, writer, bucket),
         )?;
         let resolved = entry.map(|entry| Resolved {
             package: package.clone(),
@@ -1783,6 +1805,45 @@ mod tests {
             .concurrency(storage::PARTS),
         );
         (server, kv)
+    }
+
+    #[test]
+    fn streamed_constituents_are_rewound_for_upload_and_rechecked_to_eof_on_retry() {
+        let cache = tempfile::tempdir().unwrap();
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let bytes = vec![42; 256 * 1024 + 1];
+        let name = format!("{:016x}.art", crate::lake_hash::of(&bytes));
+        let path = artifacts.join(&name);
+        fs::write(&path, &bytes).unwrap();
+        let blobs = crate::pool::blobs(MemoryKv::default().into_dyn(), "test").unwrap();
+        let mut files = Transfers::default();
+        assert!(
+            files
+                .upload(cache.path(), &blobs, vec![name.clone()], None, &[])
+                .unwrap()
+        );
+        let mut stored = Vec::new();
+        blobs.get_to(&Sha256::of(&bytes), &mut stored).unwrap();
+        assert_eq!(stored, bytes);
+
+        let entry = Entry {
+            record: serde_json::json!({"data": name}),
+            artifacts: std::mem::take(&mut files.artifacts),
+        };
+        let verify = || {
+            normalized::entry(&entry, "0123456789abcdef", |name, writer| {
+                files.load(cache.path(), name, writer, false)
+            })
+        };
+        verify().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"extra")
+            .unwrap();
+        assert!(verify().unwrap_err().to_string().contains("does not hash"));
     }
 
     #[test]
