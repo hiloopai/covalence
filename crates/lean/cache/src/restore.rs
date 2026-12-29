@@ -809,49 +809,57 @@ fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     cache.decode_bounded(Arc::new(bytes))
 }
 
-// Session writes an ordered map of unescaped hashes and CID strings. Parse
-// directly from borrowed text and bulk-build the tree, without a second
-// tree of owned CID strings.
-struct OrderedIndex(Index);
+// Session writes ordered, unescaped keys and CIDs. Borrow both strings and
+// check every CID, even after a match. Discard partial results on any error,
+// including trailing data: only the general decoder can resolve duplicates.
+fn visit_ordered<'a>(
+    bytes: &'a [u8],
+    visit: impl FnMut(&'a str, Sha256),
+) -> serde_json::Result<()> {
+    struct Entries<F>(F);
 
-impl<'de> Deserialize<'de> for OrderedIndex {
-    fn deserialize<D: de::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
-        struct Entries;
+    impl<'de, F: FnMut(&'de str, Sha256)> de::Visitor<'de> for Entries<F> {
+        type Value = ();
 
-        impl<'de> de::Visitor<'de> for Entries {
-            type Value = OrderedIndex;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a map")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> std::result::Result<Self::Value, M::Error> {
-                let mut rows = Vec::new();
-                while let Some((hash, text)) = map.next_entry::<&str, &str>()? {
-                    if rows.last().is_some_and(|(prev, _)| *prev >= hash) {
-                        return Err(de::Error::custom("unordered artifact index"));
-                    }
-                    let cid = text.parse().map_err(de::Error::custom)?;
-                    rows.push((hash, cid));
-                }
-                Ok(OrderedIndex(
-                    rows.into_iter()
-                        .map(|(hash, cid)| (hash.to_owned(), cid))
-                        .collect(),
-                ))
-            }
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map")
         }
-        reader.deserialize_map(Entries)
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            mut self,
+            mut map: M,
+        ) -> std::result::Result<(), M::Error> {
+            let mut previous = None;
+            while let Some((hash, text)) = map.next_entry::<&str, &str>()? {
+                if previous.is_some_and(|prev| prev >= hash) {
+                    return Err(de::Error::custom("unordered artifact index"));
+                }
+                previous = Some(hash);
+                (self.0)(hash, text.parse().map_err(de::Error::custom)?);
+            }
+            Ok(())
+        }
     }
+
+    let mut reader = serde_json::Deserializer::from_slice(bytes);
+    de::Deserializer::deserialize_map(&mut reader, Entries(visit))?;
+    reader.end()
+}
+
+fn ordered_index(bytes: &[u8]) -> serde_json::Result<Index> {
+    let mut rows = Vec::new();
+    visit_ordered(bytes, |hash, cid| rows.push((hash, cid)))?;
+    Ok(rows
+        .into_iter()
+        .map(|(hash, cid)| (hash.to_owned(), cid))
+        .collect())
 }
 
 fn decode_index(bytes: &[u8]) -> Result<Index> {
-    if let Ok(OrderedIndex(index)) = json(bytes) {
-        return Ok(index);
-    }
+    ordered_index(bytes).or_else(|_| general_index(bytes))
+}
+
+fn general_index(bytes: &[u8]) -> Result<Index> {
     // Preserve arbitrary order, escaping, diagnostics and last-key wins:
     // a later duplicate can replace even an invalid CID string.
     let index: BTreeMap<String, String> = json(bytes)?;
@@ -865,6 +873,26 @@ fn decode_index(bytes: &[u8]) -> Result<Index> {
             ))
         })
         .collect()
+}
+
+// A local stand-in exits after this one request. Unlike the socket service
+// or a bulk transfer it has no use for the other rows after validation.
+fn lookup(path: &Path, cache: Option<&IndexCache>, key: &str) -> Result<Option<Sha256>> {
+    if cache.is_some() {
+        return Ok(index(path, cache)?.get(key).copied());
+    }
+    let bytes = fs::read(path).operation("read artifact index")?;
+    let mut found = None;
+    let checked = visit_ordered(&bytes, |hash, cid| {
+        if hash == key {
+            found = Some(cid);
+        }
+    });
+    if checked.is_ok() {
+        Ok(found)
+    } else {
+        Ok(general_index(&bytes)?.get(key).copied())
+    }
 }
 
 /// Stream one artifact from the pool into a new file at `path`.
@@ -920,7 +948,7 @@ fn download_file(
     {
         return Err(invalid("unsafe artifact destination"));
     }
-    let Some(&cid) = index(request.index()?, cache)?.get(&hash) else {
+    let Some(cid) = lookup(request.index()?, cache, &hash)? else {
         log.extend_from_slice(format!("{hash} is not in the installed maps\n").as_bytes());
         // curl's exit status for an HTTP error under `--fail`.
         return Ok(22);
@@ -1325,7 +1353,7 @@ mod tests {
             expected.insert(&name[..16], cid.to_string());
             let actual = encode(&index).unwrap();
             assert_eq!(actual, encode(&expected).unwrap());
-            assert_eq!(json::<OrderedIndex>(&actual).unwrap().0[&name[..16]], cid);
+            assert_eq!(ordered_index(&actual).unwrap()[&name[..16]], cid);
         }
     }
 
@@ -1341,7 +1369,7 @@ mod tests {
             (b, second.to_string()),
         ]))
         .unwrap();
-        assert_eq!(json::<OrderedIndex>(&bytes).unwrap().0, expected);
+        assert_eq!(ordered_index(&bytes).unwrap(), expected);
         for text in [
             format!(r#"{{"{b}":"{second}","{a}":"{first}"}}"#),
             format!(r#"{{"{a}":"{second}","{a}":"{first}","{b}":"{second}"}}"#),
@@ -1357,6 +1385,40 @@ mod tests {
             decode_index(bad.as_bytes()).unwrap_err().to_string(),
             "invalid artifact index CID"
         );
+    }
+
+    #[test]
+    fn one_shot_lookups_require_the_complete_index_and_use_the_last_binding() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.json");
+        let a = "0000000000000001";
+        let b = "0000000000000002";
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        let ordered = format!(r#"{{"{a}":"{first}","{b}":"{second}"}}"#);
+        for text in [
+            ordered.clone(),
+            format!(r#"{{"{b}":"{second}","{a}":"{first}"}}"#),
+            format!(r#"{{"{a}":"{second}","{b}":"{second}","{a}":"{first}"}}"#),
+            format!(r#"{{"{a}":"bad","000000000000000\u0031":"{first}","{b}":"{second}"}}"#),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(lookup(&path, None, a).unwrap(), Some(first));
+            assert_eq!(lookup(&path, None, b).unwrap(), Some(second));
+            assert_eq!(lookup(&path, None, "0000000000000003").unwrap(), None);
+        }
+        for text in [
+            format!(r#"{{"{a}":"{first}","{a}":"bad"}}"#),
+            format!(r#"{{"{a}":"{first}","{b}":"bad"}}"#),
+            format!("{ordered} {{}}"),
+            ordered[..ordered.len() - 1].to_owned(),
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = index(&path, None).unwrap_err().to_string();
+            for key in [a, "0000000000000003"] {
+                assert_eq!(lookup(&path, None, key).unwrap_err().to_string(), error);
+            }
+        }
     }
 
     #[test]
@@ -1530,6 +1592,7 @@ mod tests {
             format!("{valid}!"),
         ] {
             fs::write(&index, bad).unwrap();
+            assert!(serve(&kv, &ask(&hash), &artifacts, &mut log, None).is_err());
             assert!(serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).is_err());
             assert!(fs::read_dir(&artifacts).unwrap().next().is_none());
             assert!(cache.saved.read().unwrap().is_none());
