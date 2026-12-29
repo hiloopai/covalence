@@ -12,7 +12,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     thread,
     time::Instant,
 };
@@ -614,11 +614,55 @@ fn report(log: &Mutex<Vec<u8>>, index: usize, found: Option<u64>) -> Result<()> 
 /// The CIDs of the artifacts this session may serve, by Lake hash.
 type Index = BTreeMap<String, Sha256>;
 
-/// One decoded index per socket service. The local stand-in serves just one
+/// One retained index per socket service. The local stand-in serves just one
 /// request and needs no cache. Never trust the caller's path or file times as
 /// evidence that the set of permitted artifacts is unchanged.
 #[derive(Default)]
-pub(crate) struct IndexCache(Mutex<Option<CachedIndex>>);
+pub(crate) struct IndexCache {
+    saved: Mutex<Option<CachedIndex>>,
+    in_flight: Mutex<Weak<LargeIndex>>,
+}
+
+// Above the retention limit, share only a decoding already in progress.
+// The service itself never owns these bytes or the resulting map.
+struct LargeIndex {
+    bytes: Vec<u8>,
+    decoded: Mutex<Option<Arc<Index>>>,
+}
+
+impl IndexCache {
+    fn decode_large(&self, bytes: Vec<u8>) -> Result<Arc<Index>> {
+        let mut slot = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.upgrade() {
+            drop(slot);
+            // Compare outside the service lock. Unrelated inputs never wait
+            // for the active decode, even if the files have the same size.
+            if active.bytes != bytes {
+                drop(active);
+                return decode_index(&bytes).map(Arc::new);
+            }
+            drop(bytes);
+            let shared = active
+                .decoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            // If the first decode failed, report our own error as usual.
+            return shared.map_or_else(|| decode_index(&active.bytes).map(Arc::new), Ok);
+        }
+        let active = Arc::new(LargeIndex {
+            bytes,
+            decoded: Mutex::new(None),
+        });
+        // Take the per-input lock before advertising the work.
+        let mut shared = active.decoded.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Arc::downgrade(&active);
+        drop(slot);
+        let decoded = Arc::new(decode_index(&active.bytes)?);
+        *shared = Some(decoded.clone());
+        Ok(decoded)
+    }
+}
 
 struct CachedIndex {
     bytes: Box<[u8]>,
@@ -627,15 +671,17 @@ struct CachedIndex {
 
 fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     // Retain at most one input of up to 16 MiB (about 200k typical entries).
-    // Larger indexes still work; they are decoded independently as before.
     const MAX_CACHED_BYTES: usize = 16 << 20;
     let bytes = fs::read(path).operation("read artifact index")?;
-    let Some(cache) = cache.filter(|_| bytes.len() <= MAX_CACHED_BYTES) else {
+    let Some(cache) = cache else {
         return decode_index(&bytes).map(Arc::new);
     };
+    if bytes.len() > MAX_CACHED_BYTES {
+        return cache.decode_large(bytes);
+    }
     // Decode once even on a burst of initial requests. No file or network
     // operations run under the lock.
-    let mut saved = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut saved = cache.saved.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(previous) = &*saved
         && *previous.bytes == bytes
     {
@@ -1069,6 +1115,30 @@ mod tests {
         assert!(load().is_err());
         fs::remove_file(&path).unwrap();
         assert!(load().is_err());
+    }
+
+    #[test]
+    fn large_indexes_share_only_identical_in_flight_work() {
+        let cache = IndexCache::default();
+        let hash = "0123456789abcdef";
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        let bytes = |cid: Sha256| encode(&json!({hash: cid.to_string()})).unwrap();
+        let decoded = Arc::new(decode_index(&bytes(first)).unwrap());
+        // Hold the first request open without relying on thread timing.
+        let active = Arc::new(LargeIndex {
+            bytes: bytes(first),
+            decoded: Mutex::new(Some(decoded.clone())),
+        });
+        *cache.in_flight.lock().unwrap() = Arc::downgrade(&active);
+        let load = |cid| cache.decode_large(bytes(cid)).unwrap();
+        assert!(Arc::ptr_eq(&decoded, &load(first)));
+        assert_eq!(load(second)[hash], second);
+        assert!(cache.decode_large(b"{\"other\":\"bad\"}".to_vec()).is_err());
+        drop(active);
+        // Keeping the result alive must not retain the input for reuse.
+        assert!(!Arc::ptr_eq(&decoded, &load(first)));
+        assert!(cache.in_flight.lock().unwrap().upgrade().is_none());
     }
 
     #[test]
