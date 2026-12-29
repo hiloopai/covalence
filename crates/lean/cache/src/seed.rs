@@ -1050,25 +1050,33 @@ fn staged_outputs(source: &Path) -> Result<Vec<(String, Vec<String>)>> {
     Ok(packages)
 }
 
+// Never replace even an empty directory: Lake may already be using it.
+// If another writer won or the filesystem lacks this operation, fall back
+// to publishing the contents individually.
+#[cfg(target_os = "linux")]
+fn move_new_directory(source: &Path, destination: &Path) -> bool {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn move_new_directory(_source: &Path, _destination: &Path) -> bool {
+    false
+}
+
 fn install_outputs(source: &Path, outputs: &Path, replace: bool) -> Result<Seeded> {
     let packages = staged_outputs(source)?;
     let mut seeded = Seeded::new();
     if packages.is_empty() {
         return Ok(seeded);
     }
-    // On a fresh host publish every package in one step. Never replace even
-    // an empty directory: Lake may already be using it. A concurrent winner,
-    // an unsupported rename or a populated cache takes the per-file path.
-    #[cfg(target_os = "linux")]
-    let moved = {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, source, CWD, outputs, RenameFlags::NOREPLACE).is_ok()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let moved = false;
+    // A shared cache may have outputs for other packages but none for
+    // this one. Publish the largest missing subtree in one step.
+    let moved_tree = move_new_directory(source, outputs);
     for (package, files) in packages {
         let from = source.join(&package);
         let to = outputs.join(&package);
+        let moved = moved_tree || move_new_directory(&from, &to);
         if !moved {
             fs::create_dir_all(&to).operation("create Lake cache directory")?;
         }
@@ -1503,6 +1511,52 @@ mod tests {
             } else {
                 assert!(seeded.is_empty());
                 assert_eq!(fs::read(outputs.join(&name)).unwrap(), b"first");
+            }
+        }
+    }
+
+    #[test]
+    fn new_packages_and_existing_directories_share_an_output_tree() {
+        use std::os::unix::fs::MetadataExt;
+
+        for replace in [false, true] {
+            let host = tempfile::tempdir().unwrap();
+            let outputs = host.path().join("outputs");
+            let stage = host.path().join("stage");
+            fs::create_dir_all(outputs.join("empty")).unwrap();
+            fs::create_dir(outputs.join("local")).unwrap();
+            let original = outputs.join("empty").metadata().unwrap().ino();
+            let input = "00000000000000aa";
+            let file = format!("{input}.json");
+            fs::write(outputs.join("local").join(&file), b"local").unwrap();
+            for package in ["empty", "local", "new"] {
+                fs::create_dir_all(stage.join(package)).unwrap();
+                fs::write(stage.join(package).join(&file), b"seed").unwrap();
+            }
+            // Check the package move itself where no-clobber renames work.
+            let probe = host.path().join("probe");
+            fs::create_dir(&probe).unwrap();
+            let can_move = move_new_directory(&probe, &outputs.join("probe"));
+            let new = stage.join("new").metadata().unwrap().ino();
+            let seeded = install_outputs(&stage, &outputs, replace).unwrap();
+            if can_move {
+                assert_eq!(outputs.join("new").metadata().unwrap().ino(), new);
+            }
+            assert_eq!(outputs.join("empty").metadata().unwrap().ino(), original);
+            for package in ["empty", "new"] {
+                assert_eq!(seeded[package], BTreeSet::from([input.into()]));
+                assert_eq!(
+                    fs::read(outputs.join(package).join(&file)).unwrap(),
+                    b"seed"
+                );
+            }
+            let local = fs::read(outputs.join("local").join(&file)).unwrap();
+            if replace {
+                assert_eq!(local, b"seed");
+                assert_eq!(seeded["local"], BTreeSet::from([input.into()]));
+            } else {
+                assert_eq!(local, b"local");
+                assert!(!seeded.contains_key("local"));
             }
         }
     }
