@@ -301,11 +301,12 @@ struct Transfers {
     artifacts: BTreeMap<String, String>,
 }
 
-// Batch reads for the four directory workers. The wider bucket pool
-// retains too much scratch across workers. Use the length only to size
-// the buffer: each pass must still read through EOF.
-fn directory_reader(file: fs::File, len: u64) -> BufReader<fs::File> {
-    BufReader::with_capacity(len.clamp(8 * 1024, 128 * 1024) as usize, file)
+// Batch reads on every pass without bounding them by a stale length.
+// Keep the wider bucket pool's scratch small: at most 15 active readers
+// (480 KiB) under the transfer slots, versus four (512 KiB) locally.
+fn artifact_reader(file: fs::File, len: u64, bucket: bool) -> BufReader<fs::File> {
+    let limit = if bucket { 32 * 1024 } else { 128 * 1024 };
+    BufReader::with_capacity(len.clamp(8 * 1024, limit) as usize, file)
 }
 
 impl Transfers {
@@ -348,12 +349,9 @@ impl Transfers {
                 }
                 (cid, hit, Some(bytes))
             } else {
-                let (cid, hit) = if let Some(large) = large {
-                    let _slot = large.acquire();
-                    blobs.publish_artifact(&name, file, len, true)?
-                } else {
-                    blobs.publish_artifact(&name, directory_reader(file, len), len, true)?
-                };
+                let _slot = large.map(LargeTransfers::acquire);
+                let reader = artifact_reader(file, len, large.is_some());
+                let (cid, hit) = blobs.publish_artifact(&name, reader, len, true)?;
                 (cid, hit, None)
             };
             saw_hit |= hit;
@@ -371,14 +369,10 @@ impl Transfers {
         if let Some(bytes) = kept {
             return writer.write_all(bytes).operation("hash output constituent");
         }
-        let mut file = fs::File::open(cache.join("artifacts").join(name))
+        let file = fs::File::open(cache.join("artifacts").join(name))
             .operation("open output constituent")?;
-        if bucket {
-            std::io::copy(&mut file, writer)
-        } else {
-            std::io::copy(&mut directory_reader(file, *len), writer)
-        }
-        .operation("read output constituent")?;
+        std::io::copy(&mut artifact_reader(file, *len, bucket), writer)
+            .operation("read output constituent")?;
         Ok(())
     }
 }
@@ -1841,6 +1835,11 @@ mod tests {
 
     #[test]
     fn streamed_constituents_are_rewound_for_upload_and_rechecked_to_eof_on_retry() {
+        check_streamed_constituent(None);
+        check_streamed_constituent(Some(&LargeTransfers::default()));
+    }
+
+    fn check_streamed_constituent(large: Option<&LargeTransfers>) {
         let cache = tempfile::tempdir().unwrap();
         let artifacts = cache.path().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
@@ -1852,7 +1851,7 @@ mod tests {
         let mut files = Transfers::default();
         assert!(
             files
-                .upload(cache.path(), &blobs, vec![name.clone()], None, &[])
+                .upload(cache.path(), &blobs, vec![name.clone()], large, &[])
                 .unwrap()
         );
         let mut stored = Vec::new();
@@ -1865,10 +1864,14 @@ mod tests {
         };
         let verify = || {
             normalized::entry(&entry, "0123456789abcdef", |name, writer| {
-                files.load(cache.path(), name, writer, false)
+                files.load(cache.path(), name, writer, large.is_some())
             })
         };
         verify().unwrap();
+        // Lose just the last partial block, then grow beyond the measured length.
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(verify().unwrap_err().to_string().contains("does not hash"));
+        fs::write(&path, &bytes).unwrap();
         fs::OpenOptions::new()
             .append(true)
             .open(&path)
