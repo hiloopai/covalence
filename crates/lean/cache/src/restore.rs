@@ -53,6 +53,15 @@ impl SessionIndex {
         let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
         self.0.insert(*hash, cid);
     }
+
+    // Commit only a fully checked walk. Later packages win on collisions.
+    fn merge(&mut self, other: Self) {
+        if self.0.is_empty() {
+            *self = other;
+        } else {
+            self.0.extend(other.0);
+        }
+    }
 }
 
 impl Serialize for SessionIndex {
@@ -176,15 +185,26 @@ impl Session {
                 .map(|root| target.at(root));
             let mut full = None;
             if let Some(installed) = &base {
-                let entries = pool::entries(installed)?;
-                if !local.intact(level, &package.name, entries.keys().map(String::as_str))? {
+                // Validate the entire map before checking local files, even if
+                // the first file is missing. Keep only the inputs and, for an
+                // unchanged lazy target, the links we must serve.
+                full = (lazy && installed.root() == *root).then(SessionIndex::default);
+                let mut inputs = Vec::new();
+                pool::scan(
+                    installed,
+                    |input| inputs.push(input),
+                    |name, cid| {
+                        if let Some(index) = &mut full {
+                            index.insert(name, cid);
+                        }
+                    },
+                )?;
+                if !local.intact(level, &package.name, inputs.iter().map(String::as_str))? {
                     println!(
                         "Lake cache: {}: Lake's cache lacks what the last install recorded; installing the whole map",
                         package.name
                     );
                     base = None;
-                } else if lazy && installed.root() == *root {
-                    full = Some(entries);
                 }
             }
             let (mut entries, new_artifacts) = pool::install_plan(base.as_ref(), &target)?;
@@ -194,18 +214,24 @@ impl Session {
                 entries.len(),
                 new_artifacts,
             );
-            // Eager installs serve only the transfer. Lazy installs serve the
-            // whole target: the transfer without a base, the checked map for
-            // an unchanged root, or a separate read only for a delta.
+            // An unchanged lazy target is already indexed, even when local
+            // files were missing. A delta must serve the whole target too.
             if lazy && base.is_some() && full.is_none() {
-                full = Some(pool::entries(&target)?);
+                let mut index = SessionIndex::default();
+                pool::scan(&target, |_| {}, |name, cid| index.insert(name, cid))?;
+                full = Some(index);
             }
-            for entry in full.as_ref().unwrap_or(&entries).values() {
-                for (name, cid) in &entry.artifacts {
-                    self.index.insert(name, *cid);
+            if let Some(index) = full {
+                self.index.merge(index);
+            } else {
+                // Eager installs serve only the transfer. Without a base the
+                // transfer already covers the whole target.
+                for entry in entries.values() {
+                    for (name, cid) in &entry.artifacts {
+                        self.index.insert(name, *cid);
+                    }
                 }
             }
-            drop(full);
             // A seed already mapped these to their unpacked outputs.
             if let Some(inputs) = seeded.get(&package.name) {
                 entries.retain(|input, _| !inputs.contains(input));
@@ -1194,6 +1220,71 @@ mod tests {
         // An installed root with a missing artifact is not a usable base.
         fs::remove_file(artifacts.join(format!("{}.art", hash(2)))).unwrap();
         assert_eq!(*install(&new, false), expected(&[2, 3]));
+    }
+
+    #[test]
+    fn a_missing_local_input_does_not_hide_a_bad_installed_link_or_leak_a_partial_index() {
+        use covalence_kv_memory::MemoryKv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_owned(),
+            workspace: String::new(),
+            repository: "o/r".into(),
+            record: dir.path().join("record"),
+            lean: crate::toolchain::Lean::default(),
+        };
+        let package = Package {
+            name: "demo".into(),
+            dir: PathBuf::new(),
+            source: Source::Repository,
+        };
+        let local = Local::at(dir.path().join("cache")).unwrap();
+        let row = |i, name: &str| {
+            (
+                format!("{i:016x}"),
+                pool::Entry {
+                    output: json!(name).to_string(),
+                    artifacts: BTreeMap::from([(name.to_owned(), Sha256::of(&[i]))]),
+                },
+            )
+        };
+        let rows = BTreeMap::from([
+            row(1, "0123456789abcdef.ir"),
+            row(2, "0123456789abcdef.bad/name"),
+        ]);
+        let bad = pool::build(local.nodes(), &rows).unwrap().root();
+        let empty = pool::build(local.nodes(), &BTreeMap::new()).unwrap().root();
+        local
+            .set_installed(Installed::Mappings, "test", "demo", bad)
+            .unwrap();
+        let kv = MemoryKv::default().into_dyn();
+        let mut session = Session::new(&project, &kv, "test", local).unwrap();
+        session
+            .index
+            .insert("0123456789abcdef.c", Sha256::of(b"previous"));
+        let previous = encode(&session.index).unwrap();
+        // Check both a staged index and a base whose links are discarded.
+        for target in [bad, empty] {
+            let error = session
+                .install(
+                    &project,
+                    &[(package.clone(), true, target)],
+                    true,
+                    &Seeded::new(),
+                    &BTreeMap::new(),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "malformed revision map entry");
+            assert_eq!(encode(&session.index).unwrap(), previous);
+            assert_eq!(
+                session
+                    .local
+                    .installed(Installed::Mappings, "test", "demo")
+                    .unwrap(),
+                Some(bad)
+            );
+        }
     }
 
     #[test]

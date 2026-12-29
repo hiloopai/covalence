@@ -101,6 +101,8 @@ fn cas_error(operation: &'static str) -> impl FnOnce(covalence_cas_trait::Error)
     }
 }
 
+type Artifact = (String, Sha256);
+
 impl Entry {
     fn to_value(&self) -> Value {
         let artifacts = self
@@ -115,6 +117,15 @@ impl Entry {
     }
 
     fn from_value(value: Value) -> Result<Self> {
+        let (output, links) = Self::decode(value)?;
+        Ok(Self {
+            output,
+            artifacts: links.collect::<Result<_>>()?,
+        })
+    }
+
+    // Both consumers must exhaust the iterator to check every artifact.
+    fn decode(value: Value) -> Result<(String, impl Iterator<Item = Result<Artifact>>)> {
         let malformed = || invalid("malformed revision map entry");
         let Value::Map(mut fields) = value else {
             return Err(malformed());
@@ -126,17 +137,14 @@ impl Entry {
         ) else {
             return Err(malformed());
         };
-        let artifacts = links
-            .into_iter()
-            .map(|(name, link)| match link {
-                Value::Link(cid) if mapping::artifact_name(&name) => cid
-                    .cast::<storage::Sha256>()
-                    .map(|cid| (name, cid))
-                    .map_err(|_| malformed()),
-                _ => Err(malformed()),
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self { output, artifacts })
+        let artifacts = links.into_iter().map(move |(name, link)| match link {
+            Value::Link(cid) if mapping::artifact_name(&name) => cid
+                .cast::<storage::Sha256>()
+                .map(|cid| (name, cid))
+                .map_err(|_| malformed()),
+            _ => Err(malformed()),
+        });
+        Ok((output, artifacts))
     }
 }
 
@@ -160,14 +168,40 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
     LexiconTree::build(cas, entries).map_err(map_error("build revision map"))
 }
 
-fn read_entries(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
+fn read_rows(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Value)>>> {
     Ok(map
         .range(..)
         .map_err(map_error("read revision map"))?
         .map(|item| {
             let (key, value) = item.map_err(map_error("read revision map"))?;
-            Ok((input(&key)?, Entry::from_value(value)?))
+            Ok((input(&key)?, value))
         }))
+}
+
+/// Check the full map without collecting descriptors or artifact maps.
+/// Discard any partial results if the walk fails.
+pub(crate) fn scan(
+    map: &LexiconTree,
+    mut on_input: impl FnMut(String),
+    mut on_link: impl FnMut(&str, Sha256),
+) -> Result<()> {
+    for row in read_rows(map)? {
+        let (input, value) = row?;
+        let (_, links) = Entry::decode(value)?;
+        for link in links {
+            let (name, cid) = link?;
+            on_link(&name, cid);
+        }
+        on_input(input);
+    }
+    Ok(())
+}
+
+fn read_entries(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
+    Ok(read_rows(map)?.map(|row| {
+        let (input, value) = row?;
+        Ok((input, Entry::from_value(value)?))
+    }))
 }
 
 /// Every entry of a revision map.
