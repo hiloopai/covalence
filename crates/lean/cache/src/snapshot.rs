@@ -558,6 +558,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         cache: &Path,
     ) -> Result<(usize, usize)> {
         let mut records = Vec::new();
+        let mut files = Vec::new();
         let mut lock = None;
         for package in packages {
             let Some(batch) = self.records.get(&package.name).filter(|r| !r.is_empty()) else {
@@ -584,7 +585,17 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                     hit = path.exists();
                 }
                 if !hit {
-                    records.push((&package.name, input, path.clone(), record, record.names()?));
+                    // Keep each record's names in one shared buffer. Borrow
+                    // ordinary names from the record until installation ends.
+                    let start = files.len();
+                    files.extend(record.names()?);
+                    records.push((
+                        &package.name,
+                        input,
+                        path.clone(),
+                        record,
+                        start..files.len(),
+                    ));
                 }
                 path.pop();
             }
@@ -602,10 +613,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         let artifacts = cache.join("artifacts");
         // Borrow the selected names once. Reuse the same sorted work list
         // for the individual reads that pack placement leaves outstanding.
-        let mut remaining = records
-            .iter()
-            .flat_map(|(_, _, _, _, names)| names.iter().map(AsRef::as_ref))
-            .collect::<Vec<_>>();
+        let mut remaining = files.iter().map(AsRef::as_ref).collect::<Vec<_>>();
         remaining.sort_unstable();
         remaining.dedup();
         let missing = missing_files(&artifacts, &remaining);
@@ -642,7 +650,8 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             .count();
         let served = outputs::served_list(project);
         let mut installed = 0;
-        for (package, input, path, record, names) in &records {
+        for (package, input, path, record, range) in &records {
+            let names = &files[range.clone()];
             // An expired artifact is a miss for its records alone.
             if names
                 .iter()
@@ -817,7 +826,7 @@ mod tests {
             &small.packages["demo"].records[input],
             large.records["demo"][0].1.as_ref().unwrap(),
         ] {
-            assert!(record.names().unwrap().is_empty());
+            assert!(record.names().unwrap().next().is_none());
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("record.json");
             assert!(outputs::install_record(&path, &record.encoded().unwrap(), true).unwrap());
