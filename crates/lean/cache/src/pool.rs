@@ -16,7 +16,7 @@
 //! hash, that map becomes the identity and this tool can retire.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -185,11 +185,18 @@ pub struct Transfer {
 /// root-to-root diff, which skips the subtrees both maps share unread.
 pub fn transfer(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Transfer> {
     let mut transfer = Transfer::default();
-    let mut replaced = BTreeSet::new();
+    let mut replaced = HashSet::new();
     match from {
         None => transfer.entries = entries(to)?,
         Some(from) => {
-            for change in from.diff(to).map_err(map_error("diff revision maps"))? {
+            // Validate and consume each change without retaining the whole diff.
+            // Finish the walk before selecting artifacts: a later removal may
+            // supply an earlier addition's CID, or a later node may fail checks.
+            let diff = from
+                .diff_iter(to)
+                .map_err(map_error("diff revision maps"))?;
+            for change in diff {
+                let change = change.map_err(map_error("diff revision maps"))?;
                 if let Some(old) = change.old {
                     replaced.extend(Entry::from_value(old)?.artifacts.into_values());
                 }
@@ -340,6 +347,70 @@ mod tests {
         assert_eq!(delta.entries[&format!("{:016x}", 7)], edited);
         assert_eq!(delta.artifacts.len(), 2);
         assert!(delta.artifacts.contains_key("00000000000000ff.ltar"));
+    }
+
+    #[test]
+    fn transfer_excludes_cids_supplied_by_later_removals() {
+        let cas = MemoryCas::default().into_dyn();
+        let removed = entry("0000000000000001.ltar", b"reused");
+        let base = BTreeMap::from([("ffffffffffffffff".into(), removed)]);
+        let old = build(cas.clone(), &base).unwrap();
+        let rows = [
+            entry("0000000000000002.ltar", b"reused"),
+            entry("0000000000000003.ir", b"new"),
+            entry("0000000000000003.ir", b"new"),
+            entry("0000000000000003.c", b"new"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| (format!("{i:016x}"), entry))
+        .collect();
+        let new = build(cas, &rows).unwrap();
+        assert_eq!(transfer(None, &new).unwrap().artifacts.len(), 3);
+        let delta = transfer(Some(&old), &new).unwrap();
+        assert_eq!(delta.entries, rows);
+        assert_eq!(
+            delta.artifacts.keys().collect::<Vec<_>>(),
+            ["0000000000000003.c", "0000000000000003.ir"]
+        );
+    }
+
+    #[test]
+    fn transfers_reject_malformed_entries_on_either_side_of_a_diff() {
+        let cas = MemoryCas::default().into_dyn();
+        let empty = build(cas.clone(), &BTreeMap::new()).unwrap();
+        let mut rows = inputs(300);
+        rows.insert("ffffffffffffffff".into(), entry("bad.art", b"bad"));
+        let bad = build(cas, &rows).unwrap();
+        for (from, to) in [(&empty, &bad), (&bad, &empty)] {
+            assert!(transfer(Some(from), to).is_err());
+        }
+    }
+
+    #[test]
+    fn transfers_propagate_diff_errors_after_valid_changes() {
+        let cas = Arc::new(MemoryCas::default());
+        let rows = inputs(3000);
+        let root = build(cas.clone(), &rows).unwrap().root();
+        let partial = MemoryCas::default().into_dyn();
+        // Omit the last leaf, so the walk can yield changes before it fails.
+        let last = rows.last_key_value().unwrap().0.as_bytes();
+        for fact in cas.facts() {
+            let node = Value::decode_with_profile(fact.bytes(), DecodeProfile::Bdasl).unwrap();
+            if let Some(Node::Leaf(items)) = LexiconLayout::decode(node)
+                && items.last().unwrap().0.as_ref() == last
+            {
+                continue;
+            }
+            partial.put(fact.bytes().clone()).unwrap();
+        }
+        let empty = build(partial.clone(), &BTreeMap::new()).unwrap();
+        let broken = LexiconTree::open(partial, root);
+        assert!(empty.diff_iter(&broken).unwrap().next().unwrap().is_ok());
+        assert!(matches!(
+            transfer(Some(&empty), &broken),
+            Err(Error::Map { .. })
+        ));
     }
 
     #[test]
