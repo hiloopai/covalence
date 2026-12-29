@@ -39,9 +39,12 @@ const DIRECTORY_WORKERS: usize = 8;
 /// The archive an entry's output is, if it is only one: its name in Lake's
 /// cache and its content ID.
 fn archive(entry: &Entry) -> Option<(String, &Sha256)> {
-    let Ok(Value::String(name)) = serde_json::from_str(&entry.output) else {
+    // Only a JSON string can name a lone archive. Don't build a tree for
+    // every structured output just to discard it.
+    if !entry.output.trim_start().starts_with('"') {
         return None;
-    };
+    }
+    let name: String = serde_json::from_str(&entry.output).ok()?;
     let cid = entry.artifacts.get(&name)?;
     name.ends_with(".ltar").then_some((name, cid))
 }
@@ -94,10 +97,20 @@ pub(crate) fn install(
     } else {
         storage::ARCHIVE_WORKERS
     };
+    let directory = crate::local::Directory::new(artifacts.to_owned(), jobs.len() - inputs.len());
     let done = storage::parallel_with(workers, &jobs, |_, job| match job {
         Job::Archive(cid) => unpack_one(blobs, artifacts, cid, &inputs[cid]).map(Some),
-        Job::File(name, cid) => fetch(blobs, &artifacts.join(name), cid).map(|()| None),
+        Job::File(name, cid) => {
+            // As with Path::exists, any successful metadata lookup is a hit.
+            if directory.try_is_file(name).is_err() {
+                fetch(blobs, &artifacts.join(name), cid)?;
+            }
+            Ok(None)
+        }
     })?;
+    if !directory.current() {
+        return Err(invalid("artifact directory changed during installation"));
+    }
     let descriptors: BTreeMap<_, _> = jobs
         .iter()
         .zip(done)
@@ -125,16 +138,13 @@ pub(crate) fn install(
         .collect())
 }
 
-/// Downloads one artifact to `path` unless it is already there.
+/// Downloads a missing artifact and publishes it unless another writer won.
 fn fetch(blobs: &Blobs, path: &Path, cid: &Sha256) -> Result<()> {
-    if path.exists() {
-        return Ok(());
-    }
     let mut bytes = Vec::new();
     blobs
         .get_to(cid, &mut bytes)?
         .ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
-    save(path, &bytes)
+    save_missing(path, &bytes)
 }
 
 /// Writes an archive's files and returns the outputs its trace names.
@@ -263,7 +273,10 @@ fn place(artifacts: &Path, bytes: &[u8], name: &str, inputs: &[&str]) -> Result<
             .iter()
             .find(|file| file.path == path)
             .ok_or_else(|| invalid(format!("archive {name} lacks its {extension} output")))?;
-        save(&artifacts.join(name), &file.bytes)?;
+        let path = artifacts.join(name);
+        if !path.exists() {
+            save_missing(&path, &file.bytes)?;
+        }
     }
     serde_json::to_string(&Value::Object(outputs)).map_err(|source| Error::Json {
         operation: "write Lake output descriptor".into(),
@@ -293,13 +306,9 @@ pub(crate) fn validate_input(bytes: &[u8], name: &str, input: &str) -> Result<()
     Ok(())
 }
 
-/// Writes a content-addressed file once, read-only as Lake leaves the
-/// artifacts it downloads; an existing file has the same bytes. The bytes
-/// must be what the file's name says.
-fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    if path.exists() {
-        return Ok(());
-    }
+/// Check and publish an artifact after a miss. A second probe after a
+/// download can't exclude a race; the create-only commit keeps the winner.
+fn save_missing(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -318,7 +327,7 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{os::unix::fs::MetadataExt, path::PathBuf};
 
     use covalence_kv_memory::MemoryKv;
     use covalence_kv_trait::Kv;
@@ -499,6 +508,97 @@ mod tests {
         let rows = install(&blobs, artifacts.path(), &entries).unwrap();
         assert!(rows.keys().eq(entries.keys()));
         assert_eq!(fs::read(target).unwrap(), code);
+    }
+
+    #[test]
+    fn only_a_lone_json_string_selects_an_archive() {
+        let name = "0123456789abcdef.ltar";
+        let cid = Sha256::of(b"archive");
+        let mut entry = Entry {
+            output: r#"  "0123456789abcdef\u002eltar" "#.into(),
+            artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+        };
+        assert_eq!(archive(&entry), Some((name.to_owned(), &cid)));
+        for output in [format!(r#"["{name}"]"#), format!(r#""{name}" null"#)] {
+            entry.output = output;
+            assert_eq!(archive(&entry), None);
+        }
+    }
+
+    #[test]
+    fn a_writer_that_wins_during_download_keeps_its_file() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let (name, bytes) = object_code();
+        let path = artifacts.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let winner = fs::File::open(&path).unwrap();
+        save_missing(&path, bytes).unwrap();
+        assert_eq!(
+            winner.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+        assert!(save_missing(&path, b"wrong").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(listing(artifacts.path()).len(), 1);
+    }
+
+    #[test]
+    fn eager_file_batches_check_both_small_and_large_writes_and_retry_in_place() {
+        let blobs = Blobs::new(MemoryKv::default().into_dyn(), "lake/test/cas");
+        let staging = tempfile::tempdir().unwrap();
+        let source = staging.path().join("source");
+        let mut entries = BTreeMap::new();
+        let mut files = Vec::new();
+        for index in 0..=storage::ARCHIVE_WORKERS {
+            let mut bytes = index.to_le_bytes().to_vec();
+            if index < 2 {
+                bytes.resize(64 * 1024 + index, 0);
+            }
+            let name = format!("{:016x}.o", crate::lake_hash::of(&bytes));
+            let cid = Sha256::of(&bytes);
+            fs::write(&source, &bytes).unwrap();
+            blobs.put_file(&cid, &source).unwrap();
+            entries.insert(
+                format!("{index:016x}"),
+                Entry {
+                    output: format!("\"{name}\""),
+                    artifacts: BTreeMap::from([(name.clone(), cid)]),
+                },
+            );
+            files.push((name, cid, bytes));
+        }
+        // A valid blob with the wrong Lake hash, for two different file sizes.
+        // Other workers can already have committed files when this fails.
+        for index in [0, 1] {
+            let artifacts = tempfile::tempdir().unwrap();
+            let mut bad = entries.clone();
+            let entry = bad.get_mut(&format!("{index:016x}")).unwrap();
+            let name = &files[index].0;
+            entry.artifacts.insert(name.clone(), files[1 - index].1);
+            let error = install(&blobs, artifacts.path(), &bad).unwrap_err();
+            assert!(error.to_string().contains("Lake hash"));
+            assert!(!artifacts.path().join(name).exists());
+            let rows = install(&blobs, artifacts.path(), &entries).unwrap();
+            assert!(rows.keys().eq(entries.keys()));
+            assert_eq!(listing(artifacts.path()).len(), files.len());
+            for (name, _, bytes) in &files {
+                let path = artifacts.path().join(name);
+                assert_eq!(&fs::read(&path).unwrap(), bytes);
+                assert!(path.metadata().unwrap().permissions().readonly());
+            }
+            // A warm leaf symlink resolves without any CAS access. A dangling
+            // link must not look like a hit in the relative directory scan.
+            let path = artifacts.path().join(name);
+            let target = staging.path().join(name);
+            fs::rename(&path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let empty = Blobs::new(MemoryKv::default().into_dyn(), "lake/test/cas");
+            assert_eq!(install(&empty, artifacts.path(), &entries).unwrap(), rows);
+            fs::remove_file(target).unwrap();
+            let error = install(&empty, artifacts.path(), &entries).unwrap_err();
+            assert!(error.to_string().contains("missing from the pool"));
+            assert!(path.is_symlink());
+        }
     }
 
     #[test]
