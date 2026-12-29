@@ -16,7 +16,11 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -31,10 +35,10 @@ use crate::{
     error::{Error, IoResult, Result, invalid},
     mapping,
     project::Project,
-    storage::parallel,
+    storage::{WORKERS, parallel},
 };
 
-/// Blobs held for upload at once, independent of tree size.
+/// Sample size for delta hints and threshold for pipelining uploads.
 const BATCH: usize = 256;
 /// First path components a tree may not use.
 const RESERVED: [&str; 3] = [".git", ".lake", ".beam"];
@@ -262,12 +266,11 @@ fn read_blob<T>(
 }
 
 fn read_objects(
-    root: &Path,
+    git: &mut Command,
     objects: &[String],
     mut each: impl FnMut(usize, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
-    let mut git = Command::new("git");
-    cat_file(git.current_dir(root), objects, "--batch", |stdout| {
+    cat_file(git, objects, "--batch", |stdout| {
         let mut header = String::new();
         for (index, object) in objects.iter().enumerate() {
             let data = read_blob(stdout, &mut header, object, |blob, size| {
@@ -304,26 +307,34 @@ fn hash_objects(git: &mut Command, objects: &[String]) -> Result<Vec<Cid>> {
 
 // Git expands a pack's deltas serially. Split only large trees, keeping
 // contiguous runs in delta order so each Git process can reuse its bases.
-fn snapshot_cids(root: &Path, objects: &[String]) -> Result<Vec<Cid>> {
+fn read_groups<T: Send>(
+    root: &Path,
+    objects: &[String],
+    read: impl Fn(&mut Command, &[String]) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
     const MIN_GROUP: usize = 4096;
     const MAX_READERS: usize = 4;
     let width = (objects.len() / MIN_GROUP)
         .min(MAX_READERS)
         .min(thread::available_parallelism().map_or(1, usize::from));
     if width < 2 {
-        return hash_objects(Command::new("git").current_dir(root), objects);
+        return Ok(vec![read(Command::new("git").current_dir(root), objects)?]);
     }
     let groups = objects
         .chunks(objects.len().div_ceil(width))
         .collect::<Vec<_>>();
-    let parts = parallel(&groups, |_, group| {
+    parallel(&groups, |_, group| {
         // Don't multiply Git's default delta cache by the reader count.
-        // Budget at most 64 MiB across these readers, not the upload pass.
+        // Budget at most 64 MiB across these readers.
         let mut git = Command::new("git");
         git.current_dir(root)
             .args(["-c", "core.deltaBaseCacheLimit=16m"]);
-        hash_objects(&mut git, group)
-    })?;
+        read(&mut git, group)
+    })
+}
+
+fn snapshot_cids(root: &Path, objects: &[String]) -> Result<Vec<Cid>> {
+    let parts = read_groups(root, objects, hash_objects)?;
     Ok(parts.into_iter().flatten().collect())
 }
 
@@ -481,7 +492,16 @@ fn missing(cas: &KvCas, by_object: &[(String, Cid)], held: &BTreeSet<Cid>) -> Re
         .collect())
 }
 
-/// Keep one Git process (and its delta cache) across upload batches.
+fn put_blob(cas: &KvCas, cid: Cid, data: Bytes) -> Result<()> {
+    let stored = Put::<Cid>::put(cas, data).map_err(cas_error("upload source blob"))?;
+    if stored != cid {
+        return Err(invalid(format!(
+            "a source blob read for {cid} hashes to {stored}"
+        )));
+    }
+    Ok(())
+}
+
 /// Re-read missing blobs and check the stored CIDs against the snapshot.
 fn upload(
     root: &Path,
@@ -489,22 +509,63 @@ fn upload(
     by_object: &BTreeMap<String, Cid>,
     missing: &[String],
 ) -> Result<()> {
-    let mut batch = Vec::with_capacity(BATCH.min(missing.len()));
-    read_objects(root, missing, |i, data| {
-        batch.push((by_object[&missing[i]], Bytes::from(data)));
-        if batch.len() == BATCH || i + 1 == missing.len() {
-            parallel(&batch, |_, (cid, data)| {
-                let stored: Cid =
-                    Put::<Cid>::put(cas, data.clone()).map_err(cas_error("upload source blob"))?;
-                if stored != *cid {
-                    return Err(invalid(format!(
-                        "a source blob read for {cid} hashes to {stored}"
-                    )));
+    if missing.len() <= BATCH {
+        let mut batch = Vec::with_capacity(missing.len());
+        read_objects(Command::new("git").current_dir(root), missing, |i, data| {
+            batch.push((by_object[&missing[i]], Bytes::from(data)));
+            Ok(())
+        })?;
+        parallel(&batch, |_, (cid, data)| put_blob(cas, *cid, data.clone()))?;
+        return Ok(());
+    }
+
+    // Overlap Git with a single pool of PUT workers. Backpressure bounds
+    // live blobs to two queued per worker plus one per reader and worker.
+    thread::scope(|scope| {
+        let (send, recv) = mpsc::sync_channel(2 * WORKERS);
+        let readers = thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                read_groups(root, missing, |git, group| {
+                    let result = read_objects(git, group, |i, data| {
+                        let cid = by_object[&group[i]];
+                        send.send(Ok((cid, Bytes::from(data))))
+                            .map_err(|_| invalid("source upload stopped"))
+                    });
+                    // Report a bad Git reply immediately, without waiting for
+                    // the other readers to finish their groups.
+                    if let Err(error) = result {
+                        send.send(Err(error))
+                            .map_err(|_| invalid("source upload stopped"))?;
+                    }
+                    Ok(())
+                })
+            })
+            .operation("start source readers")?;
+        // The workers own the receiver. Once they stop, dropping it wakes
+        // senders even when the queue is full. Never lock it during a PUT.
+        let queue = Mutex::new(recv);
+        let stopped = AtomicBool::new(false);
+        let writes = parallel(&[(); WORKERS], move |_, _| {
+            loop {
+                let job = {
+                    let receiver = queue.lock().unwrap();
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let Ok(job) = receiver.recv() else {
+                        return Ok(());
+                    };
+                    job
+                };
+                if let Err(error) = job.and_then(|(cid, data)| put_blob(cas, cid, data)) {
+                    stopped.store(true, Ordering::Relaxed);
+                    return Err(error);
                 }
-                Ok(())
-            })?;
-            batch.clear();
-        }
+            }
+        });
+        let reads = readers.join();
+        writes?;
+        reads.map_err(|_| Error::Worker)??;
         Ok(())
     })
 }
@@ -707,7 +768,7 @@ mod tests {
         let root = dir.path();
         git(root, &["init", "-q"]);
         let content = |i| format!("{}\n-- {i}\n", "-- module\n".repeat(100));
-        // One held object, a full batch, a partial batch and a second path for one blob.
+        // One held object, enough missing blobs to pipeline, and one duplicate.
         for i in 0..BATCH + 2 {
             std::fs::write(root.join(format!("{i}.lean")), content(i)).unwrap();
         }
@@ -753,11 +814,33 @@ mod tests {
         let cas = KvCas::new(kv);
         let expected = Cid::from(covalence_lib_cid::Blake3::of(b"other"));
         let snapshot = BTreeMap::from([(id.clone(), expected)]);
-        let err = upload(root, &cas, &snapshot, &[id]).unwrap_err();
-        assert!(err.to_string().contains("hashes to"));
-        assert!(!cas.has(&expected).unwrap());
+        for count in [1, BATCH + 1, 16_385] {
+            let ids = vec![id.clone(); count];
+            let err = upload(root, &cas, &snapshot, &ids).unwrap_err();
+            assert!(err.to_string().contains("hashes to"));
+            assert!(!cas.has(&expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn pipelined_upload_rejects_a_late_non_blob_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("A.lean"), "actual").unwrap();
+        git(root, &["add", "."]);
+        let id = git(root, &["rev-parse", ":A.lean"]);
         let tree = git(root, &["write-tree"]);
-        assert!(read_objects(root, &[tree], |_, _| Ok(())).is_err());
+        let expected = Cid::from(covalence_lib_cid::Blake3::of(b"actual"));
+        let snapshot = BTreeMap::from([(id.clone(), expected)]);
+        let cas = KvCas::new(covalence_kv_memory::MemoryKv::default().into_dyn());
+        let mut ids = vec![id; 16_385];
+        ids.push(tree.clone());
+        let err = upload(root, &cas, &snapshot, &ids).unwrap_err();
+        assert!(err.to_string().contains(&tree));
+        ids.pop();
+        upload(root, &cas, &snapshot, &ids).unwrap();
+        assert_eq!(&cas.get(&expected).unwrap().unwrap()[..], b"actual");
     }
 
     #[test]
