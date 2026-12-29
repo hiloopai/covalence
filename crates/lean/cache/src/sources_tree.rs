@@ -18,7 +18,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -515,40 +515,102 @@ fn snapshot<'a>(root: &Path, entries: &[(&str, &'a str)]) -> Result<Vec<(&'a str
     Ok(objects.into_iter().zip(cids).collect())
 }
 
-/// Check only new CIDs, retaining Git read order across concurrent probes.
-fn missing<'a>(
+// A slow all-miss sample lets the conditional PUT do the existence check
+// for small blobs. Never speculate on more than 2 MiB of bodies at once.
+const SPECULATIVE_BYTES: usize = 2 * 1024 * 1024 / BUCKET_WORKERS;
+
+enum Probes {
+    Complete(usize),
+    Cold {
+        sampled: BTreeSet<Cid>,
+        hits: AtomicUsize,
+    },
+}
+
+impl Probes {
+    fn put(&self, cas: &KvCas, cid: Cid, data: Bytes) -> Result<()> {
+        let Self::Cold { sampled, hits } = self else {
+            return put_blob(cas, cid, data);
+        };
+        if sampled.contains(&cid) {
+            return put_blob(cas, cid, data);
+        }
+        // A hit anywhere switches subsequent workers back to probing. Only
+        // a hint: concurrent conditional creates still cannot overwrite.
+        if data.len() > SPECULATIVE_BYTES || hits.load(Ordering::Relaxed) != 0 {
+            if !cas.has(&cid).map_err(cas_error("inspect source blob"))? {
+                return put_blob(cas, cid, data);
+            }
+            check_blob(cid, covalence_lib_cid::Blake3::of(&data).into())?;
+        } else {
+            let expected = cid.cast().map_err(|source| Error::Cid {
+                operation: "check a source blob".into(),
+                source,
+            })?;
+            // Check the reread against the snapshot even on a losing PUT.
+            if cas
+                .put_new_stream(&expected, &mut &data[..], data.len() as u64)
+                .map_err(cas_error("upload source blob"))?
+            {
+                return Ok(());
+            }
+        }
+        hits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Return candidates in Git order, deferring probes only on a cold bucket.
+fn candidates<'a>(
     cas: &KvCas,
     by_object: &[(&'a str, Cid)],
     held: &BTreeSet<Cid>,
-) -> Result<(Vec<&'a str>, usize)> {
+) -> Result<(Vec<&'a str>, Probes)> {
     let fresh = by_object
         .iter()
         .filter(|(_, cid)| !held.contains(cid))
         .collect::<Vec<_>>();
     let probe = |cid: &Cid| cas.has(cid).map_err(cas_error("inspect source blob"));
-    // Time actual HEADs, not thread startup or the slowest response. Only
-    // widen a large bucket batch if most probes across four waves are slow.
+    // Time actual HEADs, not thread startup or the slowest response. Spread
+    // them across Git's delta groups rather than training on one cold run.
     let mut width = WORKERS;
     let local = std::env::var_os(POOL_DIR).is_some_and(|path| !path.is_empty());
-    let mut sample = Vec::new();
+    let mut sampled = HashMap::new();
     if fresh.len() > BATCH && !local {
-        sample = parallel(&fresh[..4 * WORKERS], |_, (_, cid)| {
+        const N: usize = 4 * WORKERS;
+        let sample: [_; N] = std::array::from_fn(|i| fresh[i * fresh.len() / N]);
+        let results = parallel(&sample, |_, (_, cid)| {
             let start = Instant::now();
             let found = probe(cid)?;
             Ok((found, start.elapsed() >= Duration::from_millis(4)))
         })?;
-        if sample.iter().filter(|(_, slow)| *slow).count() >= 3 * WORKERS {
+        if results.iter().filter(|(_, slow)| *slow).count() >= 3 * WORKERS {
             width = BUCKET_WORKERS;
+            if results.iter().all(|(found, _)| !found) {
+                let probes = Probes::Cold {
+                    sampled: sample.iter().map(|(_, cid)| *cid).collect(),
+                    hits: AtomicUsize::new(0),
+                };
+                return Ok((
+                    fresh.into_iter().map(|(object, _)| *object).collect(),
+                    probes,
+                ));
+            }
+        }
+        for ((_, cid), (found, _)) in sample.into_iter().zip(results) {
+            sampled.insert(*cid, found);
         }
     }
-    let rest = parallel_with(width, &fresh[sample.len()..], |_, (_, cid)| probe(cid))?;
+    let present = parallel_with(width, &fresh, |_, (_, cid)| {
+        sampled.get(cid).copied().map_or_else(|| probe(cid), Ok)
+    })?;
     let missing = fresh
         .into_iter()
-        .zip(sample.into_iter().map(|(found, _)| found).chain(rest))
+        .zip(present)
         .filter(|(_, present)| !present)
         .map(|((object, _), _)| *object)
         .collect();
-    Ok((missing, width))
+    Ok((missing, Probes::Complete(width)))
 }
 
 // Reserve one of the bucket's sixteen 16 MiB shares for all small PUTs
@@ -585,6 +647,10 @@ impl Drop for LargeSlot<'_> {
 
 fn put_blob(cas: &KvCas, cid: Cid, data: Bytes) -> Result<()> {
     let stored = Put::<Cid>::put(cas, data).map_err(cas_error("upload source blob"))?;
+    check_blob(cid, stored)
+}
+
+fn check_blob(cid: Cid, stored: Cid) -> Result<()> {
     if stored != cid {
         return Err(invalid(format!(
             "a source blob read for {cid} hashes to {stored}"
@@ -593,32 +659,36 @@ fn put_blob(cas: &KvCas, cid: Cid, data: Bytes) -> Result<()> {
     Ok(())
 }
 
-/// Re-read missing blobs and check the stored CIDs against the snapshot.
+/// Re-read candidate blobs and check the stored CIDs against the snapshot.
 fn upload(
     root: &Path,
     cas: &KvCas,
     by_object: &HashMap<&str, Cid>,
-    missing: &[&str],
-    width: usize,
-) -> Result<()> {
-    if missing.len() <= BATCH {
-        let mut batch = Vec::with_capacity(missing.len());
-        read_objects(Command::new("git").current_dir(root), missing, |i, data| {
-            batch.push((by_object[missing[i]], Bytes::from(data)));
+    objects: &[&str],
+    probes: Probes,
+) -> Result<usize> {
+    if objects.len() <= BATCH {
+        let mut batch = Vec::with_capacity(objects.len());
+        read_objects(Command::new("git").current_dir(root), objects, |i, data| {
+            batch.push((by_object[objects[i]], Bytes::from(data)));
             Ok(())
         })?;
         parallel(&batch, |_, (cid, data)| put_blob(cas, *cid, data.clone()))?;
-        return Ok(());
+        return Ok(objects.len());
     }
 
     // Keep the queue at its original capacity even for a slow bucket.
+    let width = match probes {
+        Probes::Complete(width) => width,
+        Probes::Cold { .. } => BUCKET_WORKERS,
+    };
     let large = LargeBlobs::default();
-    thread::scope(|scope| {
+    thread::scope(|scope| -> Result<()> {
         let (send, recv) = mpsc::sync_channel(2 * WORKERS);
         let large = &large;
         let readers = thread::Builder::new()
             .spawn_scoped(scope, move || {
-                read_groups(root, missing, |git, group| {
+                read_groups(root, objects, |git, group| {
                     let result = read_objects(git, group, |i, data| {
                         let cid = by_object[group[i]];
                         let slot =
@@ -640,6 +710,7 @@ fn upload(
         // senders even when the queue is full. Never lock it during a PUT.
         let queue = Mutex::new(recv);
         let stopped = AtomicBool::new(false);
+        let probes = &probes;
         let writes = parallel_with(width, &vec![(); width], move |_, _| {
             loop {
                 let job = {
@@ -652,7 +723,7 @@ fn upload(
                     };
                     job
                 };
-                if let Err(error) = job.and_then(|(cid, data, _slot)| put_blob(cas, cid, data)) {
+                if let Err(error) = job.and_then(|(cid, data, _slot)| probes.put(cas, cid, data)) {
                     stopped.store(true, Ordering::Relaxed);
                     return Err(error);
                 }
@@ -662,6 +733,11 @@ fn upload(
         writes?;
         reads.map_err(|_| Error::Worker)??;
         Ok(())
+    })?;
+    // As before, count a miss even if another writer won after our HEAD.
+    Ok(match probes {
+        Probes::Complete(_) => objects.len(),
+        Probes::Cold { hits, .. } => objects.len() - hits.into_inner(),
     })
 }
 
@@ -744,10 +820,10 @@ pub(crate) fn publish(
         Some(tree) => tree_cids(&cas, &tree)?,
         None => BTreeSet::new(),
     };
-    let (missing, width) = missing(&cas, &by_object, &held)?;
+    let (objects, probes) = candidates(&cas, &by_object, &held)?;
     drop(held);
     let by_object = by_object.into_iter().collect::<HashMap<_, _>>();
-    upload(&project.root, &cas, &by_object, &missing, width)?;
+    let uploaded = upload(&project.root, &cas, &by_object, &objects, probes)?;
     let (tree_bytes, tree_cid) = encode_tree(&entries, &by_object)?;
     Put::<Cid>::put(&cas, tree_bytes.into()).map_err(cas_error("upload tree"))?;
     let (record_bytes, record_cid) = encode_record(tree_cid, targets)?;
@@ -765,7 +841,7 @@ pub(crate) fn publish(
         record: record_cid.to_string(),
         tree: tree_cid.to_string(),
         files: entries.len(),
-        uploaded: missing.len(),
+        uploaded,
     })
 }
 
@@ -918,6 +994,17 @@ mod tests {
         let after = publish(&project, &kv, &commit, &[]).unwrap();
         assert_eq!((after.files, after.uploaded), (BATCH + 3, BATCH + 1));
         assert_eq!((after.tree, after.record), (before.tree, before.record));
+        // Replay with a cold sample that raced this publication. Count
+        // its miss, but not the incumbents found by the upload workers.
+        let listing = ls_tree(root, &commit).unwrap();
+        let snapshot = snapshot(root, &tracked(&listing).unwrap()).unwrap();
+        let ids = snapshot.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let probes = Probes::Cold {
+            sampled: BTreeSet::from([snapshot[0].1]),
+            hits: AtomicUsize::new(0),
+        };
+        let by_object = snapshot.into_iter().collect::<HashMap<_, _>>();
+        assert_eq!(upload(root, &cas, &by_object, &ids, probes).unwrap(), 1);
         for i in 0..BATCH + 2 {
             let bytes = content(i);
             let cid: Cid = covalence_lib_cid::Blake3::of(bytes.as_bytes()).into();
@@ -946,7 +1033,34 @@ mod tests {
                 _ => expected.push(name.as_str()),
             }
         }
-        assert_eq!(missing(&cas, &objects, &held).unwrap().0, expected);
+        assert_eq!(candidates(&cas, &objects, &held).unwrap().0, expected);
+    }
+
+    #[test]
+    fn cold_creates_verify_rereads_before_and_after_a_collision() {
+        let cas = KvCas::new(covalence_kv_memory::MemoryKv::default().into_dyn());
+        for len in [0, SPECULATIVE_BYTES, SPECULATIVE_BYTES + 1] {
+            let data = Bytes::from(vec![7; len]);
+            let cid = Cid::from(covalence_lib_cid::Blake3::of(&data));
+            let probes = Probes::Cold {
+                sampled: BTreeSet::new(),
+                hits: AtomicUsize::new(0),
+            };
+            let wrong = || Bytes::from(vec![8; len.max(1)]);
+            if len <= SPECULATIVE_BYTES {
+                assert!(probes.put(&cas, cid, wrong()).is_err());
+                assert!(!cas.has(&cid).unwrap());
+            }
+            probes.put(&cas, cid, data.clone()).unwrap();
+            assert!(probes.put(&cas, cid, wrong()).is_err());
+            probes.put(&cas, cid, data.clone()).unwrap();
+            assert!(probes.put(&cas, cid, wrong()).is_err());
+            assert_eq!(cas.get(&cid).unwrap().unwrap(), data);
+            let Probes::Cold { hits, .. } = probes else {
+                unreachable!()
+            };
+            assert_eq!(hits.into_inner(), 1);
+        }
     }
 
     #[test]
@@ -966,10 +1080,11 @@ mod tests {
         let mut ids = vec![a.as_str(); 2 * WORKERS];
         ids.extend(std::iter::repeat_n(b.as_str(), BATCH));
         let mut snapshot = HashMap::from([(a.as_str(), small), (b.as_str(), small)]);
-        let err = upload(root, &cas, &snapshot, &ids, BUCKET_WORKERS).unwrap_err();
+        let wide = || Probes::Complete(BUCKET_WORKERS);
+        let err = upload(root, &cas, &snapshot, &ids, wide()).unwrap_err();
         assert!(err.to_string().contains("hashes to"));
         snapshot.insert(a.as_str(), big);
-        upload(root, &cas, &snapshot, &ids, BUCKET_WORKERS).unwrap();
+        upload(root, &cas, &snapshot, &ids, wide()).unwrap();
         assert_eq!(&cas.get(&big).unwrap().unwrap()[..], &large);
         assert_eq!(&cas.get(&small).unwrap().unwrap()[..], b"small");
     }
@@ -988,7 +1103,7 @@ mod tests {
         let snapshot = HashMap::from([(id.as_str(), expected)]);
         for count in [1, BATCH + 1, 16_385] {
             let ids = vec![id.as_str(); count];
-            let err = upload(root, &cas, &snapshot, &ids, WORKERS).unwrap_err();
+            let err = upload(root, &cas, &snapshot, &ids, Probes::Complete(WORKERS)).unwrap_err();
             assert!(err.to_string().contains("hashes to"));
             assert!(!cas.has(&expected).unwrap());
         }
@@ -1008,10 +1123,10 @@ mod tests {
         let cas = KvCas::new(covalence_kv_memory::MemoryKv::default().into_dyn());
         let mut ids = vec![id.as_str(); 16_385];
         ids.push(&tree);
-        let err = upload(root, &cas, &snapshot, &ids, WORKERS).unwrap_err();
+        let err = upload(root, &cas, &snapshot, &ids, Probes::Complete(WORKERS)).unwrap_err();
         assert!(err.to_string().contains(&tree));
         ids.pop();
-        upload(root, &cas, &snapshot, &ids, WORKERS).unwrap();
+        upload(root, &cas, &snapshot, &ids, Probes::Complete(WORKERS)).unwrap();
         assert_eq!(&cas.get(&expected).unwrap().unwrap()[..], b"actual");
     }
 
