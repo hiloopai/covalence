@@ -26,7 +26,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, OnceLock, mpsc},
+    sync::{Arc, OnceLock},
     thread,
     time::Instant,
 };
@@ -540,53 +540,7 @@ fn install<T>(release: &Release, fill: impl FnOnce(&Path) -> Result<T>) -> Resul
     }
 }
 
-// The CAS pushes decoded bytes; tar pulls them in small reads. Keep a
-// bounded queue between them rather than piping the whole decoded
-// toolchain through the kernel. Dropping either end wakes its peer.
 const BLOCK_BYTES: usize = 256 * 1024;
-
-struct ArchiveWriter {
-    send: mpsc::SyncSender<Vec<u8>>,
-    current: Vec<u8>,
-}
-
-impl Write for ArchiveWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.current.len() == BLOCK_BYTES {
-            self.flush()?;
-        }
-        let len = bytes.len().min(BLOCK_BYTES - self.current.len());
-        self.current.extend_from_slice(&bytes[..len]);
-        Ok(len)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.current.is_empty() {
-            let block = std::mem::replace(&mut self.current, Vec::with_capacity(BLOCK_BYTES));
-            self.send
-                .send(block)
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        }
-        Ok(())
-    }
-}
-
-struct ArchiveReader {
-    blocks: mpsc::Receiver<Vec<u8>>,
-    current: std::collections::VecDeque<u8>,
-}
-
-impl Read for ArchiveReader {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if self.current.is_empty() && !bytes.is_empty() {
-            let Ok(block) = self.blocks.recv() else {
-                return Ok(0);
-            };
-            self.current = block.into();
-        }
-        self.current.read(bytes)
-    }
-}
 
 /// Unpack into `directory` the tar that `fetch` writes, once it checks it;
 /// the tar's length. `what` names the archive in errors.
@@ -596,23 +550,14 @@ fn unpack_from(
     fetch: impl FnOnce(&mut dyn Write) -> Result<Option<u64>>,
 ) -> Result<u64> {
     // At most 1 MiB queued, plus the current block on each side.
-    let (send, blocks) = mpsc::sync_channel(4);
-    let reader = ArchiveReader {
-        blocks,
-        current: Default::default(),
-    };
+    let (reader, mut writer) = crate::blobs::archive_pipe::<BLOCK_BYTES>(4);
     thread::scope(|scope| {
         let unpacking = scope.spawn(move || unpack(reader, directory));
-        let fetched = {
-            let mut writer = ArchiveWriter {
-                send,
-                current: Vec::with_capacity(BLOCK_BYTES),
-            };
-            fetch(&mut writer).and_then(|bytes| {
-                writer.flush().operation("send toolchain archive")?;
-                Ok(bytes)
-            })
-        };
+        let fetched = fetch(&mut writer).and_then(|bytes| {
+            writer.flush().operation("send toolchain archive")?;
+            Ok(bytes)
+        });
+        drop(writer);
         let unpacked = unpacking.join().unwrap_or(Err(Error::Worker));
         match (fetched, unpacked) {
             (Ok(Some(bytes)), Ok(())) => Ok(bytes),

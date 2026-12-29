@@ -45,6 +45,8 @@ use crate::{
 const SLOTS: [&str; 2] = ["a", "b"];
 /// Streams per seed, which a restore downloads and unpacks at once.
 const CHUNKS: usize = 16;
+/// Block size for the decoded tar stream.
+const BLOCK_BYTES: usize = 64 * 1024;
 /// Compress the separate upstream mapping lists more densely.
 const REVISIONS_LEVEL: i32 = 9;
 
@@ -556,21 +558,39 @@ pub(crate) struct Staged {
     seconds: f64,
 }
 
-/// Write one tar stream's members under `directory`.
+#[derive(Clone, Copy)]
+struct Destination<'a> {
+    directory: &'a Path,
+    artifacts: &'a Path,
+    tmpfs: bool,
+}
+
+// Batching the writes helps on tmpfs, but can slow cold restores to
+// disk-backed overlays. Keep the existing pipe and write sizes unless
+// the cache is known to be memory-backed.
+#[cfg(target_os = "linux")]
+fn on_tmpfs(cache: &Path) -> bool {
+    const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+    rustix::fs::statfs(cache).is_ok_and(|fs| fs.f_type == TMPFS_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_tmpfs(_: &Path) -> bool {
+    false
+}
+
 /// Unpack a chunk: each artifact straight into Lake's `artifacts` folder,
 /// unless it holds it already, and each output file into `directory`, which
 /// [`Staged::install`] moves into place once upstream mappings are in. Every
 /// artifact it adds goes into `added`, so a chunk that fails its check can
 /// take them back.
-fn unpack(
-    reader: impl Read,
-    directory: &Path,
-    artifacts: &Path,
-    added: &mut Vec<PathBuf>,
-) -> Result<usize> {
-    // A tar header, body and padding would each cost a separate pipe
-    // read even for a tiny file. Read across member boundaries instead.
-    let mut archive = tar::Archive::new(io::BufReader::with_capacity(64 * 1024, reader));
+fn unpack(reader: impl Read, target: Destination<'_>, added: &mut Vec<PathBuf>) -> Result<usize> {
+    let Destination {
+        directory,
+        artifacts,
+        tmpfs,
+    } = target;
+    let mut archive = tar::Archive::new(reader);
     let mut last_parent = PathBuf::new();
     let mut files = 0;
     fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
@@ -587,7 +607,7 @@ fn unpack(
         files += 1;
         if let Some(artifact) = name.strip_prefix("artifacts/") {
             let len = entry.size();
-            if add(&folder, artifact, &mut entry, len)? {
+            if add(&folder, artifact, &mut entry, len, tmpfs)? {
                 added.push(artifacts.join(artifact));
             }
             continue;
@@ -603,13 +623,19 @@ fn unpack(
         io::copy(&mut entry, &mut file).operation("write seed file")?;
         crate::outputs::installed(&file)?;
     }
-    // Read the archive's padding too, so the writer never meets a closed pipe.
+    // Drain the padding so the download can finish checking the chunk.
     io::copy(&mut archive.into_inner(), &mut io::sink()).operation("read seed chunk")?;
     Ok(files)
 }
 
 /// Drain warm entries too. Only new names belong to the rollback list.
-fn add(folder: &Folder<'_>, name: &str, reader: &mut impl Read, len: u64) -> Result<bool> {
+fn add(
+    folder: &Folder<'_>,
+    name: &str,
+    reader: &mut impl Read,
+    len: u64,
+    tmpfs: bool,
+) -> Result<bool> {
     let Some(mut staged) = folder
         .stage_missing(name)
         .operation("stage seed artifact")?
@@ -618,22 +644,32 @@ fn add(folder: &Folder<'_>, name: &str, reader: &mut impl Read, len: u64) -> Res
         return Ok(false);
     };
     let mut checking = crate::lake_hash::Checking::new(reader, len);
-    io::copy(&mut checking, staged.writer()).operation("write seed artifact")?;
+    // Coalesce tar's small reads before writing the staged file. Flush
+    // explicitly so a delayed write error also prevents publication.
+    if tmpfs {
+        let mut out = io::BufWriter::with_capacity(BLOCK_BYTES, staged.writer());
+        io::copy(&mut checking, &mut out).operation("write seed artifact")?;
+        out.flush().operation("write seed artifact")?;
+    } else {
+        io::copy(&mut checking, staged.writer()).operation("write seed artifact")?;
+    }
     crate::lake_hash::expect(name, checking.finish())?;
     staged.commit().operation("name seed artifact")
 }
 
 /// Download, check and unpack one chunk: its artifacts into `artifacts`,
 /// the rest into `directory`. A chunk that fails takes its artifacts back.
-fn fetch_chunk(
-    kv: &dyn Kv,
-    key: &str,
-    chunk: &Chunk,
-    directory: &Path,
-    artifacts: &Path,
-) -> Result<usize> {
+fn fetch_chunk(kv: &dyn Kv, key: &str, chunk: &Chunk, target: Destination<'_>) -> Result<usize> {
     let mut added = Vec::new();
-    let result = fetch_checked(kv, key, chunk, directory, artifacts, &mut added);
+    let result = if target.tmpfs {
+        // Two queued blocks per chunk, 2 MiB queued across all 16 downloads.
+        let pipe = crate::blobs::archive_pipe::<BLOCK_BYTES>(2);
+        fetch_checked(kv, key, chunk, target, &mut added, pipe)
+    } else {
+        let (reader, writer) = io::pipe().operation("open seed pipe")?;
+        let pipe = (io::BufReader::with_capacity(BLOCK_BYTES, reader), writer);
+        fetch_checked(kv, key, chunk, target, &mut added, pipe)
+    };
     if result.is_err() {
         for path in &added {
             if let Err(error) = fs::remove_file(path) {
@@ -651,15 +687,14 @@ fn fetch_checked(
     kv: &dyn Kv,
     key: &str,
     chunk: &Chunk,
-    directory: &Path,
-    artifacts: &Path,
+    target: Destination<'_>,
     added: &mut Vec<PathBuf>,
+    (reader, writer): (impl Read + Send, impl Write),
 ) -> Result<usize> {
-    let (reader, writer) = io::pipe().operation("open seed pipe")?;
     thread::scope(|scope| {
         let unpacking = scope.spawn(move || {
             let mut added = Vec::new();
-            let result = unpack(reader, directory, artifacts, &mut added);
+            let result = unpack(reader, target, &mut added);
             (added, result)
         });
         let downloaded = (|| {
@@ -801,14 +836,14 @@ impl Remote {
         fs::create_dir_all(&state).operation("create local pool directory")?;
         let directory = tempfile::tempdir_in(&state).operation("create seed directory")?;
         let prefix = prefix(scope, repository, self.slot)?;
+        let artifacts = cache.join("artifacts");
+        let target = Destination {
+            directory: directory.path(),
+            artifacts: &artifacts,
+            tmpfs: on_tmpfs(cache),
+        };
         let files = parallel(&self.manifest.chunks, |index, chunk| {
-            fetch_chunk(
-                kv,
-                &format!("{prefix}/{index}.tar.zst"),
-                chunk,
-                directory.path(),
-                &cache.join("artifacts"),
-            )
+            fetch_chunk(kv, &format!("{prefix}/{index}.tar.zst"), chunk, target)
         })?;
         let revisions = if self.upstream.is_empty() {
             BTreeMap::new()
@@ -1355,17 +1390,27 @@ mod tests {
             member("6de4304e616908fa.olean", b"first".to_vec()),
             member("1c5115b155354754.olean", vec![1; 300_000]),
             member("a84401232eb136a6.ilean", b"wrong".to_vec()),
+            // Leave more than the queue can hold after the bad member.
+            // The failed unpack must unblock the decoder before rollback.
+            member("8ffce7b4372bd7df.o", vec![2; 655_360]),
         ];
         let (mut file, chunk) = write_chunk(&members, host.path(), 1).unwrap();
         let kv = MemoryKv::default();
         kv.put_from(b"chunk", &mut file, chunk.bytes).unwrap();
-        let error = fetch_chunk(&kv, "chunk", &chunk, host.path(), &artifacts).unwrap_err();
-        assert!(
-            error.to_string().contains("a84401232eb136a6.ilean"),
-            "{error}"
-        );
-        assert_eq!(fs::read(warm).unwrap(), b"first");
-        assert_eq!(fs::read_dir(artifacts).unwrap().count(), 1);
+        for tmpfs in [false, true] {
+            let target = Destination {
+                directory: host.path(),
+                artifacts: &artifacts,
+                tmpfs,
+            };
+            let error = fetch_chunk(&kv, "chunk", &chunk, target).unwrap_err();
+            assert!(
+                error.to_string().contains("a84401232eb136a6.ilean"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&warm).unwrap(), b"first");
+            assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -1469,21 +1514,28 @@ mod tests {
 
     #[test]
     fn artifacts_appear_whole_once_and_read_only() {
-        let cache = tempfile::tempdir().unwrap();
-        let artifacts = cache.path().join("artifacts");
-        fs::create_dir(&artifacts).unwrap();
-        let folder = Folder::open(&artifacts).unwrap();
-        assert!(add(&folder, "6de4304e616908fa.olean", &mut &b"first"[..], 5).unwrap());
-        // A folder that holds a name keeps its bytes.
-        assert!(!add(&folder, "6de4304e616908fa.olean", &mut &b"second"[..], 6).unwrap());
-        let path = artifacts.join("6de4304e616908fa.olean");
-        assert_eq!(fs::read(&path).unwrap(), b"first");
-        assert!(fs::metadata(&path).unwrap().permissions().readonly());
-        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
-        // Bytes another name's are never named this one.
-        let error = add(&folder, "1c5115b155354754.olean", &mut &b"first"[..], 5).unwrap_err();
-        assert!(error.to_string().contains("holds other bytes"), "{error}");
-        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        for tmpfs in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let artifacts = cache.path().join("artifacts");
+            fs::create_dir(&artifacts).unwrap();
+            let folder = Folder::open(&artifacts).unwrap();
+            let write = |name: &str, mut bytes: &[u8]| {
+                let len = bytes.len() as u64;
+                add(&folder, name, &mut bytes, len, tmpfs)
+            };
+            let name = "6de4304e616908fa.olean";
+            assert!(write(name, b"first").unwrap());
+            // A folder that holds a name keeps its bytes.
+            assert!(!write(name, b"second").unwrap());
+            let path = artifacts.join(name);
+            assert_eq!(fs::read(&path).unwrap(), b"first");
+            assert!(fs::metadata(&path).unwrap().permissions().readonly());
+            assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+            // Bytes another name's are never named this one.
+            let error = write("1c5115b155354754.olean", b"first").unwrap_err();
+            assert!(error.to_string().contains("holds other bytes"), "{error}");
+            assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        }
     }
 
     #[test]

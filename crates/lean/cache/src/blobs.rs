@@ -2,9 +2,9 @@
 
 use std::{
     fs::File,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, mpsc},
 };
 
 use covalence_cas_kv::{Compression, KvCas};
@@ -17,6 +17,66 @@ use crate::error::{Error, IoResult, Result, invalid};
 pub(crate) struct Blobs {
     kv: Arc<dyn Kv>,
     store: KvCas<storage::Sha256>,
+}
+
+/// Bridge a download pushing decoded bytes and tar pulling small reads.
+/// At most `queued` blocks plus one at each end. Flush the last block
+/// before dropping the writer. Dropping either end wakes its peer.
+pub(crate) fn archive_pipe<const BLOCK_BYTES: usize>(queued: usize) -> (impl Read, impl Write) {
+    let (send, blocks) = mpsc::sync_channel(queued);
+    (
+        ArchiveReader {
+            blocks,
+            current: Default::default(),
+        },
+        ArchiveWriter::<BLOCK_BYTES> {
+            send,
+            current: Vec::with_capacity(BLOCK_BYTES),
+        },
+    )
+}
+
+struct ArchiveWriter<const BLOCK_BYTES: usize> {
+    send: mpsc::SyncSender<Vec<u8>>,
+    current: Vec<u8>,
+}
+
+impl<const BLOCK_BYTES: usize> Write for ArchiveWriter<BLOCK_BYTES> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.current.len() == BLOCK_BYTES {
+            self.flush()?;
+        }
+        let len = bytes.len().min(BLOCK_BYTES - self.current.len());
+        self.current.extend_from_slice(&bytes[..len]);
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.current.is_empty() {
+            let block = std::mem::replace(&mut self.current, Vec::with_capacity(BLOCK_BYTES));
+            self.send
+                .send(block)
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(())
+    }
+}
+
+struct ArchiveReader {
+    blocks: mpsc::Receiver<Vec<u8>>,
+    current: std::collections::VecDeque<u8>,
+}
+
+impl Read for ArchiveReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.current.is_empty() && !bytes.is_empty() {
+            let Ok(block) = self.blocks.recv() else {
+                return Ok(0);
+            };
+            self.current = block.into();
+        }
+        self.current.read(bytes)
+    }
 }
 
 /// A writer that hashes everything it passes on.
