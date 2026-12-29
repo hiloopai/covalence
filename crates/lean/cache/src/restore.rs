@@ -716,7 +716,26 @@ fn report(log: &Mutex<Vec<u8>>, index: usize, found: Option<u64>) -> Result<()> 
 }
 
 /// The CIDs of the artifacts this session may serve, by Lake hash.
-type Index = BTreeMap<String, Sha256>;
+#[derive(Debug, PartialEq, Eq)]
+enum Index {
+    // Session writes unique 16-byte keys in ascending byte order. Keep that
+    // run directly, without allocating a tree and a string per entry.
+    Ordered(Box<[([u8; 16], Sha256)]>),
+    General(BTreeMap<String, Sha256>),
+}
+
+impl Index {
+    fn get(&self, key: &str) -> Option<&Sha256> {
+        match self {
+            Self::Ordered(rows) => {
+                let hash: &[u8; 16] = key.as_bytes().try_into().ok()?;
+                let pos = rows.binary_search_by_key(&hash, |(name, _)| name).ok()?;
+                Some(&rows[pos].1)
+            }
+            Self::General(map) => map.get(key),
+        }
+    }
+}
 
 /// One retained index per socket service. The local stand-in serves just one
 /// request and needs no cache. Never trust the caller's path or file times as
@@ -913,13 +932,15 @@ fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
 // Session writes ordered, unescaped keys and CIDs. Borrow both strings and
 // check every CID, even after a match. Discard partial results on any error,
 // including trailing data: only the general decoder can resolve duplicates.
-fn visit_ordered<'a>(
-    bytes: &'a [u8],
-    visit: impl FnMut(&'a str, Sha256),
+fn visit_ordered(
+    bytes: &[u8],
+    visit: impl FnMut(&str, Sha256) -> std::result::Result<(), &'static str>,
 ) -> serde_json::Result<()> {
     struct Entries<F>(F);
 
-    impl<'de, F: FnMut(&'de str, Sha256)> de::Visitor<'de> for Entries<F> {
+    impl<'de, F: FnMut(&str, Sha256) -> std::result::Result<(), &'static str>> de::Visitor<'de>
+        for Entries<F>
+    {
         type Value = ();
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -936,7 +957,8 @@ fn visit_ordered<'a>(
                     return Err(de::Error::custom("unordered artifact index"));
                 }
                 previous = Some(hash);
-                (self.0)(hash, text.parse().map_err(de::Error::custom)?);
+                (self.0)(hash, text.parse().map_err(de::Error::custom)?)
+                    .map_err(de::Error::custom)?;
             }
             Ok(())
         }
@@ -949,18 +971,24 @@ fn visit_ordered<'a>(
 
 fn ordered_index(bytes: &[u8]) -> serde_json::Result<Index> {
     let mut rows = Vec::new();
-    visit_ordered(bytes, |hash, cid| rows.push((hash, cid)))?;
-    Ok(rows
-        .into_iter()
-        .map(|(hash, cid)| (hash.to_owned(), cid))
-        .collect())
+    visit_ordered(bytes, |hash, cid| {
+        // Nonstandard keys remain legal in the general reader. Never
+        // truncate a longer key to a hash prefix.
+        let name = hash
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "nonstandard artifact key width")?;
+        rows.push((name, cid));
+        Ok(())
+    })?;
+    Ok(Index::Ordered(rows.into_boxed_slice()))
 }
 
 fn decode_index(bytes: &[u8]) -> Result<Index> {
-    ordered_index(bytes).or_else(|_| general_index(bytes))
+    ordered_index(bytes).or_else(|_| general_index(bytes).map(Index::General))
 }
 
-fn general_index(bytes: &[u8]) -> Result<Index> {
+fn general_index(bytes: &[u8]) -> Result<BTreeMap<String, Sha256>> {
     // Preserve arbitrary order, escaping, diagnostics and last-key wins:
     // a later duplicate can replace even an invalid CID string.
     let index: BTreeMap<String, String> = json(bytes)?;
@@ -988,6 +1016,7 @@ fn lookup(path: &Path, cache: Option<&IndexCache>, key: &str) -> Result<Option<S
         if hash == key {
             found = Some(cid);
         }
+        Ok(())
     });
     if checked.is_ok() {
         Ok(found)
@@ -1245,6 +1274,16 @@ pub(crate) fn serve(
 mod tests {
     use super::*;
 
+    fn bindings(index: &Index) -> BTreeMap<String, Sha256> {
+        match index {
+            Index::Ordered(rows) => rows
+                .iter()
+                .map(|(hash, cid)| (str::from_utf8(hash).unwrap().to_owned(), *cid))
+                .collect(),
+            Index::General(map) => map.clone(),
+        }
+    }
+
     #[test]
     fn one_run_per_host_seeds_a_workspace_and_a_dead_holder_frees_it() {
         let cache = tempfile::tempdir().unwrap();
@@ -1402,19 +1441,20 @@ mod tests {
                 .unwrap();
             index(&session.directory.path().join("index.json"), None).unwrap()
         };
-        let expected =
-            |ids: &[u8]| -> Index { ids.iter().map(|&i| (hash(i), Sha256::of(&[i]))).collect() };
-        assert_eq!(*install(&old, true), expected(&[1, 2]));
-        assert_eq!(*install(&old, false), expected(&[1, 2]));
+        let expected = |ids: &[u8]| -> BTreeMap<_, _> {
+            ids.iter().map(|&i| (hash(i), Sha256::of(&[i]))).collect()
+        };
+        assert_eq!(bindings(&install(&old, true)), expected(&[1, 2]));
+        assert_eq!(bindings(&install(&old, false)), expected(&[1, 2]));
         // The lazy index keeps the unchanged row, never the removed one.
         let delta = install(&new, true);
-        assert_eq!(*delta, expected(&[2, 3]));
+        assert_eq!(bindings(&delta), expected(&[2, 3]));
         assert_eq!(install(&new, true), delta);
-        assert_eq!(*install(&new, false), expected(&[3]));
-        assert!(install(&new, false).is_empty());
+        assert_eq!(bindings(&install(&new, false)), expected(&[3]));
+        assert!(bindings(&install(&new, false)).is_empty());
         // An installed root with a missing artifact is not a usable base.
         fs::remove_file(artifacts.join(format!("{}.art", hash(2)))).unwrap();
-        assert_eq!(*install(&new, false), expected(&[2, 3]));
+        assert_eq!(bindings(&install(&new, false)), expected(&[2, 3]));
     }
 
     #[test]
@@ -1499,7 +1539,7 @@ mod tests {
             expected.insert(&name[..16], cid.to_string());
             let actual = encode(&index).unwrap();
             assert_eq!(actual, encode(&expected).unwrap());
-            assert_eq!(ordered_index(&actual).unwrap()[&name[..16]], cid);
+            assert_eq!(ordered_index(&actual).unwrap().get(&name[..16]), Some(&cid));
         }
     }
 
@@ -1509,13 +1549,13 @@ mod tests {
         let b = "0000000000000002";
         let first = Sha256::of(b"first");
         let second = Sha256::of(b"second");
-        let expected = Index::from([(a.into(), first), (b.into(), second)]);
+        let expected = BTreeMap::from([(a.to_owned(), first), (b.to_owned(), second)]);
         let bytes = encode(&BTreeMap::from([
             (a, first.to_string()),
             (b, second.to_string()),
         ]))
         .unwrap();
-        assert_eq!(ordered_index(&bytes).unwrap(), expected);
+        assert_eq!(bindings(&ordered_index(&bytes).unwrap()), expected);
         for text in [
             format!(r#"{{"{b}":"{second}","{a}":"{first}"}}"#),
             format!(r#"{{"{a}":"{second}","{a}":"{first}","{b}":"{second}"}}"#),
@@ -1524,13 +1564,50 @@ mod tests {
                 .unwrap()
                 .replace("\":\"b", r#"":"\u0062"#),
         ] {
-            assert_eq!(decode_index(text.as_bytes()).unwrap(), expected);
+            assert_eq!(bindings(&decode_index(text.as_bytes()).unwrap()), expected);
         }
         let bad = format!(r#"{{"{a}":"{first}","{a}":"bad"}}"#);
         assert_eq!(
             decode_index(bad.as_bytes()).unwrap_err().to_string(),
             "invalid artifact index CID"
         );
+    }
+
+    #[test]
+    fn flat_index_matches_the_general_reader_at_boundaries_and_gaps() {
+        let entries: BTreeMap<_, _> = (1_u64..=513)
+            .step_by(2)
+            .map(|n| {
+                (
+                    format!("{n:016x}"),
+                    Sha256::of(&n.to_le_bytes()).to_string(),
+                )
+            })
+            .collect();
+        let bytes = encode(&entries).unwrap();
+        let index = decode_index(&bytes).unwrap();
+        assert!(matches!(index, Index::Ordered(_)));
+        let reference = general_index(&bytes).unwrap();
+        for n in 0..=514 {
+            let key = format!("{n:016x}");
+            assert_eq!(index.get(&key), reference.get(&key));
+        }
+        assert_eq!(index.get("0000000000000001.extra"), None);
+        assert_eq!(index.get("1"), None);
+    }
+
+    #[test]
+    fn nonstandard_keys_do_not_alias_hashes_or_hide_invalid_cids() {
+        let hash = "0000000000000001";
+        let longer = format!("{hash}.extra");
+        let cid = Sha256::of(b"first");
+        let text = format!(r#"{{"{longer}":"{cid}","x":"{cid}"}}"#);
+        let index = decode_index(text.as_bytes()).unwrap();
+        assert_eq!(index.get(hash), None);
+        assert_eq!(index.get(&longer), Some(&cid));
+        assert_eq!(index.get("x"), Some(&cid));
+        let bad = format!(r#"{{"{hash}":"{cid}","{longer}":"bad"}}"#);
+        assert!(decode_index(bad.as_bytes()).is_err());
     }
 
     #[test]
@@ -1585,8 +1662,8 @@ mod tests {
         // Same path and size, but a different CID. A reader already in flight
         // keeps the snapshot it checked.
         write(second);
-        assert_eq!(load().unwrap()[hash], second);
-        assert_eq!(original[hash], first);
+        assert_eq!(load().unwrap().get(hash), Some(&second));
+        assert_eq!(original.get(hash), Some(&first));
         fs::write(
             &path,
             encode(&json!({hash: second.to_string(), "other": "bad"})).unwrap(),
@@ -1645,13 +1722,13 @@ mod tests {
         let row = |cid: Sha256| encode(&json!({"a":cid.to_string()})).unwrap();
         let input = publish(row(first));
         fs::write(&path, &*input).unwrap();
-        assert_eq!(load().unwrap()["a"], first);
+        assert_eq!(load().unwrap().get("a"), Some(&first));
         let saved = cache.saved.write().unwrap().take().unwrap();
         assert!(Arc::ptr_eq(&input, &saved.bytes));
 
         // Same length, different bytes: do not return the pending mapping.
         fs::write(&path, row(second)).unwrap();
-        assert_eq!(load().unwrap()["a"], second);
+        assert_eq!(load().unwrap().get("a"), Some(&second));
     }
 
     #[test]
@@ -1684,7 +1761,7 @@ mod tests {
         *cache.in_flight.lock().unwrap() = Arc::downgrade(&active);
         let load = |cid| cache.decode_large(bytes(cid)).unwrap();
         assert!(Arc::ptr_eq(&decoded, &load(first)));
-        assert_eq!(load(second)[hash], second);
+        assert_eq!(load(second).get(hash), Some(&second));
         assert!(cache.decode_large(b"{\"other\":\"bad\"}".to_vec()).is_err());
         drop(active);
         // Keeping the result alive must not retain the input for reuse.
@@ -1722,7 +1799,7 @@ mod tests {
         let mut changed = padded(second);
         assert_eq!(changed.len(), active.bytes.len());
         fs::write(&path, &changed).unwrap();
-        assert_eq!(load()["key"], second);
+        assert_eq!(load().get("key"), Some(&second));
         *changed.last_mut().unwrap() = b'!';
         fs::write(&path, changed).unwrap();
         assert!(index(&path, Some(&cache)).is_err());
@@ -1752,14 +1829,14 @@ mod tests {
         assert!(published.decoded.lock().unwrap().is_none());
         fs::write(&path, &published.bytes).unwrap();
         let original = load().unwrap();
-        assert_eq!(original["key"], first);
+        assert_eq!(original.get("key"), Some(&first));
         assert!(Arc::ptr_eq(&original, &load().unwrap()));
         assert!(cache.saved.read().unwrap().is_none());
 
         let mut changed = padded(second);
         assert_eq!(changed.len(), published.bytes.len());
         fs::write(&path, &changed).unwrap();
-        assert_eq!(load().unwrap()["key"], second);
+        assert_eq!(load().unwrap().get("key"), Some(&second));
         *changed.last_mut().unwrap() = b'!';
         fs::write(&path, changed).unwrap();
         assert!(load().is_err());
