@@ -26,7 +26,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::Instant,
 };
@@ -540,6 +540,54 @@ fn install<T>(release: &Release, fill: impl FnOnce(&Path) -> Result<T>) -> Resul
     }
 }
 
+// The CAS pushes decoded bytes; tar pulls them in small reads. Keep a
+// bounded queue between them rather than piping the whole decoded
+// toolchain through the kernel. Dropping either end wakes its peer.
+const BLOCK_BYTES: usize = 256 * 1024;
+
+struct ArchiveWriter {
+    send: mpsc::SyncSender<Vec<u8>>,
+    current: Vec<u8>,
+}
+
+impl Write for ArchiveWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.current.len() == BLOCK_BYTES {
+            self.flush()?;
+        }
+        let len = bytes.len().min(BLOCK_BYTES - self.current.len());
+        self.current.extend_from_slice(&bytes[..len]);
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.current.is_empty() {
+            let block = std::mem::replace(&mut self.current, Vec::with_capacity(BLOCK_BYTES));
+            self.send
+                .send(block)
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(())
+    }
+}
+
+struct ArchiveReader {
+    blocks: mpsc::Receiver<Vec<u8>>,
+    current: std::collections::VecDeque<u8>,
+}
+
+impl Read for ArchiveReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.current.is_empty() && !bytes.is_empty() {
+            let Ok(block) = self.blocks.recv() else {
+                return Ok(0);
+            };
+            self.current = block.into();
+        }
+        self.current.read(bytes)
+    }
+}
+
 /// Unpack into `directory` the tar that `fetch` writes, once it checks it;
 /// the tar's length. `what` names the archive in errors.
 fn unpack_from(
@@ -547,12 +595,23 @@ fn unpack_from(
     directory: &Path,
     fetch: impl FnOnce(&mut dyn Write) -> Result<Option<u64>>,
 ) -> Result<u64> {
-    let (reader, writer) = io::pipe().operation("open toolchain pipe")?;
+    // At most 1 MiB queued, plus the current block on each side.
+    let (send, blocks) = mpsc::sync_channel(4);
+    let reader = ArchiveReader {
+        blocks,
+        current: Default::default(),
+    };
     thread::scope(|scope| {
         let unpacking = scope.spawn(move || unpack(reader, directory));
         let fetched = {
-            let mut writer = writer;
-            fetch(&mut writer)
+            let mut writer = ArchiveWriter {
+                send,
+                current: Vec::with_capacity(BLOCK_BYTES),
+            };
+            fetch(&mut writer).and_then(|bytes| {
+                writer.flush().operation("send toolchain archive")?;
+                Ok(bytes)
+            })
         };
         let unpacked = unpacking.join().unwrap_or(Err(Error::Worker));
         match (fetched, unpacked) {
@@ -669,7 +728,7 @@ fn unpack(reader: impl Read, directory: &Path) -> Result<()> {
             .unpack(&destination)
             .operation(format!("write {}", destination.display()))?;
     }
-    // Read the archive's padding too, so the writer never meets a closed pipe.
+    // Drain padding too, so the producer can finish checking the stream.
     io::copy(&mut archive.into_inner(), &mut io::sink()).operation("read Lean archive")?;
     Ok(())
 }
@@ -770,6 +829,40 @@ mod tests {
             let error = unpack(&release_archive(&entries)[..], directory.path()).unwrap_err();
             assert!(error.to_string().contains("unexpected entry"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_toolchain_stream_keeps_partial_blocks_and_drains_padding() {
+        let directory = tempfile::tempdir().unwrap();
+        let file: Vec<_> = (0..BLOCK_BYTES * 6 + 13).map(|n| (n % 251) as u8).collect();
+        let mut tar = release_archive(&[("lean/bin/lean", tar::EntryType::Regular, &file, None)]);
+        tar.extend_from_slice(&vec![0; BLOCK_BYTES * 6]);
+        let len = unpack_from("test", directory.path(), |writer| {
+            writer.write_all(&tar[..17]).unwrap();
+            writer.flush().unwrap();
+            writer.flush().unwrap();
+            writer.write_all(&tar[17..]).unwrap();
+            Ok(Some(tar.len() as u64))
+        })
+        .unwrap();
+        assert_eq!(len, tar.len() as u64);
+        assert_eq!(fs::read(directory.path().join("bin/lean")).unwrap(), file);
+    }
+
+    #[test]
+    fn rejecting_an_entry_stops_a_long_toolchain_download() {
+        let directory = tempfile::tempdir().unwrap();
+        let tar = release_archive(&[("lean/../escape", tar::EntryType::Regular, b"", None)]);
+        let error = unpack_from("test", directory.path(), |writer| {
+            writer.write_all(&tar).unwrap();
+            let failure =
+                io::copy(&mut io::repeat(0).take(10 * BLOCK_BYTES as u64), writer).unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
+            Err(invalid("download stopped"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unexpected entry"));
+        assert!(error.to_string().contains("download stopped"));
     }
 
     #[test]
