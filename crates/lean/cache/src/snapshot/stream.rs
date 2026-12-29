@@ -266,26 +266,29 @@ struct Indexed {
     listed: bool,
 }
 
-// Reuse the module index coverage check. Bound work on unrelated builds;
-// unindexed inputs and incomplete listings use normal installation.
-fn mark_listed(
-    cache: &Path,
-    package: &str,
-    required: &mut HashMap<[u8; 16], Indexed>,
-    limit: usize,
-) {
+const LIST_THRESHOLD: usize = 512;
+
+type Listing = std::iter::Peekable<fs::ReadDir>;
+
+fn outputs(cache: &Path, package: &str) -> Option<Listing> {
     let dir = cache.join("outputs").join(package);
-    if dir.canonicalize().is_ok_and(|p| p == dir)
-        && let Ok(entries) = fs::read_dir(dir)
-    {
-        for entry in entries.take(limit) {
-            let Ok(entry) = entry else { break };
-            if let Some(name) = entry.file_name().to_str()
-                && let Some(key) = name.strip_suffix(".json")
-                && let Some(hit) = required.get_mut(key.as_bytes())
-            {
-                hit.listed = true;
-            }
+    if dir.canonicalize().ok()? != dir {
+        return None;
+    }
+    let mut entries = fs::read_dir(dir).ok()?.peekable();
+    entries.peek()?.as_ref().ok()?;
+    Some(entries)
+}
+
+// Spend at most one directory entry per selected input. Unknown entries
+// and incomplete listings simply leave the regular install path in use.
+fn listed(entries: Listing, limit: usize, mut mark: impl FnMut(&str)) {
+    for entry in entries.take(limit) {
+        let Ok(entry) = entry else { break };
+        if let Some(name) = entry.file_name().to_str()
+            && let Some(key) = name.strip_suffix(".json")
+        {
+            mark(key);
         }
     }
 }
@@ -407,6 +410,38 @@ impl Bucket {
 // references at a time, still comparing the entire name (including suffix).
 struct Names(Vec<Bucket>);
 
+// Unindexed records have no up-front listing budget. Group their checked
+// names by record until we know the row count. No per-record name lists.
+#[derive(Default)]
+struct Unindexed {
+    rows: Vec<(usize, usize)>, // batch index and end of names in files
+    files: Keys,
+}
+
+impl Unindexed {
+    fn classify(self, entries: Listing, records: &mut Batch, names: &mut Names) {
+        // Both lists are in validated input order. Keep all lock keys and
+        // confirm every discarded body after validating the artifact table.
+        if self.rows.len() >= LIST_THRESHOLD {
+            listed(entries, self.rows.len(), |key| {
+                if let Ok(i) = self
+                    .rows
+                    .binary_search_by(|&(row, _)| records[row].0.as_str().cmp(key))
+                {
+                    records[self.rows[i].0].1 = None;
+                }
+            });
+        }
+        let mut start = 0;
+        for (row, end) in self.rows {
+            for file in self.files.names[start..end].split_terminator('\0') {
+                names.push(file, records[row].1.is_some());
+            }
+            start = end;
+        }
+    }
+}
+
 impl Names {
     fn new() -> Self {
         Self((0..=u8::MAX).map(|_| Bucket::default()).collect())
@@ -476,22 +511,47 @@ impl Names {
             required.len()
         };
         if keep
-            && limit >= 512
-            && let Some(cache) = cache
+            && limit >= LIST_THRESHOLD
+            && let Some(entries) = cache.and_then(|cache| outputs(cache, name))
         {
-            mark_listed(cache, name, &mut required, limit);
+            listed(entries, limit, |key| {
+                if let Some(hit) = required.get_mut(key.as_bytes()) {
+                    hit.listed = true;
+                }
+            });
         }
         let mut records = Vec::new();
+        let mut unindexed = Unindexed::default();
+        let mut entries = None;
+        let mut lookup = cache.filter(|_| keep && closure.is_none());
         let mut pattern = RecordPattern::default();
         let count = input.rows(|key, input| {
             if !mapping::hex(key, 16) {
                 return Err(invalid("invalid snapshot input"));
             }
-            let entry = required.remove(key.as_bytes()).unwrap_or_default();
+            let indexed = required.remove(key.as_bytes());
+            if indexed.is_none()
+                && let Some(cache) = lookup.take()
+            {
+                entries = outputs(cache, name);
+            }
+            let defer = indexed.is_none() && entries.is_some();
+            let entry = indexed.unwrap_or_default();
             let selected = keep && (closure.is_none() || entry.selected);
             let retain = selected && !entry.listed;
             input.value(|bytes| {
-                let len = pattern.validate(bytes, |file| self.push(file, retain))?;
+                let len = pattern.validate(bytes, |file| {
+                    if defer {
+                        unindexed.files.push(file);
+                    } else {
+                        self.push(file, retain);
+                    }
+                })?;
+                if defer {
+                    unindexed
+                        .rows
+                        .push((records.len(), unindexed.files.names.len()));
+                }
                 if selected {
                     records.push((
                         key.to_owned(),
@@ -504,6 +564,9 @@ impl Names {
         input.eat(b"}")?;
         if count == 0 || !required.is_empty() {
             return Err(invalid("invalid snapshot module index"));
+        }
+        if let Some(entries) = entries {
+            unindexed.classify(entries, &mut records, self);
         }
         Ok(records)
     }
@@ -778,6 +841,78 @@ mod tests {
                     .filter(|key| expected.contains(key)))
             );
         }
+    }
+
+    #[test]
+    fn unindexed_hints_keep_keys_and_check_shared_and_discarded_files() {
+        use super::super::BuildSnapshot;
+        use serde_json::json;
+
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path().canonicalize().unwrap();
+        let dir = cache.join("outputs/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let key = |i: usize| format!("{i:016x}");
+        let path = |i| dir.join(format!("{}.json", key(i)));
+        let mut records = BTreeMap::new();
+        for i in 0..=LIST_THRESHOLD {
+            let data = match i {
+                0 => json!([0, 1]),
+                1 => json!(1),
+                LIST_THRESHOLD => json!(2),
+                _ => json!(null),
+            };
+            records.insert(key(i), json!({"data": data}));
+        }
+        // One indexed record interleaved with a full batch of unindexed
+        // records. Only the first and last unindexed records are local.
+        fs::write(path(0), b"local").unwrap();
+        fs::write(path(LIST_THRESHOLD), b"local").unwrap();
+        let cid = Sha256::of(b"x").to_string();
+        let mut root = json!({
+            "format": VERSION, "scope": "a/b", "workspace": "o/r",
+            "packages": {"demo": {"index": {"modules": {"Demo": key(2)}}, "records": records}},
+            "artifacts": {}
+        });
+        for i in 0..3 {
+            root["artifacts"][format!("{}.art", key(i))] = json!({"cid": cid, "bytes": 2000000});
+        }
+        let mut root = BuildSnapshot::deserialize(root).unwrap();
+        let read = |root: &BuildSnapshot, targets: Option<&Closure>| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&encode(root).unwrap()).unwrap();
+            let package = Package {
+                name: "demo".into(),
+                dir: Default::default(),
+                source: crate::project::Source::Repository,
+            };
+            super::read(file, "a/b", "o/r", &[package], targets, Some(&cache))
+        };
+        let warm = read(&root, None).unwrap();
+        let rows = &warm.records["demo"];
+        assert_eq!(rows.len(), LIST_THRESHOLD + 1);
+        for (i, (input, record)) in rows.iter().enumerate() {
+            assert_eq!(input, &key(i));
+            assert_eq!(record.is_none(), i == 0 || i == LIST_THRESHOLD);
+        }
+        assert_eq!(warm.artifacts.entries().len(), 1);
+        assert!(warm.artifacts.get("0000000000000001.art").is_some());
+        let closure = Closure::from([("demo".into(), ["Demo".into()].into())]);
+        let targeted = read(&root, Some(&closure)).unwrap();
+        assert_eq!(targeted.records["demo"].len(), 1);
+        assert_eq!(targeted.records["demo"][0].0, key(2));
+        assert!(targeted.artifacts.entries().is_empty());
+        #[cfg(unix)]
+        {
+            fs::remove_file(path(0)).unwrap();
+            std::os::unix::fs::symlink("gone", path(0)).unwrap();
+            let replay = read(&root, None).unwrap();
+            assert!(replay.records["demo"].iter().all(|(_, r)| r.is_some()));
+            assert_eq!(replay.artifacts.entries().len(), 3);
+        }
+        root.artifacts.0[2].1.cid = "bad".into();
+        assert!(read(&root, None).is_err());
+        assert!(read(&root, Some(&closure)).is_err());
     }
 
     #[test]
