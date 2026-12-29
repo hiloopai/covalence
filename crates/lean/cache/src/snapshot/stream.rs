@@ -18,8 +18,8 @@ use crate::{
     project::Package,
 };
 
-// Match fixed v1 punctuation exactly. Let serde_json consume each variable
-// field (including arbitrary nested records), comparing its canonical bytes
+// Match fixed v1 punctuation exactly. Let serde_json consume arbitrary
+// values (including nested records), comparing their canonical bytes
 // before advancing. A field straddling a window grows it geometrically.
 struct Window {
     file: File,
@@ -69,6 +69,41 @@ impl Window {
         }
         self.start += bytes.len();
         Ok(())
+    }
+
+    // The v1 artifact has exactly two fields. Neither a canonical raw SHA-256
+    // CID nor a decimal u64 can contain JSON escapes. Match the literals here
+    // rather than parsing and reserializing an object for every reference.
+    fn artifact(&mut self) -> Result<Artifact<Box<str>>> {
+        // Multibase prefix and 36 bytes (four header bytes + digest) in base32.
+        const CID_LEN: usize = 59;
+        self.eat(br#"{"cid":""#)?;
+        self.fill(CID_LEN)?;
+        let cid = str::from_utf8(&self.buf[self.start..self.start + CID_LEN])
+            .map_err(|_| invalid("invalid snapshot artifact CID"))?;
+        let cid = Box::from(cid);
+        self.start += CID_LEN;
+        self.eat(br#"","bytes":"#)?;
+        let bytes = self.byte_count()?;
+        let artifact = Artifact { cid, bytes };
+        artifact.id()?;
+        Ok(artifact)
+    }
+
+    // Unlike an object, a number may look complete at a window boundary.
+    // Require a following byte before accepting the canonical u64.
+    fn byte_count(&mut self) -> Result<u64> {
+        self.fill(1)?;
+        loop {
+            let tail = &self.buf[self.start..];
+            let (count, len) = canonical::<u64>(tail)?;
+            if len < tail.len() {
+                self.start += len;
+                self.eat(b"}")?;
+                return Ok(count);
+            }
+            self.fill(len + 1)?;
+        }
     }
 
     fn value<T>(&mut self, mut parse: impl FnMut(&[u8]) -> Result<(T, usize)>) -> Result<T> {
@@ -260,8 +295,7 @@ impl Names {
             input.eat(b"\"")?;
             input.eat(key.as_bytes())?;
             input.eat(b"\":")?;
-            let artifact = input.value(|b| canonical::<Artifact<Box<str>>>(b))?;
-            artifact.id()?;
+            let artifact = input.artifact()?;
             if Size::eligible(artifact.bytes) {
                 let total = size.bytes;
                 if size.push(artifact.bytes) {
@@ -304,5 +338,76 @@ impl Table<'_> {
             self.ranges.push(start..self.files.len());
         }
         self.selected = Size::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use covalence_lib_cid::Sha256;
+    use std::io::Write;
+
+    fn window(row: &[u8], split: usize) -> Window {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&row[split..]).unwrap();
+        file.rewind().unwrap();
+        Window {
+            file,
+            buf: row[..split].to_vec(),
+            start: 0,
+        }
+    }
+
+    #[test]
+    fn artifact_survives_every_window_split_and_stops_at_the_brace() {
+        for bytes in [0, 1, 10, 1 << 53, u64::MAX] {
+            let artifact = Artifact {
+                cid: Sha256::of(b"blob").to_string(),
+                bytes,
+            };
+            let mut row = encode(&artifact).unwrap();
+            row.push(b',');
+            for split in 0..row.len() {
+                let mut input = window(&row, split);
+                assert_eq!(
+                    encode(&input.artifact().unwrap()).unwrap(),
+                    &row[..row.len() - 1]
+                );
+                input.eat(b",").unwrap();
+            }
+            for end in 0..row.len() - 1 {
+                assert!(window(&row[..end], end).artifact().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn artifact_rejects_noncanonical_fields_even_across_refills() {
+        let cid = Sha256::of(b"blob").to_string();
+        let row = |suffix: &str| format!(r#"{{"cid":"{cid}","bytes":{suffix}}}"#);
+        let reject = |s: &str| {
+            for split in [0, s.len() - 2, s.len()] {
+                assert!(window(s.as_bytes(), split).artifact().is_err(), "{s}");
+            }
+        };
+        for bad in [
+            "",
+            "-0",
+            "+1",
+            "01",
+            "1.0",
+            "1e0",
+            " 1",
+            "1 ",
+            "18446744073709551616",
+            r#"1,"bytes":1"#,
+            r#"1,"extra":null"#,
+        ] {
+            reject(&row(bad));
+        }
+        reject(&row("0").replace(&cid, &cid.to_uppercase()));
+        reject(&row("0").replace(&cid, &cid[1..]));
+        reject(&row("0").replace(&cid, &format!(r#"\u0062{}"#, &cid[1..])));
+        reject(&format!(r#"{{"bytes":0,"cid":"{cid}"}}"#));
     }
 }
