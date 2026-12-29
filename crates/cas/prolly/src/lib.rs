@@ -572,13 +572,27 @@ impl<L: Layout> Tree<L> {
     /// # Ok::<(), Error>(())
     /// ```
     pub fn range(&self, bounds: impl RangeBounds<[u8]>) -> Result<Range<L>, Error> {
-        let mut tree = self.loader();
+        self.range_with(self.loader(), bounds)
+    }
+
+    /// Read the whole map in key order without caching new leaves.
+    ///
+    /// Like `range(..)`, but for a single pass. Cached nodes are still usable,
+    /// and a [read-through tree](Self::open_read_through) still checks every read.
+    pub fn scan(&self) -> Result<Range<L>, Error> {
+        self.range_with(self.loader().streaming(), ..)
+    }
+
+    fn range_with(
+        &self,
+        mut tree: Loader<L>,
+        bounds: impl RangeBounds<[u8]>,
+    ) -> Result<Range<L>, Error> {
         let root = tree.root(self.root)?;
         let mut range = Range {
             tree,
             path: Vec::new(),
-            leaf: Arc::new(Decoded::Leaf(Vec::new())),
-            next: 0,
+            leaf: LeafCursor::Owned(Default::default()),
             end: bounds.end_bound().map(Bytes::copy_from_slice),
             scratch: Vec::new(),
             done: false,
@@ -813,19 +827,37 @@ fn before_end(end: &Bound<Bytes>, key: &[u8]) -> bool {
 
 type RangeStep<L> = (Arc<Decoded<L>>, usize, Upper<L>);
 
-/// An iterator over a key range of a map; see [`Tree::range`].
+/// An iterator over a key range of a map; see [`Tree::range`] and [`Tree::scan`].
 ///
 /// It yields an error, then stops, if a node it loads fails.
 pub struct Range<L: Layout = LexiconLayout> {
     tree: Loader<L>,
     /// Branches from the root, each with the child being read and its bound.
     path: Vec<RangeStep<L>>,
-    /// The leaf being read, and the index of its next entry.
-    leaf: Arc<Decoded<L>>,
-    next: usize,
+    leaf: LeafCursor<L>,
     end: Bound<Bytes>,
     scratch: Vec<u8>,
     done: bool,
+}
+
+// The loader has checked the leaf and its position. Move entries out of
+// whole private leaves; index into shared or partially selected leaves.
+enum LeafCursor<L: Layout> {
+    Owned(std::vec::IntoIter<Entry<L>>),
+    Shared(Arc<Decoded<L>>, usize),
+}
+
+impl<L: Layout> LeafCursor<L> {
+    fn next(&mut self) -> Option<Entry<L>> {
+        match self {
+            Self::Owned(rows) => rows.next(),
+            Self::Shared(leaf, index) => {
+                let row = leaf.entries().get(*index)?;
+                *index += 1;
+                Some(row.clone())
+            }
+        }
+    }
 }
 
 impl<L: Layout> Range<L> {
@@ -850,12 +882,18 @@ impl<L: Layout> Range<L> {
             self.path.push((node, i, upper));
             (node, upper) = (child, child_upper);
         }
-        self.next = node.entries().partition_point(|(key, _)| match start {
+        let first = node.entries().partition_point(|(key, _)| match start {
             Bound::Included(start) => key.as_ref() < start,
             Bound::Excluded(start) => key.as_ref() <= start,
             Bound::Unbounded => false,
         });
-        self.leaf = node;
+        self.leaf = if first == 0
+            && let Some(Decoded::Leaf(rows)) = Arc::get_mut(&mut node)
+        {
+            LeafCursor::Owned(std::mem::take(rows).into_iter())
+        } else {
+            LeafCursor::Shared(node, first)
+        };
         Ok(())
     }
 
@@ -888,8 +926,7 @@ impl<L: Layout> Iterator for Range<L> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while !self.done {
-            if let Some((key, value)) = self.leaf.entries().get(self.next).cloned() {
-                self.next += 1;
+            if let Some((key, value)) = self.leaf.next() {
                 if before_end(&self.end, key.as_ref()) {
                     return Some(Ok((key, value)));
                 }

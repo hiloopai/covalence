@@ -29,6 +29,7 @@ pub(crate) fn store(cas: &dyn Cas, (cid, bytes): Block) -> Result<(), Error> {
 pub(crate) struct Loader<L: Layout> {
     cas: Arc<dyn Cas>,
     cache: Arc<Cache<L>>,
+    cache_leaves: bool,
     height: Option<usize>,
     waiting: Vec<Waiting<L>>,
     child_key: Vec<u8>,
@@ -51,6 +52,7 @@ impl<L: Layout> Loader<L> {
         Self {
             cas,
             cache,
+            cache_leaves: true,
             height: None,
             waiting: Vec::new(),
             child_key: Vec::new(),
@@ -59,13 +61,18 @@ impl<L: Layout> Loader<L> {
         }
     }
 
+    pub(crate) fn streaming(mut self) -> Self {
+        self.cache_leaves = false;
+        self
+    }
+
     pub(crate) fn height(&self) -> Option<usize> {
         self.height
     }
 
     /// Load the root at `cid`: a leaf, or a branch of at least two children.
     pub(crate) fn root(&mut self, cid: Cid<Bdasl>) -> Result<Arc<Decoded<L>>, Error> {
-        let node = self.cache.load(&*self.cas, cid)?;
+        let node = self.cache.load_for(&*self.cas, cid, self.cache_leaves)?;
         let one_child = node.branch().is_some_and(|branch| branch.len() < 2);
         ensure!(!one_child, MalformedSnafu { cid });
         self.check(cid, &node, 0, false)?;
@@ -81,7 +88,7 @@ impl<L: Layout> Loader<L> {
         depth: usize,
     ) -> Result<Arc<Decoded<L>>, Error> {
         let cid = branch.cid(i);
-        let node = self.cache.load(&*self.cas, cid)?;
+        let node = self.cache.load_for(&*self.cas, cid, self.cache_leaves)?;
         let key = branch.key(i, &mut self.child_key);
         let upper = upper_key(upper, &mut self.upper_key);
         ensure!(
@@ -101,7 +108,7 @@ impl<L: Layout> Loader<L> {
         upper: Option<&[u8]>,
         depth: usize,
     ) -> Result<Arc<Decoded<L>>, Error> {
-        let node = self.cache.load(&*self.cas, cid)?;
+        let node = self.cache.load_for(&*self.cas, cid, self.cache_leaves)?;
         ensure!(
             node.fits(key, count, upper, &mut self.fit_key),
             MalformedSnafu { cid }

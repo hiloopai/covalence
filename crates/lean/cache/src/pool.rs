@@ -168,14 +168,13 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
     LexiconTree::build(cas, entries).map_err(map_error("build revision map"))
 }
 
-fn read_rows(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Value)>>> {
-    Ok(map
-        .range(..)
-        .map_err(map_error("read revision map"))?
-        .map(|item| {
-            let (key, value) = item.map_err(map_error("read revision map"))?;
-            Ok((input(&key)?, value))
-        }))
+type Rows = std::result::Result<covalence_cas_prolly::Range, covalence_cas_prolly::Error>;
+
+fn read_rows(rows: Rows) -> Result<impl Iterator<Item = Result<(String, Value)>>> {
+    Ok(rows.map_err(map_error("read revision map"))?.map(|item| {
+        let (key, value) = item.map_err(map_error("read revision map"))?;
+        Ok((input(&key)?, value))
+    }))
 }
 
 /// Check the full map without collecting descriptors or artifact maps.
@@ -185,7 +184,8 @@ pub(crate) fn scan(
     mut on_input: impl FnMut(String),
     on_link: impl FnMut(&str, Sha256),
 ) -> Result<()> {
-    for row in checked_outputs(map, on_link)? {
+    // A base walk can feed a subsequent diff. Keep its leaves cacheable.
+    for row in checked_outputs(map.range(..), on_link)? {
         on_input(row?.0);
     }
     Ok(())
@@ -193,14 +193,14 @@ pub(crate) fn scan(
 
 /// Keep Lake's descriptors for replay without retaining the artifact links.
 pub(crate) fn outputs(map: &LexiconTree) -> Result<BTreeMap<String, String>> {
-    checked_outputs(map, |_, _| {})?.collect()
+    checked_outputs(map.scan(), |_, _| {})?.collect()
 }
 
 fn checked_outputs(
-    map: &LexiconTree,
+    rows: Rows,
     mut on_link: impl FnMut(&str, Sha256),
 ) -> Result<impl Iterator<Item = Result<(String, String)>>> {
-    Ok(read_rows(map)?.map(move |row| {
+    Ok(read_rows(rows)?.map(move |row| {
         let (input, value) = row?;
         let (output, links) = Entry::decode(value)?;
         for link in links {
@@ -211,8 +211,8 @@ fn checked_outputs(
     }))
 }
 
-fn read_entries(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
-    Ok(read_rows(map)?.map(|row| {
+fn read_entries(rows: Rows) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
+    Ok(read_rows(rows)?.map(|row| {
         let (input, value) = row?;
         Ok((input, Entry::from_value(value)?))
     }))
@@ -220,7 +220,7 @@ fn read_entries(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String
 
 /// Every entry of a revision map.
 pub fn entries(map: &LexiconTree) -> Result<BTreeMap<String, Entry>> {
-    read_entries(map)?.collect()
+    read_entries(map.range(..))?.collect()
 }
 
 /// What turns a host holding one revision map into one holding another.
@@ -270,7 +270,8 @@ impl Changes {
                 changed.insert(key, entry);
             })?
         } else {
-            changed = entries(to)?;
+            // With no base, the transfer itself keeps the entire target.
+            changed = read_entries(to.scan())?.collect::<Result<_>>()?;
             HashSet::new()
         };
         Ok(Self {
@@ -336,7 +337,7 @@ pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Resul
         let replaced = visit_diff(from, to, add)?;
         plan.artifacts.retain(|(_, cid)| !replaced.contains(cid));
     } else {
-        for row in read_entries(to)? {
+        for row in read_entries(to.scan())? {
             let (key, entry) = row?;
             add(key, entry);
         }

@@ -84,6 +84,16 @@ impl<L: Layout> Cache<L> {
 
     /// The node at `cid`, checked as [`decode`] checks it.
     pub(crate) fn load(&self, cas: &dyn Cas, cid: Cid<Bdasl>) -> Result<Arc<Decoded<L>>, Error> {
+        self.load_for(cas, cid, true)
+    }
+
+    /// Streaming scans can use existing hits, but leave new leaves to the iterator.
+    pub(crate) fn load_for(
+        &self,
+        cas: &dyn Cas,
+        cid: Cid<Bdasl>,
+        cache_leaves: bool,
+    ) -> Result<Arc<Decoded<L>>, Error> {
         ensure!(names_node(cid), MalformedSnafu { cid });
         // The store may enforce live authorization. In read-through mode the
         // cache skips decoding, never the checked read (not even on a miss).
@@ -101,7 +111,7 @@ impl<L: Layout> Cache<L> {
         };
         let raw = decode::<L>(fact.bytes()).context(MalformedSnafu { cid })?;
         let size = fact.bytes().len();
-        if size > BUDGET {
+        if size > BUDGET || (!cache_leaves && matches!(raw, crate::Node::Leaf(_))) {
             return Ok(Arc::new(Decoded::new(raw, None)));
         }
         let mut nodes = self.nodes();

@@ -911,6 +911,16 @@ fn unstored(value: &Value) -> Cid<Bdasl> {
 /// The first node a read of `root` rejects.
 fn malformed(cas: &Arc<MemoryCas>, root: Cid<Bdasl>) -> Option<Cid<Bdasl>> {
     let map = Map::open(cas.clone(), root);
+    let scanned = Map::open(cas.clone(), root)
+        .scan()
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+    let ranged = Map::open(cas.clone(), root)
+        .range(..)
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+    assert_eq!(
+        scanned.as_ref().map_err(ToString::to_string),
+        ranged.as_ref().map_err(ToString::to_string)
+    );
     let reads = [
         map.get(b"b").map(drop),
         map.get(b"d").map(drop),
@@ -1140,6 +1150,70 @@ fn rejects_deep_values() {
         Map::build(cas.clone(), [("a".into(), value)]),
         Err(Error::Encode { .. })
     ));
+}
+
+#[test]
+fn scanning_moves_fresh_leaves_without_disturbing_cached_ones() {
+    let cas = Arc::new(Counting::default());
+    let [a, b, c, d] = abcd();
+    let ab = leaf(&cas.cas, &[&a, &b]);
+    let cd = leaf(&cas.cas, &[&c, &d]);
+    let root = branch(&cas.cas, &[(&a, 2, ab), (&c, 2, cd)]);
+    let tree = Map::open(cas.clone(), root);
+    let expected = Map::open(cas.clone(), root)
+        .range(..)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    cas.take();
+    for reads in [3, 2] {
+        let rows = tree.scan().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows, expected);
+        assert_eq!(cas.take(), (reads, 0));
+    }
+    // Cache the first leaf and hold a reader across a mixed scan.
+    let range = tree.range(..).unwrap();
+    assert_eq!(cas.take(), (1, 0));
+    assert_eq!(
+        tree.scan().unwrap().collect::<Result<Vec<_>, _>>().unwrap(),
+        expected
+    );
+    assert_eq!(cas.take(), (1, 0));
+    assert_eq!(range.collect::<Result<Vec<_>, _>>().unwrap(), expected);
+    assert_eq!(cas.take(), (1, 0));
+    assert_eq!(
+        tree.scan().unwrap().collect::<Result<Vec<_>, _>>().unwrap(),
+        expected
+    );
+    assert_eq!(cas.take(), (0, 0));
+}
+
+#[test]
+fn a_scan_checks_read_through_access_even_on_a_cached_leaf() {
+    let cas = Arc::new(Counting::default());
+    let root = leaf(&cas.cas, &["a"]);
+    let tree = Map::open_read_through(cas.clone(), root);
+    assert_eq!(tree.get(b"a").unwrap(), Some(Value::Null));
+    cas.fail_reads.store(true, Relaxed);
+    assert!(matches!(tree.scan(), Err(Error::Cas { .. })));
+}
+
+#[test]
+fn a_scan_reports_a_late_bad_count_once_after_the_valid_prefix() {
+    let cas = Arc::new(MemoryCas::default());
+    let [a, b, c, d] = abcd();
+    let ab = leaf(&cas, &[&a, &b]);
+    let cd = leaf(&cas, &[&c, &d]);
+    let root = branch(&cas, &[(&a, 2, ab), (&c, 3, cd)]);
+    let mut scan = Map::open(cas, root).scan().unwrap();
+    for key in [a, b] {
+        assert_eq!(
+            scan.next().unwrap().unwrap(),
+            (Bytes::from(key), Value::Null)
+        );
+    }
+    assert!(matches!(scan.next(), Some(Err(Error::Malformed {cid})) if cid == cd));
+    assert!(scan.next().is_none());
 }
 
 /// A range stops before children past its end, so it does not read them.
