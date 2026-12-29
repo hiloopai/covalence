@@ -261,6 +261,8 @@ const BUFFER_BYTES: u64 = 64 * 1024;
 /// Reserve one of the bucket's sixteen 16 MiB upload shares for all
 /// buffered files together (48 × 64 KiB before Zstandard framing). Each
 /// streamed file or output commit can take a whole share on its own.
+const LARGE_TRANSFERS: usize = storage::WORKERS - 1;
+
 #[derive(Default)]
 struct LargeTransfers {
     busy: Mutex<usize>,
@@ -273,7 +275,7 @@ impl LargeTransfers {
     fn acquire(&self) -> TransferSlot<'_> {
         let mut busy = self
             .ready
-            .wait_while(self.busy.lock().unwrap(), |n| *n >= storage::WORKERS - 1)
+            .wait_while(self.busy.lock().unwrap(), |n| *n >= LARGE_TRANSFERS)
             .unwrap();
         *busy += 1;
         TransferSlot(self)
@@ -367,6 +369,7 @@ pub(crate) fn publish(
     let blobs = crate::pool::blobs(kv.clone(), scope)?;
     let large = bucket.then(LargeTransfers::default);
     let probes = bucket.then(bucket_probes);
+    let losses = bucket.then(AtomicUsize::default);
     // Move each record into its pool entry. Only names and outcomes are
     // needed for the report after the snapshot consumes those entries.
     let publish_one = |(package, input, record): (String, String, serde_json::Value)| {
@@ -388,8 +391,14 @@ pub(crate) fn publish(
         };
         // Include unbounded incumbent reads in the same limit as streams.
         let _slot = large.as_ref().map(LargeTransfers::acquire);
-        let (outcome, entry) =
-            publish_entry(kv.as_ref(), &blobs, &key, &input, entry, |name, writer| {
+        let (outcome, entry) = publish_entry(
+            kv.as_ref(),
+            &blobs,
+            &key,
+            &input,
+            entry,
+            losses.as_ref(),
+            |name, writer| {
                 if let Some((_, Some(bytes))) = files.local.get(name) {
                     return writer.write_all(bytes).operation("hash output constituent");
                 }
@@ -397,7 +406,8 @@ pub(crate) fn publish(
                     .operation("open output constituent")?;
                 std::io::copy(&mut file, writer).operation("read output constituent")?;
                 Ok(())
-            })?;
+            },
+        )?;
         let resolved = entry.map(|entry| Resolved {
             package: package.clone(),
             input: input.clone(),
@@ -506,6 +516,48 @@ pub(crate) fn report(project: &Project, scope: &str, published: &[Outcome]) -> R
     )
 }
 
+/// Return the immutable winner's bytes, or `None` if we created it.
+/// After a full window of lost creates, try reading first until a create
+/// succeeds. This avoids extra GETs on most mixed batches. Racing updates
+/// affect request order only; the count is never evidence about a key.
+fn create_or_read(
+    kv: &dyn Kv,
+    key: &str,
+    entry: &Entry,
+    losses: Option<&AtomicUsize>,
+) -> Result<Option<Bytes>> {
+    let read = || {
+        kv.get(key.as_bytes())
+            .map_err(store_error("read incumbent output"))
+    };
+    // A bucket can deny GET on an absent key. If the speculative read
+    // cannot supply a winner, use the ordinary conditional protocol.
+    if losses.is_some_and(|n| n.load(Ordering::Relaxed) >= LARGE_TRANSFERS)
+        && let Ok(Some(bytes)) = read()
+    {
+        return Ok(Some(bytes));
+    }
+    let created = kv
+        .put_new(key.as_bytes(), encode(entry)?.into())
+        .map_err(store_error("create output"))?;
+    if created {
+        if let Some(n) = losses {
+            n.store(0, Ordering::Relaxed);
+        }
+        return Ok(None);
+    }
+    if let Some(n) = losses {
+        n.fetch_add(1, Ordering::Relaxed);
+    }
+    // A publisher may have won after our probe. This read is mandatory.
+    let winner = read()?.ok_or_else(|| {
+        invalid(format!(
+            "output {key} disappeared after conditional creation"
+        ))
+    })?;
+    Ok(Some(winner))
+}
+
 /// Atomically retain the first output. A losing publisher resolves actual
 /// constituents before accepting an idempotent retry; conflicts never replace
 /// the incumbent, including its diagnostics and routing record.
@@ -515,28 +567,16 @@ fn publish_entry(
     key: &str,
     input: &str,
     entry: Entry,
+    losses: Option<&AtomicUsize>,
     mut load: impl FnMut(&str, &mut dyn Write) -> Result<()>,
 ) -> Result<(Published, Option<Entry>)> {
     let candidate = normalized::entry(&entry, input, &mut load)?;
-    let encoded = Bytes::from(encode(&entry)?);
-    // Keep a shared handle only for small candidates. Don't pin an
-    // unbounded upload buffer across the incumbent read.
-    let comparison = (encoded.len() <= BUFFER_BYTES as usize).then(|| encoded.clone());
-    if kv
-        .put_new(key.as_bytes(), encoded)
-        .map_err(store_error("create output"))?
-    {
+    let Some(bytes) = create_or_read(kv, key, &entry, losses)? else {
         return Ok((Published::Created, Some(entry)));
-    }
-    let incumbent = kv
-        .get(key.as_bytes())
-        .map_err(store_error("read incumbent output"))?
-        .ok_or_else(|| {
-            invalid(format!(
-                "output {key} disappeared after conditional creation"
-            ))
-        })?;
-    let incumbent: Entry = json(&incumbent)?;
+    };
+    let incumbent: Entry = json(&bytes)?;
+    // Retain only small records for the exact-retry allocation shortcut.
+    let comparison = (bytes.len() <= BUFFER_BYTES as usize).then_some(bytes);
     // A constituent whose content ID equals the candidate's is the same
     // bytes, which this host already holds.
     let existing = normalized::entry(&incumbent, input, |name, writer| {
@@ -564,8 +604,10 @@ fn publish_entry(
     // workers reuse their incumbent allocations instead of retaining them
     // until the snapshot. Compare the decoded winner's full encoding: even
     // numerically equal diagnostics (e.g. signed zero) can differ on wire.
-    let exact =
-        comparison.is_some_and(|bytes| crate::snapshot::matches_encoding(&bytes, &incumbent));
+    let exact = comparison.is_some_and(|bytes| {
+        crate::snapshot::matches_encoding(&bytes, &entry)
+            && crate::snapshot::matches_encoding(&bytes, &incumbent)
+    });
     Ok((Published::Held, Some(if exact { entry } else { incumbent })))
 }
 
@@ -1834,7 +1876,7 @@ mod tests {
     #[test]
     fn bucket_publication_keeps_input_order_across_streams_retries_and_gaps() {
         let bucket = tempfile::tempdir().unwrap();
-        let (_server, kv) = test_bucket(bucket.path());
+        let (server, kv) = test_bucket(bucket.path());
         let cache = tempfile::tempdir().unwrap();
         let artifacts = cache.path().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
@@ -1852,6 +1894,22 @@ mod tests {
         for expected in [Published::Created, Published::Held] {
             let (outcomes, entries) =
                 publish(cache.path(), kv.clone(), "test", batch.clone()).unwrap();
+            if expected == Published::Held {
+                // One full window must lose before switching, and only
+                // the other commits in flight can still attempt PUT.
+                let writes = server.conditional_writes.lock().unwrap();
+                let lost = writes
+                    .iter()
+                    .filter(|(key, status)| key.contains("/out/") && *status == 412)
+                    .count();
+                assert!((LARGE_TRANSFERS..2 * LARGE_TRANSFERS).contains(&lost));
+                let reads = server.reads.lock().unwrap();
+                let keys = reads
+                    .iter()
+                    .filter(|key| key.contains("/out/"))
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(keys.len(), entries.len());
+            }
             let mut entries = entries.iter();
             assert_eq!(outcomes.len(), batch.len());
             for (i, (_, input, result)) in outcomes.iter().enumerate() {
@@ -2150,6 +2208,7 @@ mod atomic_tests {
             "test/output",
             "0123456789abcdef",
             entry.clone(),
+            None,
             |name, writer| {
                 let bytes = files
                     .get(name)
@@ -2178,6 +2237,7 @@ mod atomic_tests {
                 "key",
                 "0123456789abcdef",
                 entry.clone(),
+                None,
                 |_, writer| {
                     for chunk in bytes[..bytes.len() - 1].chunks(8191) {
                         writer.write_all(chunk).unwrap();
@@ -2200,6 +2260,41 @@ mod atomic_tests {
     }
 
     #[test]
+    fn a_retry_hint_still_requires_a_conditional_create_or_a_verified_winner() {
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
+        let (mut entry, files) = artifact_entry(1);
+        let losses = AtomicUsize::new(LARGE_TRANSFERS);
+        let publish = |entry| {
+            publish_entry(
+                kv.as_ref(),
+                &blobs,
+                "key",
+                "0123456789abcdef",
+                entry,
+                Some(&losses),
+                |name, writer| writer.write_all(&files[name]).operation("read candidate"),
+            )
+        };
+        // A miss must create the output and end the run of losses.
+        let first = encode(&entry).unwrap();
+        assert_eq!(publish(entry.clone()).unwrap().0, Published::Created);
+        assert_eq!(losses.load(Ordering::Relaxed), 0);
+        losses.store(LARGE_TRANSFERS, Ordering::Relaxed);
+        entry.record["log"] = serde_json::json!("other diagnostics");
+        let (outcome, winner) = publish(entry.clone()).unwrap();
+        assert_eq!(outcome, Published::Held);
+        assert_eq!(encode(&winner.unwrap()).unwrap(), first);
+        // An invalid incumbent must never turn into a miss or be repaired.
+        let mut invalid = entry.clone();
+        invalid.artifacts.clear();
+        let bad = Bytes::from(encode(&invalid).unwrap());
+        kv.put(b"key", bad.clone()).unwrap();
+        assert!(publish(entry).unwrap_err().to_string().contains("disagree"));
+        assert_eq!(kv.get(b"key").unwrap(), Some(bad));
+    }
+
+    #[test]
     fn even_an_exact_retry_checks_constituents_again_for_the_incumbent() {
         let kv = MemoryKv::default().into_dyn();
         let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
@@ -2213,6 +2308,7 @@ mod atomic_tests {
             "key",
             "0123456789abcdef",
             entry,
+            None,
             |name, writer| {
                 reads += 1;
                 let bytes: &[u8] = if reads == 1 { &files[name] } else { b"changed" };
