@@ -23,7 +23,7 @@ use std::{
 
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
-use covalence_lib_serde::{Deserialize, Serialize};
+use covalence_lib_serde::{Deserialize, Serialize, serde::de};
 
 use crate::{
     error::{Error, IoResult, Result, encode, json},
@@ -122,6 +122,10 @@ impl Index {
 
     /// The published index at `key`, if any.
     pub fn get(kv: &dyn Kv, key: &str) -> Result<Option<Self>> {
+        Self::read(kv, key)?.as_deref().map(json).transpose()
+    }
+
+    fn read(kv: &dyn Kv, key: &str) -> Result<Option<Vec<u8>>> {
         let Some(bytes) = kv
             .get(key.as_bytes())
             .map_err(store_error("read module index"))?
@@ -129,7 +133,7 @@ impl Index {
             return Ok(None);
         };
         let raw = zstd::decode_all(&bytes[..]).operation("decode module index")?;
-        json(&raw).map(Some)
+        Ok(Some(raw))
     }
 
     pub fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
@@ -643,6 +647,85 @@ pub(crate) fn one_library(project: &Project, packages: &[Package]) -> Result<()>
     )))
 }
 
+// Index::put writes a sorted map. Borrow its strings in that order for
+// binary search instead of building an owned tree for a few lookups.
+#[derive(Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+struct SortedIndex<'a> {
+    #[serde(borrow, deserialize_with = "sorted_rows")]
+    modules: Vec<(&'a str, &'a str)>,
+}
+
+fn sorted_rows<'de, D: de::Deserializer<'de>>(
+    reader: D,
+) -> std::result::Result<Vec<(&'de str, &'de str)>, D::Error> {
+    struct Rows;
+    impl<'de> de::Visitor<'de> for Rows {
+        type Value = Vec<(&'de str, &'de str)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sorted module index")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut rows = Vec::new();
+            while let Some((name, input)) = map.next_entry::<&str, &str>()? {
+                if let Some(&(previous, _)) = rows.last()
+                    && previous >= name
+                {
+                    return Err(de::Error::custom("module keys not strictly increasing"));
+                }
+                rows.push((name, input));
+            }
+            Ok(rows)
+        }
+    }
+    reader.deserialize_map(Rows)
+}
+
+/// Count exact hits, but select facet inputs even for absent module keys.
+fn select(raw: &[u8], modules: &BTreeSet<String>) -> Result<(usize, BTreeSet<String>)> {
+    let Ok(index) = serde_json::from_slice::<SortedIndex<'_>>(raw) else {
+        // Escapes need owned strings. Preserve last-wins duplicates, unordered
+        // maps and all diagnostics by retrying the original decoder.
+        let index: Index = json(raw)?;
+        let found = modules
+            .iter()
+            .filter(|m| index.modules.contains_key(*m))
+            .count();
+        let inputs = modules
+            .iter()
+            .flat_map(|m| index.inputs(m).cloned())
+            .collect();
+        return Ok((found, inputs));
+    };
+    let rows = index.modules;
+    let mut found = 0;
+    let mut inputs = BTreeSet::new();
+    let mut facets = String::new();
+    for module in modules {
+        if let Ok(i) = rows.binary_search_by_key(&module.as_str(), |&(name, _)| name) {
+            found += 1;
+            inputs.insert(rows[i].1.to_owned());
+        }
+        // Submodules can sort between the exact key and its facets.
+        facets.clear();
+        facets.push_str(module);
+        facets.push(':');
+        let start = rows.partition_point(|&(name, _)| name < facets.as_str());
+        for &(name, input) in &rows[start..] {
+            if !name.starts_with(&facets) {
+                break;
+            }
+            inputs.insert(input.to_owned());
+        }
+    }
+    Ok((found, inputs))
+}
+
 /// One source walk serves both revision maps and the by-input snapshot.
 #[derive(Default)]
 pub(crate) struct Prefetch {
@@ -678,24 +761,21 @@ pub(crate) fn prefetch(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let indexes = crate::storage::parallel(&wanted, |_, (_, key)| Index::get(kv, key))?;
+    // Release each index in the worker, not after the last package arrives.
+    let selections = crate::storage::parallel(&wanted, |_, (package, key)| {
+        Index::read(kv, key)?
+            .as_deref()
+            .map(|raw| select(raw, &closure[&package.name]))
+            .transpose()
+    })?;
     let mut inputs = BTreeMap::new();
     let (mut found, mut total) = (0, 0);
-    for ((package, _), index) in wanted.iter().zip(indexes) {
-        let modules = &closure[&package.name];
-        total += modules.len();
-        let Some(index) = index else {
-            continue;
-        };
-        let chosen = modules
-            .iter()
-            .flat_map(|module| index.inputs(module).cloned())
-            .collect::<BTreeSet<_>>();
-        found += modules
-            .iter()
-            .filter(|module| index.modules.contains_key(*module))
-            .count();
-        inputs.insert(package.name.clone(), chosen);
+    for ((package, _), selection) in wanted.iter().zip(selections) {
+        total += closure[&package.name].len();
+        if let Some((count, chosen)) = selection {
+            found += count;
+            inputs.insert(package.name.clone(), chosen);
+        }
     }
     println!("Lake cache: prefetching {found} of the {total} workspace modules the targets import");
     Ok(Prefetch { closure, inputs })
@@ -786,6 +866,42 @@ pub(crate) fn setting(section: &str, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_selection_matches_exact_and_facet_lookups() {
+        let modules = ["A", "A:x", "B", "Missing", "β"].map(String::from).into();
+        let sorted = r#"{"modules":{"A":"a","A.Sub":"skip","A:c":"c","A:x":"x","A:x:y":"y","A:z":"a","AA":"skip","B:c":"b","β":"z"}}"#;
+        let expected = (3, ["a", "b", "c", "x", "y", "z"].map(String::from).into());
+        assert!(serde_json::from_str::<SortedIndex<'_>>(sorted).is_ok());
+        assert_eq!(select(sorted.as_bytes(), &modules).unwrap(), expected);
+        // Noncanonical inputs keep the original map semantics, including
+        // duplicate names, escaped facets and an overwritten exact hit.
+        let other = r#"{"modules":{"β":"z","A":"old","B:c":"b","A:x:y":"y","A:x":"x","\u0041:c":"c","A":"\u0061"}}"#;
+        assert_eq!(select(other.as_bytes(), &modules).unwrap(), expected);
+        let duplicate = br#"{"modules":{"A":"old","A":"new"}}"#;
+        assert_eq!(
+            select(duplicate, &modules).unwrap(),
+            (1, BTreeSet::from(["new".into()]))
+        );
+    }
+
+    #[test]
+    fn prefetch_checks_the_whole_index_before_returning_any_hits() {
+        let modules = BTreeSet::from(["A".to_owned()]);
+        for raw in [
+            r#"{"modules":{"A":"a","Z":false}}"#,
+            r#"{"modules":{"A":"a","Z":"z"}"#,
+            r#"{"modules":{"A":"a"},"other":{}}"#,
+            r#"{"modules":{"A":"a"},"modules":{}}"#,
+            r#"{"modules":{"A":"a"}}{}"#,
+        ] {
+            let error = json::<Index>(raw.as_bytes()).err().unwrap();
+            assert_eq!(
+                select(raw.as_bytes(), &modules).unwrap_err().to_string(),
+                error.to_string()
+            );
+        }
+    }
 
     fn imports(source: &str) -> Vec<String> {
         let mut modules = Vec::new();
