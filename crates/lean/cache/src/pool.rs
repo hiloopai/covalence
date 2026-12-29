@@ -18,6 +18,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use covalence_cas_kv::{Compression, KvCas};
@@ -32,7 +33,7 @@ use crate::{
     blobs::Blobs,
     error::{Error, Result, invalid},
     mapping,
-    storage::{POOL_DIR, WORKERS, parallel, parallel_with},
+    storage::{ARCHIVE_WORKERS, POOL_DIR, WORKERS, parallel, parallel_with},
 };
 
 /// The version of this layout, mixed into every toolchain scope.
@@ -384,19 +385,21 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
 /// and schedule remote reads only for misses. Unlike a bucket, SQLite has
 /// one writer, so commit siblings together rather than racing to write them.
 pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) -> Result<usize> {
-    // As for archive downloads, the setting is only a scheduling hint.
-    // Directory reads compete for CPU during decompression and decoding;
-    // bucket reads need more concurrency to cover request latency.
-    let workers = if std::env::var_os(POOL_DIR).is_some_and(|dir| !dir.is_empty()) {
-        4
-    } else {
-        WORKERS
-    };
+    let directory = std::env::var_os(POOL_DIR).is_some_and(|dir| !dir.is_empty());
+    let mut wave = None;
     let levels = node_levels(root, |frontier| {
         let missing = local
             .missing(frontier)
             .map_err(cas_error("inspect map node"))?;
-        parallel_with(workers, &missing, |_, cid| read_node(from, cid))
+        let workers = map_read_width(directory, wave);
+        let start = Instant::now();
+        let nodes = parallel_with(workers, &missing, |_, cid| read_node(from, cid))?;
+        // Sample only levels that fit in one ordinary wave, not SQLite
+        // probes or the accumulated time of several rounds of GETs.
+        if missing.len() <= WORKERS {
+            wave = Some(start.elapsed());
+        }
+        Ok(nodes)
     })?;
     let mut copied = 0;
     for level in levels.into_iter().rev() {
@@ -418,6 +421,20 @@ pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) 
         }
     }
     Ok(copied)
+}
+
+// The root and upper levels give us a latency sample without extra GETs.
+// On fast stores the extra threads cost more than they save. Once a wave
+// takes several milliseconds, overlap small map GETs like archive reads.
+// The pool setting is only a hint; parallel_with caps width at actual misses.
+fn map_read_width(directory: bool, wave: Option<Duration>) -> usize {
+    if directory {
+        4
+    } else if wave.is_some_and(|elapsed| elapsed >= Duration::from_millis(4)) {
+        ARCHIVE_WORKERS
+    } else {
+        WORKERS
+    }
 }
 
 struct MapNode {
@@ -447,7 +464,7 @@ fn read_node(from: &dyn Cas, cid: &Cid) -> Result<MapNode> {
 // Finish checking the whole missing subtree before writing any nodes.
 fn node_levels<I: IntoIterator<Item = MapNode>>(
     root: Cid<Bdasl>,
-    fetch: impl Fn(&[Cid]) -> Result<I>,
+    mut fetch: impl FnMut(&[Cid]) -> Result<I>,
 ) -> Result<Vec<Vec<Fact>>> {
     let node = |link: Cid<Bdasl>| {
         if link.format() != Format::DRISL_BLAKE3 {
@@ -753,6 +770,56 @@ mod tests {
             source.len() - count
         );
         assert_eq!(entries(&LexiconTree::open(db, next)).unwrap(), rows);
+    }
+
+    #[test]
+    fn only_slow_bucket_reads_widen_the_next_wave() {
+        let slow = Some(Duration::from_millis(20));
+        assert_eq!(map_read_width(true, slow), 4);
+        assert_eq!(map_read_width(false, None), WORKERS);
+        assert_eq!(map_read_width(false, Some(Duration::ZERO)), WORKERS);
+        assert_eq!(map_read_width(false, slow), ARCHIVE_WORKERS);
+    }
+
+    #[test]
+    fn missing_tail_of_a_wide_level_leaves_cached_siblings_intact() {
+        use covalence_cas_trait::Put;
+
+        let source = Arc::new(MemoryCas::default());
+        let root = build(source.clone(), &inputs(10_000)).unwrap().root();
+        let local = MemoryCas::default();
+        let remote = MemoryCas::default();
+        // Keep one leaf only locally. Withhold the last leaf in fetch order.
+        let levels = node_levels(root, |keys| {
+            keys.iter()
+                .map(|key| read_node(&*source, key))
+                .collect::<Result<Vec<_>>>()
+        })
+        .unwrap();
+        let leaves = levels.last().unwrap();
+        assert!(leaves.len() > ARCHIVE_WORKERS + 2);
+        let cached = &leaves[0];
+        let missing = leaves.last().unwrap();
+        local.put_fact(cached.clone()).unwrap();
+        for fact in levels.iter().flatten() {
+            if fact != cached && fact != missing {
+                remote.put_fact(fact.clone()).unwrap();
+            }
+        }
+        assert!(download_nodes(&remote, &local, root).is_err());
+        assert_eq!(local.len(), 1);
+        assert_eq!(
+            local.get_fact(cached.claim()).unwrap().as_ref(),
+            Some(cached)
+        );
+        remote.put_fact(missing.clone()).unwrap();
+        assert_eq!(
+            download_nodes(&remote, &local, root).unwrap(),
+            source.len() - 1
+        );
+        for fact in source.facts() {
+            assert_eq!(local.get_fact(fact.claim()).unwrap().unwrap(), fact);
+        }
     }
 
     #[test]
