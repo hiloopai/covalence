@@ -18,11 +18,11 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -679,11 +679,39 @@ fn store_error(
     }
 }
 
+// Eight 2 MiB buffers for the whole process, not one per socket reader.
+// Borrow only when decoded bytes overflow the small writer, never while
+// waiting for the first response. A busy pool just means spilling as usual.
+const SCRATCH_BYTES: usize = 2 * 1024 * 1024;
+const SCRATCH_SLOTS: usize = 8;
+static SCRATCH: LazyLock<Mutex<Vec<Vec<u8>>>> =
+    LazyLock::new(|| Mutex::new(vec![Vec::new(); SCRATCH_SLOTS]));
+
+struct Scratch(Vec<u8>);
+
+impl Scratch {
+    fn take() -> Option<Self> {
+        let mut bytes = SCRATCH.lock().ok()?.pop()?;
+        bytes.reserve_exact(SCRATCH_BYTES);
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Ok(mut idle) = SCRATCH.lock() {
+            self.0.clear();
+            idle.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 // A snapshot can outlive thousands of individual blobs. Don't create and
 // unlink a temporary file in the same directory for every empty-handed GET.
-// Spill on the first write through the buffer, or on a successful empty hit.
 struct ArtifactFile<'a> {
     dir: &'a Path,
+    batch: bool,
+    scratch: Option<Scratch>,
     file: Option<tempfile::NamedTempFile>,
 }
 
@@ -695,24 +723,70 @@ impl ArtifactFile<'_> {
             .tempfile_in(self.dir)
     }
 
-    fn finish(self) -> std::io::Result<tempfile::NamedTempFile> {
-        match self.file {
-            Some(file) => Ok(file),
-            None => self.create(),
+    fn file(&mut self) -> std::io::Result<&mut tempfile::NamedTempFile> {
+        Ok(match self.file {
+            Some(ref mut file) => file,
+            None => self.file.insert(self.create()?),
+        })
+    }
+
+    fn drain(&mut self) -> std::io::Result<()> {
+        if let Some(mut scratch) = self.scratch.take() {
+            self.file()?.write_all(&scratch.0)?;
+            scratch.0.clear();
+            self.scratch = Some(scratch);
         }
+        Ok(())
+    }
+
+    fn finish(mut self, name: &str, len: u64, tail: &[u8]) -> Result<tempfile::NamedTempFile> {
+        // Lake seeds its hash with the decoded length, known only after
+        // the CAS reader has finished checking the digest. Read only the
+        // spilled part back, then include both unflushed buffers in order.
+        let buffered = self.scratch.as_ref().map_or(&[][..], |s| s.0.as_slice());
+        let mut file = if let Some(mut file) = self.file.take() {
+            file.rewind().operation("rewind staged artifact")?;
+            let bytes = file.as_file_mut().chain(buffered).chain(tail);
+            let hash = crate::lake_hash::hash_file(bytes, len, &mut std::io::sink())
+                .operation("read staged artifact")?;
+            crate::lake_hash::expect(name, hash)?;
+            file
+        } else {
+            let mut hash = crate::lake_hash::Hasher::new(len);
+            hash.update(buffered);
+            hash.update(tail);
+            crate::lake_hash::expect(name, hash.finish())?;
+            self.create().operation("stage artifact")?
+        };
+        file.write_all(buffered)
+            .operation("write staged artifact")?;
+        file.write_all(tail).operation("write staged artifact")?;
+        Ok(file)
     }
 }
 
 impl Write for ArtifactFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => self.file.insert(self.create()?),
-        };
-        file.write(bytes)
+        if self.batch && self.scratch.is_none() && self.file.is_none() {
+            self.scratch = Scratch::take();
+        }
+        if self
+            .scratch
+            .as_ref()
+            .is_some_and(|s| s.0.len() == SCRATCH_BYTES)
+        {
+            self.drain()?;
+        }
+        if let Some(scratch) = &mut self.scratch {
+            let n = bytes.len().min(SCRATCH_BYTES - scratch.0.len());
+            scratch.0.extend_from_slice(&bytes[..n]);
+            return Ok(n);
+        }
+        self.file()?.write(bytes)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.drain()?;
         match &mut self.file {
             Some(file) => file.flush(),
             None => Ok(()),
@@ -750,6 +824,8 @@ impl Staging {
             .map_err(|_| invalid(format!("output {} names an invalid CID", self.key)))?;
         let staging = ArtifactFile {
             dir: &self.artifacts,
+            batch: batch.is_some(),
+            scratch: None,
             file: None,
         };
         if let Some(bytes) = self.archives.get(name) {
@@ -761,28 +837,15 @@ impl Staging {
             return Ok(Some(pending));
         }
 
-        let mut output = std::io::BufWriter::with_capacity(16 * 1024, staging);
+        let mut output = BufWriter::with_capacity(16 * 1024, staging);
         let read = crate::demand::body(|| self.blobs.read_to(&cid, &mut output, batch));
         // Don't flush an unchecked prefix on drop after a failed read.
         let (staging, tail) = output.into_parts();
         let Some(len) = read? else {
             return Ok(None);
         };
-        // Lake needs the decoded length before hashing. If the whole
-        // checked block is still buffered, avoid reopening it to hash it.
         let tail = tail.map_err(|_| Error::Worker)?;
-        let buffered = tail.len() as u64 == len;
-        if buffered {
-            crate::lake_hash::check(name, &tail)?;
-        }
-        let mut pending = staging.finish().operation("stage artifact")?;
-        pending
-            .write_all(&tail)
-            .operation("write staged artifact")?;
-        if !buffered {
-            crate::lake_hash::check_file(name, pending.path())?;
-        }
-        Ok(Some(pending))
+        staging.finish(name, len, &tail).map(Some)
     }
 }
 
@@ -1921,6 +1984,99 @@ mod tests {
             stage.stage(&name, &cid.to_string(), None),
             Err(Error::Io { .. })
         ));
+    }
+
+    #[test]
+    fn socket_scratch_checks_prefix_and_tail_even_when_full_or_spilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || ArtifactFile {
+            dir: dir.path(),
+            batch: true,
+            scratch: None,
+            file: None,
+        };
+        let bytes = vec![17; SCRATCH_BYTES + 13];
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let len = bytes.len() as u64;
+        for split in [SCRATCH_BYTES, SCRATCH_BYTES + 1] {
+            let mut staged = start();
+            staged.write_all(&bytes[..16_385]).unwrap();
+            assert!(staged.file.is_none());
+            staged.write_all(&bytes[16_385..split]).unwrap();
+            assert_eq!(staged.file.is_some(), split > SCRATCH_BYTES);
+            let checked = staged.finish(&name, len, &bytes[split..]).unwrap();
+            assert_eq!(fs::read(checked.path()).unwrap(), bytes);
+
+            let mut staged = start();
+            staged.write_all(&bytes[..split]).unwrap();
+            let mut tail = bytes[split..].to_vec();
+            *tail.last_mut().unwrap() ^= 1;
+            assert!(staged.finish(&name, len, &tail).is_err());
+        }
+        // Flush a short, unaligned prefix, fill the buffer twice more,
+        // and make sure the final bytes follow the spilled ones on disk.
+        let multiple = (0..2 * SCRATCH_BYTES + 123)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let large = format!("{:016x}.olean", crate::lake_hash::of(&multiple));
+        let mut staged = start();
+        staged.write_all(&multiple[..29]).unwrap();
+        staged.flush().unwrap();
+        let split = multiple.len() - 7;
+        staged.write_all(&multiple[29..split]).unwrap();
+        let checked = staged
+            .finish(&large, multiple.len() as u64, &multiple[split..])
+            .unwrap();
+        assert_eq!(fs::read(checked.path()).unwrap(), multiple);
+        drop(checked);
+
+        // Even if every buffer is tied up, another reader makes progress.
+        let mut readers = Vec::new();
+        for _ in 0..=SCRATCH_SLOTS {
+            let mut staged = start();
+            staged.write_all(&bytes[..16_385]).unwrap();
+            readers.push(staged);
+        }
+        let spilled = readers.into_iter().find(|r| r.file.is_some()).unwrap();
+        let file = spilled.finish(&name, len, &bytes[16_385..]).unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), bytes);
+        drop(file);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_buffered_socket_body_must_match_both_hashes_through_the_last_byte() {
+        let pool = tempfile::tempdir().unwrap();
+        let (server, kv) = test_bucket(pool.path());
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = crate::pool::blobs(kv.clone(), "linux-x86_64/s").unwrap();
+        let mut bytes = vec![7; 200_001];
+        let cid = Sha256::of(&bytes);
+        let path = pool.path().join("source");
+        fs::write(&path, &bytes).unwrap();
+        blobs.put_file(&cid, &path).unwrap();
+        let stage = Staging::plain(dir.path().into(), blobs);
+        let read =
+            |name: &str| stage.stage(name, &cid.to_string(), Some((&kv, &AtomicUsize::new(1))));
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let file = read(&name).unwrap().unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), bytes);
+        drop(file);
+
+        *bytes.last_mut().unwrap() ^= 1;
+        let changed = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        assert!(
+            read(&changed)
+                .unwrap_err()
+                .to_string()
+                .contains("Lake hash")
+        );
+        let key = server.writes.lock().unwrap()[0].clone();
+        let object = pool.path().join(key.trim_start_matches('/'));
+        fs::write(object, zstd::encode_all(&bytes[..], 1).unwrap()).unwrap();
+        let error = read(&changed).unwrap_err();
+        assert!(error.to_string().contains("failed its hash check"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
