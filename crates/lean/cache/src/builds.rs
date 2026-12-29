@@ -16,7 +16,7 @@
 //! artifacts, not paths, so they hold for any checkout of the tree.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs, io,
     path::{Component, Path, PathBuf},
     time::Instant,
@@ -293,7 +293,28 @@ impl<F> Build<F> {
     /// Whether the build checked every one of `targets`; none asks for no
     /// particular target.
     pub fn covers(&self, targets: &[String]) -> bool {
-        targets.iter().all(|target| self.targets.contains(target))
+        // Replays commonly ask for the recorded targets in the same order,
+        // possibly skipping some. Check that case in one pass without a set.
+        let mut published = self.targets.iter();
+        for (i, target) in targets.iter().enumerate() {
+            if published.any(|name| name == target) {
+                continue;
+            }
+            if i == 0 {
+                return false; // The first search already examined every name.
+            }
+            // Order and multiplicity don't matter. An earlier name can cover
+            // any remaining request, including the one we just failed to find.
+            let mut missing: HashSet<_> = targets[i..].iter().collect();
+            for name in &self.targets {
+                missing.remove(name);
+                if missing.is_empty() {
+                    return true;
+                }
+            }
+            return false;
+        }
+        true
     }
 
     /// The published manifest at `key`, if any.
@@ -1005,6 +1026,27 @@ mod tests {
             recorded.put(&kv, "recorded").unwrap();
             expected.put(&kv, "expected").unwrap();
             assert_eq!(kv.get(b"recorded").unwrap(), kv.get(b"expected").unwrap());
+        }
+    }
+
+    #[test]
+    fn coverage_checks_exact_names_in_any_order_without_consuming_matches() {
+        let manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec!["+A".into(), "B".into(), "B".into(), "C".into()],
+            files: BTreeMap::new(),
+        };
+        for (requested, covered) in [
+            (vec![], true),
+            (vec!["+A", "C"], true),
+            (vec!["C", "+A", "C", "B", "C"], true),
+            (vec!["A", "B"], false),
+            (vec!["B", "C", "A"], false),
+            (vec!["C", "+A", "B", "C:olean"], false),
+        ] {
+            let targets = requested.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(manifest.covers(&targets), covered, "{targets:?}");
         }
     }
 
