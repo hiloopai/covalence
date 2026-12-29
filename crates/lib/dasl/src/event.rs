@@ -145,6 +145,23 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for Links<I> {
     }
 }
 
+// DRISL orders map keys by byte length, then lexically, with no duplicates.
+pub(crate) fn map_key<'a>(event: Event<'a>, previous: Option<&str>) -> Result<&'a str, Error> {
+    let Event::String(next) = event else {
+        return MalformedSnafu {
+            message: "map key is not a string",
+        }
+        .fail();
+    };
+    ensure!(
+        previous.is_none_or(|last| (last.len(), last) < (next.len(), next)),
+        MalformedSnafu {
+            message: "map keys are not in DRISL order"
+        }
+    );
+    Ok(next)
+}
+
 enum Frame {
     List(usize, Vec<Value>),
     Map(usize, Vec<(String, Value)>, Option<String>),
@@ -180,20 +197,7 @@ impl Builder {
             }
         );
         if let Some(Frame::Map(_, entries, key @ None)) = self.stack.last_mut() {
-            let Event::String(next) = event else {
-                return MalformedSnafu {
-                    message: "map key is not a string",
-                }
-                .fail();
-            };
-            ensure!(
-                entries
-                    .last()
-                    .is_none_or(|(last, _)| (last.len(), last.as_str()) < (next.len(), next)),
-                MalformedSnafu {
-                    message: "map keys are not in DRISL order"
-                }
-            );
+            let next = map_key(event, entries.last().map(|(last, _)| last.as_str()))?;
             *key = Some(next.to_owned());
             return Ok(());
         }

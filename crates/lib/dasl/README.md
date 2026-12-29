@@ -57,6 +57,9 @@ both decoding and encoding return `Error::TooDeep`.
 - `Value::encode_with_profile` and `Value::encode_to_with_profile` check the
   chosen profile before emitting bytes. `Value::encode` and `Value::encode_to`
   emit canonical BDASL.
+- `Value::visit_with_profile` validates DRISL without constructing a `Value`.
+  The callback receives each value's depth, optional map key and event.
+  Discard partial results if validation fails.
 - `Value::events` lists a value's events in the order `encode` writes them.
   `Event::encode` writes one event.
 - `Builder` checks event structure and builds the value. The byte decoder

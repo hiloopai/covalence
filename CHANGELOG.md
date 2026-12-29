@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust callers can inspect DRISL with `Value::visit_with_profile` without
+  building an owned value. Lake uses it to read published source trees.
+
 ## [0.1.0-dev.24] - 2026-12-29
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.24)

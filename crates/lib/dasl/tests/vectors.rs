@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use covalence_lib_cid::{Bdasl, Cid, CidFormat, Multicodec, Packed32, Packed64, storage};
-use covalence_lib_dasl::{DecodeProfile, Error, Value};
+use covalence_lib_dasl::{DecodeProfile, Error, Event, Value};
 use data_encoding::HEXLOWER;
 use serde_json::{Value as Json, json};
 
@@ -201,6 +201,40 @@ fn dasl_vectors() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(checked, 440);
+}
+
+#[test]
+fn visiting_wire_vectors_matches_owned_decoding() {
+    for vector in vectors(include_str!("vectors/dasl-vectors.jsonl")) {
+        let Some(wire) = field(&vector, "drisl") else {
+            continue;
+        };
+        let bytes = hex(wire);
+        for profile in [
+            DecodeProfile::Lenient,
+            DecodeProfile::Bdasl,
+            DecodeProfile::Strict,
+        ] {
+            let mut events = Vec::new();
+            let visited = Value::visit_with_profile(&bytes, profile, |_, key, event| {
+                if let Some(key) = key {
+                    events.push(Event::String(key));
+                }
+                events.push(event);
+            });
+            match Value::decode_with_profile(&bytes, profile) {
+                Ok(value) => {
+                    visited.unwrap();
+                    assert!(value.events().eq(events), "{profile:?}: {vector}");
+                }
+                Err(error) => assert_eq!(
+                    visited.unwrap_err().to_string(),
+                    error.to_string(),
+                    "{profile:?}: {vector}"
+                ),
+            }
+        }
+    }
 }
 
 #[test]

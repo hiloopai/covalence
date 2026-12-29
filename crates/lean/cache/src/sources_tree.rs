@@ -27,8 +27,8 @@ use std::{
 use covalence_cas_kv::KvCas;
 use covalence_cas_trait::{Cas, Get, Put};
 use covalence_kv_trait::Kv;
-use covalence_lib_cid::{Bdasl, Cid, Codec, HashFn, Packed32};
-use covalence_lib_dasl::Value;
+use covalence_lib_cid::{Bdasl, Cid, Codec, HashFn};
+use covalence_lib_dasl::{DecodeProfile, Event, Value};
 use covalence_lib_data::Bytes;
 
 use crate::{
@@ -338,41 +338,53 @@ fn snapshot_cids(root: &Path, objects: &[String]) -> Result<Vec<Cid>> {
     Ok(parts.into_iter().flatten().collect())
 }
 
-/// The CIDs of a published tree's files.
-/// The paths of a published tree.
-fn tree_paths(cas: &KvCas, tree: &Cid) -> Result<Vec<String>> {
+/// Read just the immediate entries of `files`, validating the entire tree
+/// before returning the count. Other fields can contain their own maps.
+fn visit_files<'a>(bytes: &'a [u8], mut file: impl FnMut(&'a str, Event<'a>)) -> Result<usize> {
+    let mut root_map = false;
+    let mut in_files = false;
+    let mut count = None;
+    Value::visit_with_profile(bytes, DecodeProfile::Lenient, |depth, key, event| {
+        match (depth, key, event) {
+            (0, _, Event::Map(_)) => root_map = true,
+            (1, Some("files"), Event::Map(len)) => {
+                count = Some(len);
+                in_files = true;
+            }
+            (1, _, _) => in_files = false,
+            (2, Some(path), value) if in_files => file(path, value),
+            _ => {}
+        }
+    })
+    .map_err(dasl_error("decode tree"))?;
+    if !root_map {
+        return Err(invalid("a published tree is not a map"));
+    }
+    count.ok_or_else(|| invalid("a published tree has no files"))
+}
+
+fn tree_count(cas: &KvCas, tree: &Cid) -> Result<usize> {
     let Some(bytes) = cas.get(tree).map_err(cas_error("read published tree"))? else {
         return Err(invalid("a source record names a missing tree"));
     };
-    let Value::Map(mut fields) = Value::decode(&bytes).map_err(dasl_error("decode tree"))? else {
-        return Err(invalid("a published tree is not a map"));
-    };
-    let Some(Value::Map(files)) = fields.remove("files") else {
-        return Err(invalid("a published tree has no files"));
-    };
-    Ok(files.into_keys().collect())
+    visit_files(&bytes, |_, _| {})
 }
 
+/// The CIDs of a published tree's files.
 fn tree_cids(cas: &KvCas, tree: &Cid) -> Result<BTreeSet<Cid>> {
     let Some(bytes) = cas.get(tree).map_err(cas_error("read published tree"))? else {
         return Ok(BTreeSet::new());
     };
-    let Value::Map(mut fields) = Value::decode(&bytes).map_err(dasl_error("decode tree"))? else {
-        return Err(invalid("a published tree is not a map"));
-    };
-    let Some(Value::Map(files)) = fields.remove("files") else {
-        return Err(invalid("a published tree has no files"));
-    };
-    files
-        .into_values()
-        .map(|value| match value {
-            Value::Link(cid) => cid.cast::<Packed32>().map_err(|source| Error::Cid {
-                operation: "read a published tree".into(),
-                source,
-            }),
-            _ => Err(invalid("a published tree links something else")),
-        })
-        .collect()
+    let mut links = Vec::<Cid>::new();
+    let count = visit_files(&bytes, |_, value| {
+        if let Event::Link(cid) = value {
+            links.push(cid.into());
+        }
+    })?;
+    if links.len() != count {
+        return Err(invalid("a published tree links something else"));
+    }
+    Ok(links.into_iter().collect())
 }
 
 /// The tree of the nearest of `commits` with a published record.
@@ -630,7 +642,7 @@ pub(crate) fn publish(
             commit: commit.to_owned(),
             record: record_cid.to_string(),
             tree: tree.to_string(),
-            files: tree_paths(&cas, &tree)?.len(),
+            files: tree_count(&cas, &tree)?,
             uploaded: 0,
         });
     }
@@ -937,7 +949,63 @@ mod tests {
         let (tree, targets) = record(&cas, &pointer).unwrap();
         assert_eq!(targets, ["Demo"]);
         let tree: Cid = tree.cast().unwrap();
-        assert_eq!(tree_paths(&cas, &tree).unwrap(), ["A.lean"]);
+        let bytes = cas.get(&tree).unwrap().unwrap();
+        let mut paths = Vec::new();
+        visit_files(&bytes, |path, _| paths.push(path)).unwrap();
+        assert_eq!(paths, ["A.lean"]);
+    }
+
+    #[test]
+    fn tree_projections_validate_all_fields_but_use_only_direct_file_entries() {
+        let kv = covalence_kv_memory::MemoryKv::default().into_dyn();
+        let cas = KvCas::new(kv.clone());
+        let store = |value: Value| Put::<Cid>::put(&cas, value.encode().unwrap().into()).unwrap();
+        let cid = Cid::<Bdasl>::of(Codec::Raw, HashFn::Blake3, b"source");
+        let other = Cid::<Bdasl>::of(Codec::Raw, HashFn::Sha256, b"other");
+        let map = |value| Value::Map(BTreeMap::from([("a".into(), value)]));
+        let tree = |files| {
+            Value::Map(BTreeMap::from([
+                ("metadata".into(), map(Value::Link(other))),
+                ("x".into(), map(Value::Link(other))),
+                ("files".into(), files),
+            ]))
+        };
+        let id = store(tree(Value::Map(BTreeMap::from([
+            ("A.lean".into(), Value::Link(cid)),
+            ("B.lean".into(), Value::Link(cid)),
+        ]))));
+        assert_eq!(tree_count(&cas, &id).unwrap(), 2);
+        assert_eq!(tree_cids(&cas, &id).unwrap(), BTreeSet::from([cid.into()]));
+
+        // As before, counting paths doesn't require links, but reusing a
+        // parent's CIDs does. A nested link isn't a file link.
+        let nested = store(tree(map(map(Value::Link(other)))));
+        assert_eq!(tree_count(&cas, &nested).unwrap(), 1);
+        assert!(tree_cids(&cas, &nested).is_err());
+        for malformed in [Value::Null, map(Value::Null), tree(Value::List(vec![]))] {
+            let id = store(malformed);
+            assert!(tree_count(&cas, &id).is_err());
+            assert!(tree_cids(&cas, &id).is_err());
+        }
+        // An ignored sibling with a truncated link must still invalidate the tree.
+        let mut bytes = tree(map(Value::Link(cid))).encode().unwrap();
+        bytes.pop();
+        let broken = Put::<Cid>::put(&cas, bytes.into()).unwrap();
+        assert!(tree_count(&cas, &broken).is_err());
+        assert!(tree_cids(&cas, &broken).is_err());
+
+        // Valid DRISL under the wrong CAS key is not a hit either.
+        let replacement = tree(Value::Map(BTreeMap::new())).encode().unwrap();
+        kv.put(
+            cas.key(&id.raw_blake3().unwrap()).as_bytes(),
+            replacement.into(),
+        )
+        .unwrap();
+        assert!(tree_count(&cas, &id).is_err());
+        assert!(tree_cids(&cas, &id).is_err());
+        let absent = Cid::from(covalence_lib_cid::Blake3::of(b"absent"));
+        assert!(tree_count(&cas, &absent).is_err());
+        assert!(tree_cids(&cas, &absent).unwrap().is_empty());
     }
 
     #[test]

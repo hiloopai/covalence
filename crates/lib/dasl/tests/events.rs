@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use covalence_lib_cid::{Bdasl, Cid, Codec, HashFn};
-use covalence_lib_dasl::{Builder, Error, Event, Links, MAX_DEPTH, Value};
+use covalence_lib_dasl::{Builder, DecodeProfile, Error, Event, Links, MAX_DEPTH, Value};
 
 fn build<'a>(events: impl IntoIterator<Item = Event<'a>>) -> Result<Value, Error> {
     let mut builder = Builder::default();
@@ -117,4 +117,35 @@ fn links_from_events() {
         Event::Link(cids[2]),
     ];
     assert!(Links::new(events).eq([cids[2], cids[0], cids[2]]));
+}
+
+#[test]
+fn visiting_tracks_depth_and_keys_across_nested_containers() {
+    let bytes = b"\xa2\x61a\x82\xa1\x61k\x80\xf6\x62bb\xa0";
+    let mut visited = Vec::new();
+    Value::visit_with_profile(bytes, DecodeProfile::Strict, |depth, key, value| {
+        visited.push((depth, key, value));
+    })
+    .unwrap();
+    assert_eq!(
+        visited,
+        [
+            (0, None, Event::Map(2)),
+            (1, Some("a"), Event::List(2)),
+            (2, None, Event::Map(1)),
+            (3, Some("k"), Event::List(0)),
+            (2, None, Event::Null),
+            (1, Some("bb"), Event::Map(0)),
+        ]
+    );
+    let validate =
+        |input: &[u8]| Value::visit_with_profile(input, DecodeProfile::Strict, |_, _, _| {});
+    for end in 0..bytes.len() {
+        assert!(validate(&bytes[..end]).is_err());
+    }
+    let mut deep = vec![0x81; MAX_DEPTH];
+    deep.push(0xf6);
+    validate(&deep).unwrap();
+    deep[MAX_DEPTH] = 0xa0;
+    assert!(matches!(validate(&deep), Err(Error::TooDeep)));
 }

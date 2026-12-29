@@ -5,7 +5,10 @@ use std::io::{self, Write};
 use covalence_lib_cid::{Bdasl, Cid};
 use covalence_lib_error::snafu::{OptionExt, ensure};
 
-use crate::{Error, FloatSnafu, MalformedSnafu, event::Event};
+use crate::{
+    DecodeProfile, Error, FloatSnafu, MAX_DEPTH, MalformedSnafu, TooDeepSnafu, Value,
+    event::{Event, map_key},
+};
 
 const CID_TAG: u64 = 42;
 
@@ -55,7 +58,75 @@ fn head<W: Write>(out: &mut W, major: u8, argument: u64) -> io::Result<()> {
     }
 }
 
-/// Reads minimal DRISL heads as events. Map key order is checked by the builder.
+impl Value {
+    /// Validate one DRISL value, visiting its parts without building an owned tree.
+    ///
+    /// `visit` receives the depth (zero at the root), the map key if this is a
+    /// map entry, and the value's event. Containers precede their children.
+    /// Keys are not separate events. Only use results after this returns `Ok`:
+    /// a later error can invalidate a prefix already visited.
+    ///
+    /// The wire rules are those of [`Value::decode_with_profile`].
+    pub fn visit_with_profile<'a>(
+        bytes: &'a [u8],
+        profile: DecodeProfile,
+        mut visit: impl FnMut(usize, Option<&'a str>, Event<'a>),
+    ) -> Result<(), Error> {
+        struct Container<'a> {
+            remaining: usize,
+            map: bool,
+            previous: Option<&'a str>,
+        }
+        // A single root slot. Count entries, not events: map lengths need no
+        // doubling and no allocation depends on an untrusted container size.
+        let mut stack = vec![Container {
+            remaining: 1,
+            map: false,
+            previous: None,
+        }];
+        let mut reader = Reader::new(bytes);
+        while let Some(item) = reader.next() {
+            let mut event = item?;
+            let Some(parent) = stack.last_mut() else {
+                return malformed("more than one value");
+            };
+            if parent.map {
+                parent.previous = Some(map_key(event, parent.previous)?);
+                event = reader.next().context(MalformedSnafu {
+                    message: "value is incomplete",
+                })??;
+            }
+            parent.remaining -= 1;
+            let key = parent.previous;
+            let depth = stack.len() - 1;
+            match event {
+                Event::Map(remaining) | Event::List(remaining) => {
+                    ensure!(depth < MAX_DEPTH, TooDeepSnafu);
+                    stack.push(Container {
+                        remaining,
+                        map: matches!(event, Event::Map(_)),
+                        previous: None,
+                    });
+                }
+                Event::Link(cid) => profile.check_link(cid)?,
+                _ => {}
+            }
+            visit(depth, key, event);
+            while stack.last().is_some_and(|frame| frame.remaining == 0) {
+                stack.pop();
+            }
+        }
+        ensure!(
+            stack.is_empty(),
+            MalformedSnafu {
+                message: "value is incomplete"
+            }
+        );
+        Ok(())
+    }
+}
+
+/// Reads minimal DRISL heads as events. Callers check map key order.
 pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
