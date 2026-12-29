@@ -137,16 +137,15 @@ fn traced(
         for trace in crate::project::files(build, "trace")? {
             let written = fs::metadata(&trace)
                 .and_then(|trace| trace.modified())
-                .operation(format!("read {}", trace.display()))?;
+                .map_err(|source| Error::Io {
+                    operation: format!("read {}", trace.display()),
+                    source,
+                })?;
             if since.is_some_and(|since| written < since) {
                 continue;
             }
-            let bytes = fs::read(&trace).operation(format!("read {}", trace.display()))?;
-            // Old trace stubs name no input.
-            let Some(input) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|trace| trace["depHash"].as_str().map(str::to_owned))
-                .filter(|input| mapping::hex(input, 16))
+            let Some(input) =
+                crate::modules::trace::input(&trace)?.filter(|input| mapping::hex(input, 16))
             else {
                 continue;
             };
@@ -1323,6 +1322,39 @@ mod tests {
             .unwrap();
         }
         (root, vec![("demo".to_owned(), build)])
+    }
+
+    #[test]
+    fn both_trace_scans_skip_stubs_but_fail_on_read_errors() {
+        let input = "0123456789abcdef";
+        let (_dir, builds) = checkout(&[input, "not hex"]);
+        let build = &builds[0].1;
+        let lib = build.join("lib/lean");
+        fs::write(
+            lib.join("Stub.trace"),
+            r#"{"depHash":"1111111111111111","log":["#,
+        )
+        .unwrap();
+        assert_eq!(
+            traced(&builds, None).unwrap(),
+            BTreeSet::from([("demo".into(), input.into())])
+        );
+        let index = || crate::modules::Index::traced(build, |_| true);
+        assert_eq!(
+            index().unwrap().modules,
+            BTreeMap::from([
+                ("Demo.M0".into(), input.into()),
+                ("Demo.M1".into(), "not hex".into())
+            ])
+        );
+
+        let broken = lib.join("Broken.trace");
+        std::os::unix::fs::symlink("missing", &broken).unwrap();
+        for error in [traced(&builds, None).unwrap_err(), index().err().unwrap()] {
+            assert!(
+                matches!(error, Error::Io { operation, .. } if operation == format!("read {}", broken.display()))
+            );
+        }
     }
 
     #[test]

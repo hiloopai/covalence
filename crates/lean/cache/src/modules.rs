@@ -30,6 +30,8 @@ use crate::{
     project::{Package, Project, Source},
 };
 
+pub(crate) mod trace;
+
 /// A package revision's modules, by name, and the input each had.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
@@ -61,15 +63,10 @@ impl Index {
                 let Some(name) = Self::trace_name(build, &trace) else {
                     continue;
                 };
-                let bytes = fs::read(&trace).operation(format!("read {}", trace.display()))?;
-                // Traces of other files, such as old stubs, name no input.
-                let Ok(trace) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                if let Some(input) = trace["depHash"].as_str()
-                    && contains(input)
+                if let Some(input) = trace::input(&trace)?
+                    && contains(&input)
                 {
-                    modules.insert(name, input.to_owned());
+                    modules.insert(name, input);
                 }
             }
         }
@@ -701,12 +698,7 @@ pub(crate) fn pooled_mapping(
     let build = project.root.join(&package.dir).join(".lake/build");
     let mut rows = BTreeMap::new();
     for trace in crate::project::files(&build, "trace")? {
-        let bytes = fs::read(&trace).operation(format!("read {}", trace.display()))?;
-        // Old trace stubs name no input.
-        let Some(input) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|trace| trace["depHash"].as_str().map(str::to_owned))
-        else {
+        let Some(input) = trace::input(&trace)? else {
             continue;
         };
         let Some(entry) = entries.get(&input) else {
