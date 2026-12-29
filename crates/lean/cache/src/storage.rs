@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -366,9 +366,8 @@ pub(crate) fn nearest(
         .find_map(|(commit, root)| root.map(|root| (commit, root))))
 }
 
-/// The CID of each file, hashed in parallel.
 /// Each artifact name the entries give, with its CID.
-fn cids<'a>(entries: impl Iterator<Item = &'a Entry>) -> BTreeMap<String, Sha256> {
+fn cids<'a>(entries: impl Iterator<Item = &'a Entry>) -> HashMap<String, Sha256> {
     entries
         .flat_map(|entry| {
             entry
@@ -379,14 +378,14 @@ fn cids<'a>(entries: impl Iterator<Item = &'a Entry>) -> BTreeMap<String, Sha256
         .collect()
 }
 
-fn hash_files(files: &[(String, std::path::PathBuf)]) -> Result<BTreeMap<String, (Sha256, u64)>> {
-    Ok(files
-        .iter()
-        .map(|(name, _)| name.clone())
-        .zip(parallel(files, |_, (name, path)| {
-            blobs::hash_artifact(name, path)
-        })?)
-        .collect())
+/// Queue each new file once in name order, building paths only as needed.
+fn hash_files(directory: &Path, mut names: Vec<&str>) -> Result<HashMap<String, Sha256>> {
+    names.sort_unstable();
+    names.dedup();
+    let hashes = parallel(&names, |_, name| {
+        blobs::hash_artifact(name, &directory.join(name)).map(|(cid, _)| cid)
+    })?;
+    Ok(names.into_iter().map(str::to_owned).zip(hashes).collect())
 }
 
 /// The entries of a Lake mapping, with each artifact's CID, from files in
@@ -397,37 +396,41 @@ fn mapped_entries(
     mapping_path: &Path,
     directory: &Path,
     complete: bool,
-    known: &BTreeMap<String, Sha256>,
+    known: &HashMap<String, Sha256>,
 ) -> Result<BTreeMap<String, Entry>> {
     let rows = mapping::rows(mapping_path)?;
-    let mut present = BTreeSet::new();
-    let mut files = BTreeMap::new();
+    // A complete mapping fails at the first missing file. Only an upstream
+    // snapshot needs to remember which known artifacts were actually there.
+    let mut present = HashSet::new();
+    let mut files = Vec::new();
     for (_, names) in rows.values() {
         for name in names {
             let path = directory.join(name);
-            if path.is_file() {
-                present.insert(name.clone());
-                if !known.contains_key(name) {
-                    files.insert(name.clone(), path);
+            if !path.is_file() {
+                if complete {
+                    return Err(invalid(format!("artifact {} is missing", path.display())));
                 }
-            } else if complete {
-                return Err(invalid(format!("artifact {} is missing", path.display())));
+            } else if let Some((key, _)) = known.get_key_value(name) {
+                if !complete {
+                    present.insert(key);
+                }
+            } else {
+                files.push(name.as_str());
             }
         }
     }
-    let files = files.into_iter().collect::<Vec<_>>();
-    let hashes = hash_files(&files)?;
+    let hashes = hash_files(directory, files)?;
     Ok(rows
         .into_iter()
         .filter_map(|(input, (output, names))| {
             let artifacts = names
-                .iter()
+                .into_iter()
                 .map(|name| {
                     let cid = known
-                        .get(name)
-                        .filter(|_| present.contains(name))
-                        .or_else(|| hashes.get(name).map(|(cid, _)| cid))?;
-                    Some((name.clone(), *cid))
+                        .get(&name)
+                        .filter(|_| complete || present.contains(&name))
+                        .or_else(|| hashes.get(&name))?;
+                    Some((name, *cid))
                 })
                 .collect::<Option<BTreeMap<_, _>>>()?;
             Some((input, Entry { output, artifacts }))
@@ -483,20 +486,31 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         Source::Git { commit, .. } => commit.clone(),
     };
     let key = project.revision_key(scope, package, &commit)?;
-    let (parent, mut entries) = match &package.source {
+    let parent = match &package.source {
+        Source::Repository => nearest(kv, project, scope, package, &project.ancestors()?)?,
+        Source::Git { .. } => pointer(kv, &key)?.map(|root| (commit.clone(), root)),
+    };
+    let (parent_map, parent_entries) = match &parent {
+        Some((_, root)) => {
+            pool::copy_nodes(remote, &*local.nodes(), *root)?;
+            let map = LexiconTree::open(local.nodes(), *root);
+            let entries = pool::entries(&map)?;
+            (Some(map), entries)
+        }
+        None => (None, BTreeMap::new()),
+    };
+    // Only the published parent supplies known CIDs. A repository replaces
+    // its rows, while publishers of a Git pin contribute to the same map.
+    let (mut entries, known) = match &package.source {
         Source::Repository => (
-            nearest(kv, project, scope, package, &project.ancestors()?)?,
             BTreeMap::new(),
+            parent_entries
+                .into_values()
+                .flat_map(|entry| entry.artifacts)
+                .collect(),
         ),
         Source::Git { .. } => {
-            // Publishers of one pin record different closures; the pool keeps
-            // their union, this publisher's outputs winning.
-            let existing = pointer(kv, &key)?;
-            let mut upstream = BTreeMap::new();
-            if let Some(root) = existing {
-                pool::copy_nodes(remote, &*local.nodes(), root)?;
-                upstream = pool::entries(&LexiconTree::open(local.nodes(), root))?;
-            }
+            let mut upstream = parent_entries;
             let known = cids(upstream.values());
             // Fold in the upstream snapshots Lake fetched for this package, so
             // the pool covers at least what upstream does. Upstream services
@@ -511,21 +525,8 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
                     upstream.extend(mapped_entries(&path, artifacts, false, &known)?);
                 }
             }
-            (existing.map(|root| (commit.clone(), root)), upstream)
+            (upstream, known)
         }
-    };
-    let parent_map = match &parent {
-        Some((_, root)) => {
-            pool::copy_nodes(remote, &*local.nodes(), *root)?;
-            Some(LexiconTree::open(local.nodes(), *root))
-        }
-        None => None,
-    };
-    // Hashing every artifact took 177 s of erebor's 187 s publish, which
-    // changed 4 of its 6,970 entries.
-    let known = match &parent_map {
-        Some(map) => cids(pool::entries(map)?.values()),
-        None => BTreeMap::new(),
     };
     entries.extend(mapped_entries(
         &project.mapping(&package.name),
@@ -770,7 +771,7 @@ mod tests {
         .unwrap();
         // A CID the file's bytes do not have: kept, so the file is not read.
         let (other, _) = blobs::hash_file(&mapping).unwrap();
-        let known = BTreeMap::from([("00000000000000a1.olean".to_owned(), other)]);
+        let known = HashMap::from([("00000000000000a1.olean".to_owned(), other)]);
         let entries = mapped_entries(&mapping, &artifacts, true, &known).unwrap();
         assert_eq!(
             entries["000000000000000a"].artifacts["00000000000000a1.olean"],
@@ -783,6 +784,48 @@ mod tests {
         );
         fs::remove_file(artifacts.join("00000000000000a1.olean")).unwrap();
         assert!(mapped_entries(&mapping, &artifacts, true, &known).is_err());
+        let partial = mapped_entries(&mapping, &artifacts, false, &known).unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial["000000000000000b"], entries["000000000000000b"]);
+    }
+
+    #[test]
+    fn a_partial_mapping_checks_shared_files_even_in_incomplete_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path();
+        let mapping = artifacts.join("demo.jsonl");
+        let known = HashMap::from([("0000000000000001.art".to_owned(), Sha256::of(b"known"))]);
+        let name = format!("{:016x}.olean", crate::lake_hash::of(b"shared"));
+        fs::write(artifacts.join(&name), b"shared").unwrap();
+        fs::write(artifacts.join("0000000000000001.art"), b"known").unwrap();
+        fs::write(
+            &mapping,
+            format!(
+                r#""2026-03-17"
+["000000000000000a",[1,"{name}"]]
+["000000000000000b",[2,"{name}",3]]
+["000000000000000c","{name}"]
+"#
+            ),
+        )
+        .unwrap();
+        let entries = mapped_entries(&mapping, artifacts, false, &known).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries["000000000000000a"].artifacts["0000000000000001.art"],
+            Sha256::of(b"known")
+        );
+        for input in ["000000000000000a", "000000000000000c"] {
+            assert_eq!(entries[input].artifacts[&name], Sha256::of(b"shared"));
+        }
+        // Even an artifact named only by an incomplete row must check out.
+        fs::write(artifacts.join("0000000000000003.art"), b"wrong").unwrap();
+        let error = mapped_entries(&mapping, artifacts, false, &known).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("0000000000000003.art holds other bytes")
+        );
     }
 
     #[test]
