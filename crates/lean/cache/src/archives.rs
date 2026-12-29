@@ -14,7 +14,7 @@
 //! `Lake/Config/Cache.lean`, `downloadArtifacts`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs, io,
     path::Path,
     sync::{Arc, Mutex, mpsc},
@@ -104,6 +104,50 @@ fn transfer_jobs<'a>(directory: &Directory, jobs: Vec<Job<'a>>) -> Result<Vec<Jo
     Ok(pending)
 }
 
+type ArchiveInputs<'a> = BTreeMap<&'a Sha256, Vec<&'a str>>;
+
+fn plan(entries: &BTreeMap<String, Entry>) -> (Vec<Job<'_>>, ArchiveInputs<'_>) {
+    let mut files = Vec::new();
+    let mut inputs = ArchiveInputs::new();
+    let mut previous = None;
+    for (input, entry) in entries {
+        if let Some((_, cid)) = archive(entry) {
+            inputs.entry(cid).or_default().push(input);
+        } else if previous != Some(&entry.artifacts) {
+            // Several inputs can produce the same set of files. Collapse
+            // runs before sorting, but never skip an archive input.
+            previous = Some(&entry.artifacts);
+            files.extend(&entry.artifacts);
+        }
+    }
+
+    // A large restore names hundreds of thousands of files in input-hash
+    // order. Sort compact prefixes instead of probing a tree of scattered
+    // names for every link. Resolve ties by the full (name, CID) pair:
+    // only exact repeats may be dropped.
+    let prefix = |(name, _): &(&String, &Sha256)| {
+        let mut bytes = [0; 8];
+        let len = name.len().min(bytes.len());
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        u64::from_be_bytes(bytes)
+    };
+    files.sort_by_cached_key(prefix);
+    for run in files.chunk_by_mut(|a, b| prefix(a) == prefix(b)) {
+        run.sort_unstable();
+    }
+    files.dedup();
+
+    // Each archive needs one job but must check all of its inputs. Keep
+    // the original order: archives by CID, then files by name and CID.
+    let jobs = inputs
+        .keys()
+        .copied()
+        .map(Job::Archive)
+        .chain(files.into_iter().map(|(name, cid)| Job::File(name, cid)))
+        .collect();
+    (jobs, inputs)
+}
+
 /// Places every artifact `entries` name in `artifacts`, and returns Lake's
 /// output descriptor for each entry, by input hash: for an archive, the
 /// outputs its trace names; else the entry's own.
@@ -117,23 +161,7 @@ pub(crate) fn install(
     entries: &BTreeMap<String, Entry>,
 ) -> Result<BTreeMap<String, String>> {
     let started = Instant::now();
-    let mut jobs = BTreeSet::new();
-    let mut inputs = BTreeMap::<_, Vec<_>>::new();
-    for (input, entry) in entries {
-        match archive(entry) {
-            Some((_, cid)) => {
-                jobs.insert(Job::Archive(cid));
-                inputs.entry(cid).or_default().push(input.as_str());
-            }
-            None => jobs.extend(
-                entry
-                    .artifacts
-                    .iter()
-                    .map(|(name, cid)| Job::File(name.as_str(), cid)),
-            ),
-        }
-    }
-    let jobs: Vec<_> = jobs.into_iter().collect();
+    let (jobs, inputs) = plan(entries);
     if !jobs.is_empty() {
         fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
     }
@@ -684,6 +712,54 @@ mod tests {
         let rows = install(&blobs, artifacts.path(), &entries).unwrap();
         assert!(rows.keys().eq(entries.keys()));
         assert_eq!(fs::read(target).unwrap(), code);
+    }
+
+    #[test]
+    fn plan_keeps_full_file_identities_and_all_archive_inputs() {
+        let a = Sha256::of(b"a");
+        let b = Sha256::of(b"b");
+        let shared = "0123456789abcdef.olean";
+        let other = "0123456789abcdef.olean.private";
+        let rows = [
+            (other, a),
+            ("ffffffffffffffff.ltar", b),
+            (shared, b),
+            ("0123456700000000.ir", a),
+            (shared, a),
+            ("0000000000000000.ltar", a),
+            (other, a),
+            ("aaaaaaaaaaaaaaaa.ltar", b),
+            ("ff00000000000000.c", b),
+            ("ff00000000000000.c", b),
+            ("ff00000000000000.c", a),
+        ];
+        let entries = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, cid))| {
+                (
+                    format!("{i:016x}"),
+                    Entry {
+                        output: format!("\"{name}\""),
+                        artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+                    },
+                )
+            })
+            .collect();
+        let expected: std::collections::BTreeSet<_> = rows
+            .iter()
+            .map(|(name, cid)| {
+                if name.ends_with(".ltar") {
+                    Job::Archive(cid)
+                } else {
+                    Job::File(name, cid)
+                }
+            })
+            .collect();
+        let (jobs, inputs) = plan(&entries);
+        assert!(jobs.into_iter().eq(expected));
+        assert_eq!(inputs[&a], ["0000000000000005"]);
+        assert_eq!(inputs[&b], ["0000000000000001", "0000000000000007"]);
     }
 
     #[test]
