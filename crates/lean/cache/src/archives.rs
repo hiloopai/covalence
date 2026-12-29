@@ -31,8 +31,9 @@ use crate::{
     storage,
 };
 
-// A directory pool has no bucket round trips to hide. Its workers contend
-// on the artifact directory and each can hold a whole decoded Lean module.
+// Both directory-pool installs and expansion of already downloaded archives
+// contend on one artifact directory, with a decoded module per worker.
+// Neither needs extra workers to hide bucket latency.
 const DIRECTORY_WORKERS: usize = 8;
 
 /// The archive an entry's output is, if it is only one: its name in Lake's
@@ -164,10 +165,7 @@ pub(crate) fn expand(
         }
     }
     let archives: Vec<_> = inputs.keys().copied().collect();
-    // These archives are already on disk. Use the regular worker limit, not
-    // the wider download pool: each worker holds a decoded module while
-    // installing its files into the same directory.
-    let descriptors = storage::parallel(&archives, |_, name| {
+    let descriptors = storage::parallel_with(DIRECTORY_WORKERS, &archives, |_, name| {
         let path = artifacts.join(name);
         let bytes = fs::read(&path).operation(format!("read {}", path.display()))?;
         place(artifacts, &bytes, name, &inputs[name])
@@ -508,7 +506,7 @@ mod tests {
         let artifacts = tempfile::tempdir().unwrap();
         let mut rows = BTreeMap::new();
         // Different inputs, all producing the same files.
-        let last = storage::WORKERS as u64;
+        let last = (2 * DIRECTORY_WORKERS) as u64;
         for input in 0..=last {
             let name = format!("{input:016x}.ltar");
             fs::write(artifacts.path().join(&name), retained_fixture(input)).unwrap();
@@ -517,16 +515,30 @@ mod tests {
         let expanded = expand(artifacts.path(), &rows).unwrap();
         assert!(expanded.keys().eq(rows.keys()));
 
+        let expected = fixture_outputs();
+        for output in expanded.values() {
+            assert_eq!(serde_json::from_str::<Value>(output).unwrap(), expected);
+        }
         let path = artifacts.path().join(format!("{last:016x}.ltar"));
         let mut damaged = retained_fixture(last);
         damaged.pop();
         fs::write(&path, damaged).unwrap();
+        let warm = listing(artifacts.path());
         assert!(matches!(
             expand(artifacts.path(), &rows),
             Err(Error::Archive { .. })
         ));
+        assert_eq!(listing(artifacts.path()), warm);
+
+        // Retry with one shared output missing. Competing workers must
+        // publish the same complete file and leave it read-only.
         fs::write(path, retained_fixture(last)).unwrap();
+        let file = artifacts.path().join(expected["o"][0].as_str().unwrap());
+        let original = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
         assert_eq!(expand(artifacts.path(), &rows).unwrap(), expanded);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(file.metadata().unwrap().permissions().readonly());
     }
 
     #[test]
