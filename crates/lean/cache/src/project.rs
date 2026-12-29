@@ -762,22 +762,46 @@ fn check_archive_rows(
     traced: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     artifacts: &Path,
 ) -> Result<bool> {
-    let (mut replaced, mut dropped) = (0, 0);
-    for (input, expected) in traced {
-        let Some(archive) = rows
-            .get(&input)
-            .and_then(|output| serde_json::from_str::<String>(output).ok())
-            .filter(|name| name.ends_with(".ltar"))
-        else {
-            continue;
-        };
-        let held = fs::read(artifacts.join(&archive))
+    // Checking one archive decodes the entire module, including all three
+    // olean parts. Bound the number in memory independently of transfer I/O.
+    const CHECK_WORKERS: usize = 4;
+    struct Check {
+        input: String,
+        archive: String,
+        expected: serde_json::Map<String, serde_json::Value>,
+    }
+    let checks: Vec<_> = traced
+        .into_iter()
+        .filter_map(|(input, expected)| {
+            let archive = serde_json::from_str::<String>(rows.get(&input)?).ok()?;
+            archive.ends_with(".ltar").then_some(Check {
+                input,
+                archive,
+                expected,
+            })
+        })
+        .collect();
+    let matches = |check: &Check| {
+        fs::read(artifacts.join(&check.archive))
             .ok()
-            .and_then(|bytes| crate::archives::outputs(&bytes, &archive).ok());
-        if held.as_ref() == Some(&expected) {
+            .and_then(|bytes| crate::archives::outputs(&bytes, &check.archive).ok())
+            .is_some_and(|held| held == check.expected)
+    };
+    // Small recordings do not amortize a pool per package on busy hosts.
+    let verified = if checks.len() < 64 {
+        checks.iter().map(matches).collect()
+    } else {
+        crate::storage::parallel_with(CHECK_WORKERS, &checks, |_, check| Ok(matches(check)))?
+    };
+
+    // Apply repairs in input order, including validation of substitutes.
+    let (mut replaced, mut dropped) = (0, 0);
+    for (check, valid) in checks.into_iter().zip(verified) {
+        if valid {
             continue;
         }
-        let expected = serde_json::Value::Object(expected);
+        let input = check.input;
+        let expected = serde_json::Value::Object(check.expected);
         if mapping::names(&expected)?
             .iter()
             .all(|name| artifacts.join(name).is_file())
@@ -960,6 +984,32 @@ mod tests {
         assert_eq!(index.modules.len(), 2);
         assert!(!index.modules.contains_key("C"));
         assert!(!index.modules.contains_key("D"));
+    }
+
+    #[test]
+    fn checking_archives_in_parallel_rejects_corruption_after_a_matching_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = "cd9cef913c0321f4.ltar";
+        let bytes = include_bytes!("../tests/fixtures/cd9cef913c0321f4.ltar");
+        let expected = crate::archives::outputs(bytes, archive).unwrap();
+        fs::write(dir.path().join(archive), bytes).unwrap();
+        let damaged = "0000000000000001.ltar";
+        fs::write(dir.path().join(damaged), &bytes[..bytes.len() - 1]).unwrap();
+
+        // Both files name the same outputs. None of the substitutes exist,
+        // so only rows pointing at a fully decodable archive may survive.
+        let mut rows = BTreeMap::new();
+        let mut traced = BTreeMap::new();
+        for i in 0..67 {
+            let input = format!("{i:016x}");
+            let name = if i % 3 == 0 { damaged } else { archive };
+            rows.insert(input.clone(), format!(r#""{name}""#));
+            traced.insert(input, expected.clone());
+        }
+        assert!(check_archive_rows(&mut rows, traced, dir.path()).unwrap());
+        for i in 0..67 {
+            assert_eq!(rows.contains_key(&format!("{i:016x}")), i % 3 != 0);
+        }
     }
 
     #[test]
