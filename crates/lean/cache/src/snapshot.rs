@@ -442,7 +442,16 @@ fn materialize<S: Borrow<str>>(
     let mut reader =
         lake_hash::Checking::new(file.take(artifact.bytes.saturating_add(1)), artifact.bytes);
     let mut hashing = blobs::Hashing::new(io::sink());
-    io::copy(&mut reader, &mut hashing).operation("hash Lake artifact")?;
+    // Batch reads of large local hits. Keep the extra-byte limit inside
+    // the buffer so read-ahead cannot go past the length probe.
+    const BLOCK_BYTES: usize = 64 * 1024;
+    if artifact.bytes > BLOCK_BYTES as u64 {
+        let mut buffered = io::BufReader::with_capacity(BLOCK_BYTES, &mut reader);
+        io::copy(&mut buffered, &mut hashing)
+    } else {
+        io::copy(&mut reader, &mut hashing)
+    }
+    .operation("hash Lake artifact")?;
     let (_, digest, len) = hashing.finish();
     if len != artifact.bytes {
         return Err(invalid(format!(
@@ -1305,7 +1314,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let blobs = pool::blobs(MemoryKv::default().into_dyn(), "a/b").unwrap();
         let staging = outputs::Staging::plain(tmp.path().to_owned(), blobs);
-        for size in [0, 8192, 128 * 1024] {
+        for size in [0, 8192, 65_536, 65_537, 128 * 1024, 128 * 1024 + 3] {
             let mut bytes = vec![42; size];
             let name = format!("{:016x}.art", lake_hash::of(&bytes));
             let path = tmp.path().join(&name);
@@ -1328,6 +1337,37 @@ mod tests {
                 assert!(place().is_err());
             }
         }
+    }
+
+    #[test]
+    fn local_snapshot_checks_both_hashes_through_the_last_partial_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = pool::blobs(MemoryKv::default().into_dyn(), "a/b").unwrap();
+        let staging = outputs::Staging::plain(tmp.path().to_owned(), blobs);
+        let mut bytes = vec![42; 128 * 1024 + 1];
+        let name = format!("{:016x}.art", lake_hash::of(&bytes));
+        let path = tmp.path().join(&name);
+        let mut artifact = Artifact {
+            cid: Sha256::of(&bytes).to_string(),
+            bytes: bytes.len() as u64,
+        };
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let error = materialize(&staging, tmp.path(), &name, &artifact)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Lake hash"));
+
+        // Correct Lake name and length, but the snapshot addresses other bytes.
+        artifact.cid = Sha256::of(&bytes).to_string();
+        bytes[last] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let error = materialize(&staging, tmp.path(), &name, &artifact)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("does not match snapshot"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]
