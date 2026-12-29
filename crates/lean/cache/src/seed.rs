@@ -864,6 +864,9 @@ impl Staged {
         } else {
             Vec::new()
         };
+        // Unlike the tar stream, the directory walk groups sibling files.
+        // Prepare each package once, but install each record atomically.
+        let mut last_package = None;
         for from in &outputs {
             let relative = from
                 .strip_prefix(&source)
@@ -875,8 +878,11 @@ impl Staged {
                 return Err(invalid("seed output file outside a package"));
             };
             let to = cache.join("outputs").join(relative);
-            if let Some(parent) = to.parent() {
+            if last_package != Some(package)
+                && let Some(parent) = to.parent()
+            {
                 fs::create_dir_all(parent).operation("create Lake cache directory")?;
+                last_package = Some(package);
             }
             if self.replace_outputs {
                 fs::rename(from, &to).operation("install seed file")?;
@@ -1159,12 +1165,18 @@ mod tests {
             .unwrap()
             .unwrap();
         let staged = remote.fetch(&*kv, SCOPE, REPOSITORY, host.path()).unwrap();
+        // A second package needs its own directory, even for the same input.
+        let other = "outputs/q/00000000000000aa.json";
+        fs::create_dir_all(staged.directory.path().join("outputs/q")).unwrap();
+        fs::write(staged.directory.path().join(other), b"other").unwrap();
         // A local record appeared during the download. Do not replace it
         // or tell the map installer that the seed supplied this input.
         fs::create_dir_all(host.path().join("outputs/p")).unwrap();
         fs::write(host.path().join(OUTPUT), b"local").unwrap();
         let installed = staged.install(host.path()).unwrap();
         assert_eq!(fs::read(host.path().join(OUTPUT)).unwrap(), b"local");
+        assert_eq!(fs::read(host.path().join(other)).unwrap(), b"other");
+        assert_eq!(installed["q"], BTreeSet::from(["00000000000000aa".into()]));
         assert_eq!(installed["p"], BTreeSet::from(["00000000000000bb".into()]));
         assert!(
             host.path()
