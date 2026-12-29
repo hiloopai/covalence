@@ -364,6 +364,44 @@ impl<'a> Recording<'a> {
         })
     }
 
+    // A validated file map contains only strings and
+    // single-key link/text objects. Compare the header in serializer order;
+    // the map then needs only compact separators and canonical escapes.
+    // Leave alternate JSON spellings to the existing normalizing writer.
+    fn compact(self) -> Result<bool> {
+        let Build {
+            lake,
+            tree,
+            targets,
+            ..
+        } = self.manifest;
+        let header = crate::error::encode(&Manifest {
+            lake,
+            tree,
+            targets,
+            files: BTreeMap::new(),
+        })?;
+        let Some(files) = header
+            .strip_suffix(b"}}")
+            .and_then(|prefix| self.raw.strip_prefix(prefix))
+        else {
+            return Ok(false);
+        };
+        let mut quoted = false;
+        let mut bytes = files.iter();
+        while let Some(&byte) = bytes.next() {
+            match byte {
+                b'"' => quoted = !quoted,
+                // JSON already validated the escape. The writer never
+                // escapes slashes and may shorten or lowercase Unicode escapes.
+                b'\\' if matches!(bytes.next(), Some(b'/' | b'u')) => return Ok(false),
+                b' ' | b'\n' | b'\r' | b'\t' if !quoted => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
     fn covered(&self, kv: &dyn Kv, key: &str) -> Result<bool> {
         let mut comparison = Comparison {
             recording: self.raw,
@@ -382,6 +420,35 @@ impl<'a> Recording<'a> {
             None => &self.raw[..comparison.matched],
         };
         Ok(json::<Build<CheckedFiles>>(raw)?.covers(&self.manifest.targets))
+    }
+
+    fn publish(self, kv: &dyn Kv, key: &str) -> Result<usize> {
+        // Any build of the tree serves; one that checked fewer targets gives way.
+        let covered = self.covered(kv, key)?;
+        let raw = self.raw;
+        if let Some(count) = self.manifest.files.ordered_count {
+            if covered {
+                return Ok(count);
+            }
+            // The writer would reproduce these exact bytes. Compress them
+            // without collecting and re-escaping every inline build file.
+            if self.compact()? {
+                let bytes = zstd::encode_all(raw, 9).operation("encode build manifest")?;
+                publish_frame(kv, key, bytes)?;
+                return Ok(count);
+            }
+        }
+        // Decode from the same bytes we checked, not a second read that
+        // could race another recording. Keep last-key-wins and canonical order.
+        let manifest: Build<RecordedFiles<'_>> =
+            serde_json::from_slice(raw).map_err(|source| Error::Json {
+                operation: "read cache metadata".into(),
+                source,
+            })?;
+        if !covered {
+            manifest.put(kv, key)?;
+        }
+        Ok(manifest.files.0.len())
     }
 }
 
@@ -693,22 +760,7 @@ pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Opt
         return Ok(None);
     }
     let key = key(project, scope, &manifest.lake, &manifest.tree)?;
-    // Any build of the tree serves; one that checked fewer targets gives way.
-    let covered = recording.covered(kv, &key)?;
-    if covered && let Some(count) = manifest.files.ordered_count {
-        return Ok(Some(count));
-    }
-    // Decode from the same bytes we checked, not a second read that
-    // could race another recording. Keep last-key-wins and canonical order.
-    let manifest: Build<RecordedFiles<'_>> =
-        serde_json::from_slice(&raw).map_err(|source| Error::Json {
-            operation: "read cache metadata".into(),
-            source,
-        })?;
-    if !covered {
-        manifest.put(kv, &key)?;
-    }
-    Ok(Some(manifest.files.0.len()))
+    recording.publish(kv, &key).map(Some)
 }
 
 /// The published manifest of this clean tree's build with the same Lake
@@ -1128,9 +1180,13 @@ impl<F: Serialize> Build<F> {
         self.write_json(&mut encoder, 128 * 1024)
             .operation(ENCODE)?;
         let bytes = encoder.finish().operation(ENCODE)?;
-        kv.put(key.as_bytes(), Bytes::from(bytes))
-            .map_err(store_error("publish build manifest"))
+        publish_frame(kv, key, bytes)
     }
+}
+
+fn publish_frame(kv: &dyn Kv, key: &str, bytes: Vec<u8>) -> Result<()> {
+    kv.put(key.as_bytes(), Bytes::from(bytes))
+        .map_err(store_error("publish build manifest"))
 }
 
 impl Placement {
@@ -1313,6 +1369,52 @@ mod tests {
     }
 
     #[test]
+    fn direct_publication_matches_the_normalizing_writer() {
+        let compare = |raw: &[u8], compact: bool| {
+            let kv = covalence_kv_memory::MemoryKv::default();
+            let expected: Manifest = json(raw).unwrap();
+            expected.put(&kv, "expected").unwrap();
+            assert_eq!(Recording::parse(raw).unwrap().compact().unwrap(), compact);
+            let publish = || {
+                Recording::parse(raw)
+                    .unwrap()
+                    .publish(&kv, "actual")
+                    .unwrap()
+            };
+            assert_eq!(publish(), expected.files.len());
+            assert_eq!(kv.get(b"actual").unwrap(), kv.get(b"expected").unwrap());
+            // A matching retry must keep the same distinct path count too.
+            assert_eq!(publish(), expected.files.len());
+        };
+        let mut manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec!["quote\" λ".into()],
+            files: BTreeMap::new(),
+        };
+        compare(&crate::error::encode(&manifest).unwrap(), true);
+        manifest.files.insert(
+            "a \"quoted\" path".into(),
+            Content::Text("a b\n\t\r\u{8}\u{c}\\u1234\\/\" λ".repeat(16_384)),
+        );
+        manifest
+            .files
+            .insert("b".into(), Content::Link("a/b".into()));
+        compare(&crate::error::encode(&manifest).unwrap(), true);
+
+        for raw in [
+            r#"{"tree":"t","lake":"l","targets":[],"files":{}}"#,
+            r#"{"lake":"l","tree":"t","targets":[],"files":{"x":{"text":"a\/b"}}}"#,
+            r#"{"lake":"l","tree":"t","targets":[],"files":{"x":{"text":"\u001F"}}}"#,
+            r#"{"lake":"l","tree":"t","targets":[],"files":{"x":{"te\u0078t":"a"}}}"#,
+            r#"{"lake":"l","tree":"t","targets":[],"files":{"x":{"text":"a\" "} }}"#,
+            r#"{"lake":"l","tree":"t","targets":[],"files":{"x":{"link":"\\"}}} "#,
+        ] {
+            compare(raw.as_bytes(), false);
+        }
+    }
+
+    #[test]
     fn publication_counts_decoded_paths_and_writes_the_same_frame() {
         let kv = covalence_kv_memory::MemoryKv::default();
         for (files, count) in [
@@ -1336,6 +1438,13 @@ mod tests {
             recorded.put(&kv, "recorded").unwrap();
             expected.put(&kv, "expected").unwrap();
             assert_eq!(kv.get(b"recorded").unwrap(), kv.get(b"expected").unwrap());
+            let store = covalence_kv_memory::MemoryKv::default();
+            let published = Recording::parse(raw.as_bytes())
+                .unwrap()
+                .publish(&store, "build")
+                .unwrap();
+            assert_eq!(published, expected.files.len());
+            assert_eq!(store.get(b"build").unwrap(), kv.get(b"expected").unwrap());
         }
     }
 
