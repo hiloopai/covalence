@@ -686,12 +686,37 @@ struct LargeIndex {
     decoded: Mutex<Option<Arc<Index>>>,
 }
 
+impl LargeIndex {
+    fn result(&self) -> Result<Arc<Index>> {
+        let shared = self
+            .decoded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // If the first decode failed, report our own error as usual.
+        shared.map_or_else(|| decode_index(&self.bytes).map(Arc::new), Ok)
+    }
+}
+
 impl IndexCache {
     fn pending_input(&self) -> Option<Arc<Vec<u8>>> {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .upgrade()
+    }
+
+    // Above the retention cap, compare against an overlapping reader's
+    // input. File length is only a hint to avoid displacing the small-index
+    // fast path. Only an exact comparison through EOF can reuse the result.
+    fn large_input(&self, file: &fs::File) -> Option<Arc<LargeIndex>> {
+        let active = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()?;
+        let meta = file.metadata().ok()?;
+        (meta.is_file() && meta.len() == active.bytes.len() as u64).then_some(active)
     }
 
     fn decode_bounded(&self, bytes: Arc<Vec<u8>>) -> Result<Arc<Index>> {
@@ -724,13 +749,7 @@ impl IndexCache {
                 return decode_index(&bytes).map(Arc::new);
             }
             drop(bytes);
-            let shared = active
-                .decoded
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            // If the first decode failed, report our own error as usual.
-            return shared.map_or_else(|| decode_index(&active.bytes).map(Arc::new), Ok);
+            return active.result();
         }
         let active = Arc::new(LargeIndex {
             bytes,
@@ -785,8 +804,12 @@ fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     // Compare hits outside the lock. If another request is decoding, keep
     // reading independently rather than queuing unrelated files behind it.
     let file = fs::File::open(path).operation(READ)?;
-    let previous = cache.saved.try_read().ok().and_then(|slot| slot.clone());
-    let mut bytes = if let Some(previous) = previous {
+    let mut bytes = if let Some(active) = cache.large_input(&file) {
+        let Some(bytes) = changed_index(file, &active.bytes).operation(READ)? else {
+            return active.result();
+        };
+        bytes
+    } else if let Some(previous) = cache.saved.try_read().ok().and_then(|slot| slot.clone()) {
         let Some(bytes) = changed_index(file, &previous.bytes).operation(READ)? else {
             return Ok(previous.decoded.clone());
         };
@@ -1543,6 +1566,46 @@ mod tests {
         drop(active);
         // Keeping the result alive must not retain the input for reuse.
         assert!(!Arc::ptr_eq(&decoded, &load(first)));
+        assert!(cache.in_flight.lock().unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn an_oversized_read_checks_the_tail_and_preserves_the_saved_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let cache = IndexCache::default();
+        let load = || index(&path, Some(&cache)).unwrap();
+        fs::write(&path, "{}").unwrap();
+        let saved = load();
+
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        // Model a concurrent decode. Only the final block differs.
+        let padded = |cid: Sha256| {
+            let mut bytes = vec![b' '; 16 << 20];
+            bytes.extend(encode(&json!({"key": cid.to_string()})).unwrap());
+            bytes
+        };
+        let bytes = padded(first);
+        let decoded = Arc::new(decode_index(&bytes).unwrap());
+        let active = Arc::new(LargeIndex {
+            bytes,
+            decoded: Mutex::new(Some(decoded.clone())),
+        });
+        *cache.in_flight.lock().unwrap() = Arc::downgrade(&active);
+        fs::write(&path, &active.bytes).unwrap();
+        assert!(Arc::ptr_eq(&load(), &decoded));
+
+        let mut changed = padded(second);
+        assert_eq!(changed.len(), active.bytes.len());
+        fs::write(&path, &changed).unwrap();
+        assert_eq!(load()["key"], second);
+        *changed.last_mut().unwrap() = b'!';
+        fs::write(&path, changed).unwrap();
+        assert!(index(&path, Some(&cache)).is_err());
+        fs::write(&path, "{}").unwrap();
+        assert!(Arc::ptr_eq(&load(), &saved));
+        drop(active);
         assert!(cache.in_flight.lock().unwrap().upgrade().is_none());
     }
 
