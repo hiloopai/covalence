@@ -17,7 +17,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -360,25 +363,65 @@ pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Resul
 /// walk. Each tree level is one parallel round of requests. Artifacts, which
 /// are raw links, are not copied.
 pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usize> {
+    let directory = std::env::var_os(POOL_DIR).is_some_and(|dir| !dir.is_empty());
+    let mut slow = false;
     let levels = node_levels(root, |frontier| {
-        parallel(frontier, |_, cid| {
-            if to.has(cid).map_err(cas_error("inspect map node"))? {
-                return Ok(None);
+        // Sample only HEADs, not SQLite reads or node validation. As with
+        // artifact uploads, require 90% slow probes before widening.
+        let fast = AtomicUsize::new(0);
+        let present = |cid: &Cid| {
+            let start = Instant::now();
+            let found = to.has(cid).map_err(cas_error("inspect map node"))?;
+            if start.elapsed() < Duration::from_millis(4) {
+                fast.fetch_add(1, Ordering::Relaxed);
             }
-            read_node(from, cid).map(Some)
-        })
-        .map(|nodes| nodes.into_iter().flatten())
+            Ok(found)
+        };
+        let nodes = if slow && frontier.len() > WORKERS {
+            // Only widen the network probes. Keep the ordinary limit on
+            // simultaneous source reads, whose sizes we don't know yet.
+            let hits = parallel_with(ARCHIVE_WORKERS, frontier, |_, cid| present(cid))?;
+            let missing = frontier
+                .iter()
+                .zip(hits)
+                .filter_map(|(cid, hit)| (!hit).then_some(*cid))
+                .collect::<Vec<_>>();
+            parallel(&missing, |_, cid| read_node(from, cid))?
+        } else {
+            parallel(frontier, |_, cid| {
+                if present(cid)? {
+                    return Ok(None);
+                }
+                read_node(from, cid).map(Some)
+            })?
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        slow = !directory && fast.into_inner() <= frontier.len() / 10;
+        Ok(nodes)
     })?;
     let mut copied = 0;
     for level in levels.into_iter().rev() {
         copied += level.len();
-        parallel(&level, |_, fact| {
+        let width = map_upload_width(slow, &level);
+        parallel_with(width, &level, |_, fact| {
             to.put(fact.bytes().clone())
                 .map_err(cas_error("store map node"))?;
             Ok(())
         })?;
     }
     Ok(copied)
+}
+
+// Match the small artifact PUT ceiling and limit the uncompressed
+// payload of a widened wave to 24 MiB. Never widen large-node writes.
+fn map_upload_width(slow: bool, level: &[Fact]) -> usize {
+    if slow && level.len() > WORKERS && level.iter().all(|fact| fact.bytes().len() <= 512 * 1024) {
+        48
+    } else {
+        WORKERS
+    }
 }
 
 /// Pull a revision into the host's SQLite store. Probe each level in bulk
@@ -744,6 +787,93 @@ mod tests {
         let total = copy_nodes(&*remote, &*fresh, new.root()).unwrap();
         assert!(total >= first);
         assert_eq!(entries(&LexiconTree::open(fresh, new.root())).unwrap(), all);
+    }
+
+    #[test]
+    fn only_widen_uploads_of_small_nodes_to_slow_stores() {
+        let source = MemoryCas::default().into_dyn();
+        let fact = |size| {
+            let key = source.put(vec![0; size].into()).unwrap();
+            source.get_fact(&key).unwrap().unwrap()
+        };
+        let mut level = vec![fact(512 * 1024); WORKERS + 1];
+        assert_eq!(map_upload_width(false, &level), WORKERS);
+        assert_eq!(map_upload_width(true, &level[..WORKERS]), WORKERS);
+        assert_eq!(map_upload_width(true, &level), 48);
+        level[WORKERS] = fact(512 * 1024 + 1);
+        assert_eq!(map_upload_width(true, &level), WORKERS);
+    }
+
+    #[test]
+    fn failed_leaf_upload_holds_back_parents_and_retries_from_partial_pool() {
+        use covalence_kv_trait::{Error as KvError, KvFuture, ready};
+
+        struct RejectLeaf {
+            pool: Arc<dyn Kv>,
+            key: String,
+        }
+        impl Kv for RejectLeaf {
+            fn get(&self, key: &[u8]) -> std::result::Result<Option<Bytes>, KvError> {
+                // Exercise the slow-probe path without asserting wall time.
+                std::thread::sleep(Duration::from_millis(5));
+                self.pool.get(key)
+            }
+            fn put(&self, _: &[u8], _: Bytes) -> std::result::Result<(), KvError> {
+                panic!("node creation must be conditional")
+            }
+            fn put_new(&self, key: &[u8], value: Bytes) -> std::result::Result<bool, KvError> {
+                if key == self.key.as_bytes() {
+                    return Err(KvError::Io {
+                        source: std::io::Error::other("rejected leaf"),
+                    });
+                }
+                self.pool.put_new(key, value)
+            }
+            fn aget<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, Option<Bytes>> {
+                ready(self.get(key))
+            }
+            fn aput<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, ()> {
+                ready(self.put(key, value))
+            }
+        }
+
+        let source = Arc::new(MemoryCas::default());
+        let rows = inputs(10_000);
+        let root = build(source.clone(), &rows).unwrap().root();
+        let levels = node_levels(root, |keys| {
+            keys.iter()
+                .map(|key| read_node(&*source, key))
+                .collect::<Result<Vec<_>>>()
+        })
+        .unwrap();
+        let (leaves, parents) = levels.split_last().unwrap();
+        assert!(leaves.len() > ARCHIVE_WORKERS);
+        let pool = MemoryKv::default().into_dyn();
+        let remote = Arc::new(store(pool.clone(), "scope").unwrap());
+        let leaf = leaves.last().unwrap().claim();
+        let reject = RejectLeaf {
+            pool,
+            key: remote.key(&leaf.raw_blake3().unwrap()),
+        };
+        let failing = store(Arc::new(reject), "scope").unwrap();
+        assert!(matches!(
+            copy_nodes(&*source, &failing, root),
+            Err(Error::Cas { .. })
+        ));
+        assert!(!remote.has(leaf).unwrap());
+        for parent in parents.iter().flatten() {
+            assert!(!remote.has(parent.claim()).unwrap());
+        }
+        let held = leaves
+            .iter()
+            .filter(|f| remote.has(f.claim()).unwrap())
+            .count();
+        assert!(held > 0);
+        assert_eq!(
+            copy_nodes(&*source, &*remote, root).unwrap(),
+            source.len() - held
+        );
+        assert_eq!(entries(&LexiconTree::open(remote, root)).unwrap(), rows);
     }
 
     #[test]
