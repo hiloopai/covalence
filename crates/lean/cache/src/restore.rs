@@ -21,7 +21,7 @@ use covalence_cas_kv::KvCas;
 use covalence_cas_prolly::LexiconTree;
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Cid, Sha256};
-use covalence_lib_serde::{Deserialize, Serialize};
+use covalence_lib_serde::{Deserialize, Serialize, serde::de};
 use serde_json::json;
 
 use crate::{
@@ -732,7 +732,51 @@ fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     Ok(decoded)
 }
 
+// Session writes an ordered map of unescaped hashes and CID strings. Parse
+// directly from borrowed text and bulk-build the tree, without a second
+// tree of owned CID strings.
+struct OrderedIndex(Index);
+
+impl<'de> Deserialize<'de> for OrderedIndex {
+    fn deserialize<D: de::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
+        struct Entries;
+
+        impl<'de> de::Visitor<'de> for Entries {
+            type Value = OrderedIndex;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut rows = Vec::new();
+                while let Some((hash, text)) = map.next_entry::<&str, &str>()? {
+                    if rows.last().is_some_and(|(prev, _)| *prev >= hash) {
+                        return Err(de::Error::custom("unordered artifact index"));
+                    }
+                    let cid = text.parse().map_err(de::Error::custom)?;
+                    rows.push((hash, cid));
+                }
+                Ok(OrderedIndex(
+                    rows.into_iter()
+                        .map(|(hash, cid)| (hash.to_owned(), cid))
+                        .collect(),
+                ))
+            }
+        }
+        reader.deserialize_map(Entries)
+    }
+}
+
 fn decode_index(bytes: &[u8]) -> Result<Index> {
+    if let Ok(OrderedIndex(index)) = json(bytes) {
+        return Ok(index);
+    }
+    // Preserve arbitrary order, escaping, diagnostics and last-key wins:
+    // a later duplicate can replace even an invalid CID string.
     let index: BTreeMap<String, String> = json(bytes)?;
     index
         .into_iter()
@@ -1123,6 +1167,36 @@ mod tests {
     }
 
     #[test]
+    fn ordered_index_matches_escaped_unordered_and_repeated_entries() {
+        let a = "0000000000000001";
+        let b = "0000000000000002";
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        let expected = Index::from([(a.into(), first), (b.into(), second)]);
+        let bytes = encode(&BTreeMap::from([
+            (a, first.to_string()),
+            (b, second.to_string()),
+        ]))
+        .unwrap();
+        assert_eq!(json::<OrderedIndex>(&bytes).unwrap().0, expected);
+        for text in [
+            format!(r#"{{"{b}":"{second}","{a}":"{first}"}}"#),
+            format!(r#"{{"{a}":"{second}","{a}":"{first}","{b}":"{second}"}}"#),
+            format!(r#"{{"{a}":"bad","000000000000000\u0031":"{first}","{b}":"{second}"}}"#),
+            String::from_utf8(bytes)
+                .unwrap()
+                .replace("\":\"b", r#"":"\u0062"#),
+        ] {
+            assert_eq!(decode_index(text.as_bytes()).unwrap(), expected);
+        }
+        let bad = format!(r#"{{"{a}":"{first}","{a}":"bad"}}"#);
+        assert_eq!(
+            decode_index(bad.as_bytes()).unwrap_err().to_string(),
+            "invalid artifact index CID"
+        );
+    }
+
+    #[test]
     fn only_identical_valid_index_bytes_can_reuse_a_decoding() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("index.json");
@@ -1252,6 +1326,19 @@ mod tests {
         };
         let mut log = Vec::new();
         let cache = IndexCache::default();
+        // A valid requested entry does not excuse a bad later CID or trailing
+        // data. Neither may authorize a download or populate the cache.
+        let valid = fs::read_to_string(&index).unwrap();
+        for bad in [
+            format!(r#"{{"{hash}":"{cid}","other":"invalid"}}"#),
+            format!("{valid}!"),
+        ] {
+            fs::write(&index, bad).unwrap();
+            assert!(serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).is_err());
+            assert!(fs::read_dir(&artifacts).unwrap().next().is_none());
+            assert!(cache.saved.read().unwrap().is_none());
+        }
+        fs::write(&index, valid).unwrap();
         assert_eq!(
             serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).unwrap(),
             0
