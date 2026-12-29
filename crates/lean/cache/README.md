@@ -286,9 +286,17 @@ time, each chunk's SHA-256, length and file count) last. Storage stays at two
 seeds per repository and scope, with nothing to delete; a toolchain change
 leaves its scope's seeds behind with the rest of that scope.
 
-`get --seed` on a host that never installed the repository's mappings
-downloads a seed while the Git dependencies check out and the upstream
-snapshots install: the restored commit's,
+With a matching revision map, `get --seed` downloads a seed if the host
+has no installed map for the root package in this scope. Without a matching
+map, a targeted `get --seed` checks the workspace instead: a different
+repository or subfolder can use the same package name. The host remembers
+a successful seed or root map installation for this workspace and scope
+so a later shallow checkout need not seed again. This hint is not a map.
+A host upgraded with only a package map may take one extra seed on the
+first such checkout.
+
+The seed downloads while the Git dependencies check out and the upstream
+snapshots install. The client prefers the restored commit's seed,
 else the nearest seeded commit it searched, else the newest seed, since the
 slots turn over with every publish and an older checkout rarely has a seeded
 ancestor. Any seed is sound: Lake checks every trace, and the pool's maps add

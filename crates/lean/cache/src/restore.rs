@@ -456,19 +456,28 @@ pub(crate) fn restore(
         let nearest = storage::nearest(&**kv, project, scope, &packages[0], &commits)?;
         let looked_up = started.elapsed();
         let mut installed = local.installed(Installed::Mappings, scope, &packages[0].name)?;
-        // Without a matching map there is no installed root to tell the next
-        // waiter that this host took a seed. Remember that separately: it
-        // must never serve as a diff base or suppress a later map install.
-        let seeding_lock = if seed && installed.is_none() && (lazy || nearest.is_some()) {
-            let lock = seed_lock(&cache, scope, &project.namespace(), &project.repository)?;
+        // Installed roots are shared by package, even between unrelated
+        // workspaces. Without a matching map, only this workspace's own
+        // marker can tell us to skip a targeted seed. Recheck after waiting.
+        let namespace = project.namespace();
+        let marker = cache
+            .join("covalence/seeded")
+            .join(scope)
+            .join(seed_key(&namespace));
+        let needs_seed = |installed: Option<_>| match nearest {
+            Some(_) => installed.is_none(),
+            None => lazy && !marker.is_file(),
+        };
+        let seeding_lock = if seed && needs_seed(installed) {
+            let lock = seed_lock(&cache, scope, &namespace, &project.repository)?;
             installed = local.installed(Installed::Mappings, scope, &packages[0].name)?;
-            (installed.is_none() && (nearest.is_some() || !lock.marker.is_file())).then_some(lock)
+            needs_seed(installed).then_some(lock)
         } else {
             None
         };
         let remote = if seeding_lock.is_some() {
             let commit = nearest.as_ref().map(|(commit, _)| commit.as_str());
-            match seed::find(&**kv, scope, &project.namespace(), commit, &commits) {
+            match seed::find(&**kv, scope, &namespace, commit, &commits) {
                 // A pool that serves outputs alone need not serve seed metadata.
                 Err(error) if commit.is_none() => {
                     eprintln!("Lake cache: restoring without the seed: {error}");
@@ -484,7 +493,7 @@ pub(crate) fn restore(
             .map(|remote| remote.upstream.clone())
             .unwrap_or_default();
         let seeding = remote.map(|remote| {
-            let (cache, scope, namespace) = (&cache, scope.to_owned(), project.namespace());
+            let (cache, scope) = (&cache, scope.to_owned());
             threads.spawn(move || remote.fetch(&**kv, &scope, &namespace, cache, offline))
         });
         if let Some(checking) = mirrors {
@@ -542,17 +551,14 @@ pub(crate) fn restore(
         );
         // Upstream installs rewrite their packages' mappings, so the seed's
         // go in after them.
-        let seeded = match seeded(seeding, &cache)? {
+        let seeded = seeded(seeding, &cache)?;
+        let took_seed = seeded.is_some();
+        let seeded = match seeded {
             Some(seeded) => {
                 for snapshot in &covered {
                     session
                         .local
                         .set_upstream_installed(Installed::Mappings, &snapshot.request())?;
-                }
-                if nearest.is_none()
-                    && let Some(lock) = &seeding_lock
-                {
-                    lock.mark_seeded()?;
                 }
                 seeded
             }
@@ -591,6 +597,12 @@ pub(crate) fn restore(
             None => modules::Prefetch::default(),
         };
         session.install(project, &installs, lazy, &seeded, &prefetch.inputs)?;
+        // A later shallow checkout of this workspace shouldn't take a
+        // full seed again. The marker never serves as a diff base.
+        let mapped_root = installs.iter().any(|(_, root_package, _)| *root_package);
+        if (took_seed || mapped_root) && !marker.is_file() {
+            mark_warm(&marker)?;
+        }
         drop(seeding_lock);
         println!(
             "Lake cache: installed {} pool maps in {:.1} s",
@@ -640,31 +652,32 @@ pub(crate) fn restore(
     })
 }
 
-struct SeedLock {
-    _file: fs::File,
-    marker: PathBuf,
+fn seed_key(namespace: &str) -> String {
+    use sha2::Digest;
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(namespace))
 }
 
-impl SeedLock {
-    fn mark_seeded(&self) -> Result<()> {
-        let parent = self
-            .marker
-            .parent()
-            .ok_or_else(|| invalid("seed marker has no parent"))?;
-        fs::create_dir_all(parent).operation("create seed marker directory")?;
-        fs::File::create(&self.marker).operation("record seed install")?;
-        Ok(())
-    }
+fn mark_warm(marker: &Path) -> Result<()> {
+    let parent = marker
+        .parent()
+        .ok_or_else(|| invalid("seed marker has no parent"))?;
+    fs::create_dir_all(parent).operation("create seed marker directory")?;
+    fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(marker)
+        .operation("record warm workspace")?;
+    Ok(())
 }
 
 /// Hold this host's seeding of the workspace `namespace` in `scope` until the
 /// lock drops: a `flock`, so a killed holder releases it. Says how long a run
 /// waited.
-fn seed_lock(cache: &Path, scope: &str, namespace: &str, repository: &str) -> Result<SeedLock> {
-    use sha2::Digest;
+fn seed_lock(cache: &Path, scope: &str, namespace: &str, repository: &str) -> Result<fs::File> {
     let folder = cache.join("covalence/locks");
     fs::create_dir_all(&folder).operation("create lock folder")?;
-    let namespace = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(namespace));
+    let namespace = seed_key(namespace);
     let path = folder.join(format!(
         "seed-{}-{}.lock",
         scope.replace('/', "-"),
@@ -684,10 +697,7 @@ fn seed_lock(cache: &Path, scope: &str, namespace: &str, repository: &str) -> Re
             started.elapsed().as_secs_f64(),
         );
     }
-    Ok(SeedLock {
-        _file: file,
-        marker: cache.join("covalence/seeded").join(scope).join(namespace),
-    })
+    Ok(file)
 }
 
 /// Install a fetched seed into Lake's cache; `None` without one. A seed is

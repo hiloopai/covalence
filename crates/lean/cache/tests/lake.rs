@@ -1170,6 +1170,82 @@ fn a_targeted_get_can_seed_once_without_a_matching_revision_map() {
 }
 
 #[test]
+fn another_workspaces_map_does_not_suppress_a_targeted_seed() {
+    let fixture = Fixture::new();
+    let other = |action: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cov-lake-cache"));
+        fixture.env(&mut cmd);
+        cmd.args([action, "--repository", "t/q"]);
+        cmd
+    };
+    checked(other("build").args(["--", "Demo"]));
+    checked(other("put").arg("--seed"));
+    let revision = fixture.revision();
+    // Publish a fork with the same package, sharing A but not B.
+    fs::write(
+        fixture.root.join("Demo/B.lean"),
+        "module\npublic theorem b (n : Nat) : 0 + n = n := Nat.zero_add n\n",
+    )
+    .unwrap();
+    fixture.commit();
+    fixture.build();
+    let scope = fixture.scope();
+    fixture.publish();
+    fixture.reset_local();
+    fs::write(
+        fixture.root.join("new.txt"),
+        "avoid the exact-tree shortcut",
+    )
+    .unwrap();
+    checked(
+        other("get")
+            .env("COVALENCE_LAKE_COMMITS", revision)
+            .arg("--seed"),
+    );
+    let mapped = fixture
+        .cache
+        .join("covalence/mapped")
+        .join(scope)
+        .join("demo");
+    let original = fs::read(&mapped).unwrap();
+    // Make the shared record distinguishable without changing its meaning.
+    let modules: Value =
+        serde_json::from_slice(&fs::read(fixture.record("modules/demo.json")).unwrap()).unwrap();
+    let input = modules["modules"]["Demo.A"].as_str().unwrap();
+    let shared = fixture.cache.join(format!("outputs/demo/{input}.json"));
+    let mut incumbent = fs::read(&shared).unwrap();
+    incumbent.push(b'\n');
+    fs::write(&shared, &incumbent).unwrap();
+    let shallow = |mut cmd: Command| {
+        log(&checked(
+            cmd.env("COVALENCE_LAKE_COMMITS", "1".repeat(40))
+                .args(["--seed", "--", "Demo"]),
+        ))
+    };
+    let start = fixture.server.reads.lock().unwrap().len();
+    let first = shallow(fixture.cli("get"));
+    assert!(first.contains("no published build"), "{first}");
+    assert!(first.contains("Lake cache: seeded"), "{first}");
+    assert!(!first.contains("Built Demo"), "{first}");
+    assert!(
+        fixture.server.reads.lock().unwrap()[start..]
+            .iter()
+            .all(|key| !key.contains("/out/") && !key.contains("/cas/sha2-256/"))
+    );
+    assert_eq!(fs::read(mapped).unwrap(), original);
+    assert_eq!(fs::read(shared).unwrap(), incumbent);
+    // Both workspaces are now warm, even with no map in the search window.
+    let start = fixture.server.reads.lock().unwrap().len();
+    shallow(fixture.cli("get"));
+    shallow(other("get"));
+    assert!(
+        fixture.server.reads.lock().unwrap()[start..]
+            .iter()
+            .all(|key| !key.contains("/seed/"))
+    );
+}
+
+#[test]
 fn a_failed_seed_with_no_matching_map_can_be_retried() {
     let fixture = Fixture::new();
     fixture.build();
