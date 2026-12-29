@@ -13,10 +13,11 @@
 //! to a module. Callers name the files Lake never reads with `--exclude`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
+    rc::Rc,
 };
 
 use crate::{
@@ -127,52 +128,83 @@ struct Edges {
 }
 
 fn read_edges(path: &Path) -> Result<Edges> {
-    let source = fs::read_to_string(path).operation(format!("read {}", path.display()))?;
+    let source = fs::read_to_string(path).map_err(|source| Error::Io {
+        operation: format!("read {}", path.display()),
+        source,
+    })?;
     Ok(Edges {
         imports: imports(&source),
         includes: includes(&source),
     })
 }
 
-/// The modules reachable from the targets and their imports.
+#[derive(Debug, PartialEq, Eq)]
+enum Resolution {
+    // Not yet probed, or an uncertain lookup that must be retried.
+    Unresolved,
+    Absent,
+    Local,
+}
+
+struct Node {
+    name: Rc<str>,
+    resolution: Resolution,
+    importers: Vec<usize>,
+}
+
+/// Store each name once. Both change propagation and library reduction
+/// need only reverse edges, including those from missing imports.
 struct Graph<'s> {
     search: Search<'s>,
-    imports: BTreeMap<String, Vec<String>>,
-    // Many modules share external imports. They are not local graph nodes.
-    absent: BTreeSet<String>,
+    ids: HashMap<Rc<str>, usize>,
+    nodes: Vec<Node>,
 }
 
 impl<'s> Graph<'s> {
     fn new(sources: &'s Sources) -> Self {
         Self {
             search: sources.search(),
-            imports: BTreeMap::new(),
-            absent: BTreeSet::new(),
+            ids: HashMap::new(),
+            nodes: Vec::new(),
         }
+    }
+
+    fn intern(&mut self, module: &str) -> usize {
+        if let Some(&id) = self.ids.get(module) {
+            return id;
+        }
+        let id = self.nodes.len();
+        let name: Rc<str> = Rc::from(module);
+        self.ids.insert(Rc::clone(&name), id);
+        self.nodes.push(Node {
+            name,
+            resolution: Resolution::Unresolved,
+            importers: Vec::new(),
+        });
+        id
     }
 
     fn add(
         &mut self,
-        start: impl IntoIterator<Item = String>,
+        start: &[String],
         mut on_source: impl FnMut(&str, &Path, Vec<String>),
     ) -> Result<()> {
-        let mut queue: VecDeque<String> = start.into_iter().collect();
+        let mut queue: VecDeque<_> = start.iter().map(|name| self.intern(name)).collect();
         while !queue.is_empty() {
             // Resolve names in walk order. Reserve each hit immediately so
             // duplicate imports in the same batch still read one file.
             let mut batch = Vec::new();
-            for module in queue.drain(..queue.len().min(1024)) {
-                if self.imports.contains_key(&module) || self.absent.contains(&module) {
+            for id in queue.drain(..queue.len().min(1024)) {
+                let node = &mut self.nodes[id];
+                if node.resolution != Resolution::Unresolved {
                     continue;
                 }
-                match self.search.lookup(&module) {
+                match self.search.lookup(&node.name) {
                     Lookup::Found(_, path) => {
-                        self.imports.insert(module.clone(), Vec::new());
-                        batch.push((module, path));
+                        node.resolution = Resolution::Local;
+                        batch.push((id, path));
                     }
-                    Lookup::Absent => {
-                        self.absent.insert(module);
-                    }
+                    Lookup::Absent => node.resolution = Resolution::Absent,
                     Lookup::Uncertain => {}
                 }
             }
@@ -183,14 +215,33 @@ impl<'s> Graph<'s> {
             } else {
                 crate::storage::parallel_with(2, &batch, |_, (_, path)| Ok(read_edges(path)))?
             };
-            for ((module, path), result) in batch.into_iter().zip(results) {
+            for ((id, path), result) in batch.into_iter().zip(results) {
                 let edges = result?;
-                queue.extend(edges.imports.iter().cloned());
-                on_source(&module, &path, edges.includes);
-                self.imports.insert(module, edges.imports);
+                for import in edges.imports {
+                    let dependency = self.intern(&import);
+                    self.nodes[dependency].importers.push(id);
+                    queue.push_back(dependency);
+                }
+                on_source(&self.nodes[id].name, &path, edges.includes);
             }
         }
         Ok(())
+    }
+
+    fn affected(&self, seeds: &BTreeSet<String>) -> Vec<bool> {
+        let mut affected = vec![false; self.nodes.len()];
+        let mut queue: Vec<_> = seeds
+            .iter()
+            .filter_map(|name| self.ids.get(name.as_str()).copied())
+            .collect();
+        while let Some(id) = queue.pop() {
+            if !affected[id] {
+                affected[id] = true;
+                queue.extend(&self.nodes[id].importers);
+            }
+        }
+
+        affected
     }
 }
 
@@ -289,7 +340,7 @@ fn narrow(
     let mut reread = BTreeMap::new();
     for kind in &kinds {
         if let Target::Library(modules) | Target::Modules(modules) = kind {
-            graph.add(modules.iter().cloned(), |module, path, paths| {
+            graph.add(modules, |module, path, paths| {
                 // Removing .. across a symlink can name a different file. Preserve
                 // the normalized include read and its error order for those paths.
                 if path.components().any(|part| part == Component::ParentDir) {
@@ -318,7 +369,7 @@ fn narrow(
                 attributed.extend(reached);
                 let modules = sources.target_modules(&package.config, &package.dir, &library);
                 // Only the original target graph can attribute included files.
-                graph.add(modules.iter().cloned(), |_, _, _| {})?;
+                graph.add(&modules, |_, _, _| {})?;
                 seeds.extend(modules);
             }
         }
@@ -330,46 +381,41 @@ fn narrow(
         ));
     }
 
-    let mut importers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (module, found) in &graph.imports {
-        for import in found {
-            importers.entry(import).or_default().push(module);
-        }
-    }
-    let mut affected = BTreeSet::new();
-    let mut queue: Vec<&str> = seeds.iter().map(String::as_str).collect();
-    while let Some(module) = queue.pop() {
-        if affected.insert(module) {
-            queue.extend(importers.get(module).into_iter().flatten());
-        }
-    }
-
-    // The reverse walk already marked every importer of an affected module.
+    let affected = graph.affected(&seeds);
     // A deleted seed can mark callers without being a local target itself.
-    let affected_local =
-        |module: &str| affected.contains(module) && graph.imports.contains_key(module);
+    let affected_local = |module: &str| {
+        let id = *graph.ids.get(module)?;
+        (affected[id] && graph.nodes[id].resolution == Resolution::Local).then_some(id)
+    };
     let mut narrowed = Vec::new();
     for (target, kind) in targets.iter().zip(&kinds) {
         match kind {
             Target::Unknown => narrowed.push(target.clone()),
             Target::Modules(modules) => {
-                if modules.iter().map(String::as_str).any(affected_local) {
+                if modules
+                    .iter()
+                    .any(|module| affected_local(module).is_some())
+                {
                     narrowed.push(target.clone());
                 }
             }
             // A library's affected modules, less those another one imports:
             // Lake builds a module's imports first.
             Target::Library(modules) => {
-                let hit: BTreeSet<&str> = modules
+                let hit: BTreeMap<_, _> = modules
                     .iter()
-                    .map(String::as_str)
-                    .filter(|module| affected_local(module))
+                    .filter_map(|name| Some((name, affected_local(name)?)))
                     .collect();
-                let implied: BTreeSet<&str> = hit
-                    .iter()
-                    .flat_map(|module| graph.imports[*module].iter().map(String::as_str))
-                    .collect();
-                narrowed.extend(hit.difference(&implied).map(|module| format!("+{module}")));
+                let members: HashSet<_> = hit.values().copied().collect();
+                for (name, id) in hit {
+                    if !graph.nodes[id]
+                        .importers
+                        .iter()
+                        .any(|other| members.contains(other))
+                    {
+                        narrowed.push(format!("+{name}"));
+                    }
+                }
             }
         }
     }
@@ -611,6 +657,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_direct_importer_in_the_same_library_implies_a_target() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        write(root, "Bridge.lean", "import Demo.B\n");
+        write(root, "Demo/A.lean", "import Bridge\n");
+        write(root, "Demo/Leaf.lean", "");
+        // The first target discovers B. Demo reaches it again through
+        // Bridge, but neither Bridge nor Self belongs to Demo.
+        let changed = BTreeSet::from([root.join("Demo/B.lean")]);
+        let targets = ["Self", "Demo", "+Bridge", "Demo"].map(String::from);
+        let select = || narrow(&project, &changed, &targets).unwrap().0;
+        assert_eq!(select(), ["+Self", "+Demo", "+Demo.B", "+Bridge"]);
+
+        write(root, "Demo/Leaf.lean", "import Demo.B\nimport Demo.B\n");
+        assert_eq!(select(), ["+Self", "+Demo", "+Demo.Leaf", "+Bridge"]);
+    }
+
+    #[test]
     fn only_definite_misses_survive_another_add() {
         let dir = workspace();
         let project = project(&dir);
@@ -619,22 +684,24 @@ mod tests {
         let mut graph = Graph::new(&sources);
         std::os::unix::fs::symlink("Loop.lean", root.join("Loop.lean")).unwrap();
         fs::create_dir(root.join("Folder.lean")).unwrap();
-        let names = ["Loop", "Absent", "Folder"];
+        let names = ["Loop", "Absent", "Folder"].map(String::from);
         graph
-            .add(names.map(String::from), |_, _, _| panic!("unexpected file"))
+            .add(&names, |_, _, _| panic!("unexpected file"))
             .unwrap();
-        assert_eq!(graph.absent, BTreeSet::from(["Absent".to_owned()]));
+        let resolution = |name: &str| &graph.nodes[graph.ids[name]].resolution;
+        assert_eq!(resolution("Absent"), &Resolution::Absent);
+        assert_eq!(resolution("Loop"), &Resolution::Unresolved);
+        assert_eq!(resolution("Folder"), &Resolution::Unresolved);
 
         // Retry after a metadata error. A non-file must not hide a later match.
         fs::remove_file(root.join("Loop.lean")).unwrap();
+        write(root, "Absent.lean", "cached miss");
         write(root, "Loop.lean", "first");
         write(root, "self/Loop.lean", "shadowed");
         write(root, "self/Folder.lean", "later");
         let mut reads = Vec::new();
         graph
-            .add(names.map(String::from), |_, path, _| {
-                reads.push(path.to_owned())
-            })
+            .add(&names, |_, path, _| reads.push(path.to_owned()))
             .unwrap();
         assert_eq!(
             reads,
