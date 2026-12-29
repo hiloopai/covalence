@@ -69,7 +69,25 @@ pub(crate) fn bucket(parts: usize) -> Result<Arc<S3Kv>> {
 
 /// The pool in the local directory `directory`.
 pub(crate) fn directory_pool(directory: PathBuf) -> Arc<dyn Kv> {
-    Arc::new(Directory(directory))
+    Arc::new(Directory {
+        tmpfs: on_tmpfs(&directory),
+        root: directory,
+    })
+}
+
+/// Whether the path is known to be on Linux tmpfs.
+///
+/// Larger batches help on tmpfs but can slow writes to disk-backed
+/// overlays. Keep the original sizing unless we recognize tmpfs.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_tmpfs(path: &Path) -> bool {
+    const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+    rustix::fs::statfs(path).is_ok_and(|fs| fs.f_type == TMPFS_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn on_tmpfs(_: &Path) -> bool {
+    false
 }
 
 /// The directory of a local pool, which must exist, or `None` when the pool
@@ -108,7 +126,10 @@ pub(crate) fn s3() -> Result<S3Kv> {
 ///   one whose name starts with `.tmp`, and renamed into place. A writer
 ///   that is killed can leave its staged file behind.
 /// - A key is UTF-8 without an empty, `.` or `..` segment.
-struct Directory(PathBuf);
+struct Directory {
+    root: PathBuf,
+    tmpfs: bool,
+}
 
 type KvResult<T> = std::result::Result<T, covalence_kv_trait::Error>;
 
@@ -123,7 +144,7 @@ impl Directory {
         str::from_utf8(key)
             .ok()
             .filter(|key| !key.split('/').any(|s| matches!(s, "" | "." | "..")))
-            .map(|key| self.0.join(key))
+            .map(|key| self.root.join(key))
             .ok_or_else(|| {
                 backend(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -132,24 +153,44 @@ impl Directory {
             })
     }
 
-    fn open(&self, key: &[u8]) -> KvResult<Option<fs::File>> {
+    fn open(&self, key: &[u8]) -> KvResult<Option<(fs::File, u64)>> {
         match fs::File::open(self.path(key)?) {
             // A folder of other keys holds no value itself.
-            Ok(file) => Ok(file.metadata().map_err(backend)?.is_file().then_some(file)),
+            Ok(file) => {
+                let metadata = file.metadata().map_err(backend)?;
+                Ok(metadata.is_file().then_some((file, metadata.len())))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(backend(error)),
         }
+    }
+
+    // Batch large transfers such as seed chunks, without allocating a buffer
+    // for small records. The size only selects the buffer: GET must still read
+    // to EOF, and PUT must limit the source before any read-ahead.
+    fn copy_value(
+        &self,
+        mut reader: impl Read,
+        writer: &mut dyn Write,
+        size: u64,
+    ) -> KvResult<u64> {
+        const BUFFER: usize = 128 * 1024;
+        if self.tmpfs && size >= BUFFER as u64 {
+            io::copy(&mut io::BufReader::with_capacity(BUFFER, reader), writer)
+        } else {
+            io::copy(&mut reader, writer)
+        }
+        .map_err(|source| covalence_kv_trait::Error::Io { source })
     }
 
     /// Store the next `len` bytes of `reader` at `path`, and return
     /// whether it stored. Without `replace`, a key that holds a value keeps
     /// it.
     fn write(&self, path: &Path, reader: &mut dyn Read, len: u64, replace: bool) -> KvResult<bool> {
-        let folder = path.parent().unwrap_or(&self.0);
+        let folder = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(folder).map_err(backend)?;
         let mut pending = tempfile::NamedTempFile::new_in(folder).map_err(backend)?;
-        let read = io::copy(&mut reader.take(len), &mut pending)
-            .map_err(|source| covalence_kv_trait::Error::Io { source })?;
+        let read = self.copy_value(reader.take(len), &mut pending, len)?;
         if read != len {
             return Err(covalence_kv_trait::Error::Io {
                 source: io::ErrorKind::UnexpectedEof.into(),
@@ -187,10 +228,7 @@ impl Kv for Directory {
     }
 
     fn size(&self, key: &[u8]) -> KvResult<Option<u64>> {
-        let Some(file) = self.open(key)? else {
-            return Ok(None);
-        };
-        Ok(Some(file.metadata().map_err(backend)?.len()))
+        Ok(self.open(key)?.map(|(_, size)| size))
     }
 
     fn put(&self, key: &[u8], value: Bytes) -> KvResult<()> {
@@ -218,12 +256,10 @@ impl Kv for Directory {
     }
 
     fn get_to(&self, key: &[u8], writer: &mut dyn Write) -> KvResult<Option<u64>> {
-        let Some(mut file) = self.open(key)? else {
+        let Some((file, size)) = self.open(key)? else {
             return Ok(None);
         };
-        io::copy(&mut file, writer)
-            .map(Some)
-            .map_err(|source| covalence_kv_trait::Error::Io { source })
+        self.copy_value(file, writer, size).map(Some)
     }
 
     fn exists(&self, key: &[u8]) -> KvResult<bool> {
@@ -867,6 +903,40 @@ mod tests {
                 (str::from_utf8(pointer).unwrap().to_owned(), b"two".to_vec()),
             ])
         );
+    }
+
+    #[test]
+    fn large_pool_transfers_respect_source_and_destination_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        // Exercise read-ahead even on hosts without a tmpfs mount.
+        let pool = Directory {
+            root: directory.path().to_owned(),
+            tmpfs: true,
+        };
+        let key = b"chunk";
+        let mut value = vec![7; 256 * 1024];
+        value.push(9);
+        let len = value.len() as u64;
+        let stream = [value.as_slice(), b"next"].concat();
+        let mut input = stream.as_slice();
+        pool.put_from(key, &mut input, len).unwrap();
+        assert_eq!(input, b"next");
+
+        // A short replacement must not displace the previous value.
+        assert!(matches!(
+            pool.put_from(key, &mut io::repeat(0).take(len - 1), len),
+            Err(covalence_kv_trait::Error::Io { source })
+                if source.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        let mut short = vec![0; value.len() - 1];
+        assert!(matches!(
+            pool.get_to(key, &mut short.as_mut_slice()),
+            Err(covalence_kv_trait::Error::Io { .. })
+        ));
+        assert_eq!(short, value[..short.len()]);
+        assert_eq!(pool.size(key).unwrap(), Some(len));
+        assert_eq!(pool.get(key).unwrap().unwrap().as_ref(), value);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

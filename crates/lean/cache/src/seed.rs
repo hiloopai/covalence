@@ -565,20 +565,6 @@ struct Destination<'a> {
     tmpfs: bool,
 }
 
-// Batching the writes helps on tmpfs, but can slow cold restores to
-// disk-backed overlays. Keep the existing pipe and write sizes unless
-// the cache is known to be memory-backed.
-#[cfg(target_os = "linux")]
-fn on_tmpfs(cache: &Path) -> bool {
-    const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
-    rustix::fs::statfs(cache).is_ok_and(|fs| fs.f_type == TMPFS_MAGIC)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn on_tmpfs(_: &Path) -> bool {
-    false
-}
-
 /// Unpack a chunk: each artifact straight into Lake's `artifacts` folder,
 /// unless it holds it already, and each output file into `directory`, which
 /// [`Staged::install`] moves into place once upstream mappings are in. Every
@@ -840,7 +826,7 @@ impl Remote {
         let target = Destination {
             directory: directory.path(),
             artifacts: &artifacts,
-            tmpfs: on_tmpfs(cache),
+            tmpfs: crate::storage::on_tmpfs(cache),
         };
         let files = parallel(&self.manifest.chunks, |index, chunk| {
             fetch_chunk(kv, &format!("{prefix}/{index}.tar.zst"), chunk, target)
