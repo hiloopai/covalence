@@ -43,6 +43,8 @@ pub(crate) const BASE: &str = "https://covalence-lake.invalid";
 const SERVICE: &str = "covalence";
 const FORMAT: &str = "%{stderr}%{json}\n";
 
+const INDEX_ROW: usize = 81;
+
 // Keep the validated Lake hash and CID inline. Only format the final CID
 // for each hash, in hash order, when publishing the download index.
 #[derive(Default)]
@@ -58,7 +60,11 @@ impl SessionIndex {
     // quotes, a colon and a separator per row. The last brace replaces
     // the final comma. This hint only selects the output buffer.
     fn encoded_size(&self) -> usize {
-        self.0.len().saturating_mul(81).saturating_add(1).max(2)
+        self.0
+            .len()
+            .saturating_mul(INDEX_ROW)
+            .saturating_add(1)
+            .max(2)
     }
 
     fn write_json(&self, writer: impl Write) -> io::Result<()> {
@@ -1002,7 +1008,85 @@ fn visit_ordered(
     reader.end()
 }
 
+// Only recognize the exact fixed-width JSON emitted by SessionIndex. The
+// two alphabets exclude quotes, escapes and control bytes. Everything else
+// goes through the normal JSON reader, including duplicate resolution.
+fn session_row(row: &[u8; INDEX_ROW], last: bool) -> Option<([u8; 16], Sha256)> {
+    let separator = if last { b'}' } else { b',' };
+    let (hash, rest) = row.strip_prefix(b"\"")?.split_first_chunk()?;
+    if !mapping::hex(str::from_utf8(hash).ok()?, 16) {
+        return None;
+    }
+    let text = rest
+        .strip_prefix(b"\":\"")?
+        .strip_suffix(&[b'"', separator])?;
+    Some((*hash, str::from_utf8(text).ok()?.parse().ok()?))
+}
+
+// Split large sessions directly into the final array. A one-shot lookup
+// maps to (), so it allocates no per-row storage. Never use even a single
+// result unless every worker checked its full slice, including the split keys.
+fn session_rows<T: Copy + Send>(
+    bytes: &[u8],
+    map: impl Fn(([u8; 16], Sha256)) -> T + Sync,
+) -> Option<Vec<T>> {
+    const MIN_ROWS: usize = 4096;
+    let (rows, extra) = bytes.strip_prefix(b"{")?.as_chunks::<INDEX_ROW>();
+    if !extra.is_empty() || rows.len() < MIN_ROWS {
+        return None;
+    }
+    let first = session_row(&rows[0], false)?;
+    // Don't multiply the thread budget across concurrent service requests.
+    // A busy or single-core host can still check the same rows inline.
+    static PARALLEL: Mutex<()> = Mutex::new(());
+    let permit = PARALLEL.try_lock().ok();
+    let workers = if permit.is_some() {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(rows.len() / MIN_ROWS)
+    } else {
+        1
+    };
+    let mut output = vec![map(first); rows.len()];
+    let check = |start: usize, slice: &mut [T]| {
+        for (offset, slot) in slice.iter_mut().enumerate() {
+            let i = start + offset;
+            let row = session_row(&rows[i], i + 1 == rows.len())?;
+            // Compare with the original preceding key even at a split.
+            if rows[i - 1][1..17] >= row.0[..] {
+                return None;
+            }
+            *slot = map(row);
+        }
+        Some(())
+    };
+    thread::scope(|scope| {
+        let width = (rows.len() - 1).div_ceil(workers);
+        let mut chunks = output[1..].chunks_mut(width);
+        let local = chunks.next()?;
+        let mut tasks = Vec::new();
+        for (i, chunk) in chunks.enumerate() {
+            let start = 1 + (i + 1) * width;
+            tasks.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || check(start, chunk))
+                    .ok()?,
+            );
+        }
+        let mut checked = check(1, local);
+        for task in tasks {
+            checked = checked.and(task.join().ok().flatten());
+        }
+        checked
+    })?;
+    Some(output)
+}
+
 fn ordered_index(bytes: &[u8]) -> serde_json::Result<Index> {
+    if let Some(rows) = session_rows(bytes, std::convert::identity) {
+        return Ok(Index::Ordered(rows.into_boxed_slice()));
+    }
     let mut rows = Vec::new();
     visit_ordered(bytes, |hash, cid| {
         // Nonstandard keys remain legal in the general reader. Never
@@ -1044,6 +1128,16 @@ fn lookup(path: &Path, cache: Option<&IndexCache>, key: &str) -> Result<Option<S
         return Ok(index(path, cache)?.get(key).copied());
     }
     let bytes = fs::read(path).operation("read artifact index")?;
+    let matched = std::sync::OnceLock::new();
+    if session_rows(&bytes, |(hash, cid)| {
+        if hash == key.as_bytes() {
+            matched.get_or_init(|| cid);
+        }
+    })
+    .is_some()
+    {
+        return Ok(matched.into_inner());
+    }
     let mut found = None;
     let checked = visit_ordered(&bytes, |hash, cid| {
         if hash == key {
@@ -1711,6 +1805,78 @@ mod tests {
             let error = index(&path, None).unwrap_err().to_string();
             for key in [a, "0000000000000003"] {
                 assert_eq!(lookup(&path, None, key).unwrap_err().to_string(), error);
+            }
+        }
+    }
+
+    #[test]
+    fn session_slices_validate_every_row_before_returning_a_match() {
+        let mut source = SessionIndex::default();
+        // After the first row, two equal slices meet at key 4097.
+        for i in 0..8193u64 {
+            source.insert(&format!("{i:016x}"), Sha256::of(&i.to_le_bytes()));
+        }
+        let bytes = encode(&source).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let first = "0000000000000000";
+        let last = "0000000000002000";
+        let reference = general_index(&bytes).unwrap();
+        let rows = session_rows(&bytes, std::convert::identity).unwrap();
+        assert_eq!(
+            bindings(&Index::Ordered(rows.into_boxed_slice())),
+            reference
+        );
+        fs::write(&path, &bytes).unwrap();
+        for key in [first, last, "0000000000002001"] {
+            assert_eq!(
+                lookup(&path, None, key).unwrap(),
+                reference.get(key).copied()
+            );
+        }
+
+        let seam = 1 + 4097 * INDEX_ROW;
+        for offset in [
+            0,
+            seam - 1,
+            seam,
+            seam + 17,
+            seam + 18,
+            seam + 19,
+            seam + 79,
+            bytes.len() - 1,
+        ] {
+            let mut bad = bytes.clone();
+            bad[offset] = b'!';
+            assert!(session_rows(&bad, |_| ()).is_none());
+            assert!(decode_index(&bad).is_err());
+        }
+        let mut wrong = bytes.clone();
+        let cid = covalence_lib_cid::Blake3::of(b"other algorithm").to_string();
+        let tail = bytes.len() - INDEX_ROW + 20;
+        wrong[tail..tail + cid.len()].copy_from_slice(cid.as_bytes());
+        fs::write(&path, &wrong).unwrap();
+        let error = general_index(&wrong).unwrap_err().to_string();
+        assert_eq!(decode_index(&wrong).unwrap_err().to_string(), error);
+        assert_eq!(lookup(&path, None, first).unwrap_err().to_string(), error);
+
+        // A duplicate straddling the split must still take its last value,
+        // even if the first occurrence isn't a valid CID.
+        let mut duplicate = bytes;
+        duplicate.copy_within(seam + 1..seam + 17, seam + 1 - INDEX_ROW);
+        for corrupt in [false, true] {
+            if corrupt {
+                duplicate[seam - INDEX_ROW + 20] = b'!';
+            }
+            assert!(session_rows(&duplicate, |_| ()).is_none());
+            let expected = general_index(&duplicate).unwrap();
+            assert_eq!(bindings(&decode_index(&duplicate).unwrap()), expected);
+            fs::write(&path, &duplicate).unwrap();
+            for key in ["0000000000001000", "0000000000001001"] {
+                assert_eq!(
+                    lookup(&path, None, key).unwrap(),
+                    expected.get(key).copied()
+                );
             }
         }
     }
