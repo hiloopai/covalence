@@ -138,26 +138,34 @@ fn store_error(
 
 /// Publish each pinned commit the pool lacks as one pack, from its checkout.
 pub(crate) fn publish_packs(project: &Project, kv: &dyn Kv) -> Result<usize> {
-    let pins = pins(project)?
-        .into_iter()
-        .filter(|pin| pin.destination.join(".git").exists())
-        .collect::<Vec<_>>();
-    let published = storage::parallel(&pins, |_, pin| {
-        let key = pack_key(&pin.url, &pin.commit)?;
+    // A monorepo can supply several packages from the same commit. Schedule
+    // one writer per pool key so their packs and indexes cannot race. Use
+    // the first available checkout, not necessarily the first manifest entry.
+    let mut by_pack = BTreeMap::new();
+    for pin in pins(project)? {
+        if pin.destination.join(".git").exists() {
+            by_pack
+                .entry(pack_key(&pin.url, &pin.commit)?)
+                .or_insert(pin);
+        }
+    }
+    let packs = by_pack.into_iter().collect::<Vec<_>>();
+    let published = storage::parallel(&packs, |_, (key, pin)| {
         let index_key = index_key(&pin.url, &pin.commit)?;
+        let present = kv
+            .exists(key.as_bytes())
+            .map_err(store_error("check Git pack"))?;
+        if present
+            && kv
+                .exists(index_key.as_bytes())
+                .map_err(store_error("check Git pack index"))?
+        {
+            return Ok(false);
+        }
         let staging = tempfile::tempdir().operation("stage Git pack")?;
         let pack = staging.path().join("pack.pack");
         // A pack published before its index gets one, from the same bytes.
-        if kv
-            .exists(key.as_bytes())
-            .map_err(store_error("check Git pack"))?
-        {
-            if kv
-                .exists(index_key.as_bytes())
-                .map_err(store_error("check Git pack index"))?
-            {
-                return Ok(false);
-            }
+        if present {
             let mut file = File::create(&pack).operation("stage Git pack")?;
             kv.get_to(key.as_bytes(), &mut file)
                 .map_err(store_error("read Git pack"))?
@@ -548,6 +556,70 @@ mod tests {
         );
         assert_eq!(git_ok(&third, &["status", "--porcelain"]), "");
     }
+
+    #[test]
+    fn shared_checkouts_publish_and_repair_one_pack_per_repository_and_commit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let packages = root.join(".lake/packages");
+        let first = packages.join("first");
+        fs::create_dir_all(&first).unwrap();
+        git_ok(&first, &["init", "-q"]);
+        let commit = |name: &str| {
+            fs::create_dir(first.join(name)).unwrap();
+            fs::write(first.join(name).join("Source.lean"), name).unwrap();
+            git_ok(&first, &["add", name]);
+            git_ok(
+                &first,
+                &["-c", "commit.gpgsign=false", "commit", "-qm", name],
+            );
+            git_ok(&first, &["rev-parse", "HEAD"])
+        };
+        let old = commit("a");
+        let new = commit("b");
+        for name in ["second", "earlier", "fork"] {
+            git_ok(&packages, &["clone", "-q", "first", name]);
+        }
+        let url = "https://example.invalid/o/dep";
+        fs::write(
+            root.join("lake-manifest.json"),
+            serde_json::json!({"packages": [
+                {"type":"git", "name":"absent", "url":url, "rev":new},
+                {"type":"git", "name":"first", "url":url, "rev":new, "subDir":"a"},
+                {"type":"git", "name":"second", "url":format!("{url}.git"), "rev":new, "subDir":"b"},
+                {"type":"git", "name":"earlier", "url":url, "rev":old},
+                {"type":"git", "name":"fork", "url":format!("{url}2"), "rev":new},
+            ]}).to_string(),
+        )
+        .unwrap();
+        let project = Project {
+            root: root.to_owned(),
+            workspace: String::new(),
+            repository: "o/r".into(),
+            record: root.join("record"),
+            lean: Default::default(),
+        };
+        let kv = covalence_kv_memory::MemoryKv::default();
+        assert_eq!(publish_packs(&project, &kv).unwrap(), 3);
+        assert_eq!(publish_packs(&project, &kv).unwrap(), 0);
+        let key = pack_key(url, &new).unwrap();
+        let index = index_key(url, &new).unwrap();
+        let get = |key: &str| kv.get(key.as_bytes()).unwrap().unwrap();
+        let pack = get(&key);
+        let expected = get(&index);
+        kv.erase(index.as_bytes()).unwrap();
+        assert_eq!(publish_packs(&project, &kv).unwrap(), 1);
+        assert_eq!(get(&key), pack);
+        assert_eq!(get(&index), expected);
+
+        // A shared repair must not publish an index for a truncated pack.
+        kv.erase(index.as_bytes()).unwrap();
+        kv.put(key.as_bytes(), pack.slice(..pack.len() - 1))
+            .unwrap();
+        assert!(publish_packs(&project, &kv).is_err());
+        assert!(!kv.exists(index.as_bytes()).unwrap());
+    }
+
     #[test]
     fn a_pack_without_its_index_is_indexed_by_git() {
         let temporary = tempfile::tempdir().unwrap();
