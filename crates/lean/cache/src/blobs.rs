@@ -137,16 +137,28 @@ pub(crate) fn cid(digest: &[u8]) -> Result<Sha256> {
 /// length, in one read; fails unless the bytes are what the name says.
 pub(crate) fn hash_artifact(name: &str, path: &Path) -> Result<(Sha256, u64)> {
     let file = File::open(path).operation(format!("open {}", path.display()))?;
-    hash_open_artifact(name, file, path)
-}
-
-/// Check and address an artifact using the descriptor opened by the caller.
-pub(crate) fn hash_open_artifact(name: &str, file: File, path: &Path) -> Result<(Sha256, u64)> {
     let len = file
         .metadata()
         .operation(format!("read {}", path.display()))?
         .len();
-    Ok((check_artifact(name, file, len)?, len))
+    let cid = with_artifact_reader(file, len, |reader| check_artifact(name, reader, len))?;
+    Ok((cid, len))
+}
+
+// Revision publication reads a file to address it and again on a CAS miss.
+// Batch both passes for large files, but never limit either read to the
+// measured length: the Lake and CAS checks must see any trailing bytes.
+fn with_artifact_reader<T>(
+    mut file: File,
+    len: u64,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    const BLOCK: usize = 64 * 1024;
+    if len > BLOCK as u64 {
+        read(&mut io::BufReader::with_capacity(BLOCK, file))
+    } else {
+        read(&mut file)
+    }
 }
 
 fn check_artifact(name: &str, reader: impl io::Read, len: u64) -> Result<Sha256> {
@@ -205,11 +217,13 @@ impl Blobs {
     }
 
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
-        let mut input = File::open(path).operation(format!("open {}", path.display()))?;
-        let len = input.metadata().operation("measure Lake artifact")?.len();
-        self.store
-            .put_stream(cid, &mut input, len)
-            .map_err(artifact_error(cid))
+        let file = File::open(path).operation(format!("open {}", path.display()))?;
+        let len = file.metadata().operation("measure Lake artifact")?.len();
+        with_artifact_reader(file, len, |reader| {
+            self.store
+                .put_stream(cid, reader, len)
+                .map_err(artifact_error(cid))
+        })
     }
 
     /// Store the Zstandard stream at `path` byte for byte, under the CID of
@@ -338,6 +352,52 @@ mod tests {
         assert!(publish(b"already storeD").is_err());
         assert_eq!(publish(bytes).unwrap(), (cid, true));
         assert_eq!(kv.get(key.as_bytes()).unwrap().unwrap().as_ref(), frame);
+    }
+
+    #[test]
+    fn revision_upload_rechecks_the_last_byte_after_addressing() {
+        let blobs = Blobs::new(MemoryKv::default().into_dyn(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        for len in [65_536, 65_537, 131_072, 131_075] {
+            let mut bytes = vec![17; len];
+            let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+            let path = dir.path().join(&name);
+            std::fs::write(&path, &bytes).unwrap();
+            let (cid, size) = hash_artifact(&name, &path).unwrap();
+            assert_eq!((cid, size), (Sha256::of(&bytes), len as u64));
+
+            bytes[len - 1] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(hash_artifact(&name, &path).is_err());
+            assert!(blobs.put_file(&cid, &path).is_err());
+            assert!(!blobs.has(&cid).unwrap());
+
+            bytes[len - 1] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            blobs.put_file(&cid, &path).unwrap();
+            let mut restored = Vec::new();
+            assert_eq!(blobs.get_to(&cid, &mut restored).unwrap(), Some(size));
+            assert_eq!(restored, bytes);
+        }
+    }
+
+    #[test]
+    fn revision_reads_do_not_hide_growth_after_measurement() {
+        let bytes = vec![7; 131_072];
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        let len = file.as_file().metadata().unwrap().len();
+        file.write_all(b"extra").unwrap();
+        let result = with_artifact_reader(file.reopen().unwrap(), len, |reader| {
+            check_artifact(&name, reader, len)
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed while it was read")
+        );
     }
 
     #[test]
