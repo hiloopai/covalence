@@ -45,7 +45,7 @@ use crate::{
 const SLOTS: [&str; 2] = ["a", "b"];
 /// Streams per seed, which a restore downloads and unpacks at once.
 const CHUNKS: usize = 16;
-/// Block size for the decoded tar stream.
+/// Block size for seed artifact reads and the decoded tar stream.
 const BLOCK_BYTES: usize = 64 * 1024;
 /// Compress the separate upstream mapping lists more densely.
 const REVISIONS_LEVEL: i32 = 9;
@@ -378,8 +378,16 @@ fn write_chunk(members: &[Member], cache: &Path, level: i32) -> Result<(File, Ch
                 let file = File::open(cache.join(&member.name))
                     .operation(format!("open {}", member.name))?;
                 let mut checking = crate::lake_hash::Checking::new(file, member.bytes);
-                tar.append_data(&mut header, &member.name, &mut checking)
-                    .operation("write seed chunk")?;
+                // Tar pulls small reads. Batch large artifacts, but never
+                // limit the reader to the planned size: the hash check
+                // must see any extra bytes too.
+                if member.bytes >= BLOCK_BYTES as u64 {
+                    let reader = io::BufReader::with_capacity(BLOCK_BYTES, &mut checking);
+                    tar.append_data(&mut header, &member.name, reader)
+                } else {
+                    tar.append_data(&mut header, &member.name, &mut checking)
+                }
+                .operation("write seed chunk")?;
                 // Every file a seed takes from the cache is an artifact,
                 // which no host may restore under a name its bytes are not.
                 let artifact = member.name.strip_prefix("artifacts/").ok_or_else(|| {
@@ -1060,14 +1068,26 @@ mod tests {
         let (dir, project, mut receipt) = publisher();
         receipt.identity.revision = commit(2);
         let cache = dir.path().join("cache");
-        let path = cache.join("artifacts/a84401232eb136a6.ilean");
-        for (bytes, reason) in [("wrong", "holds other bytes"), ("cut", "changed while")] {
+        let ilean = "artifacts/a84401232eb136a6.ilean";
+        let olean = "artifacts/1c5115b155354754.olean";
+        // The large file crosses several read buffers. Check both a
+        // corrupted last byte and growth beyond the planned length.
+        let mut changed = vec![1; 300_000];
+        changed[299_999] = 2;
+        for (name, bytes, reason) in [
+            (ilean, b"wrong".as_slice(), "holds other bytes"),
+            (ilean, b"cut", "changed while"),
+            (olean, &changed, "holds other bytes"),
+            (olean, &vec![1; 300_001], "changed while"),
+        ] {
+            let path = cache.join(name);
+            let original = fs::read(&path).unwrap();
             let (members, _) = contents(&project, &receipt, Vec::new(), &cache).unwrap();
             fs::write(&path, bytes).unwrap();
             let error =
                 put(&kv, &receipt.identity, REPOSITORY, members, &[], &cache, 6).unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
-            fs::write(&path, b"ilean").unwrap();
+            fs::write(&path, original).unwrap();
         }
         let kept = manifests(&kv, SCOPE, REPOSITORY)
             .unwrap()
