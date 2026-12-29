@@ -134,14 +134,33 @@ pub(crate) fn check(name: &str, bytes: &[u8]) -> Result<()> {
 
 /// Fails unless the file at `path` holds what `name` claims.
 pub(crate) fn check_file(name: &str, path: &Path) -> Result<()> {
-    let mut file = File::open(path).operation(format!("open {}", path.display()))?;
+    let file = File::open(path).operation(format!("open {}", path.display()))?;
     let len = file
         .metadata()
         .operation(format!("read {}", path.display()))?
         .len();
-    let mut reader = Checking::new(&mut file, len);
-    io::copy(&mut reader, &mut io::sink()).operation(format!("read {}", path.display()))?;
-    expect(name, reader.finish())
+    let hash =
+        hash_file(file, len, &mut io::sink()).operation(format!("read {}", path.display()))?;
+    expect(name, hash)
+}
+
+/// Hash through EOF, feeding the same bytes to `writer`. Put any length
+/// probe inside `file`: `len` seeds the hash, never limits the read.
+pub(crate) fn hash_file(
+    file: impl Read,
+    len: u64,
+    writer: &mut impl io::Write,
+) -> io::Result<Option<u64>> {
+    let mut reader = Checking::new(file, len);
+    // Batch large reads without allocating for small artifacts.
+    const BLOCK_BYTES: usize = 64 * 1024;
+    if len > BLOCK_BYTES as u64 {
+        let mut buffered = io::BufReader::with_capacity(BLOCK_BYTES, &mut reader);
+        io::copy(&mut buffered, writer)?;
+    } else {
+        io::copy(&mut reader, writer)?;
+    }
+    Ok(reader.finish())
 }
 
 /// A reader that hashes what passes through it, as Lake names it.
@@ -237,6 +256,28 @@ mod tests {
         let mut short = Hasher::new(10);
         short.update(b"123");
         assert_eq!(short.finish(), None);
+    }
+
+    #[test]
+    fn staged_files_require_the_entire_lake_hash_and_eof() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for len in [65_536, 65_537, 131_072, 131_075] {
+            let mut bytes = vec![17; len];
+            let name = format!("{:016x}.olean", of(&bytes));
+            std::fs::write(file.path(), &bytes).unwrap();
+            check_file(&name, file.path()).unwrap();
+            bytes[len - 1] ^= 1;
+            std::fs::write(file.path(), &bytes).unwrap();
+            assert!(check_file(&name, file.path()).is_err());
+
+            // A file may shrink or grow after metadata supplied the length.
+            for announced in [len - 1, len + 1] {
+                let mut copied = Vec::new();
+                let hash = hash_file(bytes.as_slice(), announced as u64, &mut copied).unwrap();
+                assert_eq!(hash, None);
+                assert_eq!(copied, bytes);
+            }
+        }
     }
 
     #[test]

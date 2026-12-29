@@ -439,18 +439,12 @@ fn materialize<S: Borrow<str>>(
     // The snapshot already supplies the length needed to start the Lake
     // hash. Count the bytes read instead of asking the filesystem again.
     // Read one extra byte so a matching prefix can never pass as a hit.
-    let mut reader =
-        lake_hash::Checking::new(file.take(artifact.bytes.saturating_add(1)), artifact.bytes);
     let mut hashing = blobs::Hashing::new(io::sink());
-    // Batch reads of large local hits. Keep the extra-byte limit inside
-    // the buffer so read-ahead cannot go past the length probe.
-    const BLOCK_BYTES: usize = 64 * 1024;
-    if artifact.bytes > BLOCK_BYTES as u64 {
-        let mut buffered = io::BufReader::with_capacity(BLOCK_BYTES, &mut reader);
-        io::copy(&mut buffered, &mut hashing)
-    } else {
-        io::copy(&mut reader, &mut hashing)
-    }
+    let hash = lake_hash::hash_file(
+        file.take(artifact.bytes.saturating_add(1)),
+        artifact.bytes,
+        &mut hashing,
+    )
     .operation("hash Lake artifact")?;
     let (_, digest, len) = hashing.finish();
     if len != artifact.bytes {
@@ -459,7 +453,7 @@ fn materialize<S: Borrow<str>>(
             artifact.bytes
         )));
     }
-    lake_hash::expect(name, reader.finish())?;
+    lake_hash::expect(name, hash)?;
     if &digest != cid.digest() {
         return Err(invalid("local artifact does not match snapshot"));
     }
@@ -614,10 +608,11 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         }
         // Check the selected files before installing records. Use the same
         // bounded, single-range readers as report prefetch for bucket I/O.
-        let (store, workers) = if storage::local_pool()?.is_some() {
-            (kv.clone(), storage::WORKERS)
+        let local = storage::local_pool()?.is_some();
+        let store = if local {
+            kv.clone()
         } else {
-            (prefetch::bucket()?, prefetch::WORKERS)
+            prefetch::bucket()?
         };
         let artifacts = cache.join("artifacts");
         // Borrow the selected names once. Reuse the same sorted work list
@@ -634,6 +629,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         // Presence is only a scheduling hint: materialize still verifies
         // every hit and handles a file that appeared or disappeared.
         let mut pending = Vec::new();
+        let mut small_downloads = 0;
         for name in remaining {
             if placements.contains_key(name) {
                 continue;
@@ -642,13 +638,29 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                 .artifacts
                 .get(name)
                 .ok_or_else(|| invalid("unknown snapshot artifact"))?;
-            if artifact.bytes <= 64 * 1024 && !missing.contains(name) {
-                placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
-            } else {
-                pending.push((name, artifact));
+            if artifact.bytes <= 64 * 1024 {
+                if !missing.contains(name) {
+                    placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
+                    continue;
+                }
+                small_downloads += 1;
             }
+            pending.push((name, artifact));
         }
         drop(missing);
+        // Many small creates in one tmpfs directory contend on metadata.
+        // Keep full parallelism for bucket reads and large-file batches.
+        const TMPFS_WRITERS: usize = 10;
+        let workers = if !local {
+            prefetch::WORKERS
+        } else if pending.len() > TMPFS_WRITERS
+            && small_downloads > pending.len() / 2
+            && storage::on_tmpfs(&artifacts)
+        {
+            TMPFS_WRITERS
+        } else {
+            storage::WORKERS
+        };
         let fetched = storage::parallel_with(workers, &pending, |_, &(name, artifact)| {
             materialize(&staging, &artifacts, name, artifact)
         })?;
