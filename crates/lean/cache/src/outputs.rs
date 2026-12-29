@@ -271,6 +271,7 @@ pub(crate) fn publish(
         // upload and both normalization passes. Large files still stream.
         let mut remaining = 64 * 1024;
         let mut kept = BTreeMap::new();
+        let mut saw_hit = false;
         for name in mapping::names(&record["data"])? {
             let path = cache.join("artifacts").join(&name);
             let Some(meta) = path.metadata().ok().filter(fs::Metadata::is_file) else {
@@ -280,18 +281,25 @@ pub(crate) fn publish(
             };
             let file = fs::File::open(&path).operation("open output constituent")?;
             let len = meta.len();
-            let cid = if len <= remaining {
+            let (cid, hit) = if len <= remaining {
                 let mut bytes = Vec::with_capacity(len as usize + 1);
                 file.take(len + 1)
                     .read_to_end(&mut bytes)
                     .operation("read output constituent")?;
-                let cid = blobs.publish_artifact(&name, std::io::Cursor::new(&bytes), len)?;
+                // After two misses and no hits in this output, let conditional
+                // creation answer for the remaining buffered files. This saves
+                // a HEAD per cold file. Redundant writes are bounded by the
+                // remaining raw byte budget. Always probe streamed files.
+                let probe = artifacts.len() < 2 || saw_hit;
+                let result =
+                    blobs.publish_artifact(&name, std::io::Cursor::new(&bytes), len, probe)?;
                 remaining -= len;
                 kept.insert(name.clone(), bytes);
-                cid
+                result
             } else {
-                blobs.publish_artifact(&name, file, len)?
+                blobs.publish_artifact(&name, file, len, true)?
             };
+            saw_hit |= hit;
             lengths.insert(name.clone(), len);
             artifacts.insert(name, cid.to_string());
         }
@@ -1592,11 +1600,9 @@ mod tests {
         assert!(records(outputs.path(), &builds, None, &BTreeSet::new()).is_err());
     }
 
-    #[test]
-    fn socket_batches_install_in_order_and_only_complete_records() {
+    fn test_bucket(root: &Path) -> (support::Server, Arc<covalence_kv_s3::S3Kv>) {
         use covalence_kv_s3::{Credentials, S3Kv};
-        let bucket = tempfile::tempdir().unwrap();
-        let server = support::Server::new(bucket.path());
+        let server = support::Server::new(root);
         let kv = Arc::new(
             S3Kv::new(
                 &server.endpoint,
@@ -1607,6 +1613,52 @@ mod tests {
             .unwrap()
             .concurrency(storage::PARTS),
         );
+        (server, kv)
+    }
+
+    #[test]
+    fn cold_outputs_only_speculate_within_the_small_file_budget() {
+        let bucket = tempfile::tempdir().unwrap();
+        let (server, kv) = test_bucket(bucket.path());
+        let cache = tempfile::tempdir().unwrap();
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let mut names = Vec::new();
+        for byte in 0..4 {
+            let bytes = vec![byte; 20 * 1024];
+            let name = format!("{:016x}.art", crate::lake_hash::of(&bytes));
+            fs::write(artifacts.join(&name), bytes).unwrap();
+            names.push(name);
+        }
+        names.sort();
+        let put = |input: &str, files: &[String]| {
+            let record = serde_json::json!({"data": files});
+            let batch = vec![("demo".into(), input.into(), record)];
+            publish(cache.path(), kv.clone(), "test", batch)
+        };
+        let statuses = || {
+            std::mem::take(&mut *server.conditional_writes.lock().unwrap())
+                .into_iter()
+                .filter_map(|(path, status)| path.contains("/cas/").then_some(status))
+                .collect::<Vec<_>>()
+        };
+        // Preload the last two. After two misses the third file should
+        // lose its conditional PUT, but the fourth no longer fits.
+        put("0000000000000001", &names[2..]).unwrap();
+        assert_eq!(statuses(), [200, 200]);
+        let input = "0000000000000002";
+        let (_, first) = put(input, &names).unwrap();
+        assert_eq!(statuses(), [200, 200, 412]);
+        let (outcomes, retry) = put(input, &names).unwrap();
+        assert!(statuses().is_empty());
+        assert_eq!(outcomes[0].2, Published::Held);
+        assert_eq!(first[0].entry, retry[0].entry);
+    }
+
+    #[test]
+    fn socket_batches_install_in_order_and_only_complete_records() {
+        let bucket = tempfile::tempdir().unwrap();
+        let (server, kv) = test_bucket(bucket.path());
         let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let artifacts = tempfile::tempdir().unwrap();

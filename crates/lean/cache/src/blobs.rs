@@ -117,21 +117,25 @@ impl Blobs {
     }
 
     /// Check the Lake name and address the bytes, then reuse the same source
-    /// on a miss. The store checks the CID again before publishing.
+    /// on a miss. Return the CID and whether a presence probe saved a write.
+    /// Without a probe, the store still checks the CID and only creates
+    /// absent blocks.
     pub fn publish_artifact(
         &self,
         name: &str,
         mut input: impl io::Read + Seek,
         len: u64,
-    ) -> Result<Sha256> {
+        probe: bool,
+    ) -> Result<(Sha256, bool)> {
         let cid = check_artifact(name, &mut input, len)?;
-        if !self.has(&cid)? {
+        let hit = probe && self.has(&cid)?;
+        if !hit {
             input.rewind().operation("rewind Lake artifact")?;
             self.store
                 .put_stream(&cid, &mut input, len)
                 .map_err(artifact_error(&cid))?;
         }
-        Ok(cid)
+        Ok((cid, hit))
     }
 
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
@@ -249,6 +253,26 @@ pub(crate) fn decode_file(
 mod tests {
     use super::*;
     use covalence_kv_memory::MemoryKv;
+
+    #[test]
+    fn skipping_a_probe_still_checks_the_source_and_preserves_the_winner() {
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = Blobs::new(kv.clone(), "test");
+        let bytes = b"already stored";
+        let name = format!("{:016x}.art", crate::lake_hash::of(bytes));
+        let cid = Sha256::of(bytes);
+        let key = blobs.store.key(&cid);
+        // A different valid encoding makes an overwrite observable.
+        let frame = zstd::bulk::compress(bytes, 1).unwrap();
+        kv.put(key.as_bytes(), frame.clone().into()).unwrap();
+        let publish = |data: &[u8]| {
+            blobs.publish_artifact(&name, io::Cursor::new(data), bytes.len() as u64, false)
+        };
+        assert!(publish(&bytes[1..]).is_err());
+        assert!(publish(b"already storeD").is_err());
+        assert_eq!(publish(bytes).unwrap(), (cid, false));
+        assert_eq!(kv.get(key.as_bytes()).unwrap().unwrap().as_ref(), frame);
+    }
 
     #[test]
     fn artifacts_round_trip_and_corruption_fails_the_check() {
