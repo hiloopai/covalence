@@ -603,7 +603,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     };
     let parent_map = match &parent {
         Some((_, root)) => {
-            pool::copy_nodes(remote, &*local.nodes(), *root)?;
+            pool::download_nodes(remote, &*local.nodes(), *root)?;
             Some(LexiconTree::open(local.nodes(), *root))
         }
         None => None,

@@ -24,7 +24,7 @@ use covalence_cas_kv::{Compression, KvCas};
 use covalence_cas_prolly::{Layout, LexiconLayout, LexiconTree, Node};
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_trait::Kv;
-use covalence_lib_cid::{Bdasl, Cid, Format, Packed32, Sha256, storage};
+use covalence_lib_cid::{Bdasl, Cid, Fact, Format, Packed32, Sha256, storage};
 use covalence_lib_dasl::{DecodeProfile, Value};
 use covalence_lib_data::Bytes;
 
@@ -32,7 +32,7 @@ use crate::{
     blobs::Blobs,
     error::{Error, Result, invalid},
     mapping,
-    storage::parallel,
+    storage::{POOL_DIR, WORKERS, parallel, parallel_with},
 };
 
 /// The version of this layout, mixed into every toolchain scope.
@@ -344,6 +344,96 @@ pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Resul
 /// walk. Each tree level is one parallel round of requests. Artifacts, which
 /// are raw links, are not copied.
 pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usize> {
+    let levels = node_levels(root, |frontier| {
+        parallel(frontier, |_, cid| {
+            if to.has(cid).map_err(cas_error("inspect map node"))? {
+                return Ok(None);
+            }
+            read_node(from, cid).map(Some)
+        })
+        .map(|nodes| nodes.into_iter().flatten())
+    })?;
+    let mut copied = 0;
+    for level in levels.into_iter().rev() {
+        copied += level.len();
+        parallel(&level, |_, fact| {
+            to.put(fact.bytes().clone())
+                .map_err(cas_error("store map node"))?;
+            Ok(())
+        })?;
+    }
+    Ok(copied)
+}
+
+/// Pull a revision into the host's SQLite store. Probe each level in bulk
+/// and schedule remote reads only for misses. Unlike a bucket, SQLite has
+/// one writer, so commit siblings together rather than racing to write them.
+pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) -> Result<usize> {
+    // As for archive downloads, the setting is only a scheduling hint.
+    // Directory reads compete for CPU during decompression and decoding;
+    // bucket reads need more concurrency to cover request latency.
+    let workers = if std::env::var_os(POOL_DIR).is_some_and(|dir| !dir.is_empty()) {
+        4
+    } else {
+        WORKERS
+    };
+    let levels = node_levels(root, |frontier| {
+        let missing = local
+            .missing(frontier)
+            .map_err(cas_error("inspect map node"))?;
+        parallel_with(workers, &missing, |_, cid| read_node(from, cid))
+    })?;
+    let mut copied = 0;
+    for level in levels.into_iter().rev() {
+        // Bound each transaction without ever grouping parents with children.
+        for batch in level.chunks(32) {
+            let values = batch.iter().map(|fact| fact.bytes().clone()).collect();
+            let keys = local
+                .put_many(values)
+                .map_err(cas_error("store map node"))?;
+            if keys.len() != batch.len()
+                || keys
+                    .iter()
+                    .zip(batch)
+                    .any(|(key, fact)| !key.same_multihash(fact.claim()))
+            {
+                return Err(invalid("local store returned unexpected map node CIDs"));
+            }
+            copied += batch.len();
+        }
+    }
+    Ok(copied)
+}
+
+struct MapNode {
+    fact: Fact,
+    children: Vec<Cid<Bdasl>>,
+}
+
+fn read_node(from: &dyn Cas, cid: &Cid) -> Result<MapNode> {
+    let fact = from
+        .get_fact(cid)
+        .map_err(cas_error("read map node"))?
+        .ok_or_else(|| invalid(format!("map node {cid} is missing")))?;
+    let value = Value::from_fact_with_profile(&fact, DecodeProfile::Bdasl).map_err(|source| {
+        Error::Dasl {
+            operation: "decode map node".into(),
+            source,
+        }
+    })?;
+    let children = match LexiconLayout::decode(value) {
+        Some(Node::Leaf(_)) => Vec::new(),
+        Some(Node::Branch(children)) => children.into_iter().map(|child| child.cid).collect(),
+        None => return Err(invalid(format!("invalid revision map node {cid}"))),
+    };
+    Ok(MapNode { fact, children })
+}
+
+// Finish checking the whole missing subtree before writing any nodes.
+fn node_levels<I: IntoIterator<Item = MapNode>>(
+    root: Cid<Bdasl>,
+    fetch: impl Fn(&[Cid]) -> Result<I>,
+) -> Result<Vec<Vec<Fact>>> {
     let node = |link: Cid<Bdasl>| {
         if link.format() != Format::DRISL_BLAKE3 {
             return Err(invalid(format!("invalid revision map node CID {link}")));
@@ -354,34 +444,10 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
     let mut levels = Vec::new();
     let mut frontier = vec![node(root)?];
     while !frontier.is_empty() {
-        let fetched = parallel(&frontier, |_, cid| {
-            if to.has(cid).map_err(cas_error("inspect map node"))? {
-                return Ok(None);
-            }
-            let fact = from
-                .get_fact(cid)
-                .map_err(cas_error("read map node"))?
-                .ok_or_else(|| invalid(format!("map node {cid} is missing")))?;
-            let value =
-                Value::from_fact_with_profile(&fact, DecodeProfile::Bdasl).map_err(|source| {
-                    Error::Dasl {
-                        operation: "decode map node".into(),
-                        source,
-                    }
-                })?;
-            let children = match LexiconLayout::decode(value) {
-                Some(Node::Leaf(_)) => Vec::new(),
-                Some(Node::Branch(children)) => {
-                    children.into_iter().map(|child| child.cid).collect()
-                }
-                None => return Err(invalid(format!("invalid revision map node {cid}"))),
-            };
-            Ok(Some((fact.bytes().clone(), children)))
-        })?;
         let mut next = BTreeSet::new();
         let mut level = Vec::new();
-        for (bytes, children) in fetched.into_iter().flatten() {
-            level.push(bytes);
+        for MapNode { fact, children } in fetch(&frontier)? {
+            level.push(fact);
             for child in children {
                 next.insert(node(child)?);
             }
@@ -389,15 +455,7 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
         levels.push(level);
         frontier = next.into_iter().collect();
     }
-    let mut copied = 0;
-    for level in levels.into_iter().rev() {
-        copied += level.len();
-        parallel(&level, |_, bytes| {
-            to.put(bytes.clone()).map_err(cas_error("store map node"))?;
-            Ok(())
-        })?;
-    }
-    Ok(copied)
+    Ok(levels)
 }
 
 #[cfg(test)]
@@ -626,6 +684,58 @@ mod tests {
     }
 
     #[test]
+    fn downloads_store_the_same_nodes_and_skip_unchanged_subtrees() {
+        let source = Arc::new(MemoryCas::default());
+        let db = Arc::new(covalence_cas_sqlite::SqliteCas::open_in_memory().unwrap());
+        let mut rows = inputs(5000);
+        let root = build(source.clone(), &rows).unwrap().root();
+        let count = download_nodes(&*source, &*db, root).unwrap();
+        assert_eq!(count, source.len());
+        assert!(count > 32);
+        for fact in source.facts() {
+            assert_eq!(db.get_fact(fact.claim()).unwrap().unwrap(), fact);
+        }
+        assert_eq!(
+            download_nodes(&MemoryCas::default(), &*db, root).unwrap(),
+            0
+        );
+
+        rows.insert(format!("{:016x}", 7), entry("0000000000000007.ir", b"new"));
+        let next = build(source.clone(), &rows).unwrap().root();
+        assert_eq!(
+            download_nodes(&*source, &*db, next).unwrap(),
+            source.len() - count
+        );
+        assert_eq!(entries(&LexiconTree::open(db, next)).unwrap(), rows);
+    }
+
+    #[test]
+    fn corrupt_child_aborts_download_before_any_writes_and_can_be_retried() {
+        let kv = MemoryKv::default().into_dyn();
+        let remote = Arc::new(store(kv.clone(), "scope").unwrap());
+        let rows = inputs(3000);
+        let root = build(remote.clone(), &rows).unwrap().root();
+        let branch = read_node(&*remote, &root.into()).unwrap();
+        let child = branch.children.last().unwrap();
+        let key = remote.key(&child.raw_blake3().unwrap());
+        let saved = kv.get(key.as_bytes()).unwrap().unwrap();
+        let local = Arc::new(MemoryCas::default());
+        // A valid compressed node, but under the wrong CID.
+        let sibling = remote.key(&branch.children[0].raw_blake3().unwrap());
+        let wrong = kv.get(sibling.as_bytes()).unwrap().unwrap();
+        assert_ne!(saved, wrong);
+        kv.put(key.as_bytes(), wrong).unwrap();
+        assert!(matches!(
+            download_nodes(&*remote, &*local, root),
+            Err(Error::Cas { .. })
+        ));
+        assert!(local.is_empty());
+        kv.put(key.as_bytes(), saved).unwrap();
+        download_nodes(&*remote, &*local, root).unwrap();
+        assert_eq!(entries(&LexiconTree::open(local, root)).unwrap(), rows);
+    }
+
+    #[test]
     fn copying_nodes_rejects_a_raw_block_as_a_child() {
         let from = MemoryCas::default().into_dyn();
         let to = MemoryCas::default().into_dyn();
@@ -640,6 +750,7 @@ mod tests {
         from.put(record.encode().unwrap().into()).unwrap();
 
         assert!(copy_nodes(&*from, &*to, root).is_err());
+        assert!(download_nodes(&*from, &*to, root).is_err());
         assert!(!to.has(&raw).unwrap());
         assert!(!to.has(&root.into()).unwrap());
     }

@@ -178,7 +178,7 @@ impl Session {
         let mut files = Vec::new();
         for (package, root_package, root) in installs {
             let local = &self.local;
-            let nodes = pool::copy_nodes(&self.remote, &*local.nodes(), *root)?;
+            let nodes = pool::download_nodes(&self.remote, &*local.nodes(), *root)?;
             let target = LexiconTree::open(local.nodes(), *root);
             let mut base = local
                 .installed(level, &self.scope, &package.name)?
