@@ -24,7 +24,10 @@ use std::{
 
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
-use covalence_lib_serde::{Deserialize, Serialize, serde::de};
+use covalence_lib_serde::{
+    Deserialize, Serialize,
+    serde::{Serializer, de},
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -84,22 +87,25 @@ pub(crate) struct Build<F> {
     /// The Lake targets the build checked.
     pub targets: Vec<String>,
     /// Every file under the build folders, by path from the workspace root.
-    #[serde(bound(deserialize = "F: FileTable"), deserialize_with = "read_files")]
+    #[serde(
+        bound(deserialize = "F: FileTable<'de>"),
+        deserialize_with = "read_files"
+    )]
     pub files: F,
 }
 
 // All readers use the same manifest schema. Only a restore needs to
 // retain the published files; a publisher just checks them for validity.
-trait FileTable: Sized {
-    fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error>;
+trait FileTable<'de>: Sized {
+    fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error>;
 }
 
-fn read_files<'de, D: de::Deserializer<'de>, F: FileTable>(
+fn read_files<'de, D: de::Deserializer<'de>, F: FileTable<'de>>(
     reader: D,
 ) -> std::result::Result<F, D::Error> {
     struct Files<F>(std::marker::PhantomData<F>);
 
-    impl<'de, F: FileTable> de::Visitor<'de> for Files<F> {
+    impl<'de, F: FileTable<'de>> de::Visitor<'de> for Files<F> {
         type Value = F;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -139,15 +145,37 @@ fn read_entries<'de, M: de::MapAccess<'de>, S: Ord + Deserialize<'de>, F>(
     Ok(ordered(entries))
 }
 
-impl FileTable for Vec<(Box<str>, Content<Box<str>>)> {
-    fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
+impl<'de> FileTable<'de> for Vec<(Box<str>, Content<Box<str>>)> {
+    fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
         read_entries(map, |entries| entries, |files| files.into_iter().collect())
     }
 }
 
-impl FileTable for BTreeMap<String, Content> {
-    fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
+impl<'de> FileTable<'de> for BTreeMap<String, Content> {
+    fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
         read_entries(map, |entries| entries.into_iter().collect(), |files| files)
+    }
+}
+
+// Borrow unescaped paths and contents from the recording. Escaped
+// strings compare by their decoded value, just as in the owned map.
+#[derive(Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(crate = "covalence_lib_serde::serde", transparent)]
+struct Recorded<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+// Only needed to write a replacement or resolve possible duplicates.
+// Keep the same flat layout as placement, but serialize as a JSON map.
+struct RecordedFiles<'a>(Vec<(Recorded<'a>, Content<Recorded<'a>>)>);
+
+impl<'de> FileTable<'de> for RecordedFiles<'de> {
+    fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
+        read_entries(map, Self, |files| Self(files.into_iter().collect()))
+    }
+}
+
+impl Serialize for RecordedFiles<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(path, content)| (path, content)))
     }
 }
 
@@ -161,15 +189,29 @@ impl<'de> Deserialize<'de> for CheckedString {
     }
 }
 
-struct CheckedFiles;
+struct CheckedFiles {
+    // A strictly increasing run has no duplicate paths. Otherwise the
+    // caller needs the full decoder to report the distinct file count.
+    ordered_count: Option<usize>,
+}
 
-impl FileTable for CheckedFiles {
-    fn read<'de, M: de::MapAccess<'de>>(mut map: M) -> std::result::Result<Self, M::Error> {
-        // Even duplicate paths must have valid contents, through the last entry.
-        while map.next_key::<CheckedString>()?.is_some() {
+impl<'de> FileTable<'de> for CheckedFiles {
+    fn read<M: de::MapAccess<'de>>(mut map: M) -> std::result::Result<Self, M::Error> {
+        let mut previous = None;
+        let mut count = 0;
+        let mut ordered = true;
+        while let Some(path) = map.next_key::<Recorded<'de>>()? {
+            // Even overwritten entries must be well-formed.
             map.next_value::<Content<CheckedString>>()?;
+            if previous.as_ref().is_some_and(|last| last >= &path) {
+                ordered = false;
+            }
+            previous = Some(path);
+            count += 1;
         }
-        Ok(Self)
+        Ok(Self {
+            ordered_count: ordered.then_some(count),
+        })
     }
 }
 
@@ -308,18 +350,38 @@ pub(crate) fn key(project: &Project, scope: &str, lake: &str, tree: &str) -> Res
 
 /// Publish the recorded build of this clean tree and report its file count.
 pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Option<usize>> {
-    let Some((manifest, scratch)) = Manifest::load(&project.build_manifest())? else {
-        return Ok(None);
+    let path = project.build_manifest();
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Io {
+                operation: format!("read {}", path.display()),
+                source,
+            });
+        }
     };
+    let manifest: Build<CheckedFiles> = json(&raw)?;
     if tree(project)?.as_ref() != Some(&manifest.tree) {
         return Ok(None);
     }
     let key = key(project, scope, &manifest.lake, &manifest.tree)?;
     // Any build of the tree serves; one that checked fewer targets gives way.
-    if !published_covers(kv, &key, &manifest.targets, scratch)? {
+    let covered = published_covers(kv, &key, &manifest.targets, Vec::with_capacity(raw.len()))?;
+    if covered && let Some(count) = manifest.files.ordered_count {
+        return Ok(Some(count));
+    }
+    // Decode from the same bytes we checked, not a second read that
+    // could race another recording. Keep last-key-wins and canonical order.
+    let manifest: Build<RecordedFiles<'_>> =
+        serde_json::from_slice(&raw).map_err(|source| Error::Json {
+            operation: "read cache metadata".into(),
+            source,
+        })?;
+    if !covered {
         manifest.put(kv, &key)?;
     }
-    Ok(Some(manifest.files.len()))
+    Ok(Some(manifest.files.0.len()))
 }
 
 /// The published manifest of this clean tree's build with the same Lake
@@ -653,7 +715,9 @@ impl Manifest {
     ) -> Result<Option<Self>> {
         Ok(None)
     }
+}
 
+impl<F: Serialize> Build<F> {
     // Buffer the serializer's small writes, not a second copy of every trace.
     // Drain the buffer explicitly so a final write error cannot be lost on
     // drop. Don't flush the underlying compressor before finishing its frame.
@@ -671,19 +735,6 @@ impl Manifest {
         crate::atomic::write_with(path, "save build manifest", |file| {
             self.write_json(file, 8 * 1024 * 1024)
         })
-    }
-
-    // The manifest owns its strings. Keep the file buffer as scratch to
-    // decompress the published build of the same tree, usually of similar size.
-    fn load(path: &Path) -> Result<Option<(Self, Vec<u8>)>> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(Some((json(&bytes)?, bytes))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(Error::Io {
-                operation: format!("read {}", path.display()),
-                source,
-            }),
-        }
     }
 
     fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
@@ -869,6 +920,33 @@ mod tests {
     }
 
     #[test]
+    fn publication_counts_decoded_paths_and_writes_the_same_frame() {
+        let kv = covalence_kv_memory::MemoryKv::default();
+        for (files, count) in [
+            (r#"{}"#, Some(0)),
+            (
+                r#"{"A":{"link":"a"},"\u0042":{"text":"\u03bb\n"}}"#,
+                Some(2),
+            ),
+            (r#"{"A":{"text":"first"},"\u0041":{"link":"a"}}"#, None),
+            (
+                r#"{"Z":{"link":"z"},"A":{"text":"a"},"Z":{"text":"last"}}"#,
+                None,
+            ),
+        ] {
+            let raw = format!(r#"{{"lake":"l","tree":"t","targets":["A"],"files":{files}}}"#);
+            let checked: Build<CheckedFiles> = json(raw.as_bytes()).unwrap();
+            assert_eq!(checked.files.ordered_count, count);
+            let recorded: Build<RecordedFiles<'_>> = serde_json::from_str(&raw).unwrap();
+            let expected: Manifest = json(raw.as_bytes()).unwrap();
+            assert_eq!(recorded.files.0.len(), expected.files.len());
+            recorded.put(&kv, "recorded").unwrap();
+            expected.put(&kv, "expected").unwrap();
+            assert_eq!(kv.get(b"recorded").unwrap(), kv.get(b"expected").unwrap());
+        }
+    }
+
+    #[test]
     fn publication_checks_the_whole_manifest_even_when_the_targets_match() {
         let kv = covalence_kv_memory::MemoryKv::default();
         let covers = |targets: &[String]| published_covers(&kv, "build", targets, vec![0; 1024]);
@@ -911,6 +989,10 @@ mod tests {
         ] {
             let raw = format!(r#"{{"lake":"l","tree":"t","targets":["A"],"files":{files}}}"#);
             write(raw.as_bytes());
+            assert!(
+                serde_json::from_str::<Build<RecordedFiles<'_>>>(&raw).is_err(),
+                "{files}"
+            );
             assert!(Manifest::get(&kv, "build", Vec::new()).is_err(), "{files}");
             assert!(Placement::get(&kv, "build", Vec::new()).is_err(), "{files}");
             assert!(covers(&["A".into()]).is_err(), "{files}");
@@ -1133,7 +1215,10 @@ mod tests {
         assert!(!manifest.covers(&["B".into()]));
         let path = temporary.path().join("manifest.json");
         manifest.save(&path).unwrap();
-        assert_eq!(Manifest::load(&path).unwrap().unwrap().0, manifest);
+        assert_eq!(
+            json::<Manifest>(&fs::read(&path).unwrap()).unwrap(),
+            manifest
+        );
 
         let manifest: Placement = json(&fs::read(&path).unwrap()).unwrap();
         let two = temporary.path().join("two");
