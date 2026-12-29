@@ -2,7 +2,7 @@
 //!
 //! Lake restores a module whose cached output is only its `.ltar` by running
 //! `leantar` once per module. For the archives an eager restore installs,
-//! this tool instead downloads and decodes each one here, 64 at a time, writes
+//! this tool instead fetches and decodes each one here, writes
 //! its files into Lake's artifact directory under the names its trace gives
 //! them, and hands Lake the trace's outputs as the mapping. Other artifacts
 //! it downloads as they are. Lake then gets only mappings, finds every file in
@@ -30,6 +30,10 @@ use crate::{
     pool::Entry,
     storage,
 };
+
+// A directory pool has no bucket round trips to hide. Its workers contend
+// on the artifact directory and each can hold a whole decoded Lean module.
+const DIRECTORY_WORKERS: usize = 8;
 
 /// The archive an entry's output is, if it is only one: its name in Lake's
 /// cache and its content ID.
@@ -82,7 +86,14 @@ pub(crate) fn install(
     if !jobs.is_empty() {
         fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
     }
-    let done = storage::parallel_with(storage::ARCHIVE_WORKERS, &jobs, |_, job| match job {
+    // The store is already open. Use the setting only as a scheduling hint,
+    // without resolving the pool path again for each package.
+    let workers = if std::env::var_os(storage::POOL_DIR).is_some_and(|dir| !dir.is_empty()) {
+        DIRECTORY_WORKERS
+    } else {
+        storage::ARCHIVE_WORKERS
+    };
+    let done = storage::parallel_with(workers, &jobs, |_, job| match job {
         Job::Archive(cid) => unpack_one(blobs, artifacts, cid, &inputs[cid]).map(Some),
         Job::File(name, cid) => fetch(blobs, &artifacts.join(name), cid).map(|()| None),
     })?;
@@ -452,6 +463,44 @@ mod tests {
         // A warm cache: the same restore again succeeds and writes nothing.
         assert_eq!(install(&blobs, artifacts.path(), &entries).unwrap(), rows);
         assert_eq!(listing(artifacts.path()), first);
+    }
+
+    #[test]
+    fn eager_restore_checks_a_trailing_file_after_multiple_batches_of_archives() {
+        let pool = tempfile::tempdir().unwrap();
+        let blobs = Blobs::new(
+            storage::directory_pool(pool.path().to_owned()),
+            "lake/test/cas",
+        );
+        let path = pool.path().join("source");
+        let publish = |name: &str, bytes: &[u8]| {
+            let cid = Sha256::of(bytes);
+            fs::write(&path, bytes).unwrap();
+            blobs.put_file(&cid, &path).unwrap();
+            Entry {
+                output: format!("\"{name}\""),
+                artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+            }
+        };
+        let mut entries = BTreeMap::new();
+        // Distinct archives with shared outputs. File jobs sort after them.
+        for input in 0..=storage::ARCHIVE_WORKERS as u64 {
+            let bytes = retained_fixture(input);
+            let name = format!("{:016x}.ltar", crate::lake_hash::of(&bytes));
+            entries.insert(format!("{input:016x}"), publish(&name, &bytes));
+        }
+        let artifacts = tempfile::tempdir().unwrap();
+        let (name, code) = object_code();
+        let target = artifacts.path().join(&name);
+        entries.insert("ffffffffffffffff".into(), publish(&name, b"wrong code"));
+        let error = install(&blobs, artifacts.path(), &entries).unwrap_err();
+        assert!(error.to_string().contains("Lake hash"));
+        assert!(!target.exists());
+
+        entries.insert("ffffffffffffffff".into(), publish(&name, code));
+        let rows = install(&blobs, artifacts.path(), &entries).unwrap();
+        assert!(rows.keys().eq(entries.keys()));
+        assert_eq!(fs::read(target).unwrap(), code);
     }
 
     #[test]

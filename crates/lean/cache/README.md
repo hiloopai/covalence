@@ -243,8 +243,9 @@ such as a remote builder computing a minimal upload.
 
 Lake restores a module whose output is only its `.ltar` archive by running
 `leantar` once per module. An eager restore (without targets) instead
-downloads each archive itself, 64 at a time, decodes it in process with
-`covalence-lean-ltar`, writes its files into Lake's artifact
+fetches up to 64 archives at a time from a bucket or 8 from a directory
+pool (`LAKE_CI_POOL_DIR`), decodes them in process with
+`covalence-lean-ltar`, writes each archive's files into Lake's artifact
 directory under the names its trace gives them, and installs the trace's
 outputs as the mapping. It downloads every other artifact too, each once, and
 never rewrites a file already in the cache: a cache entry is immutable once
