@@ -15,7 +15,7 @@
 use std::{
     env,
     fs::{self, File},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -163,13 +163,37 @@ fn collect(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> Result<()>
     Ok(())
 }
 
+// Keep the installed-overlay check bounded even for large Lake libraries.
+const BLOCK: usize = 128 * 1024;
+
 pub(crate) fn same(a: &Path, b: &Path) -> Result<bool> {
-    let b_bytes = match fs::read(b) {
-        Ok(bytes) => bytes,
+    let mut installed = match File::open(b) {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(source) => return Err(source).operation(format!("read {}", b.display())),
     };
-    Ok(fs::read(a).operation(format!("read {}", a.display()))? == b_bytes)
+    let mut bundled = File::open(a).operation(format!("read {}", a.display()))?;
+    let mut left = Vec::with_capacity(BLOCK);
+    let mut right = Vec::with_capacity(BLOCK);
+    let mut equal = true;
+    loop {
+        // Fill each block even on short reads. Finish both files on mismatch
+        // so a later read error still aborts installation.
+        read_block(&mut installed, b, &mut right)?;
+        read_block(&mut bundled, a, &mut left)?;
+        equal &= left == right;
+        if left.len() < BLOCK && right.len() < BLOCK {
+            return Ok(equal);
+        }
+    }
+}
+
+fn read_block(file: &mut File, path: &Path, block: &mut Vec<u8>) -> Result<()> {
+    block.clear();
+    file.take(BLOCK as u64)
+        .read_to_end(block)
+        .operation(format!("read {}", path.display()))?;
+    Ok(())
 }
 
 /// Write `source`'s bytes and mode to `target` in one rename, so a Lake that
@@ -212,6 +236,32 @@ mod tests {
 
     fn read(root: &Path, file: &str) -> String {
         fs::read_to_string(root.join(file)).unwrap()
+    }
+
+    #[test]
+    fn compare_checks_both_ends_and_every_block() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("bundled");
+        let b = root.path().join("installed");
+        let mut bytes = vec![7; 3 * BLOCK];
+        fs::write(&a, &bytes).unwrap();
+        assert!(!same(&a, &b).unwrap());
+        fs::write(&b, &bytes).unwrap();
+        assert!(same(&a, &b).unwrap());
+        for index in [0, BLOCK, bytes.len() - 1] {
+            bytes[index] ^= 1;
+            fs::write(&b, &bytes).unwrap();
+            assert!(!same(&a, &b).unwrap());
+            bytes[index] ^= 1;
+        }
+        bytes.push(8);
+        fs::write(&b, &bytes).unwrap();
+        assert!(!same(&a, &b).unwrap());
+        assert!(!same(&b, &a).unwrap());
+        fs::write(&a, &bytes).unwrap();
+        assert!(same(&a, &b).unwrap());
+        assert!(same(&a, root.path()).is_err());
+        assert!(same(root.path(), &b).is_err());
     }
 
     #[test]
