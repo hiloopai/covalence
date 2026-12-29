@@ -11,19 +11,26 @@ use serde_json::Value;
 use crate::error::{IoResult, Result, invalid, json};
 
 pub(crate) fn hex(value: &str, length: usize) -> bool {
+    // Check the fixed-width hash without branching on each digit.
     value.len() == length
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && value.bytes().fold(true, |valid, b| {
+            valid & (b.is_ascii_digit() | (b'a'..=b'f').contains(&b))
+        })
 }
 
 /// Whether `name` is a Lake artifact file name: 16 hex digits, optionally
 /// followed by `.` and an extension of path-safe characters.
 pub(crate) fn artifact_name(name: &str) -> bool {
-    let (hash, extension) = name.split_once('.').unwrap_or((name, ""));
+    let Some((hash, suffix)) = name.split_at_checked(16) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return hex(hash, 16);
+    }
     hex(hash, 16)
-        && !name.ends_with('.')
-        && extension
+        && suffix.starts_with('.')
+        && !suffix.ends_with('.')
+        && suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
@@ -46,7 +53,17 @@ pub(crate) fn segment_path(value: &str) -> Result<()> {
 
 /// The first valid file name per hash, ordered by hash for Lake mappings.
 #[derive(Default)]
-pub(crate) struct Names<'a>(BTreeMap<[u8; 16], Cow<'a, str>>);
+pub(crate) struct Names<'a> {
+    // A typical module has seven borrowed names. Keep that short sorted
+    // list inline. Numeric or larger descriptors use the tree exclusively.
+    files: [&'a str; 8],
+    len: usize,
+    tree: BTreeMap<[u8; 16], Cow<'a, str>>,
+}
+
+fn hash(name: &str) -> &[u8; 16] {
+    name.as_bytes().first_chunk().expect("validated Lake hash")
+}
 
 impl<'a> Names<'a> {
     /// Record a numeric hash under its default `.art` name.
@@ -54,7 +71,7 @@ impl<'a> Names<'a> {
         let hash = n
             .as_u64()
             .ok_or_else(|| invalid("artifact hash is not a UInt64"))?;
-        self.insert(Cow::Owned(format!("{hash:016x}.art")));
+        self.insert_tree(Cow::Owned(format!("{hash:016x}.art")));
         Ok(())
     }
 
@@ -63,19 +80,36 @@ impl<'a> Names<'a> {
         if !artifact_name(name) {
             return Err(invalid("invalid artifact filename"));
         }
-        self.insert(Cow::Borrowed(name));
+        if self.tree.is_empty() && self.len < self.files.len() {
+            let key = hash(name);
+            if let Err(pos) = self.files[..self.len].binary_search_by_key(&key, |file| hash(file)) {
+                self.files.copy_within(pos..self.len, pos + 1);
+                self.files[pos] = name;
+                self.len += 1;
+            }
+        } else {
+            self.insert_tree(Cow::Borrowed(name));
+        }
         Ok(())
     }
 
-    fn insert(&mut self, name: Cow<'a, str>) {
-        // Every accepted name starts with 16 lower-case hex digits.
-        let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
-        self.0.entry(*hash).or_insert(name);
+    // Move earlier bindings first so an alias that triggers the switch
+    // cannot replace the original name.
+    fn insert_tree(&mut self, name: Cow<'a, str>) {
+        for &file in &self.files[..self.len] {
+            self.tree.insert(*hash(file), Cow::Borrowed(file));
+        }
+        self.len = 0;
+        self.tree.entry(*hash(&name)).or_insert(name);
     }
 
     /// Yield each retained name in hash order.
     pub(crate) fn into_files(self) -> impl Iterator<Item = Cow<'a, str>> {
-        self.0.into_values()
+        self.files
+            .into_iter()
+            .take(self.len)
+            .map(Cow::Borrowed)
+            .chain(self.tree.into_values())
     }
 
     fn from_output(value: &'a Value) -> Result<Self> {
@@ -198,6 +232,44 @@ pub(crate) fn check_artifacts(mapping: &Path, directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn file_names_require_a_lowercase_hash_and_safe_suffix() {
+        let hash = "0123456789abcdef";
+        assert!(artifact_name(hash));
+        assert!(artifact_name(&format!("{hash}.O-1_..private")));
+        for suffix in [".", "..", ".ir.", "0.ir", "ir", ".a/b", ".é", ".a\0b"] {
+            assert!(!artifact_name(&format!("{hash}{suffix}")));
+        }
+        for i in 0..16 {
+            for bad in ["", "A", "g", ".", "é"] {
+                let mut name = format!("{hash}.ir");
+                name.replace_range(i..=i, bad);
+                assert!(!artifact_name(&name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn aliases_keep_the_first_name_when_the_descriptor_outgrows_inline_storage() {
+        let files: Vec<_> = (1..=12).map(|n| format!("{n:016x}.ir")).collect();
+        for count in 0..=files.len() {
+            let mut names = Names::default();
+            for file in files[..count].iter().rev() {
+                names.file(file).unwrap();
+            }
+            assert!(names.file("0000000000000001.bad/name").is_err());
+            names.number(&1.into()).unwrap();
+            names.file("0000000000000001.alias").unwrap();
+            names.file("0000000000000000").unwrap();
+            let mut expected = vec!["0000000000000000".to_owned()];
+            if count == 0 {
+                expected.push("0000000000000001.art".to_owned());
+            }
+            expected.extend_from_slice(&files[..count]);
+            assert_eq!(names.into_owned(), expected);
+        }
+    }
 
     #[test]
     fn nested_outputs_and_numeric_hashes_have_one_remote_key_per_hash() {
