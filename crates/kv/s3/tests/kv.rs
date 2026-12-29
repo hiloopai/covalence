@@ -2158,6 +2158,57 @@ fn malformed_completion_and_missing_bucket_during_cleanup() {
     }
 }
 
+/// A partial retry must not leak the failed attempt or a previous part
+/// into the output, including across the transition to parallel reads.
+#[test]
+fn ranged_reads_discard_failed_attempts_and_stop_at_the_short_tail() {
+    let part = |range: &str, body: &str| {
+        partial(range, body).replace("Connection: close", "ETag: \"a\"\r\nConnection: close")
+    };
+    let first = part("bytes 0-3/14", "abcd");
+    let second = part("bytes 4-7/14", "efgh");
+    let third = part("bytes 8-11/14", "ijkl");
+    let tail = part("bytes 12-13/14", "mn");
+    let cut = part("bytes 4-7/14", "FAIL");
+    let (endpoint, server) = fake(vec![
+        first.clone(),
+        cut.strip_suffix('L').unwrap().to_owned(),
+        second.clone(),
+        third.clone(),
+        tail.clone(),
+        first.clone(),
+        second.clone(),
+        third,
+        tail,
+        first,
+        second,
+    ]);
+    let store = kv(&endpoint, "s3://test", SECRET)
+        .part_size(4)
+        .concurrency(1);
+    let mut out = Vec::new();
+    let serial = std::cell::Cell::new(true);
+    assert_eq!(
+        store
+            .get_to_serial_while(b"k", &mut out, || serial.replace(false))
+            .unwrap(),
+        Some(14)
+    );
+    assert_eq!(out, b"abcdefghijklmn");
+    assert_eq!(store.get(b"k").unwrap().unwrap(), out);
+
+    // The writer accepts only a prefix of the second range.
+    let mut short = [0; 6];
+    let error = store.get_to(b"k", &mut &mut short[..]).unwrap_err();
+    assert!(matches!(error, covalence_kv_trait::Error::Io { .. }));
+    assert_eq!(&short, b"abcdef");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 11);
+    for request in &requests[1..3] {
+        assert!(request.to_ascii_lowercase().contains("range: bytes=4-7"));
+    }
+}
+
 /// Values come down in ranges of the part size, all of one value: the same
 /// size and ETag, which a value of more than one part must have.
 #[test]
