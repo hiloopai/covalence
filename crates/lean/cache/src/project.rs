@@ -407,6 +407,13 @@ impl Project {
     }
 
     pub fn identity(&self) -> Result<Identity> {
+        self.identity_with_version().map(|(identity, _)| identity)
+    }
+
+    /// Return the Lean version used for this scope so a build manifest can
+    /// name the same toolchain without starting Lake again. Never carry it
+    /// across a build or a receipt check.
+    fn identity_with_version(&self) -> Result<(Identity, String)> {
         if !self.repository.is_empty() {
             mapping::segment_path(&self.repository)?;
         }
@@ -477,7 +484,7 @@ impl Project {
             &scope,
             toolchain.as_deref().map(str::trim),
         )?;
-        Ok(Identity { scope, revision })
+        Ok((Identity { scope, revision }, version))
     }
 
     pub fn mapping(&self, package: &str) -> PathBuf {
@@ -511,7 +518,7 @@ impl Project {
         }
         fs::create_dir_all(&packages_dir).operation("create build record directory")?;
         self.clean()?;
-        let identity = self.identity()?;
+        let (identity, version) = self.identity_with_version()?;
         let packages = self.packages()?;
         // A commit published with this tree's build needs no second record.
         let root = self.revision_key(&identity.scope, &packages[0], &identity.revision)?;
@@ -520,7 +527,7 @@ impl Project {
                 self,
                 &**kv,
                 &identity.scope,
-                &crate::builds::lake(self)?,
+                &crate::builds::lake_for_version(&version)?,
                 targets,
             )?
         {
@@ -575,7 +582,8 @@ impl Project {
             recorded.insert(package.name.clone(), digest(&mapping)?);
         }
         self.clean()?;
-        if self.identity()? != identity || self.packages()? != packages {
+        let (checked, version) = self.identity_with_version()?;
+        if checked != identity || self.packages()? != packages {
             return Err(invalid("build identity changed while checking"));
         }
         let artifacts = self.cache_dir()?.join("artifacts");
@@ -589,7 +597,7 @@ impl Project {
                 self,
                 &packages,
                 &artifacts,
-                crate::builds::lake(self)?,
+                crate::builds::lake_for_version(&version)?,
                 tree,
                 targets,
             )?

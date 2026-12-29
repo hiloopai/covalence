@@ -1253,6 +1253,53 @@ fn concurrent_seeded_restores_on_one_host_seed_once() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn manifest_reuses_the_version_but_build_rechecks_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let lake = fixture.temporary.path().join("lake");
+    let probes = fixture.temporary.path().join("versions");
+    fs::write(
+        &lake,
+        r#"#!/bin/sh
+if [ "$5" = --version ]; then
+    if [ -n "$CHANGE_VERSION" ] && [ -s "$PROBES" ]; then
+        echo 'another Lean version'
+        exit 0
+    fi
+    echo version >> "$PROBES"
+fi
+exec "$REAL_LAKE" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).unwrap();
+    let build = |change: &str| {
+        fixture
+            .cli("build")
+            .env("LAKE", &lake)
+            .env("REAL_LAKE", path_toolchain().join("bin/lake"))
+            .env("PROBES", &probes)
+            .env("CHANGE_VERSION", change)
+            .args(["--", "Demo"])
+            .output()
+            .unwrap()
+    };
+    let recorded = build("");
+    assert!(recorded.status.success(), "{}", log(&recorded));
+    assert!(fixture.record("build.json").is_file());
+    assert_eq!(fs::read_to_string(&probes).unwrap(), "version\nversion\n");
+
+    fs::remove_file(&probes).unwrap();
+    let changed = build("yes");
+    assert!(!changed.status.success());
+    assert!(log(&changed).contains("build identity changed"));
+    assert!(!fixture.record("success.json").exists());
+    assert!(!fixture.record("build.json").exists());
+}
+
 #[test]
 fn toolchain_identity_is_checked_and_missing_pointers_are_misses() {
     let fixture = Fixture::new();

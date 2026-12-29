@@ -209,6 +209,11 @@ pub(crate) fn lake(project: &Project) -> Result<String> {
             )?
         }
     };
+    lake_for_version(&version)
+}
+
+/// Digest Lake for the Lean version that named the pool scope.
+pub(crate) fn lake_for_version(version: &str) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(version.as_bytes());
     hash.update([0]);
