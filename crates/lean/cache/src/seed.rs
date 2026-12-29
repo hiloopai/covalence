@@ -45,8 +45,11 @@ use crate::{
 const SLOTS: [&str; 2] = ["a", "b"];
 /// Streams per seed, independent of the number unpacked at once.
 const CHUNKS: usize = 16;
-/// Concurrent streams when populating a new artifact directory from disk.
-const COLD_LOCAL_STREAMS: usize = 8;
+/// Concurrent unpackers creating files in a fresh disk cache.
+const COLD_DISK_STREAMS: usize = 8;
+/// The bucket reads 8 MiB first, then up to two ranges in parallel. Only
+/// count on that parallelism when every chunk needs at least three ranges.
+const TWO_RANGES: u64 = 16 * 1024 * 1024;
 /// Block size for seed artifact reads and the decoded tar stream.
 const BLOCK_BYTES: usize = 64 * 1024;
 /// Compress the separate upstream mapping lists more densely.
@@ -826,6 +829,18 @@ fn empty_artifacts(path: &Path) -> bool {
     }
 }
 
+// On a fresh disk cache the streams contend to create files in one folder.
+// Keep the full width for short bucket requests, tmpfs and potentially warm
+// caches. Sizes and directory contents only affect scheduling, never checks.
+fn unpack_width(chunks: &[Chunk], offline: bool, target: Destination<'_>) -> usize {
+    let multipart = || chunks.iter().all(|chunk| chunk.bytes > TWO_RANGES);
+    if !target.tmpfs && (offline || multipart()) && empty_artifacts(target.artifacts) {
+        COLD_DISK_STREAMS
+    } else {
+        storage::WORKERS
+    }
+}
+
 impl Remote {
     /// Download the seed, its artifacts straight into Lake's cache in `cache`
     /// and its output files beside it.
@@ -848,16 +863,7 @@ impl Remote {
             artifacts: &artifacts,
             tmpfs: storage::on_tmpfs(cache),
         };
-        // On a fresh host every stream creates files in the same directory.
-        // Limit contention there, but keep the full width to hide bucket
-        // latency, on tmpfs, or when we may just be draining warm entries.
-        // This is only a scheduling hint: still stage each missing file
-        // atomically, even if another writer creates the directory first.
-        let width = if offline && !target.tmpfs && empty_artifacts(&artifacts) {
-            COLD_LOCAL_STREAMS
-        } else {
-            storage::WORKERS
-        };
+        let width = unpack_width(&self.manifest.chunks, offline, target);
         let files = storage::parallel_with(width, &self.manifest.chunks, |index, chunk| {
             fetch_chunk(kv, &format!("{prefix}/{index}.tar.zst"), chunk, target)
         })?;
@@ -1444,6 +1450,38 @@ mod tests {
     }
 
     #[test]
+    fn large_bucket_chunks_share_the_cold_disk_limit_only_on_fresh_hosts() {
+        let host = tempfile::tempdir().unwrap();
+        let artifacts = host.path().join("artifacts");
+        let disk = Destination {
+            directory: host.path(),
+            artifacts: &artifacts,
+            tmpfs: false,
+        };
+        let mut chunks: Vec<_> = (0..CHUNKS)
+            .map(|_| Chunk {
+                sha256: "0".repeat(64),
+                bytes: TWO_RANGES + 1,
+                files: 1,
+            })
+            .collect();
+        assert_eq!(unpack_width(&chunks, false, disk), COLD_DISK_STREAMS);
+        fs::create_dir(&artifacts).unwrap();
+        assert_eq!(unpack_width(&chunks, false, disk), COLD_DISK_STREAMS);
+        let ram = Destination {
+            tmpfs: true,
+            ..disk
+        };
+        assert_eq!(unpack_width(&chunks, false, ram), storage::WORKERS);
+        chunks[CHUNKS - 1].bytes = TWO_RANGES;
+        assert_eq!(unpack_width(&chunks, false, disk), storage::WORKERS);
+        assert_eq!(unpack_width(&chunks, true, disk), COLD_DISK_STREAMS);
+        chunks[CHUNKS - 1].bytes += 1;
+        fs::write(artifacts.join("existing"), b"warm").unwrap();
+        assert_eq!(unpack_width(&chunks, false, disk), storage::WORKERS);
+    }
+
+    #[test]
     fn a_bad_final_chunk_on_a_fresh_host_rolls_back_and_can_be_retried() {
         let kv = MemoryKv::default();
         let host = tempfile::tempdir().unwrap();
@@ -1467,6 +1505,21 @@ mod tests {
             .unwrap();
         let artifacts = host.path().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
+        // Large advertised sizes may change the schedule, but each actual
+        // download still has to match. No failed chunk may leave its file.
+        for chunk in &mut remote.manifest.chunks {
+            chunk.bytes += TWO_RANGES;
+        }
+        assert!(
+            remote
+                .fetch(&kv, SCOPE, REPOSITORY, host.path(), false)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        for chunk in &mut remote.manifest.chunks {
+            chunk.bytes -= TWO_RANGES;
+        }
+
         let last = remote.manifest.chunks.last_mut().unwrap();
         let digest = std::mem::replace(&mut last.sha256, "0".repeat(64));
         let Err(error) = remote.fetch(&kv, SCOPE, REPOSITORY, host.path(), true) else {
