@@ -21,11 +21,11 @@ use std::{
 };
 
 use covalence_cas_kv::{Compression, KvCas};
-use covalence_cas_prolly::{Layout, LexiconLayout, LexiconTree, Node};
+use covalence_cas_prolly::{LexiconLayout, LexiconTree};
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Cid, Fact, Format, Packed32, Sha256, storage};
-use covalence_lib_dasl::{DecodeProfile, Value};
+use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
 
 use crate::{
@@ -429,17 +429,17 @@ fn read_node(from: &dyn Cas, cid: &Cid) -> Result<MapNode> {
         .get_fact(cid)
         .map_err(cas_error("read map node"))?
         .ok_or_else(|| invalid(format!("map node {cid} is missing")))?;
-    let value = Value::from_fact_with_profile(&fact, DecodeProfile::Bdasl).map_err(|source| {
-        Error::Dasl {
+    // Do not interpret raw bytes as a node, even if a store returned a
+    // different codec in its list of missing keys.
+    if fact.claim().format() != Format::DRISL_BLAKE3 {
+        return Err(invalid(format!("invalid revision map node CID {cid}")));
+    }
+    let children = LexiconLayout::child_links(fact.bytes())
+        .map_err(|source| Error::Dasl {
             operation: "decode map node".into(),
             source,
-        }
-    })?;
-    let children = match LexiconLayout::decode(value) {
-        Some(Node::Leaf(_)) => Vec::new(),
-        Some(Node::Branch(children)) => children.into_iter().map(|child| child.cid).collect(),
-        None => return Err(invalid(format!("invalid revision map node {cid}"))),
-    };
+        })?
+        .ok_or_else(|| invalid(format!("invalid revision map node {cid}")))?;
     Ok(MapNode { fact, children })
 }
 
@@ -476,7 +476,9 @@ fn node_levels<I: IntoIterator<Item = MapNode>>(
 mod tests {
     use super::*;
     use covalence_cas_memory::MemoryCas;
+    use covalence_cas_prolly::{Layout, Node};
     use covalence_kv_memory::MemoryKv;
+    use covalence_lib_dasl::DecodeProfile;
 
     fn entry(output: &str, artifact: &[u8]) -> Entry {
         Entry {
@@ -776,6 +778,43 @@ mod tests {
         kv.put(key.as_bytes(), saved).unwrap();
         download_nodes(&*remote, &*local, root).unwrap();
         assert_eq!(entries(&LexiconTree::open(local, root)).unwrap(), rows);
+    }
+
+    #[test]
+    fn invalid_leaf_with_matching_digest_aborts_before_writing_siblings() {
+        use covalence_lib_cid::{Codec, HashFn};
+
+        let from = MemoryCas::default().into_dyn();
+        let good = LexiconLayout::encode(&Node::Leaf(vec![("a".into(), Value::Null)]))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let raw = from.put(good.clone().into()).unwrap();
+        assert!(read_node(&*from, &raw).is_err());
+        let mut bad_key = good.clone();
+        // Replace the one-byte key with a text string of the same length.
+        let key = bad_key.len() - 3;
+        assert_eq!(bad_key[key], 0x41);
+        bad_key[key] = 0x61;
+        let mut bad_value = good.clone();
+        bad_value.pop();
+        bad_value.extend([0x81, 0x61, 0xff]); // Invalid UTF-8 inside a nested value.
+        for bad in [bad_key, bad_value] {
+            let to = MemoryCas::default();
+            from.put(bad.clone().into()).unwrap();
+            let children =
+                [("a", &good), ("b", &bad)].map(|(key, bytes)| covalence_cas_prolly::Child {
+                    key: key.into(),
+                    count: 1,
+                    cid: Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, bytes),
+                });
+            let parent = LexiconLayout::encode(&Node::Branch(children.into())).unwrap();
+            from.put(parent.encode().unwrap().into()).unwrap();
+            let root = parent.cid().unwrap();
+            assert!(download_nodes(&*from, &to, root).is_err());
+            assert!(copy_nodes(&*from, &to, root).is_err());
+            assert!(to.is_empty());
+        }
     }
 
     #[test]
