@@ -21,7 +21,7 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -869,13 +869,12 @@ fn serve(
             let mut helpers = Vec::new();
             while helpers.len() < READ_AHEAD
                 && let Some(&(name, cid)) = missing.peek()
-                && let Some(slot) = ReaderSlot::try_acquire()
+                && let Some((slot, kv)) = socket.helper()
             {
                 readers.fetch_add(1, Ordering::Relaxed);
                 let (send, worker) = mpsc::sync_channel(1);
                 let staging = staging.clone();
                 let active = readers.clone();
-                let kv = socket.kv.clone();
                 let file = name.clone();
                 let cid = cid.clone();
                 if workers::dispatch(move || {
@@ -968,7 +967,7 @@ const SOCKET: &str = "COVALENCE_LAKE_OUTPUTS_SOCKET";
 const SERVED: &str = "COVALENCE_LAKE_SERVED";
 
 /// Answers every request of this process's Lake runs that a bucket serves,
-/// outputs lookups and artifact downloads, from one warm store, in this
+/// outputs lookups and artifact downloads, over pooled connections, in this
 /// process: Lake and the lakefiles it runs hold no AWS credentials. Lake asks
 /// through a `curl` stand-in process each time, which hands its arguments
 /// here ([`respond`]). A module's lookup waits for its imports' builds, so
@@ -997,34 +996,62 @@ static SERVICE: Mutex<Option<&'static Service>> = Mutex::new(None);
 
 // One wave fits a module's three olean parts, ilean, IR signature, IR and C.
 const READ_AHEAD: usize = 6;
-// Limit extra single-range readers across the process, not per Lake job.
-const MAX_HELPERS: usize = 32;
+// Keep 8 MiB ranges for the caller and four full waves of helpers. Spend
+// the remaining 64 MiB of the 256 MiB helper range budget on 32 smaller
+// readers so concurrent modules need not fall back to serial reads.
+const WIDE: usize = 4 * READ_AHEAD;
+const EXTRA: usize = 32;
+const EXTRA_RANGE: u64 = 2 * 1024 * 1024;
+const MAX_HELPERS: usize = WIDE + EXTRA;
 static HELPERS: AtomicUsize = AtomicUsize::new(0);
+static EXTRA_HELPERS: AtomicUsize = AtomicUsize::new(0);
 
-struct ReaderSlot;
+struct ReaderSlot(&'static AtomicUsize);
 
 impl ReaderSlot {
-    fn try_acquire() -> Option<Self> {
-        HELPERS
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_HELPERS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self)
+    fn try_acquire(used: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Self(used))
     }
 }
 
 impl Drop for ReaderSlot {
     fn drop(&mut self) {
-        HELPERS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 struct Socket {
+    extra: OnceLock<Option<Arc<covalence_kv_s3::S3Kv>>>,
     prefetch: Option<prefetch::Plan>,
     index: IndexCache,
     kv: Arc<covalence_kv_s3::S3Kv>,
     artifacts: PathBuf,
+}
+
+impl Socket {
+    fn helper(&self) -> Option<(ReaderSlot, Arc<covalence_kv_s3::S3Kv>)> {
+        if let Some(slot) = ReaderSlot::try_acquire(&HELPERS, WIDE) {
+            return Some((slot, self.kv.clone()));
+        }
+        let slot = ReaderSlot::try_acquire(&EXTRA_HELPERS, EXTRA)?;
+        // Only resolve a second connection pool under contention. If it
+        // cannot start, leave the file for the normal demand reader.
+        let kv = self.extra.get_or_init(|| {
+            Some(Arc::new(
+                storage::s3()
+                    .inspect_err(|error| eprintln!("Lake cache: no extra readers: {error}"))
+                    .ok()?
+                    .concurrency(storage::PARTS)
+                    .max_idle_connections(EXTRA)
+                    .part_size(EXTRA_RANGE),
+            ))
+        });
+        Some((slot, kv.clone()?))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1067,6 +1094,7 @@ impl Service {
         let started: &'static Service = Box::leak(Box::new(Service {
             socket,
             requests: Arc::new(Socket {
+                extra: OnceLock::new(),
                 prefetch: prefetch::Plan::configured(scope),
                 kv,
                 artifacts,
@@ -2231,6 +2259,8 @@ mod tests {
     fn socket_batches_install_in_order_and_only_complete_records() {
         let bucket = tempfile::tempdir().unwrap();
         let (server, kv) = test_bucket(bucket.path());
+        // Two endpoints over one bucket distinguish the helpers' requests.
+        let (extra, small) = test_bucket(bucket.path());
         let blobs = crate::pool::blobs(kv.clone(), "test").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let artifacts = tempfile::tempdir().unwrap();
@@ -2250,6 +2280,7 @@ mod tests {
         let names = files.keys().cloned().collect::<Vec<_>>();
         let record = serde_json::json!({"data": names, "log": ["keep diagnostics"]});
         let socket = Arc::new(Socket {
+            extra: OnceLock::from(Some(small)),
             prefetch: None,
             index: IndexCache::default(),
             kv: kv.clone(),
@@ -2274,17 +2305,23 @@ mod tests {
         expired.insert(names[0].clone(), missing.to_string());
         // Retain every successful claim until all competing callers return.
         let attempts: Vec<_> = (0..MAX_HELPERS * 2)
-            .map(|_| std::thread::spawn(ReaderSlot::try_acquire))
+            .map(|_| {
+                let socket = socket.clone();
+                std::thread::spawn(move || socket.helper().map(|(slot, _)| slot))
+            })
             .collect();
         let mut busy: Vec<_> = attempts
             .into_iter()
             .filter_map(|attempt| attempt.join().unwrap())
             .collect();
         assert_eq!(busy.len(), MAX_HELPERS);
+        assert_eq!(HELPERS.load(Ordering::Relaxed), WIDE);
+        assert_eq!(EXTRA_HELPERS.load(Ordering::Relaxed), EXTRA);
         let requests = vec![socket.clone(); MAX_HELPERS];
         // No spare slot: an early miss must still read no second file.
         assert!(!take(expired).unwrap());
-        let reads = || server.reads.lock().unwrap().len();
+        let small_reads = || extra.reads.lock().unwrap().len();
+        let reads = || server.reads.lock().unwrap().len() + small_reads();
         assert_eq!(reads(), 2);
         // Free just one slot while the socket stays busy.
         drop(busy.pop());
@@ -2292,9 +2329,10 @@ mod tests {
         assert_eq!(reads(), 2 + 3); // record and both bodies
         // The miss released the slot. Even an idle socket stages at most
         // one module's worth of files ahead, not the whole record.
-        assert!(ReaderSlot::try_acquire().is_some());
+        assert!(socket.helper().is_some());
         drop(requests);
         drop(busy);
+        assert_eq!(EXTRA_HELPERS.load(Ordering::Relaxed), 0);
         assert!(!read().unwrap());
         assert_eq!(reads(), 2 + 3 + 2 + READ_AHEAD);
         assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
@@ -2302,13 +2340,30 @@ mod tests {
         assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 0);
         // Valid CID, wrong Lake filename on the helper. Only the verified
         // first constituent may remain. No staged files or record survive.
-        let mut wrong = files.clone();
-        wrong.insert(names[1].clone(), files[&names[2]].clone());
-        assert!(take(wrong).unwrap_err().to_string().contains("Lake hash"));
-        assert!(!output.exists());
-        assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 1);
-        assert!(artifacts.path().join(&names[0]).is_file());
-        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
+        for held in [WIDE, 0] {
+            let before = small_reads();
+            let wide: Vec<_> = (0..held).map(|_| socket.helper().unwrap()).collect();
+            let mut wrong = files.clone();
+            wrong.insert(names[1].clone(), files[&names[2]].clone());
+            assert!(take(wrong).unwrap_err().to_string().contains("Lake hash"));
+            assert_eq!(
+                small_reads() - before,
+                if held == WIDE { READ_AHEAD } else { 0 }
+            );
+            assert_eq!(EXTRA_HELPERS.load(Ordering::Relaxed), 0);
+            drop(wide);
+            assert!(!output.exists());
+            assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 1);
+            let first = artifacts.path().join(&names[0]);
+            assert_eq!(
+                fs::read(&first).unwrap(),
+                fs::read(dir.path().join(&names[0])).unwrap()
+            );
+            assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
+            if held == WIDE {
+                fs::remove_file(first).unwrap();
+            }
+        }
         // Skip local holes in a batch. A later expiry keeps the verified
         // prefix and the existing file but not the successful helpers past it.
         let warm = &names[3];

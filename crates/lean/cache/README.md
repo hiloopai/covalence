@@ -82,13 +82,16 @@ artifacts. Use `lookups` for output requests, `gets` for artifact reads
 (not individual S3 ranges or retries), and `bytes` for decoded file sizes.
 
 For an on-demand output without archives, the socket service can read up to seven
-missing files at once. The process allows 32 extra readers. If all are
-busy, a request reads the next file itself instead of waiting. The service
-reuses up to 32 idle threads across requests and file reads. Each reader
-fetches one range at a time until it is the last in its batch. A missing
-file can cost up to six extra reads. Verified files are installed in order
-before the record appears. Local pools and records with archives still
-use serial reads within each record.
+missing files at once. Across requests, the first 24 helpers use 8 MiB
+ranges. When those slots are busy, up to 32 more helpers use 2 MiB ranges
+from a second connection pool. This keeps the same total space for one
+range per helper (256 MiB), but large files on those extra readers can take
+more requests. If all slots are busy, a request reads the next file itself
+instead of waiting. The service reuses up to 56 idle threads across requests
+and file reads. Each reader fetches one range at a time until it is the
+last in its batch. A missing file can cost up to six extra reads. Verified
+files are installed in order before the record appears. Local pools and
+records with archives still use serial reads within each record.
 
 A repository can hold several Lake workspaces. One below the repository's
 root, such as `projects/smt-axioms`, keeps its revision maps, module indexes
