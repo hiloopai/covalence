@@ -56,11 +56,16 @@ const TEXT_LIMIT: u64 = 1 << 20;
 const PRESENCE_WORKERS: usize = 4;
 /// Build directories, in contrast, span the whole workspace.
 const DIRECTORY_WORKERS: usize = 32;
-/// Unlike probes, links and atomic renames contend on the same directories.
-const PLACEMENT_WORKERS: usize = 8;
+/// Adjacent paths share directories. Limit contention on links and atomic
+/// renames without serializing the writes of inline files.
+const PLACEMENT_WORKERS: usize = 6;
 
-/// A build manifest with the files needed to restore it.
+/// Recording needs random access to look up companion hash files.
 pub(crate) type Manifest = Build<BTreeMap<String, Content>>;
+
+/// A restore only scans the paths and hands them to the placement workers.
+/// Neither the paths nor the contents need room to grow.
+pub(crate) type Placement = Build<Vec<(Box<str>, Content<Box<str>>)>>;
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
@@ -83,7 +88,7 @@ pub(crate) struct Build<F> {
     pub files: F,
 }
 
-// Both readers use the same manifest schema. Only a restore needs to
+// All readers use the same manifest schema. Only a restore needs to
 // retain the published files; a publisher just checks them for validity.
 trait FileTable: Sized {
     fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error>;
@@ -109,26 +114,40 @@ fn read_files<'de, D: de::Deserializer<'de>, F: FileTable>(
     reader.deserialize_map(Files(std::marker::PhantomData))
 }
 
-// Manifests are written in path order. Let BTreeMap build from the whole
-// run rather than searching from the root for every successive path.
-impl FileTable for BTreeMap<String, Content> {
-    fn read<'de, M: de::MapAccess<'de>>(mut map: M) -> std::result::Result<Self, M::Error> {
-        let mut ordered = Vec::new();
-        while let Some((path, content)) = map.next_entry::<String, Content>()? {
-            if ordered.last().is_some_and(|(prev, _)| prev >= &path) {
-                // Older readers accept arbitrary order and keep the last
-                // value for a repeated path. Resume ordinary insertion
-                // rather than relying on collect's choice of duplicate.
-                let mut files: BTreeMap<_, _> = ordered.into_iter().collect();
+// Manifests are written in path order. Keep that run directly for
+// placement instead of building a tree and then indexing it again.
+fn read_entries<'de, M: de::MapAccess<'de>, S: Ord + Deserialize<'de>, F>(
+    mut map: M,
+    ordered: impl FnOnce(Vec<(S, Content<S>)>) -> F,
+    unordered: impl FnOnce(BTreeMap<S, Content<S>>) -> F,
+) -> std::result::Result<F, M::Error> {
+    let mut entries = Vec::new();
+    while let Some((path, content)) = map.next_entry::<S, Content<S>>()? {
+        if entries.last().is_some_and(|(prev, _)| prev >= &path) {
+            // Older readers accept arbitrary order and keep the last
+            // value for a repeated path. Resume ordinary insertion
+            // rather than relying on collect's choice of duplicate.
+            let mut files: BTreeMap<_, _> = entries.into_iter().collect();
+            files.insert(path, content);
+            while let Some((path, content)) = map.next_entry()? {
                 files.insert(path, content);
-                while let Some((path, content)) = map.next_entry()? {
-                    files.insert(path, content);
-                }
-                return Ok(files);
             }
-            ordered.push((path, content));
+            return Ok(unordered(files));
         }
-        Ok(ordered.into_iter().collect())
+        entries.push((path, content));
+    }
+    Ok(ordered(entries))
+}
+
+impl FileTable for Vec<(Box<str>, Content<Box<str>>)> {
+    fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
+        read_entries(map, |entries| entries, |files| files.into_iter().collect())
+    }
+}
+
+impl FileTable for BTreeMap<String, Content> {
+    fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
+        read_entries(map, |entries| entries.into_iter().collect(), |files| files)
     }
 }
 
@@ -179,6 +198,7 @@ impl<F> Build<F> {
         };
         raw.clear();
         zstd::stream::copy_decode(&bytes[..], &mut raw).operation("decode build manifest")?;
+        drop(bytes);
         json(&raw).map(Some)
     }
 }
@@ -310,7 +330,7 @@ pub(crate) fn find(
     scope: &str,
     version: &str,
     targets: &[String],
-) -> Result<Option<Manifest>> {
+) -> Result<Option<Placement>> {
     // Hash the Lake binaries while Git checks the worktree. Always join
     // and report digest errors first, even for a dirty tree.
     let (lake, tree) = std::thread::scope(|threads| {
@@ -323,7 +343,7 @@ pub(crate) fn find(
         return Ok(None);
     };
     Ok(
-        Manifest::get(kv, &key(project, scope, &lake, &tree)?, Vec::new())?.filter(|manifest| {
+        Placement::get(kv, &key(project, scope, &lake, &tree)?, Vec::new())?.filter(|manifest| {
             manifest.tree == tree && manifest.lake == lake && manifest.covers(targets)
         }),
     )
@@ -675,11 +695,13 @@ impl Manifest {
         kv.put(key.as_bytes(), Bytes::from(bytes))
             .map_err(store_error("publish build manifest"))
     }
+}
 
+impl Placement {
     /// Whether `artifacts` holds every artifact this manifest links.
     pub fn present(&self, artifacts: &Path) -> Result<bool> {
-        let mut links = self.files.values().filter_map(|content| match content {
-            Content::Link(name) => Some(name),
+        let mut links = self.files.iter().filter_map(|(_, content)| match content {
+            Content::Link(name) => Some(name.as_ref()),
             Content::Text(_) => None,
         });
         // A cold cache can rule out placement before we index the whole build.
@@ -706,7 +728,7 @@ impl Manifest {
                 #[cfg(unix)]
                 if let Some(dir) = &dir {
                     use rustix::fs::{AtFlags, FileType, statat};
-                    return statat(dir, name.as_str(), AtFlags::empty())
+                    return statat(dir, *name, AtFlags::empty())
                         .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_file());
                 }
                 artifacts.join(name).is_file()
@@ -738,8 +760,8 @@ impl Manifest {
         // Paths are sorted, so most consecutive files belong to the same
         // package. Check that folder first, still validating every path.
         let mut current = None;
-        for path in self.files.keys() {
-            let inside = |folder: &&PathBuf| Path::new(path).starts_with(folder);
+        for (path, _) in &self.files {
+            let inside = |folder: &&PathBuf| Path::new(path.as_ref()).starts_with(folder);
             current = current
                 .filter(inside)
                 .or_else(|| folders.iter().find(inside));
@@ -763,24 +785,23 @@ impl Manifest {
         }
         let directories = self
             .files
-            .keys()
-            .filter_map(|path| Path::new(path).parent())
+            .iter()
+            .filter_map(|(path, _)| Path::new(path.as_ref()).parent())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
         parallel_with(DIRECTORY_WORKERS, &directories, |_, directory| {
             fs::create_dir_all(project.root.join(directory)).operation("create build folder")
         })?;
-        let files = self.files.iter().collect::<Vec<_>>();
-        parallel_with(PLACEMENT_WORKERS, &files, |_, (path, content)| {
-            let target = project.root.join(path);
+        parallel_with(PLACEMENT_WORKERS, &self.files, |_, (path, content)| {
+            let target = project.root.join(path.as_ref());
             match content {
                 // Lake copies when it cannot link, as across file systems.
-                Content::Link(name) => fs::hard_link(artifacts.join(name), &target)
-                    .or_else(|_| fs::copy(artifacts.join(name), &target).map(|_| ()))
+                Content::Link(name) => fs::hard_link(artifacts.join(name.as_ref()), &target)
+                    .or_else(|_| fs::copy(artifacts.join(name.as_ref()), &target).map(|_| ()))
                     .operation(format!("place {path}")),
                 Content::Text(text) => {
-                    crate::atomic::write(&target, text, &format!("write {path}"))
+                    crate::atomic::write(&target, text.as_bytes(), &format!("write {path}"))
                 }
             }
         })?;
@@ -891,6 +912,7 @@ mod tests {
             let raw = format!(r#"{{"lake":"l","tree":"t","targets":["A"],"files":{files}}}"#);
             write(raw.as_bytes());
             assert!(Manifest::get(&kv, "build", Vec::new()).is_err(), "{files}");
+            assert!(Placement::get(&kv, "build", Vec::new()).is_err(), "{files}");
             assert!(covers(&["A".into()]).is_err(), "{files}");
         }
     }
@@ -915,25 +937,34 @@ mod tests {
 
     #[test]
     fn manifest_decoding_keeps_the_last_value_for_each_path() {
-        let decode = |files| {
-            let text = format!(r#"{{"lake":"l","tree":"t","targets":[],"files":{files}}}"#);
-            json::<Manifest>(text.as_bytes())
-        };
+        let manifest =
+            |files: &str| format!(r#"{{"lake":"l","tree":"t","targets":[],"files":{files}}}"#);
         for files in [
             r#"{}"#,
             r#"{"A":{"text":"a"},"B":{"link":"b"}}"#,
             r#"{"A":{"link":"a"},"\u0041":{"text":"new"}}"#,
+            r#"{"A":{"link":"a"},"B":{"text":"b"},"A":{"text":"new"},"B":{"link":"last"}}"#,
             r#"{"B":{"text":"b"},"C":{"link":"c"},"A":{"link":"a"},"B":{"link":"new"}}"#,
         ] {
             let expected: BTreeMap<String, Content> = json(files.as_bytes()).unwrap();
-            assert_eq!(decode(files).unwrap().files, expected);
+            let text = manifest(files);
+            assert_eq!(json::<Manifest>(text.as_bytes()).unwrap().files, expected);
+            assert_eq!(
+                json::<Placement>(text.as_bytes()).unwrap().files,
+                json::<BTreeMap<Box<str>, Content<Box<str>>>>(files.as_bytes())
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
         }
         // Invalid entries must fail even if overwritten or after a key reversal.
         for files in [
             r#"{"A":{"link":0},"A":{"text":"new"}}"#,
             r#"{"B":{"text":"b"},"A":{"link":"a"},"C":{"unknown":"c"}}"#,
         ] {
-            assert!(decode(files).is_err());
+            let text = manifest(files);
+            assert!(json::<Manifest>(text.as_bytes()).is_err());
+            assert!(json::<Placement>(text.as_bytes()).is_err());
         }
     }
 
@@ -941,17 +972,17 @@ mod tests {
     fn presence_requires_every_distinct_link_and_ignores_inline_files() {
         let dir = tempfile::tempdir().unwrap();
         let artifacts = dir.path();
-        let mut manifest = Manifest {
+        let mut manifest = Placement {
             lake: "l".into(),
             tree: "t".into(),
             targets: Vec::new(),
-            files: BTreeMap::from([("A.trace".into(), Content::Text("trace".into()))]),
+            files: vec![("A.trace".into(), Content::Text("trace".into()))],
         };
         assert!(manifest.present(artifacts).unwrap());
         for path in ["B", "C"] {
             manifest
                 .files
-                .insert(path.into(), Content::Link("first".into()));
+                .push((path.into(), Content::Link("first".into())));
         }
         assert!(!manifest.present(artifacts).unwrap());
         fs::write(artifacts.join("first"), "").unwrap();
@@ -961,12 +992,14 @@ mod tests {
         for i in 0..2 * PRESENCE_WORKERS {
             let name = format!("file{i:04}");
             fs::write(artifacts.join(&name), "").unwrap();
-            manifest.files.insert(name.clone(), Content::Link(name));
+            manifest
+                .files
+                .push((name.clone().into(), Content::Link(name.into())));
         }
         assert!(manifest.present(artifacts).unwrap());
         manifest
             .files
-            .insert("Z".into(), Content::Link("last".into()));
+            .push(("Z".into(), Content::Link("last".into())));
         fs::create_dir(artifacts.join("last")).unwrap();
         assert!(!manifest.present(artifacts).unwrap());
     }
@@ -977,14 +1010,14 @@ mod tests {
         let artifacts = dir.path();
         fs::write(artifacts.join("first"), "file").unwrap();
         std::os::unix::fs::symlink("target", artifacts.join("other")).unwrap();
-        let manifest = Manifest {
+        let manifest = Placement {
             lake: "l".into(),
             tree: "t".into(),
             targets: Vec::new(),
-            files: BTreeMap::from([
+            files: vec![
                 ("A".into(), Content::Link("first".into())),
                 ("B".into(), Content::Link("other".into())),
-            ]),
+            ],
         };
         let target = artifacts.join("target");
         assert!(!manifest.present(artifacts).unwrap());
@@ -1102,6 +1135,7 @@ mod tests {
         manifest.save(&path).unwrap();
         assert_eq!(Manifest::load(&path).unwrap().unwrap().0, manifest);
 
+        let manifest: Placement = json(&fs::read(&path).unwrap()).unwrap();
         let two = temporary.path().join("two");
         fs::create_dir_all(two.join(".lake/build")).unwrap();
         fs::write(two.join(".lake/build/other"), "").unwrap();
@@ -1233,11 +1267,11 @@ mod tests {
             dir: "".into(),
         }];
         for path in ["src/A.lean", ".lake/build/../../escape"] {
-            let manifest = Manifest {
+            let manifest = Placement {
                 lake: "l".into(),
                 tree: "t".into(),
                 targets: Vec::new(),
-                files: BTreeMap::from([(path.to_owned(), Content::Text(String::new()))]),
+                files: vec![(path.into(), Content::Text("".into()))],
             };
             assert!(
                 manifest
@@ -1265,13 +1299,13 @@ mod tests {
             "b/.lake/build2/Z.trace",
             "c/.lake/build/Z.trace",
         ] {
-            let manifest = Manifest {
+            let manifest = Placement {
                 lake: "l".into(),
                 tree: "t".into(),
                 targets: Vec::new(),
                 files: ["a/.lake/build/A.trace", "b/.lake/build/B.trace", invalid]
                     .into_iter()
-                    .map(|path| (path.to_owned(), Content::Text(String::new())))
+                    .map(|path| (path.into(), Content::Text("".into())))
                     .collect(),
             };
             assert!(
