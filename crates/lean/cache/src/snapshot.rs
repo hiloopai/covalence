@@ -726,11 +726,19 @@ pub(crate) fn restore(
                 .install(&root, project, packages, kv, cache)?
         }
         SpooledData::OnDisk(file) => {
-            let selection =
-                match stream::read(file, scope, &workspace, packages, closure, Some(cache)) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => return fallback(error),
-                };
+            let mut storage = Vec::new();
+            let selection = match stream::read(
+                file,
+                scope,
+                &workspace,
+                packages,
+                closure,
+                Some(cache),
+                &mut storage,
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return fallback(error),
+            };
             selection.install(&root, project, packages, kv, cache)?
         }
     };
@@ -767,15 +775,20 @@ mod tests {
         .unwrap()
     }
 
-    fn spilled(text: &[u8], closure: Option<&Closure>) -> Result<Selection<'static, Box<str>>> {
-        spill_with_cache(text, closure, None)
+    fn spilled<'a>(
+        text: &[u8],
+        closure: Option<&Closure>,
+        storage: &'a mut Vec<String>,
+    ) -> Result<Selection<'static, &'a str>> {
+        spill_with_cache(text, closure, None, storage)
     }
 
-    fn spill_with_cache(
+    fn spill_with_cache<'a>(
         text: &[u8],
         closure: Option<&Closure>,
         cache: Option<&Path>,
-    ) -> Result<Selection<'static, Box<str>>> {
+        storage: &'a mut Vec<String>,
+    ) -> Result<Selection<'static, &'a str>> {
         use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(text).unwrap();
@@ -784,7 +797,7 @@ mod tests {
             dir: Default::default(),
             source: crate::project::Source::Repository,
         };
-        stream::read(file, "a/b", "o/r", &[demo], closure, cache)
+        stream::read(file, "a/b", "o/r", &[demo], closure, cache, storage)
     }
 
     #[test]
@@ -795,7 +808,10 @@ mod tests {
                 BuildSnapshot::decode(text.as_bytes(), "a/b", "o/r").is_ok(),
                 valid
             );
-            assert_eq!(spilled(text.as_bytes(), None).is_ok(), valid);
+            assert_eq!(
+                spilled(text.as_bytes(), None, &mut Vec::new()).is_ok(),
+                valid
+            );
         };
         both(&text, true);
         for bad in [
@@ -842,7 +858,8 @@ mod tests {
             .insert(input.into(), Record::from_output(value).unwrap());
         let bytes = encode(&snapshot).unwrap();
         let small = BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
-        let large = spilled(&bytes, None).unwrap();
+        let mut storage = Vec::new();
+        let large = spilled(&bytes, None, &mut storage).unwrap();
         for record in [
             &small.packages["demo"].records[input],
             large.records["demo"][0].1.as_ref().unwrap(),
@@ -910,7 +927,8 @@ mod tests {
         let closure = Closure::from([("demo".into(), BTreeSet::from(["Demo".into()]))]);
         let bytes = encode(&snapshot).unwrap();
         BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
-        let selected = spilled(&bytes, Some(&closure)).unwrap();
+        let mut storage = Vec::new();
+        let selected = spilled(&bytes, Some(&closure), &mut storage).unwrap();
         assert_eq!(selected.records["demo"].len(), 1);
         let (key, body) = &selected.records["demo"][0];
         assert_eq!(key, input);
@@ -922,15 +940,15 @@ mod tests {
             .artifacts
             .entries()
             .iter()
-            .map(|(k, _)| k.as_ref())
+            .map(|(k, _)| *k)
             .collect::<Vec<_>>();
         assert_eq!(files, [0, 5, 6, 7, 8].map(|i| names[i].as_str()));
         assert_eq!(selected.pack_ranges.len(), 1);
         assert_eq!(selected.pack_ranges[0], 1..5);
-        let empty = spilled(&bytes, Some(&Closure::new())).unwrap();
+        let empty = spilled(&bytes, Some(&Closure::new()), &mut storage).unwrap();
         assert!(empty.records["demo"].is_empty() && empty.artifacts.entries().is_empty());
         snapshot.artifacts.0[3].1.cid = Blake3::of(b"x").to_string();
-        assert!(spilled(&encode(&snapshot).unwrap(), Some(&closure)).is_err());
+        assert!(spilled(&encode(&snapshot).unwrap(), Some(&closure), &mut storage).is_err());
     }
 
     #[test]
@@ -968,8 +986,10 @@ mod tests {
         )
         .unwrap();
         let bytes = encode(&snapshot).unwrap();
-        let cold = spilled(&bytes, None).unwrap();
-        let warm = spill_with_cache(&bytes, None, Some(&cache)).unwrap();
+        let mut storage = Vec::new();
+        let cold = spilled(&bytes, None, &mut storage).unwrap();
+        let mut warm_storage = Vec::new();
+        let warm = spill_with_cache(&bytes, None, Some(&cache), &mut warm_storage).unwrap();
         assert!(warm.records["demo"][0].1.is_none());
         assert!(warm.records["demo"][1].1.is_some());
         assert_eq!(warm.artifacts.entries().len(), 1);
@@ -987,12 +1007,20 @@ mod tests {
             // Force a listing hit that fails confirmation. Replaying
             // without hints must recover *both* bodies and bindings.
             std::os::unix::fs::symlink("gone", dir.join("0000000000000001.json")).unwrap();
-            let retry = spill_with_cache(&bytes, None, Some(&cache)).unwrap();
+            let retry = spill_with_cache(&bytes, None, Some(&cache), &mut warm_storage).unwrap();
             assert!(retry.records["demo"].iter().all(|(_, r)| r.is_some()));
             assert_eq!(retry.artifacts.entries().len(), 2);
         }
         snapshot.artifacts.0[0].1.cid = root.to_string();
-        assert!(spill_with_cache(&encode(&snapshot).unwrap(), None, Some(&cache)).is_err());
+        assert!(
+            spill_with_cache(
+                &encode(&snapshot).unwrap(),
+                None,
+                Some(&cache),
+                &mut warm_storage
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1025,15 +1053,18 @@ mod tests {
         let mut read = |ids: &[usize]| {
             let rows = ids.iter().map(|&i| (name(i), artifact())).collect();
             snapshot.artifacts = artifact_table(rows).unwrap();
-            spilled(&encode(&snapshot).unwrap(), Some(&closure))
+            let mut storage = Vec::new();
+            let selected = spilled(&encode(&snapshot).unwrap(), Some(&closure), &mut storage)?;
+            Ok::<_, Error>(
+                selected
+                    .artifacts
+                    .entries()
+                    .iter()
+                    .map(|(key, _)| key.to_string())
+                    .collect::<Vec<_>>(),
+            )
         };
-        let selected = read(&[0, 1, 2, 3, 4, 5]).unwrap();
-        let keys = selected
-            .artifacts
-            .entries()
-            .iter()
-            .map(|(key, _)| key.as_ref())
-            .collect::<Vec<_>>();
+        let keys = read(&[0, 1, 2, 3, 4, 5]).unwrap();
         assert_eq!(keys, [1, 3, 5].map(name));
         assert!(read(&[0, 1, 2, 3, 4, 5, 6]).is_err());
         assert!(read(&[0, 1, 3, 4, 5]).is_err());
@@ -1055,7 +1086,8 @@ mod tests {
         let (_, SpooledData::OnDisk(file)) = fetch(&kv, "a/b", "o/r").unwrap().unwrap() else {
             panic!("expected spill")
         };
-        let empty = stream::read(file, "a/b", "o/r", &[], None, None).unwrap();
+        let mut storage = Vec::new();
+        let empty = stream::read(file, "a/b", "o/r", &[], None, None, &mut storage).unwrap();
         assert!(empty.records.is_empty());
         kv.put(
             cas.key(&root).as_bytes(),
@@ -1184,7 +1216,7 @@ mod tests {
             text.replace(&cid, &Blake3::of(b"demo").to_string()),
         ] {
             assert!(BuildSnapshot::decode(bad.as_bytes(), "a/b", "o/r").is_err());
-            assert!(spilled(bad.as_bytes(), None).is_err());
+            assert!(spilled(bad.as_bytes(), None, &mut Vec::new()).is_err());
         }
     }
 

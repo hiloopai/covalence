@@ -165,14 +165,15 @@ impl Window {
     }
 }
 
-pub(super) fn read(
+pub(super) fn read<'a>(
     mut file: File,
     scope: &str,
     workspace: &str,
     wanted: &[Package],
     closure: Option<&Closure>,
     cache: Option<&Path>,
-) -> Result<Selection<'static, Box<str>>> {
+    storage: &'a mut Vec<String>,
+) -> Result<Selection<'static, &'a str>> {
     file.rewind().operation("rewind snapshot")?;
     let mut input = Window {
         file,
@@ -206,25 +207,24 @@ pub(super) fn read(
     {
         return Err(invalid("incomplete or trailing snapshot data"));
     }
-    let selection = Selection {
-        scope: scope.into(),
-        records: packages,
-        artifacts: FlatMap(table.files.into_boxed_slice()),
-        pack_ranges: table.ranges,
-    };
     // A listing is only a hint. Confirm hits after full validation. If a
     // file vanished, replay this same verified spill once without hints,
     // before any cache mutation or transfer planning.
     if let Some(cache) = cache
-        && selection
-            .records
+        && packages
             .iter()
             .any(|(name, batch)| !confirmed(cache, name, batch))
     {
-        drop(selection);
-        return read(input.file, scope, workspace, wanted, closure, None);
+        drop((packages, table));
+        return read(input.file, scope, workspace, wanted, closure, None, storage);
     }
-    Ok(selection)
+    *storage = table.chunks;
+    Ok(Selection {
+        scope: scope.into(),
+        records: packages,
+        artifacts: bindings(storage, table.files),
+        pack_ranges: table.ranges,
+    })
 }
 
 fn confirmed(cache: &Path, name: &str, batch: &Batch) -> bool {
@@ -604,17 +604,67 @@ impl Names {
     }
 }
 
+// The window moves on every refill. Store retained names and CIDs together
+// in chunks, using offsets until the last append. This avoids two allocations
+// per artifact without growing a single buffer as large as the whole table.
+struct Row {
+    chunk: usize,
+    span: Range<usize>,
+    key_len: usize,
+    bytes: u64,
+}
+
+impl Row {
+    fn store(chunks: &mut Vec<String>, key: &str, cid: &str, bytes: u64) -> Self {
+        const CHUNK: usize = 64 * 1024;
+        let len = key.len() + cid.len();
+        if chunks.last().is_none_or(|s| s.capacity() - s.len() < len) {
+            chunks.push(String::with_capacity(CHUNK.max(len)));
+        }
+        let chunk = chunks.len() - 1;
+        let text = &mut chunks[chunk];
+        let start = text.len();
+        text.push_str(key);
+        text.push_str(cid);
+        Self {
+            chunk,
+            span: (start..text.len()).into(),
+            key_len: key.len(),
+            bytes,
+        }
+    }
+}
+
+fn bindings(chunks: &[String], rows: Vec<Row>) -> FlatMap<&str, Artifact<&str>> {
+    // Collect through Vec so the equal-sized entries can reuse the row buffer.
+    let files = rows
+        .into_iter()
+        .map(|row| {
+            let (key, cid) = chunks[row.chunk][row.span].split_at(row.key_len);
+            (
+                key,
+                Artifact {
+                    cid,
+                    bytes: row.bytes,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    FlatMap(files.into_boxed_slice())
+}
+
 // Only skipped, pack-eligible rows are speculative. Selected files
-// (including any number of oversized files between pack members) move
-// directly into their final representation.
+// (including oversized files between pack members) go straight into the
+// retained chunks. Pending rows keep their wire order, not storage order.
 enum Pending {
-    Selected(Box<str>, Artifact<Box<str>>),
+    Selected(Row),
     Skipped { key_len: usize, bytes: u64 },
 }
 
 #[derive(Default)]
 struct Table {
-    files: Vec<(Box<str>, Artifact<Box<str>>)>,
+    chunks: Vec<String>,
+    files: Vec<Row>,
     ranges: Vec<std::ops::Range<usize>>,
     size: Size,
     selected: Size,
@@ -645,13 +695,8 @@ impl Table {
         } else if !keep {
             return;
         }
-        self.pending.push(Pending::Selected(
-            key.into(),
-            Artifact {
-                cid: cid.into(),
-                bytes,
-            },
-        ));
+        let row = Row::store(&mut self.chunks, key, cid, bytes);
+        self.pending.push(Pending::Selected(row));
     }
 
     // Missing files can only be a subset of selected files. A pack that
@@ -662,18 +707,13 @@ impl Table {
         let mut text = self.skipped.as_str();
         for row in self.pending.drain(..) {
             match row {
-                Pending::Selected(key, artifact) => self.files.push((key, artifact)),
+                Pending::Selected(row) => self.files.push(row),
                 Pending::Skipped { key_len, bytes } if pack => {
                     let (key, rest) = text.split_at(key_len);
                     let (cid, rest) = rest.split_at(CID_LEN);
                     text = rest;
-                    self.files.push((
-                        key.into(),
-                        Artifact {
-                            cid: cid.into(),
-                            bytes,
-                        },
-                    ));
+                    self.files
+                        .push(Row::store(&mut self.chunks, key, cid, bytes));
                 }
                 Pending::Skipped { .. } => {}
             }
@@ -878,7 +918,12 @@ mod tests {
             root["artifacts"][format!("{}.art", key(i))] = json!({"cid": cid, "bytes": 2000000});
         }
         let mut root = BuildSnapshot::deserialize(root).unwrap();
-        let read = |root: &BuildSnapshot, targets: Option<&Closure>| {
+        fn read<'a>(
+            root: &BuildSnapshot,
+            targets: Option<&Closure>,
+            cache: &Path,
+            storage: &'a mut Vec<String>,
+        ) -> Result<Selection<'static, &'a str>> {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(&encode(root).unwrap()).unwrap();
             let package = Package {
@@ -886,9 +931,18 @@ mod tests {
                 dir: Default::default(),
                 source: crate::project::Source::Repository,
             };
-            super::read(file, "a/b", "o/r", &[package], targets, Some(&cache))
-        };
-        let warm = read(&root, None).unwrap();
+            super::read(
+                file,
+                "a/b",
+                "o/r",
+                &[package],
+                targets,
+                Some(cache),
+                storage,
+            )
+        }
+        let mut storage = Vec::new();
+        let warm = read(&root, None, &cache, &mut storage).unwrap();
         let rows = &warm.records["demo"];
         assert_eq!(rows.len(), LIST_THRESHOLD + 1);
         for (i, (input, record)) in rows.iter().enumerate() {
@@ -898,7 +952,7 @@ mod tests {
         assert_eq!(warm.artifacts.entries().len(), 1);
         assert!(warm.artifacts.get("0000000000000001.art").is_some());
         let closure = Closure::from([("demo".into(), ["Demo".into()].into())]);
-        let targeted = read(&root, Some(&closure)).unwrap();
+        let targeted = read(&root, Some(&closure), &cache, &mut storage).unwrap();
         assert_eq!(targeted.records["demo"].len(), 1);
         assert_eq!(targeted.records["demo"][0].0, key(2));
         assert!(targeted.artifacts.entries().is_empty());
@@ -906,13 +960,13 @@ mod tests {
         {
             fs::remove_file(path(0)).unwrap();
             std::os::unix::fs::symlink("gone", path(0)).unwrap();
-            let replay = read(&root, None).unwrap();
+            let replay = read(&root, None, &cache, &mut storage).unwrap();
             assert!(replay.records["demo"].iter().all(|(_, r)| r.is_some()));
             assert_eq!(replay.artifacts.entries().len(), 3);
         }
         root.artifacts.0[2].1.cid = "bad".into();
-        assert!(read(&root, None).is_err());
-        assert!(read(&root, Some(&closure)).is_err());
+        assert!(read(&root, None, &cache, &mut storage).is_err());
+        assert!(read(&root, Some(&closure), &cache, &mut storage).is_err());
     }
 
     #[test]
@@ -947,6 +1001,7 @@ mod tests {
         };
         let table = read(&wire).unwrap();
         assert!(table.files.is_empty() && table.ranges.is_empty());
+        assert!(table.chunks.is_empty());
         assert!(read(&wire.replace(&cid, &cid.to_uppercase())).is_err());
         assert!(read(&wire.replace(":1}", ":01}")).is_err());
         assert!(read(&wire.replace(key, "0123456789abcdef.alt")).is_err());
@@ -994,7 +1049,36 @@ mod tests {
             .map(|(_, entry)| entry)
             .collect::<BTreeMap<_, _>>();
         assert_eq!(
-            encode(&FlatMap(table.files.into_boxed_slice())).unwrap(),
+            encode(&bindings(&table.chunks, table.files)).unwrap(),
+            encode(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn retained_bindings_cross_chunks_without_changing_pack_order() {
+        let mut names = Names::new();
+        let mut expected = BTreeMap::new();
+        // An exact fit, a skipped pack member, and a name larger than a
+        // whole chunk. The skipped member is copied last but sorts second.
+        for (i, len) in [65536 - CID_LEN, 19, 70000, 22].into_iter().enumerate() {
+            let key = format!("{i:016x}.{}", "x".repeat(len - 17));
+            names.push(&key, i != 1);
+            expected.insert(
+                key,
+                Artifact {
+                    cid: Sha256::of(&[i as u8]).to_string(),
+                    bytes: i as u64 + 1,
+                },
+            );
+        }
+        let mut wire = br#","artifacts":"#.to_vec();
+        wire.extend(encode(&expected).unwrap());
+        let table = names.artifacts(&mut window(&wire, 65536)).unwrap();
+        assert!(table.chunks.len() >= 3);
+        assert_eq!(table.ranges.len(), 1);
+        assert_eq!(table.ranges[0], 0..4);
+        assert_eq!(
+            encode(&bindings(&table.chunks, table.files)).unwrap(),
             encode(&expected).unwrap()
         );
     }
