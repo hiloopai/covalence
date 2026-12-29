@@ -80,13 +80,15 @@ pub(crate) fn bundled(githash: &str) -> Result<Option<PathBuf>> {
 fn install(overlay: &Path, sysroot: &Path) -> Result<()> {
     let mut files = Vec::new();
     collect(overlay, Path::new(""), &mut files)?;
-    if all_installed(overlay, sysroot, &files)? {
+    // Reuse one pair of buffers across files and the recheck under the lock.
+    let mut scratch = vec![0; 2 * BLOCK];
+    if all_installed(overlay, sysroot, &files, &mut scratch)? {
         return Ok(());
     }
     let _lock = lock(sysroot)?;
     for file in &files {
         let target = sysroot.join(file);
-        if same(&overlay.join(file), &target)? {
+        if compare(&overlay.join(file), &target, &mut scratch)? {
             continue;
         }
         let kept = sysroot.join(STOCK).join(file);
@@ -123,9 +125,14 @@ fn restore(sysroot: &Path) -> Result<()> {
     fs::remove_dir_all(&kept).operation(format!("remove {}", kept.display()))
 }
 
-fn all_installed(overlay: &Path, sysroot: &Path, files: &[PathBuf]) -> Result<bool> {
+fn all_installed(
+    overlay: &Path,
+    sysroot: &Path,
+    files: &[PathBuf],
+    scratch: &mut [u8],
+) -> Result<bool> {
     for file in files {
-        if !same(&overlay.join(file), &sysroot.join(file))? {
+        if !compare(&overlay.join(file), &sysroot.join(file), scratch)? {
             return Ok(false);
         }
     }
@@ -164,23 +171,25 @@ fn collect(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> Result<()>
 }
 
 // Keep the installed-overlay check bounded even for large Lake libraries.
-const BLOCK: usize = 128 * 1024;
+const BLOCK: usize = 512 * 1024;
 
 pub(crate) fn same(a: &Path, b: &Path) -> Result<bool> {
+    compare(a, b, &mut vec![0; 2 * BLOCK])
+}
+
+fn compare(a: &Path, b: &Path, scratch: &mut [u8]) -> Result<bool> {
     let mut installed = match File::open(b) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(source) => return Err(source).operation(format!("read {}", b.display())),
     };
     let mut bundled = File::open(a).operation(format!("read {}", a.display()))?;
-    let mut left = Vec::with_capacity(BLOCK);
-    let mut right = Vec::with_capacity(BLOCK);
+    let (left, right) = scratch.split_at_mut(BLOCK);
     let mut equal = true;
     loop {
-        // Fill each block even on short reads. Finish both files on mismatch
-        // so a later read error still aborts installation.
-        read_block(&mut installed, b, &mut right)?;
-        read_block(&mut bundled, a, &mut left)?;
+        // Finish both files on mismatch so a later read error still aborts installation.
+        let right = read_block(&mut installed, b, right)?;
+        let left = read_block(&mut bundled, a, left)?;
         equal &= left == right;
         if left.len() < BLOCK && right.len() < BLOCK {
             return Ok(equal);
@@ -188,12 +197,19 @@ pub(crate) fn same(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-fn read_block(file: &mut File, path: &Path, block: &mut Vec<u8>) -> Result<()> {
-    block.clear();
-    file.take(BLOCK as u64)
-        .read_to_end(block)
-        .operation(format!("read {}", path.display()))?;
-    Ok(())
+// Ask for the whole block in one read on the common path. Only compare
+// the filled prefix: a short final block may reuse a previous file's buffer.
+fn read_block<'a>(file: &mut impl Read, path: &Path, block: &'a mut [u8]) -> Result<&'a [u8]> {
+    let mut filled = 0;
+    while filled < block.len() {
+        match file.read(&mut block[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).operation(format!("read {}", path.display())),
+        }
+    }
+    Ok(&block[..filled])
 }
 
 /// Write `source`'s bytes and mode to `target` in one rename, so a Lake that
@@ -236,6 +252,16 @@ mod tests {
 
     fn read(root: &Path, file: &str) -> String {
         fs::read_to_string(root.join(file)).unwrap()
+    }
+
+    #[test]
+    fn short_reads_leave_no_stale_bytes_in_the_comparison() {
+        let mut block = [0; 4];
+        let path = Path::new("installed");
+        let mut input = (&b"ab"[..]).chain(&b"cde"[..]);
+        assert_eq!(read_block(&mut input, path, &mut block).unwrap(), b"abcd");
+        assert_eq!(read_block(&mut input, path, &mut block).unwrap(), b"e");
+        assert!(read_block(&mut input, path, &mut block).unwrap().is_empty());
     }
 
     #[test]
