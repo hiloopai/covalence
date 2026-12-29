@@ -419,11 +419,15 @@ fn targets<'a>(
     })
 }
 
+// Keep all selected input keys in wire order for the install lock. None denotes a
+// confirmed output hit, which needs no record body or artifact bindings.
+type Batch<'a> = Vec<(String, Option<Record<'a>>)>;
+
 // A validated projection is not a publishable BuildSnapshot. Never form
 // packs across gaps left by discarded rows of the original artifact table.
 struct Selection<'a, S> {
     scope: String,
-    records: BTreeMap<String, BTreeMap<String, Record<'a>>>,
+    records: BTreeMap<String, Batch<'a>>,
     artifacts: FlatMap<S, Artifact<S>>,
     pack_ranges: Vec<std::ops::Range<usize>>,
 }
@@ -431,11 +435,15 @@ struct Selection<'a, S> {
 impl<'a> BuildSnapshot<'a, &'a str> {
     fn select(self, closure: Option<&Closure>) -> Selection<'a, &'a str> {
         let mut records = BTreeMap::new();
-        for (name, mut batch) in self.packages {
-            if let Some(inputs) = targets(&batch.index, closure, &name) {
-                batch.records.retain(|key, _| inputs.contains(key.as_str()));
-            }
-            records.insert(name, batch.records);
+        for (name, batch) in self.packages {
+            let inputs = targets(&batch.index, closure, &name);
+            let selected = batch
+                .records
+                .into_iter()
+                .filter(|(key, _)| inputs.as_ref().is_none_or(|set| set.contains(key.as_str())))
+                .map(|(key, record)| (key, Some(record)))
+                .collect();
+            records.insert(name, selected);
         }
         let pack_ranges = std::iter::once(0..self.artifacts.entries().len()).collect();
         Selection {
@@ -459,7 +467,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         root.digest().hash(&mut hash);
         for (package, records) in &self.records {
             package.hash(&mut hash);
-            for input in records.keys() {
+            for (input, _) in records {
                 input.hash(&mut hash);
             }
         }
@@ -506,6 +514,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                 return Err(invalid("unsafe snapshot outputs directory"));
             }
             for (input, record) in batch {
+                let Some(record) = record else { continue };
                 let path = dir.join(format!("{input}.json"));
                 if path.exists() {
                     continue;
@@ -631,10 +640,11 @@ pub(crate) fn restore(
                 .install(&root, project, packages, kv, cache)?
         }
         SpooledData::OnDisk(file) => {
-            let selection = match stream::read(file, scope, &workspace, packages, closure) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return fallback(error),
-            };
+            let selection =
+                match stream::read(file, scope, &workspace, packages, closure, Some(cache)) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return fallback(error),
+                };
             selection.install(&root, project, packages, kv, cache)?
         }
     };
@@ -671,6 +681,14 @@ mod tests {
     }
 
     fn spilled(text: &[u8], closure: Option<&Closure>) -> Result<Selection<'static, Box<str>>> {
+        spill_with_cache(text, closure, None)
+    }
+
+    fn spill_with_cache(
+        text: &[u8],
+        closure: Option<&Closure>,
+        cache: Option<&Path>,
+    ) -> Result<Selection<'static, Box<str>>> {
         use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(text).unwrap();
@@ -679,7 +697,7 @@ mod tests {
             dir: Default::default(),
             source: crate::project::Source::Repository,
         };
-        stream::read(file, "a/b", "o/r", &[demo], closure)
+        stream::read(file, "a/b", "o/r", &[demo], closure, cache)
     }
 
     #[test]
@@ -769,7 +787,9 @@ mod tests {
         BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
         let selected = spilled(&bytes, Some(&closure)).unwrap();
         assert_eq!(selected.records["demo"].len(), 1);
-        assert_eq!(selected.records["demo"][input].output().unwrap(), record);
+        let (key, body) = &selected.records["demo"][0];
+        assert_eq!(key, input);
+        assert_eq!(body.as_ref().unwrap().output().unwrap(), record);
         let files = selected
             .artifacts
             .entries()
@@ -783,6 +803,68 @@ mod tests {
         assert!(empty.records["demo"].is_empty() && empty.artifacts.entries().is_empty());
         snapshot.artifacts.0[3].1.cid = Blake3::of(b"x").to_string();
         assert!(spilled(&encode(&snapshot).unwrap(), Some(&closure)).is_err());
+    }
+
+    #[test]
+    fn listed_outputs_keep_lock_keys_and_validate_even_discarded_bindings() {
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path().canonicalize().unwrap();
+        let dir = cache.join("outputs/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let mut snapshot = example();
+        let package = snapshot.packages.get_mut("demo").unwrap();
+        for i in 0..512 {
+            let input = format!("{i:016x}");
+            package.index.modules.insert(format!("T{i}"), input.clone());
+            let data = if i == 0 { json!([0, 1]) } else { json!([1]) };
+            let record = Record::from_output(json!({"data": data})).unwrap();
+            if i == 0 {
+                fs::write(dir.join(format!("{input}.json")), encode(&record).unwrap()).unwrap();
+            }
+            package.records.insert(input, record);
+        }
+        // An oversized binding belonging only to the hit can go, but
+        // the other inputs still need the shared binding.
+        snapshot.artifacts = artifact_table(
+            (0..2)
+                .map(|i| {
+                    (
+                        format!("{i:016x}.art"),
+                        Artifact {
+                            cid: Sha256::of(b"x").to_string(),
+                            bytes: 2 * 1024 * 1024,
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        let bytes = encode(&snapshot).unwrap();
+        let cold = spilled(&bytes, None).unwrap();
+        let warm = spill_with_cache(&bytes, None, Some(&cache)).unwrap();
+        assert!(warm.records["demo"][0].1.is_none());
+        assert!(warm.records["demo"][1].1.is_some());
+        assert_eq!(warm.artifacts.entries().len(), 1);
+        assert!(warm.artifacts.get("0000000000000001.art").is_some());
+        let root = Blake3::of(&bytes);
+        drop(cold.install_lock(&cache, &root).unwrap());
+        drop(warm.install_lock(&cache, &root).unwrap());
+        assert_eq!(
+            fs::read_dir(cache.join("covalence/locks")).unwrap().count(),
+            1
+        );
+
+        #[cfg(unix)]
+        {
+            // Force a listing hit that fails confirmation. Replaying
+            // without hints must recover *both* bodies and bindings.
+            std::os::unix::fs::symlink("gone", dir.join("0000000000000001.json")).unwrap();
+            let retry = spill_with_cache(&bytes, None, Some(&cache)).unwrap();
+            assert!(retry.records["demo"].iter().all(|(_, r)| r.is_some()));
+            assert_eq!(retry.artifacts.entries().len(), 2);
+        }
+        snapshot.artifacts.0[0].1.cid = root.to_string();
+        assert!(spill_with_cache(&encode(&snapshot).unwrap(), None, Some(&cache)).is_err());
     }
 
     #[test]
@@ -845,7 +927,7 @@ mod tests {
         let (_, SpooledData::OnDisk(file)) = fetch(&kv, "a/b", "o/r").unwrap().unwrap() else {
             panic!("expected spill")
         };
-        let empty = stream::read(file, "a/b", "o/r", &[], None).unwrap();
+        let empty = stream::read(file, "a/b", "o/r", &[], None, None).unwrap();
         assert!(empty.records.is_empty());
         kv.put(
             cas.key(&root).as_bytes(),

@@ -1,16 +1,18 @@
 //! Read a spilled v1 root one row at a time. Only the selected records and
-//! their original pack groups need to survive validation. No cache I/O here.
+//! their original pack groups need to survive validation.
 
 use std::{
-    collections::{BTreeMap, HashSet},
-    fs::File,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File},
     io::{Read, Seek},
+    path::Path,
 };
 
 use covalence_lib_serde::{Deserialize, Serialize};
 
 use super::{
-    Artifact, Closure, FlatMap, Record, Selection, VERSION, check_encoding, packs::Size, targets,
+    Artifact, Batch, Closure, FlatMap, Record, Selection, VERSION, check_encoding, packs::Size,
+    targets,
 };
 use crate::{
     error::{Error, IoResult, Result, encode, invalid},
@@ -155,6 +157,7 @@ pub(super) fn read(
     workspace: &str,
     wanted: &[Package],
     closure: Option<&Closure>,
+    cache: Option<&Path>,
 ) -> Result<Selection<'static, Box<str>>> {
     file.rewind().operation("rewind snapshot")?;
     let mut input = Window {
@@ -173,7 +176,7 @@ pub(super) fn read(
     let mut names = Names::default();
     let count = input.rows(|name, input| {
         let keep = wanted.iter().any(|pkg| pkg.name == name);
-        let records = names.package(name, input, keep, closure)?;
+        let records = names.package(name, input, keep, closure, cache)?;
         if keep {
             packages.insert(name.to_owned(), records);
         }
@@ -189,18 +192,64 @@ pub(super) fn read(
     {
         return Err(invalid("incomplete or trailing snapshot data"));
     }
-    Ok(Selection {
+    let selection = Selection {
         scope: scope.into(),
         records: packages,
         artifacts: FlatMap(table.files.into_boxed_slice()),
         pack_ranges: table.ranges,
-    })
+    };
+    // A listing is only a hint. Confirm hits after full validation. If a
+    // file vanished, replay this same verified spill once without hints,
+    // before any cache mutation or transfer planning.
+    if let Some(cache) = cache
+        && selection
+            .records
+            .iter()
+            .any(|(name, batch)| !confirmed(cache, name, batch))
+    {
+        drop(selection);
+        drop(names);
+        return read(input.file, scope, workspace, wanted, closure, None);
+    }
+    Ok(selection)
+}
+
+fn confirmed(cache: &Path, name: &str, batch: &Batch) -> bool {
+    let mut hits = batch
+        .iter()
+        .filter(|(_, record)| record.is_none())
+        .peekable();
+    if hits.peek().is_none() {
+        return true;
+    }
+    let dir = cache.join("outputs").join(name);
+    dir.canonicalize().is_ok_and(|p| p == dir)
+        && hits.all(|(key, _)| dir.join(format!("{key}.json")).exists())
 }
 
 #[derive(Default)]
 struct Names {
     selected: String,
     skipped: String,
+}
+
+// Reuse the module index coverage check. Bound work on unrelated builds;
+// unindexed inputs and incomplete listings use normal installation.
+fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<&str, bool>, limit: usize) {
+    let dir = cache.join("outputs").join(package);
+    if dir.canonicalize().is_ok_and(|p| p == dir)
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.take(limit) {
+            let Ok(entry) = entry else { break };
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(key) = name.strip_suffix(".json")
+                && let Some(hit) = required.get_mut(key)
+            {
+                *hit = true;
+            }
+        }
+    }
 }
 
 impl Names {
@@ -210,7 +259,8 @@ impl Names {
         input: &mut Window,
         keep: bool,
         closure: Option<&Closure>,
-    ) -> Result<BTreeMap<String, Record<'static>>> {
+        cache: Option<&Path>,
+    ) -> Result<Batch<'static>> {
         mapping::segment_path(name)?;
         if name.contains('/') {
             return Err(invalid("invalid snapshot package"));
@@ -220,17 +270,25 @@ impl Names {
         let mut required = index
             .modules
             .values()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
+            .map(|key| (key.as_str(), false))
+            .collect::<HashMap<_, _>>();
         let targets = targets(&index, closure, name);
         input.eat(br#","records":"#)?;
-        let mut records = BTreeMap::new();
+        let limit = targets.as_ref().map_or(required.len(), HashSet::len);
+        if keep
+            && limit >= 512
+            && let Some(cache) = cache
+        {
+            mark_listed(cache, name, &mut required, limit);
+        }
+        let mut records = Vec::new();
         let count = input.rows(|key, input| {
             if !mapping::hex(key, 16) {
                 return Err(invalid("invalid snapshot input"));
             }
-            required.remove(key);
-            let retain = keep && targets.as_ref().is_none_or(|inputs| inputs.contains(key));
+            let listed = required.remove(key).unwrap_or(false);
+            let selected = keep && targets.as_ref().is_none_or(|inputs| inputs.contains(key));
+            let retain = selected && !listed;
             input.value(|bytes| {
                 let (record, len) = canonical::<Record>(bytes)?;
                 if !record.local() || !record.within_depth() {
@@ -247,8 +305,11 @@ impl Names {
                     names.push_str(&file);
                     names.push('\0');
                 }
-                if retain {
-                    records.insert(key.to_owned(), Record::spilled(&bytes[..len]));
+                if selected {
+                    records.push((
+                        key.to_owned(),
+                        retain.then(|| Record::spilled(&bytes[..len])),
+                    ));
                 }
                 Ok(((), len))
             })
