@@ -1,4 +1,4 @@
-//! Read a Lake trace's input without building its log, outputs or dependency tree.
+//! Read a Lake trace's input and optional outputs without building its log or dependency tree.
 
 use std::{fmt, fs, path::Path};
 
@@ -6,21 +6,32 @@ use covalence_lib_serde::serde::{
     Deserialize, Deserializer,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
+use serde_json::Value;
 
 use crate::error::Error;
 
 /// Old stubs and malformed traces name no input. File errors still fail the scan.
 pub(crate) fn input(path: &Path) -> crate::error::Result<Option<String>> {
-    let bytes = fs::read(path).map_err(|source| Error::Io {
-        operation: format!("read {}", path.display()),
-        source,
-    })?;
-    Ok(decode(&bytes))
+    Ok(decode(&read(path)?, None))
 }
 
-fn decode(bytes: &[u8]) -> Option<String> {
+/// Read the input and its output descriptor together for build recording.
+/// Missing outputs, like explicit nulls, supply no artifact or archive.
+pub(crate) fn record(path: &Path) -> crate::error::Result<Option<(String, Value)>> {
+    let mut outputs = Value::Null;
+    Ok(decode(&read(path)?, Some(&mut outputs)).map(|input| (input, outputs)))
+}
+
+fn read(path: &Path) -> crate::error::Result<Vec<u8>> {
+    fs::read(path).map_err(|source| Error::Io {
+        operation: format!("read {}", path.display()),
+        source,
+    })
+}
+
+fn decode(bytes: &[u8], outputs: Option<&mut Value>) -> Option<String> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
-    let input = Position::Root.deserialize(&mut json).ok()?;
+    let input = Position::Root(outputs).deserialize(&mut json).ok()?;
     json.end().ok()?;
     input
 }
@@ -30,20 +41,22 @@ fn decode(bytes: &[u8]) -> Option<String> {
 enum Field {
     #[serde(rename = "depHash")]
     Input,
+    #[serde(rename = "outputs")]
+    Outputs,
     #[serde(other)]
     Other,
 }
 
-// Only a string directly under the root's depHash is retained. Walk everything
-// else with deserialize_any, not IgnoredAny: skipping values would bypass
-// serde_json's UTF-8, escape, number range and recursion checks.
-enum Position {
-    Root,
+// Select fields only at the root. Walk everything else with deserialize_any,
+// not IgnoredAny: skipping values would bypass serde_json's UTF-8, escape,
+// number range and recursion checks.
+enum Position<'a> {
+    Root(Option<&'a mut Value>),
     Input,
     Other,
 }
 
-impl<'de> DeserializeSeed<'de> for Position {
+impl<'de> DeserializeSeed<'de> for Position<'_> {
     type Value = Option<String>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -51,21 +64,23 @@ impl<'de> DeserializeSeed<'de> for Position {
     }
 }
 
-impl<'de> Visitor<'de> for Position {
+impl<'de> Visitor<'de> for Position<'_> {
     type Value = Option<String>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+    fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut input = None;
         while let Some(field) = map.next_key::<Field>()? {
-            if matches!(self, Self::Root) && matches!(field, Field::Input) {
-                // Like serde_json::Value, the last occurrence wins, even a non-string.
-                input = map.next_value_seed(Self::Input)?;
-            } else {
-                map.next_value_seed(Self::Other)?;
+            // As in serde_json::Value, the last occurrence of each key wins.
+            match (&mut self, field) {
+                (Self::Root(_), Field::Input) => input = map.next_value_seed(Self::Input)?,
+                (Self::Root(Some(outputs)), Field::Outputs) => **outputs = map.next_value()?,
+                _ => {
+                    map.next_value_seed(Self::Other)?;
+                }
             }
         }
         Ok(input)
@@ -106,15 +121,36 @@ mod tests {
     use super::*;
 
     fn check(bytes: &[u8]) {
-        let expected = serde_json::from_slice::<serde_json::Value>(bytes)
+        let expected = serde_json::from_slice::<Value>(bytes)
             .ok()
-            .and_then(|trace| trace["depHash"].as_str().map(str::to_owned));
+            .and_then(|trace| {
+                let input = trace["depHash"].as_str()?;
+                Some((input.to_owned(), trace["outputs"].clone()))
+            });
+        let mut outputs = Value::Null;
+        let record = decode(bytes, Some(&mut outputs)).map(|input| (input, outputs));
+        assert_eq!(record, expected, "{}", String::from_utf8_lossy(bytes));
         assert_eq!(
-            decode(bytes),
-            expected,
+            decode(bytes, None),
+            expected.map(|(input, _)| input),
             "{}",
             String::from_utf8_lossy(bytes)
         );
+    }
+
+    #[test]
+    fn recording_keeps_only_the_last_root_outputs() {
+        for trace in [
+            r#"{"outputs":"a","depHash":"h","log":[{"outputs":"b"}]}"#,
+            r#"{"depHash":"h","outputs":{},"outpu\u0074s":"\u0061"}"#,
+            r#"{"outputs":"a","depHash":"h","outputs":{"o":["x",2],"m":true,"l":null}}"#,
+            r#"{"outputs":{"depHash":"nested"},"depHash":"h","outputs":null}"#,
+            r#"{"depHash":"h","outputs":[1e999],"outputs":"a"}"#,
+            r#"{"depHash":"h","outputs":"a","inputs":["\ud800"]}"#,
+            r#"{"depHash":"h","outputs":"a"}{}"#,
+        ] {
+            check(trace.as_bytes());
+        }
     }
 
     #[test]

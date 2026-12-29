@@ -709,19 +709,15 @@ fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Inde
                 Err(error) => error.kind() != io::ErrorKind::NotFound,
             });
     for path in files(build, "trace")? {
-        let bytes = fs::read(&path).operation(format!("read {}", path.display()))?;
-        let Ok(Value::Object(mut trace)) = serde_json::from_slice(&bytes) else {
-            continue;
-        };
-        let Some(Value::String(input)) = trace.remove("depHash") else {
+        let Some((input, outputs)) = crate::modules::trace::record(&path)? else {
             continue;
         };
         if let Some(name) = Index::trace_name(build, &path) {
             // Ambiguous names need the indexer's original traversal order.
             reindex |= index.modules.insert(name, input.clone()).is_some();
         }
-        match trace.remove("outputs") {
-            Some(Value::String(name))
+        match outputs {
+            Value::String(name)
                 if mapping::hex(&input, 16)
                     && mapping::artifact_name(&name)
                     && !rows.contains_key(&input)
@@ -731,7 +727,7 @@ fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Inde
             }
             // Only a string descriptor can be an archive. An absent row
             // might still be added by another trace for the same input.
-            Some(Value::Object(mut outputs))
+            Value::Object(mut outputs)
                 if rows.get(&input).is_none_or(|row| row.starts_with('"')) =>
             {
                 outputs.remove("l");
@@ -1257,6 +1253,12 @@ mod tests {
             "000000000000000d",
             r#""00000000000000d1.o""#,
         );
+        // An available artifact cannot rescue a trace with a malformed tail.
+        fs::write(
+            build.join("ir/M/Bad.c.o.export.trace"),
+            r#"{"depHash":"000000000000000e","outputs":"00000000000000c1.o","log":[1e999]}"#,
+        )
+        .unwrap();
         fs::write(build.join("ir/M/C.c.o.export.trace"), "12345").unwrap();
         let index = record_outputs(&mapping, &build, &artifacts).unwrap();
         assert_eq!(
