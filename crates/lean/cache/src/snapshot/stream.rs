@@ -56,7 +56,7 @@ impl Window {
         self.buf.copy_within(self.start.., 0);
         self.buf.truncate(remain);
         self.start = 0;
-        let len = remain.max(256 * 1024).max(min - remain);
+        let len = remain.max(1024 * 1024).max(min - remain);
         self.file
             .by_ref()
             .take(len as u64)
@@ -236,8 +236,19 @@ fn confirmed(cache: &Path, name: &str, batch: &Batch) -> bool {
         return true;
     }
     let dir = cache.join("outputs").join(name);
-    dir.canonicalize().is_ok_and(|p| p == dir)
-        && hits.all(|(key, _)| dir.join(format!("{key}.json")).exists())
+    if !dir.canonicalize().is_ok_and(|p| p == dir) {
+        return false;
+    }
+    // Reuse the path allocation, not the result of a prior lookup. Each
+    // checked input key is a single 16-digit component without an extension.
+    let mut path = dir;
+    hits.all(|(key, _)| {
+        path.push(key);
+        path.set_extension("json");
+        let present = path.exists();
+        path.pop();
+        present
+    })
 }
 
 // Each indexed input must match a checked 16-digit record key below.
@@ -328,28 +339,52 @@ impl RecordPattern {
     }
 }
 
+// Count references as we append them so sorting a bucket needs only
+// one scratch allocation per list, even for a very skewed prefix.
+#[derive(Default)]
+struct Keys {
+    names: String,
+    count: usize,
+}
+
+impl Keys {
+    fn push(&mut self, file: &str) {
+        self.names.reserve(file.len() + 1);
+        self.names.push_str(file);
+        self.names.push('\0');
+        self.count += 1;
+    }
+
+    fn sorted(&self) -> Vec<&str> {
+        let mut keys = Vec::with_capacity(self.count);
+        keys.extend(self.names.split_terminator('\0'));
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+}
+
 #[derive(Default)]
 struct Bucket {
-    selected: String,
-    skipped: String,
+    selected: Keys,
+    skipped: Keys,
 }
 
 impl Bucket {
     // Merge the two sorted sets in wire order. A shared name consumes one
     // artifact row, and is needed if any selected record references it.
     fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
-        fn sorted(names: &str) -> Vec<&str> {
-            let mut keys = names.split_terminator('\0').collect::<Vec<_>>();
-            keys.sort_unstable();
-            keys.dedup();
-            keys
-        }
-        let mut selected = sorted(&self.selected).into_iter().peekable();
-        let mut skipped = sorted(&self.skipped).into_iter().peekable();
+        let mut selected = self.selected.sorted().into_iter().peekable();
+        let mut skipped = self.skipped.sorted().into_iter().peekable();
         std::iter::from_fn(move || {
-            let key = *selected.peek().into_iter().chain(skipped.peek()).min()?;
-            skipped.next_if_eq(&key);
-            Some((key, selected.next_if_eq(&key).is_some()))
+            let Some(&next) = selected.peek() else {
+                return skipped.next().map(|key| (key, false));
+            };
+            if let Some(key) = skipped.next_if(|&key| key < next) {
+                return Some((key, false));
+            }
+            skipped.next_if_eq(&next);
+            selected.next().map(|key| (key, true))
         })
     }
 }
@@ -372,8 +407,7 @@ impl Names {
         } else {
             &mut bucket.skipped
         };
-        names.push_str(file);
-        names.push('\0');
+        names.push(file);
     }
 
     fn package(
@@ -454,6 +488,9 @@ impl Names {
         // need escapes, so matching the sorted set also checks canonical
         // order, uniqueness and coverage in both directions.
         input.eat(br#","artifacts":{"#)?;
+        // With no selected names (including a fully warm listing), no
+        // pack can be useful. Still match every key and validate every row.
+        let plan_packs = self.0.iter().any(|bucket| bucket.selected.count != 0);
         let mut table = Table::default();
         // Release each bucket as we go. Pack boundaries are independent
         // of the hash prefix, so the table carries a group across buckets.
@@ -467,7 +504,10 @@ impl Names {
                 separator = b",\"";
                 input.eat(key.as_bytes())?;
                 input.eat(b"\":")?;
-                table.push(key, input.artifact()?, keep);
+                let artifact = input.artifact()?;
+                if plan_packs {
+                    table.push(key, artifact, keep);
+                }
             }
         }
         table.finish(table.size.bytes);
@@ -690,6 +730,23 @@ mod tests {
                 .flat_map(Bucket::entries)
                 .eq(expected.iter().map(|(k, &v)| (k.as_str(), v)))
         );
+    }
+
+    #[test]
+    fn all_skipped_still_checks_artifact_values_and_coverage() {
+        let key = "0123456789abcdef.art";
+        let cid = Sha256::of(b"a").to_string();
+        let wire = format!(r#","artifacts":{{"{key}":{{"cid":"{cid}","bytes":1}}}}"#);
+        let read = |text: &str| {
+            let mut names = Names::new();
+            names.push(key, false);
+            names.artifacts(&mut window(text.as_bytes(), text.len() / 2))
+        };
+        let table = read(&wire).unwrap();
+        assert!(table.files.is_empty() && table.ranges.is_empty());
+        assert!(read(&wire.replace(&cid, &cid.to_uppercase())).is_err());
+        assert!(read(&wire.replace(":1}", ":01}")).is_err());
+        assert!(read(&wire.replace(key, "0123456789abcdef.alt")).is_err());
     }
 
     #[test]
