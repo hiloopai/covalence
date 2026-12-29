@@ -118,9 +118,12 @@ fn manifests(
 
 /// A relative path a seed may hold: an artifact, or a package's output file.
 fn member(path: &str) -> bool {
-    match path.split('/').collect::<Vec<_>>()[..] {
-        ["artifacts", name] => mapping::artifact_name(name),
-        ["outputs", package, file] => mapping::segment_path(package).is_ok() && output_name(file),
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("artifacts"), Some(name), None) => mapping::artifact_name(name),
+        (Some("outputs"), Some(package), Some(file)) => {
+            parts.next().is_none() && mapping::segment_path(package).is_ok() && output_name(file)
+        }
         _ => false,
     }
 }
@@ -639,13 +642,14 @@ struct Destination<'a> {
 /// [`Staged::install`] moves into place once upstream mappings are in. Every
 /// artifact it adds goes into `added`, so a chunk that fails its check can
 /// take them back.
-fn unpack(reader: impl Read, target: Destination<'_>, added: &mut Vec<PathBuf>) -> Result<usize> {
+fn unpack(reader: impl Read, target: Destination<'_>, added: &mut String) -> Result<usize> {
     let Destination {
         directory,
         artifacts,
         tmpfs,
     } = target;
     let mut archive = tar::Archive::new(reader);
+    let mut name = String::new();
     let mut last_parent = PathBuf::new();
     let mut files = 0;
     fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
@@ -653,17 +657,22 @@ fn unpack(reader: impl Read, target: Destination<'_>, added: &mut Vec<PathBuf>) 
     for entry in archive.entries().operation("read seed chunk")? {
         let mut entry = entry.operation("read seed entry")?;
         let path = entry.path().operation("read seed entry path")?;
-        let Some(name) = path.to_str().filter(|name| member(name)).map(str::to_owned) else {
+        let Some(relative) = path.to_str().filter(|name| member(name)) else {
             return Err(invalid("seed holds an unexpected path"));
         };
         if entry.header().entry_type() != tar::EntryType::Regular {
             return Err(invalid("seed holds a non-file entry"));
         }
+        // Release the borrow of the entry before reading its body.
+        relative.clone_into(&mut name);
         files += 1;
         if let Some(artifact) = name.strip_prefix("artifacts/") {
             let len = entry.size();
             if add(&folder, artifact, &mut entry, len, tmpfs)? {
-                added.push(artifacts.join(artifact));
+                // Validated artifact names never contain '/'. Keep just the
+                // names until verification, not an allocated path per file.
+                added.push_str(artifact);
+                added.push('/');
             }
             continue;
         }
@@ -716,11 +725,12 @@ fn add(
 /// Download, check and unpack one chunk: its artifacts into `artifacts`,
 /// the rest into `directory`. A chunk that fails takes its artifacts back.
 fn fetch_chunk(kv: &dyn Kv, key: &str, chunk: &Chunk, target: Destination<'_>) -> Result<usize> {
-    let mut added = Vec::new();
+    let mut added = String::new();
     let result = fetch_checked(kv, key, chunk, target, &mut added);
     if result.is_err() {
-        for path in &added {
-            if let Err(error) = fs::remove_file(path) {
+        for name in added.split_terminator('/') {
+            let path = target.artifacts.join(name);
+            if let Err(error) = fs::remove_file(&path) {
                 eprintln!(
                     "Lake cache: could not take back {} of a failed seed chunk: {error}",
                     path.display()
@@ -736,7 +746,7 @@ fn fetch_checked(
     key: &str,
     chunk: &Chunk,
     target: Destination<'_>,
-    added: &mut Vec<PathBuf>,
+    added: &mut String,
 ) -> Result<usize> {
     // Send compressed blocks, not the much larger decoded tar. At most
     // 2 MiB queued over all 16 downloads, plus the active buffers.
@@ -1730,6 +1740,7 @@ mod tests {
         let members = [
             member("6de4304e616908fa.olean", b"first".to_vec()),
             member("1c5115b155354754.olean", vec![1; 300_000]),
+            member("21c42906adea99f5.ir.sig", vec![]),
             member("a84401232eb136a6.ilean", b"wrong".to_vec()),
             // Leave more compressed data than the queue can hold. The
             // failed unpack must unblock the download before rollback.
@@ -1756,6 +1767,49 @@ mod tests {
             assert_eq!(fs::read(&warm).unwrap(), b"first");
             assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_bad_count_takes_back_only_new_names_across_a_long_chunk() {
+        let cache = tempfile::tempdir().unwrap();
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let target = Destination {
+            directory: cache.path(),
+            artifacts: &artifacts,
+            tmpfs: false,
+        };
+        let mut members = Vec::new();
+        for i in 0..256_u32 {
+            let bytes = i.to_le_bytes();
+            let suffix = ["", ".o", ".olean.private"][i as usize % 3];
+            let name = format!("{:016x}{suffix}", crate::lake_hash::of(&bytes));
+            if i == 128 {
+                fs::write(artifacts.join(&name), bytes).unwrap();
+            }
+            members.push(Member {
+                name: format!("artifacts/{name}"),
+                bytes: bytes.len() as u64,
+                inline: Some(bytes.to_vec()),
+            });
+        }
+        let (mut file, mut chunk) = write_chunk(&members, cache.path(), 1, None).unwrap();
+        let kv = MemoryKv::default();
+        kv.put_from(b"chunk", &mut file, chunk.bytes).unwrap();
+        chunk.files += 1;
+        let error = fetch_chunk(&kv, "chunk", &chunk, target).unwrap_err();
+        assert!(error.to_string().contains("wrong number of files"));
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(cache.path().join(&members[128].name)).unwrap(),
+            128_u32.to_le_bytes()
+        );
+        chunk.files -= 1;
+        assert_eq!(
+            fetch_chunk(&kv, "chunk", &chunk, target).unwrap(),
+            members.len()
+        );
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), members.len());
     }
 
     #[test]
@@ -2103,6 +2157,9 @@ mod tests {
             "artifacts/0123456789abcdef/x",
             "outputs/../0123456789abcdef.json",
             "outputs/a/0123456789abcdef.txt",
+            "outputs/a/0123456789abcdef.json/extra",
+            "outputs/a/0123456789abcdef.json/",
+            "artifacts/0123456789abcdef.ir/",
             "covalence/nodes.db",
             "/etc/passwd",
         ] {
