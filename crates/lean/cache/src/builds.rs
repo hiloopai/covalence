@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{Error, IoResult, Result, invalid, json},
     mapping, overlay,
-    project::{Package, Project, digest, output},
+    project::{Package, Project, digest},
     storage::parallel_with,
 };
 
@@ -190,29 +190,11 @@ fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::
     }
 }
 
-/// The digest of the Lake this project runs, known before a toolchain still
-/// arriving from the pool is installed: the Lean release, whose
-/// `lean --version` names its commit, the Lake overlay bundled for it, and a
-/// `LAKE` given instead.
-pub(crate) fn lake(project: &Project) -> Result<String> {
-    let version = match project.lean.predicted()? {
-        Some((version, _)) => version,
-        None => {
-            let empty = tempfile::tempdir().operation("create toolchain query directory")?;
-            output(
-                "Lean",
-                project
-                    .lake()?
-                    .arg("--dir")
-                    .arg(empty.path())
-                    .args(["env", "lean", "--version"]),
-            )?
-        }
-    };
-    lake_for_version(&version)
-}
-
 /// Digest Lake for the Lean version that named the pool scope.
+///
+/// The version identifies the Lean commit even for a toolchain still
+/// arriving from the pool.
+/// Include the explicit `LAKE` override and the bundled overlay.
 pub(crate) fn lake_for_version(version: &str) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(version.as_bytes());
@@ -320,20 +302,28 @@ pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Opt
     Ok(Some(manifest.files.len()))
 }
 
-/// The published manifest of this clean tree's build by `lake`, if it
-/// checked every one of `targets`.
+/// The published manifest of this clean tree's build with the same Lake
+/// and Lean `version`, if it checked every one of `targets`.
 pub(crate) fn find(
     project: &Project,
     kv: &dyn Kv,
     scope: &str,
-    lake: &str,
+    version: &str,
     targets: &[String],
 ) -> Result<Option<Manifest>> {
-    let Some(tree) = tree(project)? else {
+    // Hash the Lake binaries while Git checks the worktree. Always join
+    // and report digest errors first, even for a dirty tree.
+    let (lake, tree) = std::thread::scope(|threads| {
+        let lake = threads.spawn(|| lake_for_version(version));
+        let tree = tree(project);
+        (lake.join().unwrap_or(Err(Error::Worker)), tree)
+    });
+    let lake = lake?;
+    let Some(tree) = tree? else {
         return Ok(None);
     };
     Ok(
-        Manifest::get(kv, &key(project, scope, lake, &tree)?, Vec::new())?.filter(|manifest| {
+        Manifest::get(kv, &key(project, scope, &lake, &tree)?, Vec::new())?.filter(|manifest| {
             manifest.tree == tree && manifest.lake == lake && manifest.covers(targets)
         }),
     )

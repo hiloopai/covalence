@@ -356,14 +356,12 @@ pub(crate) fn restore(
         // The seed needs only the toolchain and the pool, so it downloads
         // while the dependencies check out.
         let mirrors = threads.spawn(|| sources::materialize(project, &**kv));
-        let lake = threads.spawn(|| builds::lake(project));
-        let identity = project.identity()?;
+        let (identity, version) = project.identity_with_version()?;
         let scope = identity.scope.as_str();
         let identified = started.elapsed();
         // A clean tree some publisher built needs no Lake when this host
         // holds every artifact of that build.
-        let lake = lake.join().unwrap_or(Err(crate::error::Error::Worker))?;
-        let manifest = builds::find(project, &**kv, scope, &lake, targets)?;
+        let manifest = builds::find(project, &**kv, scope, &version, targets)?;
         let artifacts = cache.join("artifacts");
         let present = match &manifest {
             Some(manifest) => manifest.present(&artifacts)?,

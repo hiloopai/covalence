@@ -1276,28 +1276,34 @@ exec "$REAL_LAKE" "$@"
     )
     .unwrap();
     fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).unwrap();
-    let build = |change: &str| {
-        fixture
-            .cli("build")
-            .env("LAKE", &lake)
+    let cli = |action: &str, change: &str| {
+        let mut cmd = fixture.cli(action);
+        cmd.env("LAKE", &lake)
             .env("REAL_LAKE", path_toolchain().join("bin/lake"))
             .env("PROBES", &probes)
-            .env("CHANGE_VERSION", change)
-            .args(["--", "Demo"])
-            .output()
-            .unwrap()
+            .env("CHANGE_VERSION", change);
+        cmd
     };
-    let recorded = build("");
-    assert!(recorded.status.success(), "{}", log(&recorded));
+    checked(cli("build", "").args(["--", "Demo"]));
     assert!(fixture.record("build.json").is_file());
     assert_eq!(fs::read_to_string(&probes).unwrap(), "version\nversion\n");
 
+    checked(&mut cli("put", ""));
+
     fs::remove_file(&probes).unwrap();
-    let changed = build("yes");
+    let changed = cli("build", "yes").args(["--", "Demo"]).output().unwrap();
     assert!(!changed.status.success());
     assert!(log(&changed).contains("build identity changed"));
     assert!(!fixture.record("success.json").exists());
     assert!(!fixture.record("build.json").exists());
+
+    // A restore of the published tree needs one version for both the
+    // pool scope and the manifest.
+    fs::remove_dir_all(fixture.root.join(".lake/build")).unwrap();
+    fs::remove_file(&probes).unwrap();
+    let restored = log(&checked(cli("get", "").args(["--", "Demo"])));
+    assert!(restored.contains("without Lake"), "{restored}");
+    assert_eq!(fs::read_to_string(&probes).unwrap(), "version\n");
 }
 
 #[test]

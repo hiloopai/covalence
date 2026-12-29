@@ -413,7 +413,7 @@ impl Project {
     /// Return the Lean version used for this scope so a build manifest can
     /// name the same toolchain without starting Lake again. Never carry it
     /// across a build or a receipt check.
-    fn identity_with_version(&self) -> Result<(Identity, String)> {
+    pub(crate) fn identity_with_version(&self) -> Result<(Identity, String)> {
         if !self.repository.is_empty() {
             mapping::segment_path(&self.repository)?;
         }
@@ -523,13 +523,8 @@ impl Project {
         // A commit published with this tree's build needs no second record.
         let root = self.revision_key(&identity.scope, &packages[0], &identity.revision)?;
         if crate::storage::pointer(&**kv, &root)?.is_some()
-            && let Some(manifest) = crate::builds::find(
-                self,
-                &**kv,
-                &identity.scope,
-                &crate::builds::lake_for_version(&version)?,
-                targets,
-            )?
+            && let Some(manifest) =
+                crate::builds::find(self, &**kv, &identity.scope, &version, targets)?
         {
             let artifacts = self.cache_dir()?.join("artifacts");
             if manifest.present(&artifacts)? && manifest.place(self, &packages, &artifacts)? {
