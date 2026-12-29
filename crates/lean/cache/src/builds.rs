@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env, fs, io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -68,7 +69,74 @@ pub(crate) type Manifest = Build<BTreeMap<String, Content>>;
 
 /// Placement only scans the paths and hands them to the workers.
 /// Neither the paths nor the contents need room to grow.
-type Placement = Build<Vec<(Box<str>, Content<Box<str>>)>>;
+type Placement = Build<Vec<(Box<str>, Content<Box<str>, Inline>)>>;
+
+// Setup files and traces of modules with the same imports often differ
+// only near their ends. Share equal blocks across large inline files while
+// the seed and maps are installed. Keep small sidecars in one allocation.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(crate = "covalence_lib_serde::serde", from = "Box<str>")]
+pub(crate) enum Inline {
+    Plain(Box<str>),
+    Blocks(Box<[Arc<[u8]>]>),
+}
+
+impl From<Box<str>> for Inline {
+    fn from(text: Box<str>) -> Self {
+        Self::Plain(text)
+    }
+}
+
+impl Inline {
+    fn share(&mut self, text: &str) -> Option<Self> {
+        // Work on validated bytes: UTF-8 characters may cross boundaries.
+        // Don't fragment unrelated files to save a handful of blocks.
+        const BLOCK: usize = 4096;
+        let chunks = text.as_bytes().chunks(BLOCK);
+        let count = chunks.len();
+        let (prior, equal) = match self {
+            Self::Plain(old) => {
+                let other = old.as_bytes().chunks(BLOCK);
+                (
+                    other.len(),
+                    chunks.zip(other).filter(|(a, b)| a == b).count(),
+                )
+            }
+            Self::Blocks(old) => (
+                old.len(),
+                chunks
+                    .zip(old.iter())
+                    .filter(|(a, b)| *a == b.as_ref())
+                    .count(),
+            ),
+        };
+        if 2 * equal < count.max(prior) {
+            return None;
+        }
+        if let Self::Plain(old) = self {
+            *self = Self::Blocks(old.as_bytes().chunks(BLOCK).map(Arc::from).collect());
+        }
+        let Self::Blocks(last) = self else {
+            return None;
+        };
+        let blocks =
+            text.as_bytes()
+                .chunks(BLOCK)
+                .enumerate()
+                .map(|(i, bytes)| match last.get(i) {
+                    Some(old) if old.as_ref() == bytes => old.clone(),
+                    _ => Arc::from(bytes),
+                });
+        Some(Self::Blocks(blocks.collect()))
+    }
+
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Plain(text) => text.as_bytes().into(),
+            Self::Blocks(blocks) => blocks.concat().into(),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
@@ -383,7 +451,7 @@ where
 {
     fn restore<T: de::DeserializeOwned>(
         frame: &[u8],
-        add: impl Fn(&mut F, Recorded<'_>, Content<Box<str>, T>),
+        add: impl FnMut(&mut F, Recorded<'_>, Content<Box<str>, T>),
     ) -> Result<Self> {
         // Unusual layout, oversized entry, overlapping keys or a bad cut:
         // retry the original frame for last-key-wins and exact diagnostics.
@@ -395,7 +463,7 @@ where
 
     fn batches<T: de::DeserializeOwned>(
         frame: &[u8],
-        add: impl Fn(&mut F, Recorded<'_>, Content<Box<str>, T>),
+        mut add: impl FnMut(&mut F, Recorded<'_>, Content<Box<str>, T>),
     ) -> Result<Option<Self>> {
         use io::Read;
         // Leave room for several ordinary inline files (up to TEXT_LIMIT
@@ -484,7 +552,20 @@ impl Links {
 
 impl Placement {
     fn for_placement(frame: &[u8]) -> Result<Self> {
-        Self::restore(frame, |files, path, content| {
+        let mut previous: Option<usize> = None;
+        Self::restore(frame, |files, path, mut content| {
+            // Only compare with the previous large file, even across batches.
+            if let Content::Text(Inline::Plain(text)) = &content
+                && (32 * 1024..=TEXT_LIMIT as usize).contains(&text.len())
+            {
+                if let Some(i) = previous
+                    && let Content::Text(last) = &mut files[i].1
+                    && let Some(shared) = last.share(text)
+                {
+                    content = Content::Text(shared);
+                }
+                previous = Some(files.len());
+            }
             files.push((path.0.into_owned().into_boxed_str(), content));
         })
     }
@@ -1154,7 +1235,7 @@ impl Placement {
                     .or_else(|_| fs::copy(artifacts.join(name.as_ref()), &target).map(|_| ()))
                     .operation(format!("place {path}")),
                 Content::Text(text) => {
-                    crate::atomic::write(&target, text.as_bytes(), &format!("write {path}"))
+                    crate::atomic::write(&target, text.bytes(), &format!("write {path}"))
                 }
             }
         })?;
@@ -1396,6 +1477,31 @@ mod tests {
         }
     }
 
+    type PlainPlacement = Build<Vec<(Box<str>, Content<Box<str>>)>>;
+
+    // Compare the original strings, not how a restore stores them.
+    fn unpack(build: Placement) -> PlainPlacement {
+        let files = build
+            .files
+            .into_iter()
+            .map(|(path, content)| {
+                let value = match content {
+                    Content::Link(name) => Content::Link(name),
+                    Content::Text(text) => {
+                        Content::Text(str::from_utf8(&text.bytes()).unwrap().into())
+                    }
+                };
+                (path, value)
+            })
+            .collect();
+        Build {
+            lake: build.lake,
+            tree: build.tree,
+            targets: build.targets,
+            files,
+        }
+    }
+
     #[test]
     fn manifest_decoding_keeps_the_last_value_for_each_path() {
         let manifest =
@@ -1419,7 +1525,7 @@ mod tests {
                 .collect();
             assert_eq!(json::<Links>(text.as_bytes()).unwrap().files, links);
             assert_eq!(
-                json::<Placement>(text.as_bytes()).unwrap().files,
+                unpack(json::<Placement>(text.as_bytes()).unwrap()).files,
                 json::<BTreeMap<Box<str>, Content<Box<str>>>>(files.as_bytes())
                     .unwrap()
                     .into_iter()
@@ -1462,8 +1568,8 @@ mod tests {
         ] {
             let frame = [&first[..], &compress(suffix)].concat();
             assert_eq!(
-                Placement::for_placement(&frame).unwrap(),
-                Placement::decode(&frame).unwrap()
+                unpack(Placement::for_placement(&frame).unwrap()),
+                Build::decode(&frame).unwrap()
             );
             assert_eq!(
                 Links::for_reuse(&frame).unwrap(),
@@ -1486,6 +1592,55 @@ mod tests {
             );
             assert_eq!(Links::for_reuse(&frame).unwrap_err().to_string(), error);
         }
+    }
+
+    #[test]
+    fn placement_shares_only_matching_blocks_and_writes_exact_inline_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut files = BTreeMap::new();
+        // Cross both a block boundary within λ and the 4 MiB batch cut.
+        let start = format!("{}λ", "a".repeat(4095));
+        for i in 0..10 {
+            let text = format!("{start}{i}{}\n{}", "b".repeat(508 * 1024), "c".repeat(i));
+            files.insert(format!(".lake/build/{i}.setup.json"), Content::Text(text));
+            files.insert(
+                format!(".lake/build/{i}.trace"),
+                Content::Text("small".into()),
+            );
+        }
+        let manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec![],
+            files,
+        };
+        let frame = zstd::encode_all(serde_json::to_vec(&manifest).unwrap().as_slice(), 1).unwrap();
+        let build = Placement::for_placement(&frame).unwrap();
+        let blocks = |i: usize| {
+            let Content::Text(Inline::Blocks(blocks)) = &build.files[i].1 else {
+                panic!("expected shared setup file");
+            };
+            blocks
+        };
+        assert!(Arc::ptr_eq(&blocks(0)[0], &blocks(18)[0]));
+        assert!(!Arc::ptr_eq(&blocks(0)[1], &blocks(18)[1]));
+        let packages = [Package {
+            name: "root".into(),
+            source: Source::Repository,
+            dir: "".into(),
+        }];
+        assert!(
+            build
+                .place(&project(tmp.path()), &packages, tmp.path())
+                .unwrap()
+        );
+        for (path, content) in manifest.files {
+            let Content::Text(text) = content else {
+                panic!("expected inline file")
+            };
+            assert_eq!(fs::read(tmp.path().join(path)).unwrap(), text.as_bytes());
+        }
+        assert_eq!(fs::read(tmp.path().join(PLACED)).unwrap(), b"l t");
     }
 
     #[test]
@@ -1543,7 +1698,10 @@ mod tests {
             lake: "l".into(),
             tree: "t".into(),
             targets: Vec::new(),
-            files: vec![("A.trace".into(), Content::Text("trace".into()))],
+            files: vec![(
+                "A.trace".into(),
+                Content::Text(Inline::Plain("trace".into())),
+            )],
         };
         assert!(manifest.present(artifacts).unwrap());
         for path in ["B", "C"] {
@@ -1841,7 +1999,7 @@ mod tests {
                 lake: "l".into(),
                 tree: "t".into(),
                 targets: Vec::new(),
-                files: vec![(path.into(), Content::Text("".into()))],
+                files: vec![(path.into(), Content::Text(Inline::Plain("".into())))],
             };
             assert!(
                 manifest
@@ -1875,7 +2033,7 @@ mod tests {
                 targets: Vec::new(),
                 files: ["a/.lake/build/A.trace", "b/.lake/build/B.trace", invalid]
                     .into_iter()
-                    .map(|path| (path.into(), Content::Text("".into())))
+                    .map(|path| (path.into(), Content::Text(Inline::Plain("".into()))))
                     .collect(),
             };
             assert!(
