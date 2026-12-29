@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, BufWriter, Write},
     ops::Range,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
@@ -146,24 +146,79 @@ pub(crate) fn names(output: &Value) -> Result<Vec<String>> {
 /// The schema of the Lake mapping files this tool reads and writes.
 pub(crate) const SCHEMA: &str = "2026-03-17";
 
-fn descriptor(output: &Value) -> Result<String> {
-    serde_json::to_string(output).map_err(|source| crate::error::Error::Json {
-        operation: "write Lake output descriptor".into(),
-        source,
-    })
+enum Descriptor<'a> {
+    Compact(&'a str),
+    Parsed(&'a Value),
+}
+
+impl Descriptor<'_> {
+    fn encode(self) -> Result<String> {
+        match self {
+            Self::Compact(text) => Ok(text.to_owned()),
+            Self::Parsed(output) => {
+                serde_json::to_string(output).map_err(|source| crate::error::Error::Json {
+                    operation: "write Lake output descriptor".into(),
+                    source,
+                })
+            }
+        }
+    }
+}
+
+// Match only the exact compact spelling of a single artifact or a module
+// with three olean files. The literals fix every byte except the input hash
+// and artifact names. Neither can contain quotes, escapes or JSON syntax.
+// In particular the keys are already in Value's sorted order, so the text
+// can be copied verbatim and the first alias of each hash wins as usual.
+// Defer all other shapes and all diagnostics to the general decoder.
+fn compact(line: &str) -> Option<(&str, &str, Names<'_>)> {
+    let (input, output) = line
+        .strip_prefix("[\"")?
+        .strip_suffix(']')?
+        .split_once(',')?;
+    let input = input.strip_suffix('"')?;
+    if !hex(input, 16) {
+        return None;
+    }
+    let mut names = Names::default();
+    if let Some(quoted) = output.strip_prefix('"') {
+        names.file(quoted.strip_suffix('"')?).ok()?;
+    } else {
+        let mut rest = output;
+        for prefix in [
+            r#"{"c":"#,
+            r#","i":"#,
+            r#","m":true,"o":["#,
+            ",",
+            ",",
+            r#"],"r":"#,
+            r#","rs":"#,
+        ] {
+            let (name, tail) = rest
+                .strip_prefix(prefix)?
+                .strip_prefix('"')?
+                .split_once('"')?;
+            names.file(name).ok()?;
+            rest = tail;
+        }
+        if rest != "}" {
+            return None;
+        }
+    }
+    Some((input, output, names))
 }
 
 /// Each row of a Lake mapping: its input hash, its output descriptor as JSON,
 /// and the file names of the artifacts the descriptor names.
 pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, (String, Vec<String>)>> {
     read(mapping, |output, names| {
-        Ok((descriptor(output)?, names.into_owned()))
+        Ok((output.encode()?, names.into_owned()))
     })
 }
 
 /// Checked output descriptors by input hash, without retaining artifact lists.
 pub(crate) fn outputs(mapping: &Path) -> Result<BTreeMap<String, String>> {
-    read(mapping, |output, _| descriptor(output))
+    read(mapping, |output, _| output.encode())
 }
 
 /// Checked artifact names by input hash, without retaining descriptor JSON.
@@ -180,11 +235,11 @@ pub(crate) fn inputs(mapping: &Path) -> Result<BTreeSet<String>> {
 // readers. No caller sees a partial mapping if a later row is invalid.
 fn read<T>(
     mapping: &Path,
-    mut keep: impl FnMut(&Value, Names<'_>) -> Result<T>,
+    mut keep: impl FnMut(Descriptor<'_>, Names<'_>) -> Result<T>,
 ) -> Result<BTreeMap<String, T>> {
-    let mut lines =
-        BufReader::new(File::open(mapping).operation("open Lake output mappings")?).lines();
-    let header = lines
+    let mut reader = BufReader::new(File::open(mapping).operation("open Lake output mappings")?);
+    let header = (&mut reader)
+        .lines()
         .next()
         .ok_or_else(|| invalid("empty Lake mapping"))?
         .operation("read mapping header")?;
@@ -192,12 +247,30 @@ fn read<T>(
         return Err(invalid("unsupported Lake mapping schema"));
     }
     let mut rows = BTreeMap::new();
-    for line in lines {
-        let line = line.operation("read mapping entry")?;
-        let (input, output): (String, Value) = json(line.as_bytes())?;
-        let row = keep(&output, Names::from_output(&output)?)?;
+    let mut line = String::new();
+    while reader
+        .read_line(&mut line)
+        .operation("read mapping entry")?
+        != 0
+    {
+        let text = match line.strip_suffix('\n') {
+            Some(text) => text.strip_suffix('\r').unwrap_or(text),
+            None => &line,
+        };
+        let (input, row) = if let Some((input, output, names)) = compact(text) {
+            (input.to_owned(), keep(Descriptor::Compact(output), names)?)
+        } else {
+            let (input, output): (String, Value) = json(text.as_bytes())?;
+            let row = keep(Descriptor::Parsed(&output), Names::from_output(&output)?)?;
+            (input, row)
+        };
         if !hex(&input, 16) || rows.insert(input, row).is_some() {
             return Err(invalid("invalid or duplicate Lake input mapping"));
+        }
+        // Reuse the row buffer without pinning an outlier for the whole scan.
+        line.clear();
+        if line.capacity() > 64 * 1024 {
+            line = String::new();
         }
     }
     Ok(rows)
@@ -208,11 +281,14 @@ pub(crate) fn write<'a>(
     path: &Path,
     rows: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> Result<()> {
-    let mut text = format!("\"{SCHEMA}\"\n");
-    for (input, output) in rows {
-        text.push_str(&format!("[\"{input}\",{output}]\n"));
-    }
-    crate::atomic::write(path, text, "write Lake mapping")
+    crate::atomic::write_with(path, "write Lake mapping", |file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        writeln!(writer, "\"{SCHEMA}\"")?;
+        for (input, output) in rows {
+            writeln!(writer, "[\"{input}\",{output}]")?;
+        }
+        writer.flush()
+    })
 }
 
 /// Validated artifact names for a presence check, in input and hash order.
@@ -314,6 +390,72 @@ pub(crate) fn check_artifacts(mapping: &Path, directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn compact_rows_match_the_general_decoder_even_with_aliases() {
+        let module = r#"["0000000000000001",{"c":"0000000000000007.c","i":"0000000000000001.ilean","m":true,"o":["0000000000000007.olean","0000000000000002.olean.server","0000000000000003.olean.private"],"r":"0000000000000004.ir","rs":"0000000000000005.ir.sig"}]"#;
+        let single = r#"["ffffffffffffffff","0123456789abcdef.c.o.export"]"#;
+        let check = |line: &str| {
+            if let Some((input, output, files)) = compact(line) {
+                let (key, value): (String, Value) = json(line.as_bytes()).unwrap();
+                assert!(hex(input, 16));
+                assert_eq!(input, key);
+                assert_eq!(output, value.to_string());
+                assert_eq!(files.into_owned(), names(&value).unwrap());
+            }
+        };
+        for line in [module, single] {
+            assert!(compact(line).is_some());
+            check(line);
+            // Exercise every delimiter, hash and extension, not just the
+            // beginning of the row. Any accepted spelling must be exact.
+            for i in 0..line.len() {
+                check(&line[..i]);
+                for replacement in ["", "0", "g", "\"", "\\", "/", " ", ",", ".", "é"] {
+                    let mut changed = line.to_owned();
+                    changed.replace_range(i..i + 1, replacement);
+                    check(&changed);
+                }
+            }
+        }
+        let bad = module.replace("7.olean\"", "7.bad/name\"");
+        assert!(compact(&bad).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map");
+        fs::write(&path, format!("\"{SCHEMA}\"\r\n{single}\r\n{bad}")).unwrap();
+        assert_eq!(
+            inputs(&path).unwrap_err().to_string(),
+            "invalid artifact filename"
+        );
+    }
+
+    #[test]
+    fn buffered_mapping_round_trip_keeps_fallback_semantics_and_the_last_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map");
+        let large = "a".repeat(100_000);
+        let lines = [
+            r#"["0000000000000001","0000000000000001.ir"]"#.to_owned(),
+            format!(r#"["0000000000000002",{{"{large}":false}}]"#),
+            r#"["0000000000000003", {"z":"bad", "a":[1,null], "z":"0000000000000002.\u0063"}]"#
+                .to_owned(),
+            r#"["0000000000000004","0000000000000004.ltar"]"#.to_owned(),
+        ];
+        fs::write(&path, format!("\"{SCHEMA}\"\r\n{}", lines.join("\r\n"))).unwrap();
+        let parsed = rows(&path).unwrap();
+        assert_eq!(
+            parsed["0000000000000003"].1,
+            ["0000000000000001.art", "0000000000000002.c"]
+        );
+        let mut expected = format!("\"{SCHEMA}\"\n");
+        for line in lines {
+            let row: Value = json(line.as_bytes()).unwrap();
+            expected.push_str(&format!("{row}\n"));
+        }
+        write(&path, &outputs(&path).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(rows(&path).unwrap(), parsed);
+    }
 
     #[test]
     fn file_names_require_a_lowercase_hash_and_safe_suffix() {
