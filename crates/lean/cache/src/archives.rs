@@ -26,6 +26,7 @@ use serde_json::Value;
 use crate::{
     blobs::Blobs,
     error::{Error, IoResult, Result, invalid, json},
+    local::Directory,
     mapping,
     pool::Entry,
     storage,
@@ -55,6 +56,50 @@ fn archive(entry: &Entry) -> Option<(String, &Sha256)> {
 enum Job<'a> {
     Archive(&'a Sha256),
     File(&'a str, &'a Sha256),
+}
+
+impl Job<'_> {
+    fn needs_transfer(self, directory: &Directory) -> bool {
+        match self {
+            Self::Archive(_) => true,
+            // As with Path::exists, any successful metadata lookup is a hit.
+            Self::File(name, _) => directory.try_is_file(name).is_err(),
+        }
+    }
+}
+
+// Don't start a bucket-sized transfer pool just to stat warm files. Probe a
+// small prefix inline and return to normal scheduling as soon as there's
+// enough work. For a large, mostly warm install, share the remaining lookups
+// across a few local workers. Recheck misses at transfer time: another writer
+// (including an archive in this batch) may have installed the file by then.
+fn transfer_jobs<'a>(directory: &Directory, jobs: Vec<Job<'a>>) -> Result<Vec<Job<'a>>> {
+    const BATCH: usize = 256;
+    let scan = |batch: &[Job<'a>]| {
+        batch
+            .iter()
+            .copied()
+            .filter(|job| job.needs_transfer(directory))
+            .take(storage::ARCHIVE_WORKERS)
+            .collect::<Vec<_>>()
+    };
+    let (first, rest) = jobs.split_at(jobs.len().min(BATCH));
+    let mut pending = scan(first);
+    if pending.len() == storage::ARCHIVE_WORKERS {
+        return Ok(jobs);
+    }
+    // Bound both scratch space and repeated misses even if only the prefix
+    // was warm. A full scan buffer means that slice may have unprobed jobs.
+    let width = BATCH.max(rest.len().div_ceil(DIRECTORY_WORKERS));
+    let batches: Vec<_> = rest.chunks(width).collect();
+    for missing in storage::parallel_with(DIRECTORY_WORKERS, &batches, |_, batch| Ok(scan(batch)))?
+    {
+        if missing.len() == storage::ARCHIVE_WORKERS {
+            return Ok(jobs);
+        }
+        pending.extend(missing);
+    }
+    Ok(pending)
 }
 
 /// Places every artifact `entries` name in `artifacts`, and returns Lake's
@@ -97,12 +142,17 @@ pub(crate) fn install(
     } else {
         storage::ARCHIVE_WORKERS
     };
-    let directory = crate::local::Directory::new(artifacts.to_owned(), jobs.len() - inputs.len());
+    let files = jobs.len() - inputs.len();
+    let directory = Directory::new(artifacts.to_owned(), files);
+    let jobs = if workers > DIRECTORY_WORKERS && files > 0 {
+        transfer_jobs(&directory, jobs)?
+    } else {
+        jobs
+    };
     let done = storage::parallel_with(workers, &jobs, |_, job| match job {
         Job::Archive(cid) => unpack_one(blobs, artifacts, cid, &inputs[cid]).map(Some),
         Job::File(name, cid) => {
-            // As with Path::exists, any successful metadata lookup is a hit.
-            if directory.try_is_file(name).is_err() {
+            if job.needs_transfer(&directory) {
                 fetch(blobs, &artifacts.join(name), cid)?;
             }
             Ok(None)
@@ -119,11 +169,11 @@ pub(crate) fn install(
             Job::File(..) => None,
         })
         .collect();
-    if !jobs.is_empty() {
+    if files > 0 || !descriptors.is_empty() {
         println!(
             "Lake cache: placed {} archives and {} artifacts in {:.1} s",
             descriptors.len(),
-            jobs.len() - descriptors.len(),
+            files,
             started.elapsed().as_secs_f64()
         );
     }
@@ -540,6 +590,35 @@ mod tests {
         assert!(save_missing(&path, b"wrong").is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(listing(artifacts.path()).len(), 1);
+    }
+
+    #[test]
+    fn warm_scan_keeps_archives_and_misses_even_after_a_cold_slice() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let names: Vec<_> = (0..800).map(|i| format!("{i:016x}.o")).collect();
+        let cid = Sha256::of(b"file");
+        let archive = Sha256::of(b"archive");
+        let mut jobs = vec![Job::Archive(&archive)];
+        for name in &names {
+            fs::write(artifacts.path().join(name), b"file").unwrap();
+            jobs.push(Job::File(name, &cid));
+        }
+        let directory = Directory::new(artifacts.path().to_owned(), names.len());
+        let remove = |i: usize| fs::remove_file(artifacts.path().join(&names[i])).unwrap();
+        remove(0);
+        remove(255);
+        remove(799);
+        let pending = transfer_jobs(&directory, jobs.clone()).unwrap();
+        assert!(pending == [jobs[0], jobs[1], jobs[256], jobs[800]]);
+
+        // Force an early stop in a later slice. No unprobed file can be
+        // taken as a hit, even beyond the first full buffer of misses.
+        for i in 300..300 + storage::ARCHIVE_WORKERS + 1 {
+            remove(i);
+        }
+        let retry = transfer_jobs(&directory, jobs.clone()).unwrap();
+        let missing = |job: &&Job<'_>| job.needs_transfer(&directory);
+        assert!(retry.iter().filter(missing).eq(jobs.iter().filter(missing)));
     }
 
     #[test]
