@@ -13,16 +13,16 @@
 //! to a module. Callers name the files Lake never reads with `--exclude`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::{
     error::{Error, IoResult, Result, invalid},
-    modules::{Lookup, Search, Sources, imports, setting},
+    modules::{Lookup, Search, Sources, for_each_import, setting},
     project::{Project, Source, output},
 };
 
@@ -121,19 +121,33 @@ struct Package {
     config: String,
 }
 
+// Readers share a frozen view of the graph for one batch. Only names
+// first seen in this batch need to outlive the source text as strings.
+enum Import {
+    Known(usize),
+    New(String),
+}
+
 /// Keep only edges, not a batch of potentially large source files.
 struct Edges {
-    imports: Vec<String>,
+    imports: Vec<Import>,
     includes: Vec<String>,
 }
 
-fn read_edges(path: &Path) -> Result<Edges> {
+fn read_edges(path: &Path, ids: &HashMap<Arc<str>, usize>) -> Result<Edges> {
     let source = fs::read_to_string(path).map_err(|source| Error::Io {
         operation: format!("read {}", path.display()),
         source,
     })?;
+    let mut imports = Vec::new();
+    for_each_import(&source, |name| {
+        imports.push(match ids.get(name.as_ref()) {
+            Some(&id) => Import::Known(id),
+            None => Import::New(name.into_owned()),
+        });
+    });
     Ok(Edges {
-        imports: imports(&source),
+        imports,
         includes: includes(&source),
     })
 }
@@ -147,7 +161,7 @@ enum Resolution {
 }
 
 struct Node {
-    name: Rc<str>,
+    name: Arc<str>,
     resolution: Resolution,
     importers: Vec<usize>,
 }
@@ -156,7 +170,7 @@ struct Node {
 /// need only reverse edges, including those from missing imports.
 struct Graph<'s> {
     search: Search<'s>,
-    ids: HashMap<Rc<str>, usize>,
+    ids: HashMap<Arc<str>, usize>,
     nodes: Vec<Node>,
 }
 
@@ -174,8 +188,8 @@ impl<'s> Graph<'s> {
             return id;
         }
         let id = self.nodes.len();
-        let name: Rc<str> = Rc::from(module);
-        self.ids.insert(Rc::clone(&name), id);
+        let name: Arc<str> = Arc::from(module);
+        self.ids.insert(Arc::clone(&name), id);
         self.nodes.push(Node {
             name,
             resolution: Resolution::Unresolved,
@@ -184,12 +198,18 @@ impl<'s> Graph<'s> {
         id
     }
 
+    // Keep target membership as IDs rather than retaining every expanded
+    // module name a second time for the final library reduction.
+    fn modules(&mut self, names: Vec<String>) -> Vec<usize> {
+        names.into_iter().map(|name| self.intern(&name)).collect()
+    }
+
     fn add(
         &mut self,
-        start: &[String],
+        start: &[usize],
         mut on_source: impl FnMut(&str, &Path, Vec<String>),
     ) -> Result<()> {
-        let mut queue: VecDeque<_> = start.iter().map(|name| self.intern(name)).collect();
+        let mut queue: VecDeque<_> = start.iter().copied().collect();
         while !queue.is_empty() {
             // Resolve names in walk order. Reserve each hit immediately so
             // duplicate imports in the same batch still read one file.
@@ -211,14 +231,22 @@ impl<'s> Graph<'s> {
             // Only fan out wide frontiers. Return read errors as ordered
             // results, not worker failures: the first in queue order wins.
             let results = if batch.len() < 64 {
-                batch.iter().map(|(_, path)| read_edges(path)).collect()
+                batch
+                    .iter()
+                    .map(|(_, path)| read_edges(path, &self.ids))
+                    .collect()
             } else {
-                crate::storage::parallel_with(2, &batch, |_, (_, path)| Ok(read_edges(path)))?
+                crate::storage::parallel_with(2, &batch, |_, (_, path)| {
+                    Ok(read_edges(path, &self.ids))
+                })?
             };
             for ((id, path), result) in batch.into_iter().zip(results) {
                 let edges = result?;
                 for import in edges.imports {
-                    let dependency = self.intern(&import);
+                    let dependency = match import {
+                        Import::Known(id) => id,
+                        Import::New(name) => self.intern(&name),
+                    };
                     self.nodes[dependency].importers.push(id);
                     queue.push_back(dependency);
                 }
@@ -228,12 +256,8 @@ impl<'s> Graph<'s> {
         Ok(())
     }
 
-    fn affected(&self, seeds: &BTreeSet<String>) -> Vec<bool> {
+    fn affected(&self, mut queue: Vec<usize>) -> Vec<bool> {
         let mut affected = vec![false; self.nodes.len()];
-        let mut queue: Vec<_> = seeds
-            .iter()
-            .filter_map(|name| self.ids.get(name.as_str()).copied())
-            .collect();
         while let Some(id) = queue.pop() {
             if !affected[id] {
                 affected[id] = true;
@@ -247,8 +271,8 @@ impl<'s> Graph<'s> {
 
 /// What a target stands for: modules, or a target this cannot read.
 enum Target {
-    Library(Vec<String>),
-    Modules(Vec<String>),
+    Library(Vec<usize>),
+    Modules(Vec<usize>),
     Unknown,
 }
 
@@ -297,14 +321,14 @@ fn narrow(
         .map(|target| {
             // Lake reads a bare name as a library or executable before a module.
             if let Some(module) = target.strip_prefix('+') {
-                return Target::Modules(vec![module.to_owned()]);
+                return Target::Modules(vec![graph.intern(module)]);
             }
             let modules = || sources.target_modules(&root.config, &root.dir, target);
             match section(&root.config, target) {
-                Some("lean_lib") => Target::Library(modules()),
-                Some(_) => Target::Modules(modules()),
+                Some("lean_lib") => Target::Library(graph.modules(modules())),
+                Some(_) => Target::Modules(graph.modules(modules())),
                 None if graph.search.find(target).is_some() => {
-                    Target::Modules(vec![target.clone()])
+                    Target::Modules(vec![graph.intern(target)])
                 }
                 None => Target::Unknown,
             }
@@ -355,6 +379,7 @@ fn narrow(
         let source = fs::read_to_string(&file).operation(format!("read {}", file.display()))?;
         track_includes(&module, &file, includes(&source));
     }
+    let mut changed_modules = Vec::new();
     for package in &packages {
         for (library, needs) in needs(&package.config, &package.dir) {
             let reached: Vec<_> = match needs {
@@ -369,8 +394,9 @@ fn narrow(
                 attributed.extend(reached);
                 let modules = sources.target_modules(&package.config, &package.dir, &library);
                 // Only the original target graph can attribute included files.
-                graph.add(&modules, |_, _, _| {})?;
-                seeds.extend(modules);
+                let ids = graph.modules(modules);
+                graph.add(&ids, |_, _, _| {})?;
+                changed_modules.extend(ids);
             }
         }
     }
@@ -381,41 +407,42 @@ fn narrow(
         ));
     }
 
-    let affected = graph.affected(&seeds);
+    changed_modules.extend(seeds.iter().filter_map(|name| graph.ids.get(name.as_str())));
+    let affected = graph.affected(changed_modules);
     // A deleted seed can mark callers without being a local target itself.
-    let affected_local = |module: &str| {
-        let id = *graph.ids.get(module)?;
-        (affected[id] && graph.nodes[id].resolution == Resolution::Local).then_some(id)
-    };
+    let affected_local =
+        |&id: &usize| affected[id] && graph.nodes[id].resolution == Resolution::Local;
+    let mut member = vec![false; graph.nodes.len()];
     let mut narrowed = Vec::new();
     for (target, kind) in targets.iter().zip(&kinds) {
         match kind {
             Target::Unknown => narrowed.push(target.clone()),
             Target::Modules(modules) => {
-                if modules
-                    .iter()
-                    .any(|module| affected_local(module).is_some())
-                {
+                if modules.iter().any(affected_local) {
                     narrowed.push(target.clone());
                 }
             }
             // A library's affected modules, less those another one imports:
             // Lake builds a module's imports first.
             Target::Library(modules) => {
-                let hit: BTreeMap<_, _> = modules
-                    .iter()
-                    .filter_map(|name| Some((name, affected_local(name)?)))
-                    .collect();
-                let members: HashSet<_> = hit.values().copied().collect();
-                for (name, id) in hit {
-                    if !graph.nodes[id]
-                        .importers
-                        .iter()
-                        .any(|other| members.contains(other))
-                    {
-                        narrowed.push(format!("+{name}"));
+                // Mark the whole library before testing importers. Clear only
+                // its own marks afterwards: libraries can overlap.
+                for &id in modules {
+                    member[id] = affected_local(&id);
+                }
+                let mut roots = Vec::new();
+                for &id in modules {
+                    let node = &graph.nodes[id];
+                    if member[id] && !node.importers.iter().any(|&other| member[other]) {
+                        roots.push(node.name.as_ref());
                     }
                 }
+                for &id in modules {
+                    member[id] = false;
+                }
+                roots.sort_unstable();
+                roots.dedup();
+                narrowed.extend(roots.into_iter().map(|name| format!("+{name}")));
             }
         }
     }
@@ -657,6 +684,35 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_libraries_reduce_and_sort_their_roots_independently() {
+        let dir = workspace();
+        let project = project(&dir);
+        let root = &project.root;
+        write(
+            root,
+            "lakefile.toml",
+            r#"name = "demo"
+[[lean_lib]]
+name = "Wide"
+roots = ["Z", "Leaf", "A", "Z"]
+[[lean_lib]]
+name = "Narrow"
+roots = ["Leaf", "Leaf"]
+"#,
+        );
+        // Leaf is already a target, but the missing Shared is discovered
+        // through several imports in the same batch.
+        write(root, "Z.lean", "import «Leaf»\nimport Shared\n");
+        write(root, "A.lean", "import Leaf\nimport Shared\n");
+        write(root, "Leaf.lean", "import Shared\n");
+        let changed = BTreeSet::from([root.join("Shared.lean")]);
+        let targets = ["Wide", "Narrow"].map(String::from);
+        let (selected, reason) = narrow(&project, &changed, &targets).unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(selected, ["+A", "+Z", "+Leaf"]);
+    }
+
+    #[test]
     fn only_a_direct_importer_in_the_same_library_implies_a_target() {
         let dir = workspace();
         let project = project(&dir);
@@ -684,7 +740,7 @@ mod tests {
         let mut graph = Graph::new(&sources);
         std::os::unix::fs::symlink("Loop.lean", root.join("Loop.lean")).unwrap();
         fs::create_dir(root.join("Folder.lean")).unwrap();
-        let names = ["Loop", "Absent", "Folder"].map(String::from);
+        let names = ["Loop", "Absent", "Folder"].map(|name| graph.intern(name));
         graph
             .add(&names, |_, _, _| panic!("unexpected file"))
             .unwrap();

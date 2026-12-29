@@ -164,14 +164,8 @@ fn uncommented<'a>(line: &'a str, depth: &mut usize, scratch: &'a mut String) ->
     scratch
 }
 
-/// The modules a Lean file imports, from its header.
-pub(crate) fn imports(source: &str) -> Vec<String> {
-    let mut modules = Vec::new();
-    for_each_import(source, |name| modules.push(name.into_owned()));
-    modules
-}
-
-fn for_each_import(source: &str, mut visit: impl FnMut(Cow<'_, str>)) {
+/// Visit each import in header order, borrowing plain names while parsing.
+pub(crate) fn for_each_import(source: &str, mut visit: impl FnMut(Cow<'_, str>)) {
     let mut depth = 0;
     let mut scratch = String::new();
     for line in source.lines() {
@@ -801,6 +795,12 @@ pub(crate) fn setting(section: &str, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn imports(source: &str) -> Vec<String> {
+        let mut modules = Vec::new();
+        for_each_import(source, |name| modules.push(name.into_owned()));
+        modules
+    }
 
     #[test]
     fn headers_name_every_import_form() {
