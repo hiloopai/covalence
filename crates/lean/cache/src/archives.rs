@@ -183,50 +183,46 @@ fn local_archive<'a>(artifacts: &Path, output: &'a str) -> Option<&'a str> {
         .then_some(name)
 }
 
-/// Writes an archive's files, which `name` names in errors, and returns the
-/// outputs its trace names.
-/// An archive's files, its module's path stem, and the outputs its trace
-/// names without the archive itself.
-fn decode(
-    bytes: &[u8],
+/// The module stem and the outputs named by its trace, excluding the archive.
+fn module_outputs<'a>(
+    entry: &'a covalence_lean_ltar::Entry,
     name: &str,
-) -> Result<(
-    covalence_lean_ltar::Archive,
-    String,
-    serde_json::Map<String, Value>,
-)> {
+) -> Result<(&'a str, serde_json::Map<String, Value>)> {
+    let stem = entry
+        .path
+        .strip_suffix(".trace")
+        .ok_or_else(|| invalid(format!("archive {name} has no module trace")))?;
+    let trace: Value = json(&entry.bytes)?;
+    let Some(Value::Object(mut outputs)) = trace.get("outputs").cloned() else {
+        return Err(invalid(format!("archive {name} names no module outputs")));
+    };
+    // Lake would resolve the archive too; the files are all it needs.
+    outputs.remove("l");
+    Ok((stem, outputs))
+}
+
+/// The outputs archive `name` holds, without the archive itself.
+pub(crate) fn outputs(bytes: &[u8], name: &str) -> Result<serde_json::Map<String, Value>> {
+    let trace = covalence_lean_ltar::unpack_trace(bytes, 0).map_err(|source| Error::Archive {
+        archive: name.to_owned(),
+        source,
+    })?;
+    module_outputs(&trace, name).map(|(_, outputs)| outputs)
+}
+
+/// Writes an archive's files and returns the outputs its trace names.
+fn place(artifacts: &Path, bytes: &[u8], name: &str, inputs: &[&str]) -> Result<String> {
+    // Check every mapping before sharing this archive's decoded files.
+    for input in inputs {
+        validate_input(bytes, name, input)?;
+    }
     // The input hash goes only into the trace's `depHash`, which Lake does
     // not read here, so one decode serves every input naming the archive.
     let archive = covalence_lean_ltar::unpack(bytes, 0).map_err(|source| Error::Archive {
         archive: name.to_owned(),
         source,
     })?;
-    let stem = archive
-        .trace
-        .path
-        .strip_suffix(".trace")
-        .ok_or_else(|| invalid(format!("archive {name} has no module trace")))?
-        .to_owned();
-    let trace: Value = json(&archive.trace.bytes)?;
-    let Some(Value::Object(mut outputs)) = trace.get("outputs").cloned() else {
-        return Err(invalid(format!("archive {name} names no module outputs")));
-    };
-    // Lake would resolve the archive too; the files are all it needs.
-    outputs.remove("l");
-    Ok((archive, stem, outputs))
-}
-
-/// The outputs archive `name` holds, without the archive itself.
-pub(crate) fn outputs(bytes: &[u8], name: &str) -> Result<serde_json::Map<String, Value>> {
-    decode(bytes, name).map(|(_, _, outputs)| outputs)
-}
-
-fn place(artifacts: &Path, bytes: &[u8], name: &str, inputs: &[&str]) -> Result<String> {
-    // Check every mapping before sharing this archive's decoded files.
-    for input in inputs {
-        validate_input(bytes, name, input)?;
-    }
-    let (archive, stem, outputs) = decode(bytes, name)?;
+    let (stem, outputs) = module_outputs(&archive.trace, name)?;
     let mut names = Vec::new();
     for value in outputs.values() {
         match value {

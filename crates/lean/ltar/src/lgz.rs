@@ -10,7 +10,8 @@
 // Modified by hiloop: decode path only (`decompress`, `LgzDecompressor` and the
 // hashes it recomputes); `LGZ2` streams only; safe Rust without zerocopy;
 // malformed input is an error instead of a panic; strings are written straight
-// from the input instead of through a scratch buffer.
+// from the input instead of through a scratch buffer; omit the final file
+// copies for trace-only readers.
 // License: Apache-2.0, full text in LICENSE-leangz
 
 //! The `lgz` object codec for `.olean` files.
@@ -265,7 +266,7 @@ fn lean_version(major: u8, minor: u8, patch: u8, rc_m1: u8) -> String {
 
 /// Decodes an `LGZ2` stream into its `parts` `.olean` files: one, or the
 /// `.olean`, `.olean.server` and `.olean.private` of a module.
-pub(crate) fn decompress(stream: &[u8], parts: usize) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn decompress(stream: &[u8], parts: usize, keep_files: bool) -> Result<Vec<Vec<u8>>> {
     let mut input = Input::new(stream);
     let magic = input.array::<4>()?;
     if &magic != MAGIC {
@@ -321,6 +322,11 @@ pub(crate) fn decompress(stream: &[u8], parts: usize) -> Result<Vec<Vec<u8>>> {
         extra = buf.len();
         buf.extend_from_within(0..header_size);
         buf[extra + base_pos..][..8].copy_from_slice(&(base + extra as u64).to_le_bytes());
+    }
+    // Later parts can refer to earlier objects. Only the final copies into
+    // separate files are optional, not the reconstruction above.
+    if !keep_files {
+        return Ok(Vec::new());
     }
     let mut buf = decoder.buf;
     if let [only] = &ranges[..] {

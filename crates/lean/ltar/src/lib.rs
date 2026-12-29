@@ -12,6 +12,7 @@
 // directory; requires the input hash, as Lake supplies it; rejects truncated
 // names, unsafe paths and archives that name a third base directory; trace
 // JSON keys are sorted explicitly instead of by serde_json's default map.
+// A trace-only caller can discard file bodies after decoding them.
 // License: Apache-2.0, full text in LICENSE-leangz
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
@@ -174,6 +175,28 @@ fn read_header(input: &mut Input<'_>) -> Result<Option<u64>> {
 /// - [`Error::Malformed`], [`Error::Zstd`] or [`Error::Json`] for corrupt
 ///   entries, and for paths that are absolute or leave their base directory.
 pub fn unpack(archive: &[u8], input_hash: u64) -> Result<Archive> {
+    let mut files = Vec::new();
+    let trace = read_archive(archive, input_hash, Some(&mut files))?;
+    Ok(Archive { trace, files })
+}
+
+/// Unpacks the trace as in [`unpack`], decoding but not keeping the other files.
+///
+/// This still reconstructs Lean objects in memory to resolve references.
+/// Like [`unpack`], it does not authenticate the archive or its input hash.
+///
+/// # Errors
+///
+/// Returns the same errors as [`unpack`], including errors after the trace.
+pub fn unpack_trace(archive: &[u8], input_hash: u64) -> Result<Entry> {
+    read_archive(archive, input_hash, None)
+}
+
+fn read_archive(
+    archive: &[u8],
+    input_hash: u64,
+    mut files: Option<&mut Vec<Entry>>,
+) -> Result<Entry> {
     let mut input = Input::new(archive);
     read_header(&mut input)?;
     let path = relative(input.cstr()?)?;
@@ -181,7 +204,7 @@ pub fn unpack(archive: &[u8], input_hash: u64) -> Result<Archive> {
     if matches!(compression, LGZ | LGZ_MODULE) {
         return Err(malformed("the trace is an olean"));
     }
-    let [bytes] = decode(&mut input, compression, Some(input_hash))?
+    let [bytes] = decode(&mut input, compression, Target::Trace(input_hash))?
         .try_into()
         .map_err(|_| malformed("the trace is several files"))?;
     let trace = Entry {
@@ -189,7 +212,6 @@ pub fn unpack(archive: &[u8], input_hash: u64) -> Result<Archive> {
         path,
         bytes,
     };
-    let mut files = Vec::new();
     while !input.is_empty() {
         let index = input.u8()?;
         let name = input.cstr()?;
@@ -206,7 +228,11 @@ pub fn unpack(archive: &[u8], input_hash: u64) -> Result<Archive> {
                 paths.push((dir(index)?, relative(input.cstr()?)?));
             }
         }
-        let contents = decode(&mut input, compression, None)?;
+        let Some(files) = &mut files else {
+            decode(&mut input, compression, Target::Discard)?;
+            continue;
+        };
+        let contents = decode(&mut input, compression, Target::File)?;
         files.extend(
             paths
                 .into_iter()
@@ -214,7 +240,7 @@ pub fn unpack(archive: &[u8], input_hash: u64) -> Result<Archive> {
                 .map(|((dir, path), bytes)| Entry { dir, path, bytes }),
         );
     }
-    Ok(Archive { trace, files })
+    Ok(trace)
 }
 
 fn dir(index: u8) -> Result<Dir> {
@@ -237,14 +263,29 @@ fn relative(name: &[u8]) -> Result<String> {
     Ok(path.to_owned())
 }
 
+enum Target {
+    Trace(u64),
+    File,
+    Discard,
+}
+
 /// Decodes one entry's contents: one file, or the three `.olean` parts of a
-/// module. `trace_hash` is the hash to write into a trace.
-fn decode(input: &mut Input<'_>, compression: u8, trace_hash: Option<u64>) -> Result<Vec<Vec<u8>>> {
+/// module. Discarded files must still decode to the end.
+fn decode(input: &mut Input<'_>, compression: u8, target: Target) -> Result<Vec<Vec<u8>>> {
+    let trace_hash = match target {
+        Target::Trace(hash) => Some(hash),
+        Target::File | Target::Discard => None,
+    };
     Ok(match compression {
         ZSTD => {
             let size = input.size()?;
-            let bytes = zstd::stream::decode_all(input.take(size)?)
-                .context(ZstdSnafu { what: "a file" })?;
+            let frame = input.take(size)?;
+            if matches!(target, Target::Discard) {
+                zstd::stream::copy_decode(frame, io::sink())
+                    .context(ZstdSnafu { what: "a file" })?;
+                return Ok(Vec::new());
+            }
+            let bytes = zstd::stream::decode_all(frame).context(ZstdSnafu { what: "a file" })?;
             vec![match trace_hash {
                 Some(hash) => with_dep_hash(&bytes, hash)?,
                 None => bytes,
@@ -256,7 +297,8 @@ fn decode(input: &mut Input<'_>, compression: u8, trace_hash: Option<u64>) -> Re
             zstd::stream::Decoder::with_prepared_dictionary(input.take(size)?, &DICTIONARY)
                 .and_then(|mut decoder| decoder.read_to_end(&mut stream))
                 .context(ZstdSnafu { what: "an olean" })?;
-            lgz::decompress(&stream, if compression == LGZ { 1 } else { 3 })?
+            let parts = if compression == LGZ { 1 } else { 3 };
+            lgz::decompress(&stream, parts, matches!(target, Target::File))?
         }
         HASH_PLAIN => {
             let stored = input.u64()?;

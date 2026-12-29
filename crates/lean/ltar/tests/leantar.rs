@@ -11,7 +11,7 @@
 //! - `logged.ltar`: a trace with a log, so the trace is Zstandard JSON.
 //! - `patched.ltar`: written by hand; its olean uses opcodes `0xa0` and `0xb0`.
 
-use covalence_lean_ltar::{Archive, Dir, Error, header_input_hash, unpack};
+use covalence_lean_ltar::{Archive, Dir, Error, header_input_hash, unpack, unpack_trace};
 use sha2::{Digest, Sha256};
 
 const HASH: u64 = 0x0123_4567_89ab_cdef;
@@ -178,6 +178,57 @@ fn sized_strings_and_scalar_arrays_decode() {
     assert_eq!(file.path, "T.olean");
     let hex: String = file.bytes.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, olean);
+}
+
+#[test]
+fn trace_matches_full_unpack() {
+    for name in ["module.ltar", "logged.ltar", "patched.ltar"] {
+        let bytes = fixture(name);
+        for hash in [0, HASH] {
+            assert_eq!(
+                unpack_trace(&bytes, hash).unwrap(),
+                unpack(&bytes, hash).unwrap().trace
+            );
+        }
+    }
+}
+
+#[test]
+fn trace_requires_the_whole_archive_to_decode() {
+    let check = |entry: &[u8], payload: &[u8]| {
+        let mut bytes = fixture("module.ltar");
+        bytes.extend_from_slice(entry);
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        let error = unpack(&bytes, HASH).unwrap_err();
+        assert_eq!(
+            unpack_trace(&bytes, HASH).unwrap_err().to_string(),
+            error.to_string()
+        );
+        error
+    };
+
+    // A valid frame followed by an incomplete frame in the same entry.
+    let mut frames = zstd::encode_all(&[0; 65536][..], 1).unwrap();
+    frames.extend_from_within(..4);
+    assert!(matches!(check(b"\0T.c\0\0", &frames), Error::Zstd { .. }));
+    assert!(matches!(
+        check(b"\0../T.c\0\0", &frames),
+        Error::Malformed { .. }
+    ));
+
+    // A complete Zstandard frame, but an invalid backref in the third olean.
+    let mut objects = b"LGZ2".to_vec();
+    objects.extend([0; 4 + 8 + 40 + 1]);
+    objects.extend([4, 37, 0, 255, 0xd0, 0xd0, 0xf0]);
+    let frame = zstd::encode_all(&objects[..], 1).unwrap();
+    let names = b"\0T.olean\0\x05\0T.olean.server\0\0T.olean.private\0";
+    assert!(matches!(
+        check(names, &frame),
+        Error::Malformed {
+            reason: "backref to an object not yet saved"
+        }
+    ));
 }
 
 #[test]
