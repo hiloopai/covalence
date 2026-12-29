@@ -79,6 +79,38 @@ impl Serialize for SessionIndex {
     }
 }
 
+// `lake cache add` reads a map and writes one file per input, serially.
+// Amortize the extra workspace load over at least 4096 rows per process.
+// Split only the root, and only in two: dependencies already run in
+// parallel and each additional Lake has its own copy of the workspace.
+const SPLIT_AT: usize = 8192;
+
+fn write_mappings(
+    path: PathBuf,
+    outputs: &BTreeMap<String, String>,
+    parallel: bool,
+) -> Result<Vec<PathBuf>> {
+    // The keys are distinct, checked 16-digit hashes, so Lake writes
+    // disjoint files provided each descriptor stays within its own row.
+    // Keep unusual or malformed mappings together for Lake to diagnose.
+    if parallel
+        && outputs.len() >= SPLIT_AT
+        && outputs.values().all(|output| {
+            !output.contains(['\n', '\r', '\0'])
+                && serde_json::from_str::<serde_json::Value>(output).is_ok()
+        })
+    {
+        let second = path.with_file_name("root.jsonl.part");
+        let mut rows = outputs.iter();
+        mapping::write(&path, rows.by_ref().take(outputs.len() / 2))?;
+        mapping::write(&second, rows)?;
+        Ok(vec![path, second])
+    } else {
+        mapping::write(&path, outputs)?;
+        Ok(vec![path])
+    }
+}
+
 /// One run of Lake against the pool: its configuration, and the artifacts
 /// this tool may serve to it.
 pub(crate) struct Session {
@@ -169,8 +201,8 @@ impl Session {
     /// Install the map at each `root` for its package, transferring only
     /// what differs from the root this host last installed in full, except
     /// the inputs `seeded` maps by package. With `lazy`, install only
-    /// mappings; Lake downloads artifacts when a build needs them. One Lake
-    /// process per package runs at once.
+    /// mappings; Lake downloads artifacts when a build needs them. Lake
+    /// installs large root maps in disjoint batches.
     pub fn install(
         &mut self,
         project: &Project,
@@ -270,8 +302,11 @@ impl Session {
                 } else {
                     archives::install(&self.blobs, &artifacts, &entries)?
                 };
-                mapping::write(&file, &outputs)?;
-                files.push((package, *root_package, file));
+                let parallel =
+                    *root_package && thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+                for part in write_mappings(file, &outputs, parallel)? {
+                    files.push((package, *root_package, part));
+                }
             }
         }
         self.save_index(lazy)?;
@@ -1269,6 +1304,51 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, [name.as_str()]);
+    }
+
+    #[test]
+    fn root_batches_are_disjoint_and_reproduce_the_whole_mapping_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.jsonl");
+        let mut outputs = BTreeMap::new();
+        for (size, parallel, count) in [
+            (SPLIT_AT - 1, true, 1),
+            (SPLIT_AT, true, 2),
+            (SPLIT_AT + 1, false, 1),
+            (SPLIT_AT + 1, true, 2),
+        ] {
+            for n in outputs.len()..size {
+                outputs.insert(format!("{n:016x}"), format!(r#"["{n:016x}.ir",true]"#));
+            }
+            let files = write_mappings(path.clone(), &outputs, parallel).unwrap();
+            assert_eq!(files.len(), count);
+            let mut rows = Vec::new();
+            for file in files {
+                let batch = mapping::outputs(&file).unwrap();
+                assert!(!batch.is_empty());
+                rows.extend(batch);
+            }
+            assert!(rows.iter().map(|(k, v)| (k, v)).eq(&outputs));
+        }
+    }
+
+    #[test]
+    fn a_late_bad_or_multiline_descriptor_keeps_lakes_single_input_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.jsonl");
+        let mut outputs: BTreeMap<_, _> = (0..SPLIT_AT)
+            .map(|n| (format!("{n:016x}"), "null".to_owned()))
+            .collect();
+        for bad in ["[", "null\n", "null]\n[\"0000000000000000\",true"] {
+            *outputs.last_entry().unwrap().get_mut() = bad.into();
+            let files = write_mappings(path.clone(), &outputs, true).unwrap();
+            assert_eq!(files, std::slice::from_ref(&path));
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .ends_with(&format!(",{bad}]\n"))
+            );
+        }
     }
 
     #[test]
