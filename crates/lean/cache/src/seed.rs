@@ -115,14 +115,14 @@ fn manifests(
 fn member(path: &str) -> bool {
     match path.split('/').collect::<Vec<_>>()[..] {
         ["artifacts", name] => mapping::artifact_name(name),
-        ["outputs", package, file] => {
-            mapping::segment_path(package).is_ok()
-                && file
-                    .strip_suffix(".json")
-                    .is_some_and(|input| mapping::hex(input, 16))
-        }
+        ["outputs", package, file] => mapping::segment_path(package).is_ok() && output_name(file),
         _ => false,
     }
+}
+
+fn output_name(file: &str) -> bool {
+    file.strip_suffix(".json")
+        .is_some_and(|input| mapping::hex(input, 16))
 }
 
 /// One file of a seed, by its path in Lake's cache: an artifact to copy, or
@@ -938,46 +938,11 @@ impl Staged {
                 crate::atomic::write(&path, text, "write upstream mapping list")?;
             }
         }
-        let mut seeded = Seeded::new();
-        let source = self.directory.path().join("outputs");
-        let outputs = if source.exists() {
-            walk(&source)?
-        } else {
-            Vec::new()
-        };
-        // Unlike the tar stream, the directory walk groups sibling files.
-        // Prepare each package once, but install each record atomically.
-        let mut last_package = None;
-        for from in &outputs {
-            let relative = from
-                .strip_prefix(&source)
-                .map_err(|_| invalid("seed file outside its directory"))?;
-            let (Some(package), Some(input)) = (
-                relative.parent().and_then(Path::to_str),
-                relative.file_stem().and_then(|stem| stem.to_str()),
-            ) else {
-                return Err(invalid("seed output file outside a package"));
-            };
-            let to = cache.join("outputs").join(relative);
-            if last_package != Some(package)
-                && let Some(parent) = to.parent()
-            {
-                fs::create_dir_all(parent).operation("create Lake cache directory")?;
-                last_package = Some(package);
-            }
-            if self.replace_outputs {
-                fs::rename(from, &to).operation("install seed file")?;
-            } else if let Err(error) = fs::hard_link(from, &to) {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    continue;
-                }
-                return Err(error).operation("link seed file");
-            }
-            seeded
-                .entry(package.to_owned())
-                .or_default()
-                .insert(input.to_owned());
-        }
+        let seeded = install_outputs(
+            &self.directory.path().join("outputs"),
+            &cache.join("outputs"),
+            self.replace_outputs,
+        )?;
         println!(
             "Lake cache: seeded {} files ({:.1} GB) in {:.1} s, installed {} output files in {:.1} s",
             self.files,
@@ -990,22 +955,92 @@ impl Staged {
     }
 }
 
-fn walk(directory: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory).operation("read seed directory")? {
+// Collect the exact package and input names before publishing the private
+// tree. Only unpacked, regular output files belong here, never artifacts.
+fn staged_outputs(source: &Path) -> Result<Vec<(String, Vec<String>)>> {
+    let mut packages = Vec::new();
+    match source.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(packages),
+        Err(error) => return Err(error).operation("inspect seed outputs"),
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(invalid("invalid seed outputs directory"));
+        }
+        _ => {}
+    }
+    for entry in fs::read_dir(source).operation("read seed directory")? {
         let entry = entry.operation("read seed directory")?;
-        let path = entry.path();
-        if entry
+        let package = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("invalid seed package"))?;
+        mapping::segment_path(&package)?;
+        if !entry
             .file_type()
             .operation("read seed entry type")?
             .is_dir()
         {
-            files.extend(walk(&path)?);
-        } else {
-            files.push(path);
+            return Err(invalid("seed output file outside a package"));
+        }
+        let mut files = Vec::new();
+        for file in fs::read_dir(entry.path()).operation("read seed package")? {
+            let file = file.operation("read seed package")?;
+            let name = file
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid("invalid seed output name"))?;
+            let kind = file.file_type().operation("read seed entry type")?;
+            if !kind.is_file() || !output_name(&name) {
+                return Err(invalid("invalid seed output file"));
+            }
+            files.push(name);
+        }
+        packages.push((package, files));
+    }
+    Ok(packages)
+}
+
+fn install_outputs(source: &Path, outputs: &Path, replace: bool) -> Result<Seeded> {
+    let packages = staged_outputs(source)?;
+    let mut seeded = Seeded::new();
+    if packages.is_empty() {
+        return Ok(seeded);
+    }
+    // On a fresh host publish every package in one step. Never replace even
+    // an empty directory: Lake may already be using it. A concurrent winner,
+    // an unsupported rename or a populated cache takes the per-file path.
+    #[cfg(target_os = "linux")]
+    let moved = {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, source, CWD, outputs, RenameFlags::NOREPLACE).is_ok()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let moved = false;
+    for (package, files) in packages {
+        let from = source.join(&package);
+        let to = outputs.join(&package);
+        if !moved {
+            fs::create_dir_all(&to).operation("create Lake cache directory")?;
+        }
+        let mut inputs = BTreeSet::new();
+        for mut file in files {
+            if !moved {
+                if replace {
+                    fs::rename(from.join(&file), to.join(&file)).operation("install seed file")?;
+                } else if let Err(error) = fs::hard_link(from.join(&file), to.join(&file)) {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return Err(error).operation("link seed file");
+                }
+            }
+            file.truncate(file.len() - ".json".len());
+            inputs.insert(file);
+        }
+        if !inputs.is_empty() {
+            seeded.insert(package, inputs);
         }
     }
-    Ok(files)
+    Ok(seeded)
 }
 
 #[cfg(test)]
@@ -1290,6 +1325,54 @@ mod tests {
         let (dir, project, mut receipt) = publisher();
         receipt.identity.revision = commit(n);
         publish(&project, kv, &receipt, &dir.path().join("cache"), 6).unwrap()
+    }
+
+    #[test]
+    fn an_existing_output_directory_is_never_replaced() {
+        use std::os::unix::fs::MetadataExt;
+
+        let host = tempfile::tempdir().unwrap();
+        let outputs = host.path().join("outputs");
+        fs::create_dir(&outputs).unwrap();
+        let original = outputs.metadata().unwrap().ino();
+        let input = "00000000000000aa";
+        let name = format!("p/{input}.json");
+        for (replace, bytes, installed) in [
+            (false, "first", true),
+            (false, "skip", false),
+            (true, "last", true),
+        ] {
+            let stage = tempfile::tempdir_in(host.path()).unwrap();
+            fs::create_dir(stage.path().join("p")).unwrap();
+            fs::write(stage.path().join(&name), bytes).unwrap();
+            let seeded = install_outputs(stage.path(), &outputs, replace).unwrap();
+            assert_eq!(outputs.metadata().unwrap().ino(), original);
+            if installed {
+                assert_eq!(seeded["p"], BTreeSet::from([input.into()]));
+                assert_eq!(fs::read(outputs.join(&name)).unwrap(), bytes.as_bytes());
+            } else {
+                assert!(seeded.is_empty());
+                assert_eq!(fs::read(outputs.join(&name)).unwrap(), b"first");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_staged_entries_prevent_tree_publication() {
+        let host = tempfile::tempdir().unwrap();
+        let outputs = host.path().join("outputs");
+        let source = host.path().join("stage");
+        let package = source.join("p");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("00000000000000aa.json"), b"valid").unwrap();
+        let bad = package.join("other.json");
+        fs::write(&bad, b"invalid").unwrap();
+        assert!(install_outputs(&source, &outputs, true).is_err());
+        assert!(!outputs.exists());
+        fs::remove_file(bad).unwrap();
+        std::os::unix::fs::symlink("outside", package.join("00000000000000bb.json")).unwrap();
+        assert!(install_outputs(&source, &outputs, false).is_err());
+        assert!(!outputs.exists());
     }
 
     #[test]
