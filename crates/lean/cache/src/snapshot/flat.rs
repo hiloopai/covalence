@@ -80,13 +80,13 @@ impl Borrow<str> for Key<'_> {
 
 type Object<'a> = FlatMap<Key<'a>, Field<'a>>;
 
-// A spilled record outlives the sliding window. Keep its checked wire bytes
+// A selected record outlives its input window. Keep its checked wire bytes
 // instead of rebuilding an owned tree that a local record hit never uses.
 pub(super) struct Record<'a>(Contents<'a>);
 
 enum Contents<'a> {
     Parsed(Object<'a>),
-    Spilled(Box<[u8]>),
+    Encoded(Box<[u8]>),
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for Record<'a> {
@@ -191,7 +191,7 @@ impl Field<'_> {
     }
 }
 
-// The complete spilled record has already passed canonical validation. Walk
+// The complete retained record has already passed canonical validation. Walk
 // only its data, collecting names straight from the retained bytes. Canonical
 // artifact names are ASCII without escapes; numbers still need a generated
 // name. Use the same ordered, first-name-per-hash collector as parsed records.
@@ -286,14 +286,14 @@ impl Record<'_> {
 
     // Copy one complete canonical record only after the stream reader has
     // checked service, nesting, and every name, just as for skipped records.
-    pub(super) fn spilled(bytes: &[u8]) -> Record<'static> {
-        Record(Contents::Spilled(bytes.into()))
+    pub(super) fn retained(bytes: &[u8]) -> Record<'static> {
+        Record(Contents::Encoded(bytes.into()))
     }
 
     fn with_fields<T>(&self, visit: impl FnOnce(&Object) -> T) -> Result<T, serde_json::Error> {
         match &self.0 {
             Contents::Parsed(fields) => Ok(visit(fields)),
-            Contents::Spilled(bytes) => Ok(visit(&serde_json::from_slice(bytes)?)),
+            Contents::Encoded(bytes) => Ok(visit(&serde_json::from_slice(bytes)?)),
         }
     }
 
@@ -303,7 +303,7 @@ impl Record<'_> {
         Self::deserialize(record).map_err(record_error)
     }
 
-    // A spilled record is decoded by itself. Count the root, packages,
+    // A streamed record is decoded by itself. Count the root, packages,
     // package, records and record objects against serde_json's 128 limit.
     pub(super) fn within_depth(&self) -> bool {
         fn check(v: &Field, depth: usize) -> bool {
@@ -334,7 +334,7 @@ impl Record<'_> {
                 data.collect(&mut names)?;
                 names
             }
-            Contents::Spilled(bytes) => {
+            Contents::Encoded(bytes) => {
                 #[derive(Deserialize)]
                 #[serde(crate = "covalence_lib_serde::serde")]
                 struct Descriptor<'a> {
@@ -349,12 +349,12 @@ impl Record<'_> {
         Ok(names.into_files())
     }
 
-    // The spill reader retained an immutable copy of this exact canonical
-    // record. Install it verbatim; in-memory roots still have their fields.
+    // Install the exact canonical bytes retained by the row reader.
+    // Publisher records still have their fields.
     pub(super) fn encoded(&self) -> CacheResult<Cow<'_, [u8]>> {
         match &self.0 {
             Contents::Parsed(fields) => crate::error::encode(fields).map(Cow::Owned),
-            Contents::Spilled(bytes) => Ok(Cow::Borrowed(bytes)),
+            Contents::Encoded(bytes) => Ok(Cow::Borrowed(bytes)),
         }
     }
 }
@@ -404,7 +404,7 @@ mod tests {
         }))
         .unwrap();
         let expected = window.clone();
-        let stored = Record::spilled(&window);
+        let stored = Record::retained(&window);
         window.fill(0);
         assert!(stored.local() && stored.within_depth());
         assert_eq!(
@@ -435,10 +435,10 @@ mod tests {
             .unwrap()
         };
         let bytes = wire("0000000000000001.alias");
-        let stored = Record::spilled(&bytes);
+        let stored = Record::retained(&bytes);
         assert_eq!(stored.names().unwrap().collect::<Vec<_>>(), first);
         assert!(
-            Record::spilled(&wire("0000000000000001.bad/name"))
+            Record::retained(&wire("0000000000000001.bad/name"))
                 .names()
                 .is_err()
         );
@@ -452,7 +452,7 @@ mod tests {
             let bytes = encode(&json!({"data": data})).unwrap();
             let record: Record = serde_json::from_slice(&bytes).unwrap();
             assert!(record.names().is_err());
-            assert!(Record::spilled(&bytes).names().is_err());
+            assert!(Record::retained(&bytes).names().is_err());
         }
     }
 
@@ -477,7 +477,10 @@ mod tests {
             );
             assert_eq!(reader.encoded().unwrap(), bytes);
             assert_eq!(
-                Record::spilled(&bytes).names().unwrap().collect::<Vec<_>>(),
+                Record::retained(&bytes)
+                    .names()
+                    .unwrap()
+                    .collect::<Vec<_>>(),
                 reader.names().unwrap().collect::<Vec<_>>()
             );
         }

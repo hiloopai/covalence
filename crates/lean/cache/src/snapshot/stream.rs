@@ -1,4 +1,4 @@
-//! Read a spilled v1 root one row at a time. Only the selected records and
+//! Read a verified v1 root one row at a time. Only the selected records and
 //! their original pack groups need to survive validation.
 
 use std::{
@@ -10,6 +10,7 @@ use std::{
 };
 
 use covalence_lib_serde::{Deserialize, Serialize};
+use tempfile::SpooledData;
 
 use super::{
     Artifact, Batch, Closure, FlatMap, Record, Selection, VERSION, check_encoding, flat::Key,
@@ -25,7 +26,7 @@ use crate::{
 // values (including nested records), comparing their canonical bytes
 // before advancing. A field straddling a window grows it geometrically.
 struct Window {
-    file: File,
+    file: Option<File>,
     buf: Vec<u8>,
     start: usize,
 }
@@ -53,12 +54,14 @@ impl Window {
         if remain >= min {
             return Ok(());
         }
+        let Some(file) = &mut self.file else {
+            return Err(invalid("truncated build snapshot"));
+        };
         self.buf.copy_within(self.start.., 0);
         self.buf.truncate(remain);
         self.start = 0;
         let len = remain.max(1024 * 1024).max(min - remain);
-        self.file
-            .by_ref()
+        file.by_ref()
             .take(len as u64)
             .read_to_end(&mut self.buf)
             .operation("read spilled snapshot")?;
@@ -166,7 +169,7 @@ impl Window {
 }
 
 pub(super) fn read<'a>(
-    mut file: File,
+    data: SpooledData,
     scope: &str,
     workspace: &str,
     wanted: &[Package],
@@ -174,12 +177,53 @@ pub(super) fn read<'a>(
     cache: Option<&Path>,
     storage: &'a mut Vec<String>,
 ) -> Result<Selection<'static, &'a str>> {
-    file.rewind().operation("rewind snapshot")?;
+    // The in-memory spool already holds the whole verified root. Use it
+    // as a single window; only a spill can refill from a backing file.
+    let (file, buf) = match data {
+        SpooledData::InMemory(bytes) => (None, bytes.into_inner()),
+        SpooledData::OnDisk(file) => (Some(file), Vec::new()),
+    };
     let mut input = Window {
         file,
-        buf: Vec::new(),
+        buf,
         start: 0,
     };
+    let mut hints = cache;
+    loop {
+        let (packages, table) = scan(&mut input, scope, workspace, wanted, closure, hints)?;
+        // Confirm listing hits after full validation. If a file vanished,
+        // replay the same verified root once without hints before planning
+        // transfers or mutating the cache.
+        if let Some(dir) = hints.take()
+            && packages
+                .iter()
+                .any(|(name, batch)| !confirmed(dir, name, batch))
+        {
+            continue;
+        }
+        *storage = table.chunks;
+        return Ok(Selection {
+            scope: scope.into(),
+            records: packages,
+            artifacts: bindings(storage, table.files),
+            pack_ranges: table.ranges,
+        });
+    }
+}
+
+fn scan(
+    input: &mut Window,
+    scope: &str,
+    workspace: &str,
+    wanted: &[Package],
+    closure: Option<&Closure>,
+    cache: Option<&Path>,
+) -> Result<(BTreeMap<String, Batch<'static>>, Table)> {
+    input.start = 0;
+    if let Some(file) = &mut input.file {
+        file.rewind().operation("rewind snapshot")?;
+        input.buf.clear();
+    }
     input.eat(br#"{"format":"#)?;
     input.eat(&encode(&VERSION)?)?;
     input.eat(br#","scope":"#)?;
@@ -200,31 +244,16 @@ pub(super) fn read<'a>(
     if count == 0 {
         return Err(invalid("empty snapshot packages"));
     }
-    let table = names.artifacts(&mut input)?;
+    let table = names.artifacts(input)?;
     input.eat(b"}")?;
-    if input.start != input.buf.len()
-        || input.file.read(&mut [0]).operation("check snapshot end")? != 0
-    {
+    let more = match &mut input.file {
+        Some(file) => file.read(&mut [0]).operation("check snapshot end")? != 0,
+        None => false,
+    };
+    if input.start != input.buf.len() || more {
         return Err(invalid("incomplete or trailing snapshot data"));
     }
-    // A listing is only a hint. Confirm hits after full validation. If a
-    // file vanished, replay this same verified spill once without hints,
-    // before any cache mutation or transfer planning.
-    if let Some(cache) = cache
-        && packages
-            .iter()
-            .any(|(name, batch)| !confirmed(cache, name, batch))
-    {
-        drop((packages, table));
-        return read(input.file, scope, workspace, wanted, closure, None, storage);
-    }
-    *storage = table.chunks;
-    Ok(Selection {
-        scope: scope.into(),
-        records: packages,
-        artifacts: bindings(storage, table.files),
-        pack_ranges: table.ranges,
-    })
+    Ok((packages, table))
 }
 
 fn confirmed(cache: &Path, name: &str, batch: &Batch) -> bool {
@@ -555,7 +584,7 @@ impl Names {
                 if selected {
                     records.push((
                         key.to_owned(),
-                        retain.then(|| Record::spilled(&bytes[..len])),
+                        retain.then(|| Record::retained(&bytes[..len])),
                     ));
                 }
                 Ok(((), len))
@@ -737,7 +766,7 @@ mod tests {
         file.write_all(&row[split..]).unwrap();
         file.rewind().unwrap();
         Window {
-            file,
+            file: Some(file),
             buf: row[..split].to_vec(),
             start: 0,
         }
@@ -869,7 +898,7 @@ mod tests {
         let bytes = encode(&json!({"index":index,"records":records})).unwrap();
         for target in ["Demo", "Demo:c.o", "Demo.Nested", "λ\n", "Absent"] {
             let closure = Closure::from([("demo".into(), [target.into()].into())]);
-            let expected = super::super::targets(&index, Some(&closure), "demo").unwrap();
+            let expected = index.inputs(target).collect::<Vec<_>>();
             let mut input = window(&bytes, bytes.len() / 3);
             let batch = Names::new()
                 .package("demo", &mut input, true, Some(&closure), None)
@@ -877,8 +906,8 @@ mod tests {
             assert!(
                 batch.iter().map(|(key, _)| key.as_str()).eq(records
                     .keys()
-                    .map(String::as_str)
-                    .filter(|key| expected.contains(key)))
+                    .filter(|key| expected.contains(key))
+                    .map(String::as_str))
             );
         }
     }
@@ -932,7 +961,7 @@ mod tests {
                 source: crate::project::Source::Repository,
             };
             super::read(
-                file,
+                SpooledData::OnDisk(file),
                 "a/b",
                 "o/r",
                 &[package],

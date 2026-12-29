@@ -33,9 +33,9 @@ use crate::{
     storage,
 };
 
-// Keep the zero-copy reader for small roots. Larger decoded blocks spill to
-// a private temporary file. Neither path parses a byte until read_block has
-// checked the entire block against the BLAKE3 address.
+// Larger roots spill to a private temporary file. The row reader uses a
+// small root directly as its window. Neither path parses a byte until
+// read_block has checked the entire block against the BLAKE3 address.
 const MEMORY_ROOT: usize = 8 * 1024 * 1024;
 
 const VERSION: &str = "cov-lake/build-snapshot/v1";
@@ -44,9 +44,8 @@ const VERSION: &str = "cov-lake/build-snapshot/v1";
 // The level is a writer choice, not part of either key or the v1 format.
 const ZSTD_LEVEL: i32 = 6;
 
-// Writers move the measured Strings into the table. Readers borrow both
-// strings per artifact from the verified root: valid names and CIDs use
-// only ASCII that never needs JSON escaping in canonical v1 bytes.
+// Writers move the measured strings into the table. The reference decoder
+// borrows both strings per artifact: canonical names and CIDs need no escapes.
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
 struct BuildSnapshot<'a, S: Ord = String> {
@@ -291,6 +290,8 @@ fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake
         .map(|_| (root, bytes.into_inner())))
 }
 
+// Keep the independent whole-document decoder as a test oracle.
+#[cfg(test)]
 impl<'a> BuildSnapshot<'a, &'a str> {
     fn decode(bytes: &'a [u8], scope: &str, workspace: &str) -> Result<Self> {
         let snapshot: Self = serde_json::from_slice(bytes).map_err(|source| Error::Json {
@@ -462,21 +463,6 @@ fn materialize<S: Borrow<str>>(
 
 type Closure = BTreeMap<String, BTreeSet<String>>;
 
-fn targets<'a>(
-    index: &'a modules::Index,
-    closure: Option<&'a Closure>,
-    name: &str,
-) -> Option<HashSet<&'a str>> {
-    closure.map(|c| {
-        c.get(name)
-            .into_iter()
-            .flatten()
-            .flat_map(|m| index.inputs(m))
-            .map(String::as_str)
-            .collect()
-    })
-}
-
 // Keep all selected input keys in wire order for the install lock. None denotes a
 // confirmed output hit, which needs no record body or artifact bindings.
 type Batch<'a> = Vec<(String, Option<Record<'a>>)>;
@@ -488,29 +474,6 @@ struct Selection<'a, S> {
     records: BTreeMap<String, Batch<'a>>,
     artifacts: FlatMap<S, Artifact<S>>,
     pack_ranges: Vec<std::ops::Range<usize>>,
-}
-
-impl<'a> BuildSnapshot<'a, &'a str> {
-    fn select(self, closure: Option<&Closure>) -> Selection<'a, &'a str> {
-        let mut records = BTreeMap::new();
-        for (name, batch) in self.packages {
-            let inputs = targets(&batch.index, closure, &name);
-            let selected = batch
-                .records
-                .into_iter()
-                .filter(|(key, _)| inputs.as_ref().is_none_or(|set| set.contains(key.as_str())))
-                .map(|(key, record)| (key, Some(record)))
-                .collect();
-            records.insert(name, selected);
-        }
-        let pack_ranges = std::iter::once(0..self.artifacts.entries().len()).collect();
-        Selection {
-            scope: self.scope,
-            records,
-            artifacts: self.artifacts,
-            pack_ranges,
-        }
-    }
 }
 
 impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
@@ -715,33 +678,20 @@ pub(crate) fn restore(
         Ok(None) => return Ok(Report::Miss),
         Err(error) => return fallback(error),
     };
-    let (installed, downloaded) = match bytes {
-        SpooledData::InMemory(bytes) => {
-            let snapshot = match BuildSnapshot::decode(bytes.get_ref(), scope, &workspace) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return fallback(error),
-            };
-            snapshot
-                .select(closure)
-                .install(&root, project, packages, kv, cache)?
-        }
-        SpooledData::OnDisk(file) => {
-            let mut storage = Vec::new();
-            let selection = match stream::read(
-                file,
-                scope,
-                &workspace,
-                packages,
-                closure,
-                Some(cache),
-                &mut storage,
-            ) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return fallback(error),
-            };
-            selection.install(&root, project, packages, kv, cache)?
-        }
+    let mut storage = Vec::new();
+    let selection = match stream::read(
+        bytes,
+        scope,
+        &workspace,
+        packages,
+        closure,
+        Some(cache),
+        &mut storage,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return fallback(error),
     };
+    let (installed, downloaded) = selection.install(&root, project, packages, kv, cache)?;
     Ok(Report::Restored {
         root: root.to_string(),
         installed,
@@ -789,21 +739,45 @@ mod tests {
         cache: Option<&Path>,
         storage: &'a mut Vec<String>,
     ) -> Result<Selection<'static, &'a str>> {
-        use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(text).unwrap();
+        read_demo(SpooledData::OnDisk(file), closure, cache, storage)
+    }
+
+    fn in_memory<'a>(
+        bytes: &[u8],
+        cache: Option<&Path>,
+        storage: &'a mut Vec<String>,
+    ) -> Result<Selection<'static, &'a str>> {
+        read_demo(resident(bytes), None, cache, storage)
+    }
+
+    fn resident(bytes: &[u8]) -> SpooledData {
+        let mut spool = spooled_tempfile(MEMORY_ROOT);
+        spool.write_all(bytes).unwrap();
+        let data = spool.into_inner();
+        assert!(matches!(data, SpooledData::InMemory(_)));
+        data
+    }
+
+    fn read_demo<'a>(
+        data: SpooledData,
+        closure: Option<&Closure>,
+        cache: Option<&Path>,
+        storage: &'a mut Vec<String>,
+    ) -> Result<Selection<'static, &'a str>> {
         let demo = Package {
             name: "demo".into(),
             dir: Default::default(),
             source: crate::project::Source::Repository,
         };
-        stream::read(file, "a/b", "o/r", &[demo], closure, cache, storage)
+        stream::read(data, "a/b", "o/r", &[demo], closure, cache, storage)
     }
 
     #[test]
-    fn spilled_rows_preserve_canonical_checks_and_nesting_limit() {
+    fn both_windows_match_full_root_canonical_checks_and_nesting_limit() {
         let text = String::from_utf8(encode(&example()).unwrap()).unwrap();
-        let both = |text: &str, valid| {
+        let check = |text: &str, valid| {
             assert_eq!(
                 BuildSnapshot::decode(text.as_bytes(), "a/b", "o/r").is_ok(),
                 valid
@@ -812,8 +786,12 @@ mod tests {
                 spilled(text.as_bytes(), None, &mut Vec::new()).is_ok(),
                 valid
             );
+            assert_eq!(
+                in_memory(text.as_bytes(), None, &mut Vec::new()).is_ok(),
+                valid
+            );
         };
-        both(&text, true);
+        check(&text, true);
         for bad in [
             text.replace("a/b", "wrong"),
             text.replace("o/r", "o/other"),
@@ -830,12 +808,31 @@ mod tests {
             text[..text.len() - 1].to_owned(),
             format!("{text}\n"),
         ] {
-            both(&bad, false);
+            check(&bad, false);
         }
         for depth in [122, 123] {
             let data = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
-            both(&text.replace("null", &data), depth == 122);
+            check(&text.replace("null", &data), depth == 122);
         }
+    }
+
+    #[test]
+    fn resident_root_checks_the_entire_window_even_for_an_empty_selection() {
+        let text = String::from_utf8(encode(&example()).unwrap()).unwrap();
+        let field = r#"null,"message":"""#;
+        let len = MEMORY_ROOT - text.replace("null", field).len();
+        let bytes = text.replace("null", &format!(r#"null,"message":"{}""#, "a".repeat(len)));
+        assert_eq!(bytes.len(), MEMORY_ROOT);
+        let read = |raw: &[u8]| {
+            let mut storage = Vec::new();
+            read_demo(resident(raw), Some(&Closure::new()), None, &mut storage)
+                .map(|selection| selection.records["demo"].is_empty())
+        };
+        assert!(read(bytes.as_bytes()).unwrap());
+        assert!(read(&bytes.as_bytes()[..MEMORY_ROOT - 1]).is_err());
+        let mut corrupt = bytes.into_bytes();
+        corrupt[MEMORY_ROOT / 2] = 0xff;
+        assert!(read(&corrupt).is_err());
     }
 
     #[test]
@@ -860,7 +857,10 @@ mod tests {
         let small = BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
         let mut storage = Vec::new();
         let large = spilled(&bytes, None, &mut storage).unwrap();
+        let mut chunks = Vec::new();
+        let resident = in_memory(&bytes, None, &mut chunks).unwrap();
         for record in [
+            resident.records["demo"][0].1.as_ref().unwrap(),
             &small.packages["demo"].records[input],
             large.records["demo"][0].1.as_ref().unwrap(),
         ] {
@@ -994,7 +994,15 @@ mod tests {
         assert!(warm.records["demo"][1].1.is_some());
         assert_eq!(warm.artifacts.entries().len(), 1);
         assert!(warm.artifacts.get("0000000000000001.art").is_some());
+        let mut chunks = Vec::new();
+        let resident = in_memory(&bytes, Some(&cache), &mut chunks).unwrap();
+        assert!(resident.records["demo"][0].1.is_none());
+        assert_eq!(
+            encode(&resident.artifacts).unwrap(),
+            encode(&warm.artifacts).unwrap()
+        );
         let root = Blake3::of(&bytes);
+        drop(resident.install_lock(&cache, &root).unwrap());
         drop(cold.install_lock(&cache, &root).unwrap());
         drop(warm.install_lock(&cache, &root).unwrap());
         assert_eq!(
@@ -1010,8 +1018,15 @@ mod tests {
             let retry = spill_with_cache(&bytes, None, Some(&cache), &mut warm_storage).unwrap();
             assert!(retry.records["demo"].iter().all(|(_, r)| r.is_some()));
             assert_eq!(retry.artifacts.entries().len(), 2);
+            let replay = in_memory(&bytes, Some(&cache), &mut chunks).unwrap();
+            assert!(replay.records["demo"].iter().all(|(_, r)| r.is_some()));
+            assert_eq!(
+                encode(&replay.artifacts).unwrap(),
+                encode(&cold.artifacts).unwrap()
+            );
         }
         snapshot.artifacts.0[0].1.cid = root.to_string();
+        assert!(in_memory(&encode(&snapshot).unwrap(), Some(&cache), &mut chunks).is_err());
         assert!(
             spill_with_cache(
                 &encode(&snapshot).unwrap(),
@@ -1083,11 +1098,10 @@ mod tests {
         let root = Put::<Blake3>::put(&cas, text.into()).unwrap();
         let key = pointer("a/b", "o/r").unwrap();
         kv.put(key.as_bytes(), root.to_string().into()).unwrap();
-        let (_, SpooledData::OnDisk(file)) = fetch(&kv, "a/b", "o/r").unwrap().unwrap() else {
-            panic!("expected spill")
-        };
+        let (_, data) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
+        assert!(matches!(data, SpooledData::OnDisk(_)));
         let mut storage = Vec::new();
-        let empty = stream::read(file, "a/b", "o/r", &[], None, None, &mut storage).unwrap();
+        let empty = stream::read(data, "a/b", "o/r", &[], None, None, &mut storage).unwrap();
         assert!(empty.records.is_empty());
         kv.put(
             cas.key(&root).as_bytes(),
