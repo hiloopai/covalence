@@ -216,9 +216,16 @@ impl Blobs {
         Ok((cid, !created))
     }
 
+    #[cfg(test)]
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
+        let len = path.metadata().operation("measure Lake artifact")?.len();
+        self.put_file_of_len(cid, path, len)
+    }
+
+    /// Upload exactly the planned length. The store checks length, EOF and
+    /// CID before sending the frame, even if the file changed after planning.
+    pub fn put_file_of_len(&self, cid: &Sha256, path: &Path, len: u64) -> Result<()> {
         let file = File::open(path).operation(format!("open {}", path.display()))?;
-        let len = file.metadata().operation("measure Lake artifact")?.len();
         with_artifact_reader(file, len, |reader| {
             self.store
                 .put_stream(cid, reader, len)
@@ -352,6 +359,26 @@ mod tests {
         assert!(publish(b"already storeD").is_err());
         assert_eq!(publish(bytes).unwrap(), (cid, true));
         assert_eq!(kv.get(key.as_bytes()).unwrap().unwrap().as_ref(), frame);
+    }
+
+    #[test]
+    fn revision_upload_enforces_the_scheduled_size_before_writing() {
+        let blobs = Blobs::new(MemoryKv::default().into_dyn(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        let bytes = vec![17; 262_145];
+        let cid = Sha256::of(&bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        // Even a correct CID cannot authorize an upload above the planned size.
+        for len in [0, 262_144, 262_146] {
+            assert!(blobs.put_file_of_len(&cid, &path, len).is_err());
+            assert!(!blobs.has(&cid).unwrap());
+        }
+        let prefix = Sha256::of(&bytes[..262_144]);
+        assert!(blobs.put_file_of_len(&prefix, &path, 262_144).is_err());
+        assert!(!blobs.has(&prefix).unwrap());
+        blobs.put_file_of_len(&cid, &path, 262_145).unwrap();
+        assert!(blobs.put_file_of_len(&cid, &path, 262_144).is_err());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use covalence_cas_prolly::LexiconTree;
@@ -32,6 +32,8 @@ use crate::{
 
 pub(crate) const WORKERS: usize = 16;
 pub(crate) const PARTS: usize = 2;
+const PART_BYTES: u64 = 8 * 1024 * 1024;
+const UPLOAD_BUDGET: u64 = 256 * 1024 * 1024;
 /// Archive downloads are single small GETs that a restore decodes as they
 /// arrive, so more of them run at once than transfers do.
 pub(crate) const ARCHIVE_WORKERS: usize = 64;
@@ -61,8 +63,8 @@ pub(crate) fn bucket(parts: usize) -> Result<Arc<S3Kv>> {
         s3()?
             .concurrency(parts)
             .max_idle_connections(ARCHIVE_WORKERS)
-            .part_size(8 * 1024 * 1024)
-            .upload_buffer_bytes(256 * 1024 * 1024),
+            .part_size(PART_BYTES)
+            .upload_buffer_bytes(UPLOAD_BUDGET),
     ))
 }
 
@@ -292,7 +294,7 @@ pub(crate) fn parallel_with<T: Sync, R: Send>(
     let next = AtomicUsize::new(0);
     run_workers(
         width.min(items.len()),
-        || {
+        |_| {
             let index = next.fetch_add(1, Ordering::Relaxed);
             items.get(index).map(|item| (index, item))
         },
@@ -312,25 +314,26 @@ pub(crate) fn parallel_owned<T: Send, R: Send>(
     let width = width.min(items.len());
     // Lock only to move one item out, never while doing the transfer.
     let items = Mutex::new(items.into_iter().enumerate());
-    run_workers(width, || items.lock().unwrap().next(), work)
+    run_workers(width, |_| items.lock().unwrap().next(), work)
 }
 
 fn run_workers<T, R: Send>(
     width: usize,
-    next: impl Fn() -> Option<(usize, T)> + Sync,
+    next: impl Fn(usize) -> Option<(usize, T)> + Sync,
     work: impl Fn(usize, T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let mut workers = Vec::new();
-        for _ in 0..width {
+        for worker in 0..width {
+            let (next, work, stop) = (&next, &work, &stop);
             workers.push(
                 thread::Builder::new()
                     .name("lake-cache-transfer".into())
-                    .spawn_scoped(scope, || {
+                    .spawn_scoped(scope, move || {
                         let mut results = Vec::new();
                         while !stop.load(Ordering::Relaxed) {
-                            let Some((index, item)) = next() else {
+                            let Some((index, item)) = next(worker) else {
                                 break;
                             };
                             match work(index, item) {
@@ -570,11 +573,57 @@ struct Publisher<'a> {
     remote: &'a dyn Cas,
     blobs: &'a Blobs,
     probe_workers: usize,
+    bucket: bool,
     local: &'a Local,
     scope: &'a str,
     /// Every commit the manifest pins.
     pins: BTreeSet<String>,
     artifacts: &'a Path,
+}
+
+// Fifteen workers may each use two 8 MiB parts. The remaining 33
+// share the last 16 MiB: 256 KiB each plus room for Zstandard framing.
+const LARGE_UPLOADS: usize = WORKERS - 1;
+const BUCKET_UPLOADS: usize = 48;
+const SMALL_BYTES: u64 = 256 * 1024;
+
+fn upload_artifacts(
+    blobs: &Blobs,
+    missing: &mut [(PathBuf, Sha256, u64)],
+    slow_bucket: bool,
+) -> Result<u64> {
+    // Start large bodies before small files can leave them at the tail.
+    missing.sort_unstable_by_key(|(_, _, bytes)| Reverse(*bytes));
+    let put = |_: usize, (path, cid, bytes): &(PathBuf, Sha256, u64)| {
+        blobs.put_file_of_len(cid, path, *bytes)?;
+        Ok(*bytes)
+    };
+    let split = missing.partition_point(|(_, _, bytes)| *bytes > SMALL_BYTES);
+    let small_count = missing.len() - split;
+    // Keep the full set of multipart slots for large-file dominated batches.
+    if !slow_bucket || small_count <= WORKERS || small_count < split {
+        return Ok(parallel(missing, put)?.into_iter().sum());
+    }
+    // Overlap small PUTs without waiting for the last multipart upload.
+    // Large workers join the small queue once their own queue runs dry.
+    let large = AtomicUsize::new(0);
+    let small = AtomicUsize::new(0);
+    let next = |worker| {
+        if worker < LARGE_UPLOADS {
+            let i = large.fetch_add(1, Ordering::Relaxed);
+            if i < split {
+                return Some((i, &missing[i]));
+            }
+        }
+        // Start at the light end while the largest uploads are in flight.
+        let n = small.fetch_add(1, Ordering::Relaxed);
+        (n < small_count).then(|| {
+            let i = missing.len() - 1 - n;
+            (i, &missing[i])
+        })
+    };
+    let width = BUCKET_UPLOADS.min(split.min(LARGE_UPLOADS) + small_count);
+    Ok(run_workers(width, next, put)?.into_iter().sum())
 }
 
 /// Publish one recorded package; `None` if there is nothing to publish.
@@ -585,6 +634,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         remote,
         blobs,
         probe_workers,
+        bucket,
         local,
         scope,
         ref pins,
@@ -656,7 +706,21 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         artifacts: wanted,
     } = pool::upload_plan(parent_map.as_ref(), &map)?;
     let artifact_count = wanted.len();
-    let present = parallel_with(probe_workers, &wanted, |_, (_, cid)| blobs.has(cid))?;
+    // Use the probes we already need. Only widen if at least 90% of
+    // HEADs took 4 ms or more; extra threads contend on fast stores.
+    let fast = AtomicUsize::new(0);
+    let present = parallel_with(probe_workers, &wanted, |_, (_, cid)| {
+        if !bucket {
+            return blobs.has(cid);
+        }
+        let start = Instant::now();
+        let found = blobs.has(cid)?;
+        if start.elapsed() < Duration::from_millis(4) {
+            fast.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(found)
+    })?;
+    let slow_bucket = bucket && fast.into_inner() <= artifact_count / 10;
     let mut missing = wanted
         .into_iter()
         .zip(present)
@@ -667,14 +731,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             Ok((path, cid, bytes))
         })
         .collect::<Result<Vec<_>>>()?;
-    // Start large bodies before small files can leave them at the tail.
-    missing.sort_unstable_by_key(|(_, _, bytes)| Reverse(*bytes));
-    let artifact_bytes = parallel(&missing, |_, (path, cid, bytes)| {
-        blobs.put_file(cid, path)?;
-        Ok(*bytes)
-    })?
-    .into_iter()
-    .sum();
+    let artifact_bytes = upload_artifacts(blobs, &mut missing, slow_bucket)?;
     // Artifacts, then nodes children first, then the pointer: a pointer
     // never names an incomplete map.
     let nodes = pool::copy_nodes(&*local.nodes(), remote, map.root())?;
@@ -728,16 +785,18 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, options: PublishOptio
             Source::Repository => None,
         })
         .collect();
+    let bucket = local_pool()?.is_none();
     let publisher = Publisher {
         project,
         kv: &**kv,
         remote: &remote,
         blobs: &pool::blobs(kv.clone(), scope)?,
-        probe_workers: if local_pool()?.is_some() {
-            WORKERS
-        } else {
+        probe_workers: if bucket {
             options.head_workers
+        } else {
+            WORKERS
         },
+        bucket,
         local: &local,
         scope,
         pins,
@@ -811,6 +870,48 @@ pub(crate) fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_uploads_fit_alongside_the_multipart_slots() {
+        let large = PARTS as u64 * PART_BYTES;
+        let small = zstd::zstd_safe::compress_bound(SMALL_BYTES as usize) as u64;
+        for active in 0..=LARGE_UPLOADS {
+            let reserved = active as u64 * large + (BUCKET_UPLOADS - active) as u64 * small;
+            assert!(reserved <= UPLOAD_BUDGET);
+        }
+    }
+
+    #[test]
+    fn mixed_uploads_preserve_every_artifact_and_byte_count() {
+        use covalence_kv_memory::MemoryKv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = Vec::new();
+        let mut total = 0;
+        for i in 0..2 * BUCKET_UPLOADS {
+            let len = match i % 4 {
+                0 => SMALL_BYTES + 1,
+                1 => SMALL_BYTES,
+                _ => i as u64,
+            };
+            let bytes = vec![i as u8; len as usize];
+            let path = dir.path().join(i.to_string());
+            fs::write(&path, &bytes).unwrap();
+            plan.push((path, Sha256::of(&bytes), len));
+            total += len;
+        }
+        let narrow = MemoryKv::default().into_dyn();
+        let wide = MemoryKv::default().into_dyn();
+        for (kv, slow) in [(&narrow, false), (&wide, true)] {
+            let blobs = pool::blobs(kv.clone(), "test").unwrap();
+            assert_eq!(upload_artifacts(&blobs, &mut plan, slow).unwrap(), total);
+            for (path, cid, len) in &plan {
+                let mut restored = Vec::new();
+                assert_eq!(blobs.get_to(cid, &mut restored).unwrap(), Some(*len));
+                assert_eq!(restored, fs::read(path).unwrap());
+            }
+        }
+    }
 
     #[test]
     fn a_known_artifact_keeps_its_cid_unread_and_a_missing_one_still_fails() {
