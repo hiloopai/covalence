@@ -251,10 +251,11 @@ pub(crate) struct Resolved {
     pub artifacts: Box<[(String, String, u64)]>,
 }
 
-// Spend the same 48 requests on independent outputs instead of waiting
-// for groups of two or three files within each one. Directory pools still
-// use the normal 16 workers.
-const PUBLISHERS: usize = 3 * storage::WORKERS;
+// Independent outputs hide bucket latency. In a directory pool the same
+// fanout contends on shared directories for every probe, create and rename.
+// Keep enough writers to overlap file I/O with hashing and compression.
+const BUCKET_PUBLISHERS: usize = 3 * storage::WORKERS;
+const DIRECTORY_PUBLISHERS: usize = 4;
 const BUFFER_BYTES: u64 = 64 * 1024;
 
 /// Reserve one of the bucket's sixteen 16 MiB upload shares for all
@@ -414,17 +415,12 @@ pub(crate) fn publish(
         });
         Ok(((package, input, outcome), resolved))
     };
-    let results = if bucket {
-        // parallel_with visits each index once and returns results in input
-        // order. Move (rather than clone) each record before doing any I/O.
-        let jobs: Vec<_> = found.into_iter().map(|job| Mutex::new(Some(job))).collect();
-        storage::parallel_with(PUBLISHERS, &jobs, |_, job| {
-            let job = job.lock().unwrap().take().unwrap();
-            publish_one(job)
-        })?
+    let width = if bucket {
+        BUCKET_PUBLISHERS
     } else {
-        storage::parallel_owned(found, |_, job| publish_one(job))?
+        DIRECTORY_PUBLISHERS
     };
+    let results = storage::parallel_owned(width, found, |_, job| publish_one(job))?;
     let mut published = Vec::with_capacity(results.len());
     let mut entries = Vec::with_capacity(results.len());
     let mut created = 0;
@@ -1843,7 +1839,7 @@ mod tests {
         let artifacts = cache.path().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
         let mut batch = Built::new();
-        for i in 0..2 * PUBLISHERS {
+        for i in 0..2 * BUCKET_PUBLISHERS {
             let len = if i % 2 == 0 { BUFFER_BYTES + 1 } else { 1 };
             let bytes = vec![i as u8; len as usize];
             let name = format!("{:016x}.art", crate::lake_hash::of(&bytes));

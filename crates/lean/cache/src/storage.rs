@@ -265,12 +265,16 @@ pub(crate) fn parallel_with<T: Sync, R: Send>(
     )
 }
 
-/// Like [`parallel`], but give each worker ownership of its item.
+/// Like [`parallel_with`], but give each worker ownership of its item.
 pub(crate) fn parallel_owned<T: Send, R: Send>(
+    width: usize,
     items: Vec<T>,
     work: impl Fn(usize, T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
-    let width = WORKERS.min(items.len());
+    if width == 0 {
+        return Err(invalid("output publication needs at least one worker"));
+    }
+    let width = width.min(items.len());
     // Lock only to move one item out, never while doing the transfer.
     let items = Mutex::new(items.into_iter().enumerate());
     run_workers(width, || items.lock().unwrap().next(), work)
@@ -925,10 +929,24 @@ mod tests {
     }
 
     #[test]
+    fn owned_jobs_respect_the_worker_limit() {
+        // A zero limit must not silently discard a batch.
+        assert!(parallel_owned(0, vec![1], |_, item| Ok(item)).is_err());
+        let workers = parallel_owned(2, vec![(); 32], |_, ()| {
+            // Leave work for other threads without requiring any specific interleaving.
+            thread::sleep(std::time::Duration::from_millis(1));
+            Ok(thread::current().id())
+        })
+        .unwrap();
+        assert_eq!(workers.len(), 32);
+        assert!(workers.into_iter().collect::<HashSet<_>>().len() <= 2);
+    }
+
+    #[test]
     fn owned_jobs_drop_pending_inputs_on_failure() {
         let held = Arc::new(());
         let items = vec![held.clone(); WORKERS * 4];
-        let error = parallel_owned(items, |index, item| {
+        let error = parallel_owned(WORKERS, items, |index, item| {
             if index == 0 {
                 return Err(invalid("failed transfer"));
             }
@@ -949,7 +967,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            parallel_owned(items, |index, item| Ok((index, item))).unwrap(),
+            parallel_owned(3, items, |index, item| Ok((index, item))).unwrap(),
             results
         );
         assert!(
