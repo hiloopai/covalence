@@ -175,7 +175,7 @@ pub(crate) fn inputs(mapping: &Path) -> Result<BTreeSet<String>> {
 // readers. No caller sees a partial mapping if a later row is invalid.
 fn read<T>(
     mapping: &Path,
-    keep: impl Fn(&Value, Names<'_>) -> Result<T>,
+    mut keep: impl FnMut(&Value, Names<'_>) -> Result<T>,
 ) -> Result<BTreeMap<String, T>> {
     let mut lines =
         BufReader::new(File::open(mapping).operation("open Lake output mappings")?).lines();
@@ -210,22 +210,59 @@ pub(crate) fn write<'a>(
     crate::atomic::write(path, text, "write Lake mapping")
 }
 
+/// Validated artifact names for a presence check, in input and hash order.
+pub(crate) struct ArtifactFiles {
+    names: String,
+    rows: BTreeMap<String, std::ops::Range<usize>>,
+}
+
+impl ArtifactFiles {
+    /// Validate the entire mapping before looking up even the first file.
+    pub(crate) fn read(mapping: &Path) -> Result<Self> {
+        // Store one range per input instead of allocating each name separately.
+        // Validated artifact names are nonempty and cannot contain newlines.
+        let mut names = String::new();
+        let rows = read(mapping, |_, files| {
+            let start = names.len();
+            for file in files.into_files() {
+                names.push_str(&file);
+                names.push('\n');
+            }
+            Ok(start..names.len())
+        })?;
+        Ok(Self { names, rows })
+    }
+
+    /// Require every named file. A stale upstream install can be fetched
+    /// again, but a build needs the first lookup failure for its diagnostic.
+    pub(crate) fn check(&self, directory: &Path) -> Result<()> {
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        let dir = crate::local::Directory::new(directory.to_owned(), self.rows.len());
+        for range in self.rows.values() {
+            for name in self.names[range.clone()].lines() {
+                let file = dir
+                    .try_is_file(name)
+                    .map_err(|source| crate::error::Error::Io {
+                        operation: format!("read artifact {}", directory.join(name).display()),
+                        source,
+                    })?;
+                if !file {
+                    return Err(invalid("artifact is not a file"));
+                }
+            }
+        }
+        if !dir.current() {
+            return Err(invalid("artifact directory changed during validation"));
+        }
+        Ok(())
+    }
+}
+
 /// Check that every artifact the final mapping names is a file in `directory`.
 pub(crate) fn check_artifacts(mapping: &Path, directory: &Path) -> Result<()> {
-    artifacts(mapping)?
-        .into_values()
-        .flatten()
-        .try_for_each(|name| {
-            let path = directory.join(name);
-            if !path
-                .metadata()
-                .operation(format!("read artifact {}", path.display()))?
-                .is_file()
-            {
-                return Err(invalid("artifact is not a file"));
-            }
-            Ok(())
-        })
+    ArtifactFiles::read(mapping)?.check(directory)
 }
 
 #[cfg(test)]
@@ -320,6 +357,40 @@ mod tests {
     }
 
     #[test]
+    fn presence_checks_keep_input_and_hash_order_and_recheck_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("map");
+        let mut text = format!("\"{SCHEMA}\"\n");
+        for i in (0..64).rev() {
+            text.push_str(&format!(
+                "[\"{i:016x}\",[\"{i:016x}.ir\",\"{i:016x}.alias\",{}]]\n",
+                i + 64
+            ));
+        }
+        fs::write(&map, text).unwrap();
+        let files = ArtifactFiles::read(&map).unwrap();
+        let check = || files.check(dir.path());
+        for i in 0..64 {
+            for name in [format!("{i:016x}.ir"), format!("{:016x}.art", i + 64)] {
+                let path = dir.path().join(name);
+                let crate::error::Error::Io { operation, source } = check().unwrap_err() else {
+                    panic!("expected a missing file");
+                };
+                assert_eq!(operation, format!("read artifact {}", path.display()));
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+                symlink("map", path).unwrap();
+            }
+        }
+        check().unwrap();
+        fs::remove_file(&map).unwrap();
+        assert!(check().is_err());
+        fs::create_dir(&map).unwrap();
+        assert_eq!(check().unwrap_err().to_string(), "artifact is not a file");
+    }
+
+    #[test]
     fn all_views_check_late_rows_before_probing_artifacts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("map");
@@ -327,6 +398,7 @@ mod tests {
         for bad in [
             r#"["0000000000000001",[1,"0000000000000001../bad"]]"#,
             r#"["0000000000000001",{"nested":[-1]}]"#,
+            r#"["0000000000000001","0000000000000001.ir\n0000000000000002.ir"]"#,
             r#"["0000000000000000",false]"#,
             r#"["bad",null]"#,
             "[",

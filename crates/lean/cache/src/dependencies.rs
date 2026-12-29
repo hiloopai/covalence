@@ -126,10 +126,10 @@ fn installed(local: &Local, level: Installed, snapshot: &Snapshot) -> Result<boo
     let mut intact = revisions.is_file();
     if intact && matches!(level, Installed::Artifacts) {
         let artifacts = local.directory().join("artifacts");
-        intact = mapping::artifacts(&revisions)?
-            .values()
-            .flatten()
-            .all(|name| artifacts.join(name).is_file());
+        // A bad mapping is an error. Only file lookup failures mean a miss.
+        intact = mapping::ArtifactFiles::read(&revisions)?
+            .check(&artifacts)
+            .is_ok();
     }
     if !intact {
         println!(
@@ -268,4 +268,40 @@ fn unpack_snapshot(project: &Project, local: &Local, package: &str, revision: &s
             .args(["cache", "add", &format!("--package={package}")])
             .arg(file.path()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incomplete_snapshot_is_a_miss_but_a_bad_mapping_is_an_error() {
+        let cache = tempfile::tempdir().unwrap();
+        let local = Local::at(cache.path().to_owned()).unwrap();
+        let snapshot = Snapshot {
+            package: "demo".into(),
+            revision: "abc".into(),
+            scope: "scope".into(),
+        };
+        let level = Installed::Artifacts;
+        local
+            .set_upstream_installed(level, &snapshot.request())
+            .unwrap();
+        let check = || installed(&local, level, &snapshot);
+        let map = snapshot.revisions(cache.path());
+        fs::create_dir_all(map.parent().unwrap()).unwrap();
+        let row = format!("\"{}\"\n[\"0000000000000000\",1]\n", mapping::SCHEMA);
+        fs::write(&map, &row).unwrap();
+        assert!(!check().unwrap());
+        assert!(installed(&local, Installed::Mappings, &snapshot).unwrap());
+        let dir = cache.path().join("artifacts");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("0000000000000001.art");
+        fs::write(&file, b"ok").unwrap();
+        assert!(check().unwrap());
+        fs::remove_file(file).unwrap();
+        assert!(!check().unwrap());
+        fs::write(&map, row + "[").unwrap();
+        assert!(matches!(check(), Err(crate::error::Error::Json { .. })));
+    }
 }

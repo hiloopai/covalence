@@ -81,16 +81,21 @@ impl Directory {
 
     /// Check a single validated file name, following symlinks as usual.
     pub(crate) fn is_file(&self, name: &str) -> bool {
-        let Some(dir) = self.relative(name) else {
-            return self.path.join(name).is_file();
-        };
-        // Resolve leaf symlinks by the full path, including on reads below.
-        // Otherwise the parent and leaf get separate symlink limits.
-        let Ok(stat) = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
-            return false;
-        };
-        let kind = FileType::from_raw_mode(stat.st_mode);
-        kind.is_file() || (kind.is_symlink() && self.path.join(name).is_file())
+        self.try_is_file(name).unwrap_or(false)
+    }
+
+    /// Like `is_file`, but preserve lookup errors for build diagnostics.
+    pub(crate) fn try_is_file(&self, name: &str) -> io::Result<bool> {
+        if let Some(dir) = self.relative(name) {
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            if !kind.is_symlink() {
+                return Ok(kind.is_file());
+            }
+            // Resolve leaf symlinks by the full path, including on reads below.
+            // Otherwise the parent and leaf get separate symlink limits.
+        }
+        Ok(self.path.join(name).metadata()?.is_file())
     }
 
     fn read(&self, name: &str, bytes: &mut Vec<u8>) -> io::Result<()> {
