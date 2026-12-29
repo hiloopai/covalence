@@ -43,6 +43,9 @@ fn canonical<'a, T: Deserialize<'a> + Serialize>(bytes: &'a [u8]) -> Result<(T, 
     Ok((value, len))
 }
 
+// Multibase prefix and 36 bytes (four header bytes + digest) in base32.
+const CID_LEN: usize = 59;
+
 impl Window {
     fn fill(&mut self, min: usize) -> Result<()> {
         let remain = self.buf.len() - self.start;
@@ -76,36 +79,41 @@ impl Window {
     // The v1 artifact has exactly two fields. Neither a canonical raw SHA-256
     // CID nor a decimal u64 can contain JSON escapes. Match the literals here
     // rather than parsing and reserializing an object for every reference.
-    fn artifact(&mut self) -> Result<Artifact<Box<str>>> {
-        // Multibase prefix and 36 bytes (four header bytes + digest) in base32.
-        const CID_LEN: usize = 59;
+    fn artifact(&mut self) -> Result<Artifact<&str>> {
+        const BYTES: &[u8] = br#"","bytes":"#;
+        const PREFIX: usize = CID_LEN + BYTES.len();
         self.eat(br#"{"cid":""#)?;
-        self.fill(CID_LEN)?;
+        // Keep the CID in the window while reading the byte count. Require
+        // the closing brace, even for a number split across two reads.
+        self.fill(PREFIX + 2)?;
+        if !self.buf[self.start + CID_LEN..].starts_with(BYTES) {
+            return Err(invalid("noncanonical snapshot artifact"));
+        }
+        // Require decimal digits with no sign or leading zeros. Checked
+        // arithmetic also bounds the scan to at most 21 digits.
+        let mut bytes = 0u64;
+        let mut len = PREFIX;
+        loop {
+            self.fill(len + 1)?;
+            let byte = self.buf[self.start + len];
+            if byte == b'}' && len > PREFIX {
+                break;
+            }
+            if !byte.is_ascii_digit() || (len > PREFIX && bytes == 0) {
+                return Err(invalid("invalid snapshot artifact length"));
+            }
+            bytes = bytes
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+                .ok_or_else(|| invalid("snapshot artifact length overflow"))?;
+            len += 1;
+        }
         let cid = str::from_utf8(&self.buf[self.start..self.start + CID_LEN])
             .map_err(|_| invalid("invalid snapshot artifact CID"))?;
-        let cid = Box::from(cid);
-        self.start += CID_LEN;
-        self.eat(br#"","bytes":"#)?;
-        let bytes = self.byte_count()?;
+        self.start += len + 1;
         let artifact = Artifact { cid, bytes };
         artifact.id()?;
         Ok(artifact)
-    }
-
-    // Unlike an object, a number may look complete at a window boundary.
-    // Require a following byte before accepting the canonical u64.
-    fn byte_count(&mut self) -> Result<u64> {
-        self.fill(1)?;
-        loop {
-            let tail = &self.buf[self.start..];
-            let (count, len) = canonical::<u64>(tail)?;
-            if len < tail.len() {
-                self.start += len;
-                self.eat(b"}")?;
-                return Ok(count);
-            }
-            self.fill(len + 1)?;
-        }
     }
 
     fn value<T>(&mut self, mut parse: impl FnMut(&[u8]) -> Result<(T, usize)>) -> Result<T> {
@@ -208,7 +216,6 @@ pub(super) fn read(
             .any(|(name, batch)| !confirmed(cache, name, batch))
     {
         drop(selection);
-        drop(names);
         return read(input.file, scope, workspace, wanted, closure, None);
     }
     Ok(selection)
@@ -301,10 +308,6 @@ impl Names {
         names.push('\0');
     }
 
-    fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.0.iter().flat_map(Bucket::entries)
-    }
-
     fn package(
         &mut self,
         name: &str,
@@ -385,62 +388,108 @@ impl Names {
         Ok(records)
     }
 
-    fn artifacts(&self, input: &mut Window) -> Result<Table<'_>> {
+    fn artifacts(self, input: &mut Window) -> Result<Table> {
         // The exact expected keys are already known. Valid Lake names never
         // need escapes, so matching the sorted set also checks canonical
         // order, uniqueness and coverage in both directions.
         input.eat(br#","artifacts":{"#)?;
         let mut table = Table::default();
-        let mut size = Size::default();
-        for (i, (key, keep)) in self.entries().enumerate() {
-            if key.ends_with(".ltar") {
-                return Err(invalid("unexpected archive in snapshot"));
-            }
-            if i != 0 {
-                input.eat(b",")?;
-            }
-            input.eat(b"\"")?;
-            input.eat(key.as_bytes())?;
-            input.eat(b"\":")?;
-            let artifact = input.artifact()?;
-            if Size::eligible(artifact.bytes) {
-                let total = size.bytes;
-                if size.push(artifact.bytes) {
-                    table.finish(total);
+        // Release each bucket as we go. Pack boundaries are independent
+        // of the hash prefix, so the table carries a group across buckets.
+        let mut separator = b"\"".as_slice();
+        for bucket in self.0 {
+            for (key, keep) in bucket.entries() {
+                if key.ends_with(".ltar") {
+                    return Err(invalid("unexpected archive in snapshot"));
                 }
-                if keep {
-                    table.selected.push(artifact.bytes);
-                }
-            } else if !keep {
-                continue;
+                input.eat(separator)?;
+                separator = b",\"";
+                input.eat(key.as_bytes())?;
+                input.eat(b"\":")?;
+                table.push(key, input.artifact()?, keep);
             }
-            table.pending.push((key, artifact, keep));
         }
-        table.finish(size.bytes);
+        table.finish(table.size.bytes);
         input.eat(b"}")?;
         Ok(table)
     }
 }
 
-// Missing files can only be a subset of selected files. A pack that
-// cannot pay off even for the whole selection never needs its other rows.
-#[derive(Default)]
-struct Table<'a> {
-    files: Vec<(Box<str>, Artifact<Box<str>>)>,
-    ranges: Vec<std::ops::Range<usize>>,
-    pending: Vec<(&'a str, Artifact<Box<str>>, bool)>,
-    selected: Size,
+// Only skipped, pack-eligible rows are speculative. Selected files
+// (including any number of oversized files between pack members) move
+// directly into their final representation.
+enum Pending {
+    Selected(Box<str>, Artifact<Box<str>>),
+    Skipped { key_len: usize, bytes: u64 },
 }
 
-impl Table<'_> {
+#[derive(Default)]
+struct Table {
+    files: Vec<(Box<str>, Artifact<Box<str>>)>,
+    ranges: Vec<std::ops::Range<usize>>,
+    size: Size,
+    selected: Size,
+    pending: Vec<Pending>,
+    skipped: String,
+}
+
+impl Table {
+    fn push(&mut self, key: &str, artifact: Artifact<&str>, keep: bool) {
+        let Artifact { cid, bytes } = artifact;
+        if Size::eligible(bytes) {
+            let total = self.size.bytes;
+            if self.size.push(bytes) {
+                self.finish(total);
+            }
+            if !keep {
+                // Share one reusable buffer across skipped rows. The name
+                // is variable length; the checked CID always has CID_LEN bytes.
+                self.skipped.push_str(key);
+                self.skipped.push_str(cid);
+                self.pending.push(Pending::Skipped {
+                    key_len: key.len(),
+                    bytes,
+                });
+                return;
+            }
+            self.selected.push(bytes);
+        } else if !keep {
+            return;
+        }
+        self.pending.push(Pending::Selected(
+            key.into(),
+            Artifact {
+                cid: cid.into(),
+                bytes,
+            },
+        ));
+    }
+
+    // Missing files can only be a subset of selected files. A pack that
+    // cannot pay off even for the whole selection never needs its other rows.
     fn finish(&mut self, total: u64) {
         let pack = self.selected.worthwhile(total);
         let start = self.files.len();
-        for (key, artifact, keep) in self.pending.drain(..) {
-            if pack || keep {
-                self.files.push((key.into(), artifact));
+        let mut text = self.skipped.as_str();
+        for row in self.pending.drain(..) {
+            match row {
+                Pending::Selected(key, artifact) => self.files.push((key, artifact)),
+                Pending::Skipped { key_len, bytes } if pack => {
+                    let (key, rest) = text.split_at(key_len);
+                    let (cid, rest) = rest.split_at(CID_LEN);
+                    text = rest;
+                    self.files.push((
+                        key.into(),
+                        Artifact {
+                            cid: cid.into(),
+                            bytes,
+                        },
+                    ));
+                }
+                Pending::Skipped { .. } => {}
             }
         }
+        self.skipped.clear();
         if pack {
             self.ranges.push(start..self.files.len());
         }
@@ -514,8 +563,57 @@ mod tests {
         }
         assert!(
             names
-                .entries()
+                .0
+                .iter()
+                .flat_map(Bucket::entries)
                 .eq(expected.iter().map(|(k, &v)| (k.as_str(), v)))
+        );
+    }
+
+    #[test]
+    fn pack_members_survive_bucket_changes_and_scratch_reuse() {
+        let mib = 1 << 20;
+        // Discard the first group. The second spans buckets, with an
+        // oversized selection between two differently sized skipped names.
+        // The final group has just one selection, so discard its other row.
+        let rows = [
+            (false, mib),
+            (false, 1),
+            (true, mib / 2),
+            (true, u64::MAX),
+            (false, 2),
+            (true, mib / 2 - 3),
+            (false, 3),
+            (true, 4),
+        ];
+        let mut names = Names::new();
+        let mut artifacts = BTreeMap::new();
+        for (i, (keep, bytes)) in rows.into_iter().enumerate() {
+            let key = format!("{i:02x}00000000000000.{}", "a".repeat(i + 1));
+            names.push(&key, keep);
+            artifacts.insert(
+                key,
+                Artifact {
+                    cid: Sha256::of(&[i as u8]).to_string(),
+                    bytes,
+                },
+            );
+        }
+        let mut wire = br#","artifacts":"#.to_vec();
+        wire.extend(encode(&artifacts).unwrap());
+        let mut input = window(&wire, wire.len() / 2);
+        let table = names.artifacts(&mut input).unwrap();
+        assert_eq!(table.ranges.len(), 1);
+        assert_eq!(table.ranges[0], 0..5);
+        let expected = artifacts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matches!(i, 0 | 6))
+            .map(|(_, entry)| entry)
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            encode(&FlatMap(table.files.into_boxed_slice())).unwrap(),
+            encode(&expected).unwrap()
         );
     }
 
@@ -547,7 +645,7 @@ mod tests {
         let cid = Sha256::of(b"blob").to_string();
         let row = |suffix: &str| format!(r#"{{"cid":"{cid}","bytes":{suffix}}}"#);
         let reject = |s: &str| {
-            for split in [0, s.len() - 2, s.len()] {
+            for split in 0..=s.len() {
                 assert!(window(s.as_bytes(), split).artifact().is_err(), "{s}");
             }
         };
@@ -556,11 +654,16 @@ mod tests {
             "-0",
             "+1",
             "01",
+            "00",
+            "0x10",
+            "１",
+            "1\0",
             "1.0",
             "1e0",
             " 1",
             "1 ",
             "18446744073709551616",
+            "100000000000000000000",
             r#"1,"bytes":1"#,
             r#"1,"extra":null"#,
         ] {
