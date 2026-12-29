@@ -496,6 +496,23 @@ impl<'a> Claims<'a> {
         }
     }
 
+    /// Could any module name be claimed by two declarations?
+    fn may_overlap(&self) -> bool {
+        let mut owners = Vec::new();
+        let mut shared = |module: &str| {
+            self.owners(module, &mut owners);
+            owners.len() > 1
+        };
+        // A conflict involving an exact claim has to occur at its key.
+        // Otherwise two strict prefixes match the same name. Both also
+        // match the longer prefix followed by a dot (even for equal keys).
+        self.exact.keys().any(|name| shared(name))
+            || self
+                .below
+                .keys()
+                .any(|prefix| shared(&format!("{prefix}.")))
+    }
+
     fn owners(&self, module: &str, owners: &mut Vec<usize>) {
         owners.clear();
         if let Some(matches) = self.exact.get(module) {
@@ -539,20 +556,31 @@ pub(crate) fn one_library(project: &Project, packages: &[Package]) -> Result<()>
         if libraries.len() < 2 {
             continue;
         }
-        // Every module a library lists, and every module under a root whose
-        // whole subtree a library claims.
-        let mut modules = BTreeSet::new();
         let mut claims = Claims::default();
         for (index, library) in libraries.iter().enumerate() {
             for glob in &library.globs {
                 claims.add(index, glob);
             }
-            modules.extend(sources.target_modules(&config, &dir, &library.name));
             for root in library.claimed_roots() {
                 claims.below.entry(root).or_default().push(index);
-                modules.insert(root.clone());
+            }
+        }
+        // Disjoint declarations need no witnesses. Only target expansion
+        // is best-effort: still walk every claimed root for its I/O errors.
+        let may_overlap = claims.may_overlap();
+        let mut modules = BTreeSet::new();
+        for library in &libraries {
+            if may_overlap {
+                modules.extend(sources.target_modules(&config, &dir, &library.name));
+            }
+            for root in library.claimed_roots() {
                 let folder = library.source.join(root.replace('.', "/"));
-                for file in crate::project::files(&folder, "lean")? {
+                let files = crate::project::files(&folder, "lean")?;
+                if !may_overlap {
+                    continue;
+                }
+                modules.insert(root.clone());
+                for file in files {
                     let Some(module) =
                         file.strip_prefix(&library.source)
                             .ok()
@@ -837,6 +865,65 @@ mod tests {
         let mut files = SOURCES.to_vec();
         files.push(("lakefile.toml", &fixed));
         check(&workspace(&files)).unwrap();
+    }
+
+    #[test]
+    fn an_exact_glob_can_conflict_with_an_implicit_subtree_without_files() {
+        let config = r#"name = "demo"
+[[lean_lib]]
+name = "A"
+[[lean_lib]]
+name = "Other"
+globs = ["A.B"]
+"#;
+        let message = check(&workspace(&[("lakefile.toml", config)]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.ends_with("A.B (package demo): A, Other"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn overlapping_strict_globs_need_a_shared_descendant() {
+        let config = r#"name = "demo"
+[[lean_lib]]
+name = "Outer"
+globs = ["A.+"]
+[[lean_lib]]
+name = "Inner"
+globs = ["A.B.+"]
+"#;
+        let dir = workspace(&[
+            ("lakefile.toml", config),
+            ("A/B.lean", ""),
+            ("A/BC/C.lean", ""),
+        ]);
+        check(&dir).unwrap();
+        fs::create_dir(dir.path().join("A/B")).unwrap();
+        fs::write(dir.path().join("A/B/C.lean"), "").unwrap();
+        let message = check(&dir).unwrap_err().to_string();
+        assert!(message.contains("1 module(s)"), "{message}");
+        assert!(
+            message.ends_with("A.B.C (package demo): Outer, Inner"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn disjoint_libraries_still_report_claimed_root_errors() {
+        let config = r#"name = "demo"
+[[lean_lib]]
+name = "First"
+[[lean_lib]]
+name = "Second"
+"#;
+        let dir = workspace(&[("lakefile.toml", config), ("Second", "not a directory")]);
+        let error = check(&dir).unwrap_err();
+        assert!(matches!(error, Error::Io { operation, source }
+            if operation == format!("read {}", dir.path().join("Second").display())
+                && source.kind() == io::ErrorKind::NotADirectory));
     }
 
     #[test]
