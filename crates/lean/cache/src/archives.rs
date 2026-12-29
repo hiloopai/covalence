@@ -153,7 +153,10 @@ pub(crate) fn expand(
         }
     }
     let archives: Vec<_> = inputs.keys().copied().collect();
-    let descriptors = storage::parallel_with(storage::ARCHIVE_WORKERS, &archives, |_, name| {
+    // These archives are already on disk. Use the regular worker limit, not
+    // the wider download pool: each worker holds a decoded module while
+    // installing its files into the same directory.
+    let descriptors = storage::parallel(&archives, |_, name| {
         let path = artifacts.join(name);
         let bytes = fs::read(&path).operation(format!("read {}", path.display()))?;
         place(artifacts, &bytes, name, &inputs[name])
@@ -449,6 +452,32 @@ mod tests {
         // A warm cache: the same restore again succeeds and writes nothing.
         assert_eq!(install(&blobs, artifacts.path(), &entries).unwrap(), rows);
         assert_eq!(listing(artifacts.path()), first);
+    }
+
+    #[test]
+    fn local_expansion_checks_later_archives_even_when_their_files_are_warm() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let mut rows = BTreeMap::new();
+        // Different inputs, all producing the same files.
+        let last = storage::WORKERS as u64;
+        for input in 0..=last {
+            let name = format!("{input:016x}.ltar");
+            fs::write(artifacts.path().join(&name), retained_fixture(input)).unwrap();
+            rows.insert(format!("{input:016x}"), format!("\"{name}\""));
+        }
+        let expanded = expand(artifacts.path(), &rows).unwrap();
+        assert!(expanded.keys().eq(rows.keys()));
+
+        let path = artifacts.path().join(format!("{last:016x}.ltar"));
+        let mut damaged = retained_fixture(last);
+        damaged.pop();
+        fs::write(&path, damaged).unwrap();
+        assert!(matches!(
+            expand(artifacts.path(), &rows),
+            Err(Error::Archive { .. })
+        ));
+        fs::write(path, retained_fixture(last)).unwrap();
+        assert_eq!(expand(artifacts.path(), &rows).unwrap(), expanded);
     }
 
     #[test]
