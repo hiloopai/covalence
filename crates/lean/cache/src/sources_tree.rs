@@ -17,11 +17,12 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use covalence_cas_kv::KvCas;
@@ -35,7 +36,7 @@ use crate::{
     error::{Error, IoResult, Result, invalid},
     mapping,
     project::Project,
-    storage::{WORKERS, parallel},
+    storage::{POOL_DIR, WORKERS, parallel, parallel_with},
 };
 
 /// Sample size for delta hints and threshold for pipelining uploads.
@@ -519,20 +520,67 @@ fn missing<'a>(
     cas: &KvCas,
     by_object: &[(&'a str, Cid)],
     held: &BTreeSet<Cid>,
-) -> Result<Vec<&'a str>> {
+) -> Result<(Vec<&'a str>, usize)> {
     let fresh = by_object
         .iter()
         .filter(|(_, cid)| !held.contains(cid))
         .collect::<Vec<_>>();
-    let present = parallel(&fresh, |_, (_, cid)| {
-        cas.has(cid).map_err(cas_error("inspect source blob"))
-    })?;
-    Ok(fresh
+    let probe = |cid: &Cid| cas.has(cid).map_err(cas_error("inspect source blob"));
+    // Time actual HEADs, not thread startup or the slowest response. Only
+    // widen a large bucket batch if most probes across four waves are slow.
+    let mut width = WORKERS;
+    let local = std::env::var_os(POOL_DIR).is_some_and(|path| !path.is_empty());
+    let mut sample = Vec::new();
+    if fresh.len() > BATCH && !local {
+        sample = parallel(&fresh[..4 * WORKERS], |_, (_, cid)| {
+            let start = Instant::now();
+            let found = probe(cid)?;
+            Ok((found, start.elapsed() >= Duration::from_millis(4)))
+        })?;
+        if sample.iter().filter(|(_, slow)| *slow).count() >= 3 * WORKERS {
+            width = BUCKET_WORKERS;
+        }
+    }
+    let rest = parallel_with(width, &fresh[sample.len()..], |_, (_, cid)| probe(cid))?;
+    let missing = fresh
         .into_iter()
-        .zip(present)
+        .zip(sample.into_iter().map(|(found, _)| found).chain(rest))
         .filter(|(_, present)| !present)
         .map(|((object, _), _)| *object)
-        .collect())
+        .collect();
+    Ok((missing, width))
+}
+
+// Reserve one of the bucket's sixteen 16 MiB shares for all small PUTs
+// together. Each larger upload may need two full 8 MiB parts. Take its
+// slot before enqueueing so the wider pool cannot retain more large blobs.
+const BUCKET_WORKERS: usize = 64;
+const SMALL_BYTES: usize = 16 * 1024 * 1024 / BUCKET_WORKERS;
+
+#[derive(Default)]
+struct LargeBlobs {
+    busy: Mutex<usize>,
+    ready: Condvar,
+}
+
+struct LargeSlot<'a>(&'a LargeBlobs);
+
+impl LargeBlobs {
+    fn acquire(&self) -> LargeSlot<'_> {
+        let mut busy = self
+            .ready
+            .wait_while(self.busy.lock().unwrap(), |n| *n >= WORKERS - 1)
+            .unwrap();
+        *busy += 1;
+        LargeSlot(self)
+    }
+}
+
+impl Drop for LargeSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() -= 1;
+        self.0.ready.notify_one();
+    }
 }
 
 fn put_blob(cas: &KvCas, cid: Cid, data: Bytes) -> Result<()> {
@@ -551,6 +599,7 @@ fn upload(
     cas: &KvCas,
     by_object: &HashMap<&str, Cid>,
     missing: &[&str],
+    width: usize,
 ) -> Result<()> {
     if missing.len() <= BATCH {
         let mut batch = Vec::with_capacity(missing.len());
@@ -562,16 +611,19 @@ fn upload(
         return Ok(());
     }
 
-    // Overlap Git with a single pool of PUT workers. Backpressure bounds
-    // live blobs to two queued per worker plus one per reader and worker.
+    // Keep the queue at its original capacity even for a slow bucket.
+    let large = LargeBlobs::default();
     thread::scope(|scope| {
         let (send, recv) = mpsc::sync_channel(2 * WORKERS);
+        let large = &large;
         let readers = thread::Builder::new()
             .spawn_scoped(scope, move || {
                 read_groups(root, missing, |git, group| {
                     let result = read_objects(git, group, |i, data| {
                         let cid = by_object[group[i]];
-                        send.send(Ok((cid, Bytes::from(data))))
+                        let slot =
+                            (width > WORKERS && data.len() > SMALL_BYTES).then(|| large.acquire());
+                        send.send(Ok((cid, Bytes::from(data), slot)))
                             .map_err(|_| invalid("source upload stopped"))
                     });
                     // Report a bad Git reply immediately, without waiting for
@@ -588,7 +640,7 @@ fn upload(
         // senders even when the queue is full. Never lock it during a PUT.
         let queue = Mutex::new(recv);
         let stopped = AtomicBool::new(false);
-        let writes = parallel(&[(); WORKERS], move |_, _| {
+        let writes = parallel_with(width, &vec![(); width], move |_, _| {
             loop {
                 let job = {
                     let receiver = queue.lock().unwrap();
@@ -600,7 +652,7 @@ fn upload(
                     };
                     job
                 };
-                if let Err(error) = job.and_then(|(cid, data)| put_blob(cas, cid, data)) {
+                if let Err(error) = job.and_then(|(cid, data, _slot)| put_blob(cas, cid, data)) {
                     stopped.store(true, Ordering::Relaxed);
                     return Err(error);
                 }
@@ -692,10 +744,10 @@ pub(crate) fn publish(
         Some(tree) => tree_cids(&cas, &tree)?,
         None => BTreeSet::new(),
     };
-    let missing = missing(&cas, &by_object, &held)?;
+    let (missing, width) = missing(&cas, &by_object, &held)?;
     drop(held);
     let by_object = by_object.into_iter().collect::<HashMap<_, _>>();
-    upload(&project.root, &cas, &by_object, &missing)?;
+    upload(&project.root, &cas, &by_object, &missing, width)?;
     let (tree_bytes, tree_cid) = encode_tree(&entries, &by_object)?;
     Put::<Cid>::put(&cas, tree_bytes.into()).map_err(cas_error("upload tree"))?;
     let (record_bytes, record_cid) = encode_record(tree_cid, targets)?;
@@ -874,6 +926,55 @@ mod tests {
     }
 
     #[test]
+    fn probes_keep_git_order_across_the_sample_and_skip_ancestor_cids() {
+        let cas = KvCas::new(covalence_kv_memory::MemoryKv::default().into_dyn());
+        let names = (0..2 * BATCH).map(|i| i.to_string()).collect::<Vec<_>>();
+        let mut objects = Vec::new();
+        let mut held = BTreeSet::new();
+        let mut expected = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let cid = Cid::from(covalence_lib_cid::Blake3::of(name.as_bytes()));
+            objects.push((name.as_str(), cid));
+            match i % 3 {
+                // Absent from this CAS: probing one would incorrectly add it.
+                0 => {
+                    held.insert(cid);
+                }
+                1 => {
+                    Put::<Cid>::put(&cas, Bytes::copy_from_slice(name.as_bytes())).unwrap();
+                }
+                _ => expected.push(name.as_str()),
+            }
+        }
+        assert_eq!(missing(&cas, &objects, &held).unwrap().0, expected);
+    }
+
+    #[test]
+    fn wide_upload_releases_large_slots_on_failure_and_rechecks_every_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        let large = vec![42; SMALL_BYTES + 1];
+        std::fs::write(root.join("large"), &large).unwrap();
+        std::fs::write(root.join("small"), b"small").unwrap();
+        git(root, &["add", "."]);
+        let a = git(root, &["rev-parse", ":large"]);
+        let b = git(root, &["rev-parse", ":small"]);
+        let big = Cid::from(covalence_lib_cid::Blake3::of(&large));
+        let small = Cid::from(covalence_lib_cid::Blake3::of(b"small"));
+        let cas = KvCas::new(covalence_kv_memory::MemoryKv::default().into_dyn());
+        let mut ids = vec![a.as_str(); 2 * WORKERS];
+        ids.extend(std::iter::repeat_n(b.as_str(), BATCH));
+        let mut snapshot = HashMap::from([(a.as_str(), small), (b.as_str(), small)]);
+        let err = upload(root, &cas, &snapshot, &ids, BUCKET_WORKERS).unwrap_err();
+        assert!(err.to_string().contains("hashes to"));
+        snapshot.insert(a.as_str(), big);
+        upload(root, &cas, &snapshot, &ids, BUCKET_WORKERS).unwrap();
+        assert_eq!(&cas.get(&big).unwrap().unwrap()[..], &large);
+        assert_eq!(&cas.get(&small).unwrap().unwrap()[..], b"small");
+    }
+
+    #[test]
     fn an_upload_rechecks_the_snapshot_and_rejects_non_blobs() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -887,7 +988,7 @@ mod tests {
         let snapshot = HashMap::from([(id.as_str(), expected)]);
         for count in [1, BATCH + 1, 16_385] {
             let ids = vec![id.as_str(); count];
-            let err = upload(root, &cas, &snapshot, &ids).unwrap_err();
+            let err = upload(root, &cas, &snapshot, &ids, WORKERS).unwrap_err();
             assert!(err.to_string().contains("hashes to"));
             assert!(!cas.has(&expected).unwrap());
         }
@@ -907,10 +1008,10 @@ mod tests {
         let cas = KvCas::new(covalence_kv_memory::MemoryKv::default().into_dyn());
         let mut ids = vec![id.as_str(); 16_385];
         ids.push(&tree);
-        let err = upload(root, &cas, &snapshot, &ids).unwrap_err();
+        let err = upload(root, &cas, &snapshot, &ids, WORKERS).unwrap_err();
         assert!(err.to_string().contains(&tree));
         ids.pop();
-        upload(root, &cas, &snapshot, &ids).unwrap();
+        upload(root, &cas, &snapshot, &ids, WORKERS).unwrap();
         assert_eq!(&cas.get(&expected).unwrap().unwrap()[..], b"actual");
     }
 
