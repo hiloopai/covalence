@@ -303,6 +303,56 @@ fn rejects_bad_text() {
     assert!(matches!("b".parse::<Cid32>(), Err(Error::Malformed)));
 }
 
+#[test]
+fn only_one_spelling_per_binary_cid() {
+    // Exercise every possible number of unused bits in the final symbol.
+    for len in 0..5 {
+        let cid = Cid64::new(Format::SHA2_256, &[0; 4][..len]).unwrap();
+        let text = cid.to_string();
+        for (i, byte) in text.bytes().enumerate().skip(1) {
+            if byte.is_ascii_lowercase() {
+                let mut mixed = text.clone();
+                mixed[i..=i].make_ascii_uppercase();
+                assert!(
+                    matches!(mixed.parse::<Cid64>(), Err(Error::Text)),
+                    "{mixed}"
+                );
+            }
+        }
+        let bits = (text.len() - 1) * 5 - cid.to_bytes().len() * 8;
+        for extra in 1..1 << bits {
+            let mut alias = text.clone();
+            let last = alias.pop().unwrap();
+            let index = ALPHABET.find(last).unwrap() | extra;
+            alias.push(ALPHABET.as_bytes()[index] as char);
+            assert!(
+                matches!(alias.parse::<Cid64>(), Err(Error::Text)),
+                "{alias}"
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_text_check_preserves_binary_errors_and_rejects_normalization() {
+    let mixed = |bytes: &[u8]| text_of(bytes).replacen('a', "A", 1);
+    assert!(matches!(
+        mixed(&[1]).parse::<Cid32>(),
+        Err(Error::Malformed)
+    ));
+    assert!(matches!(
+        mixed(&Blake3::of(b"").to_bytes()).parse::<Sha256>(),
+        Err(Error::Unsupported { .. })
+    ));
+    // A tenth varint byte with bits beyond u64 can decode to the same
+    // version as a single byte. It must never provide another spelling.
+    let mut alias = vec![0x81];
+    alias.extend([0x80; 8]);
+    alias.push(2);
+    alias.extend_from_slice(&sample().to_bytes()[1..]);
+    assert!(text_of(&alias).parse::<Sha256>().is_err());
+}
+
 fn dasl() -> impl Strategy<Value = Cid<Bdasl>> {
     let codec = prop_oneof![Just(Codec::Raw), Just(Codec::Drisl)];
     let hash = prop_oneof![Just(HashFn::Sha256), Just(HashFn::Blake3)];

@@ -185,7 +185,6 @@ impl<S: CidFormat> Cid<S> {
         [S::header(&self.bytes), self.digest().as_ref()].concat()
     }
 
-    // Share the exact Display spelling with the parser's canonicality check.
     fn text<'a>(&self, buf: &'a mut [u8; MAX_TEXT]) -> &'a [u8] {
         let header = S::header(&self.bytes);
         let digest = self.digest().as_ref();
@@ -265,8 +264,22 @@ impl<S: CidFormat> FromStr for Cid<S> {
         let n = BASE32_NOPAD_NOCASE
             .decode_mut(body.as_bytes(), bytes)
             .map_err(|_| Error::Text)?;
-        let cid = Self::from_bytes(&bytes[..n])?;
-        ensure!(cid.text(&mut [0; MAX_TEXT]) == text.as_bytes(), TextSnafu);
+        let binary = &bytes[..n];
+        let cid = Self::from_bytes(binary)?;
+        // The decoder rejects padding and nonzero trailing bits. Its only
+        // spelling freedom is case. Check it after parsing so malformed and
+        // unsupported CIDs still report the binary error first.
+        // Reduce the whole body so the compiler can check bytes in parallel.
+        let uppercase = body
+            .bytes()
+            .fold(false, |seen, b| seen | b.is_ascii_uppercase());
+        ensure!(!uppercase, TextSnafu);
+        // Compare the canonical bytes directly instead of base32-encoding
+        // them again. In particular, never accept a normalized varint.
+        ensure!(
+            binary.strip_prefix(S::header(&cid.bytes)) == Some(cid.digest().as_ref()),
+            TextSnafu
+        );
         Ok(cid)
     }
 }
