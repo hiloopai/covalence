@@ -128,7 +128,7 @@ impl Entry {
         })
     }
 
-    // Both consumers must exhaust the iterator to check every artifact.
+    // All consumers must exhaust the iterator to check every artifact.
     fn decode(value: Value) -> Result<(String, impl Iterator<Item = Result<Artifact>>)> {
         let malformed = || invalid("malformed revision map entry");
         let Value::Map(mut fields) = value else {
@@ -328,6 +328,45 @@ pub(crate) fn install_plan(
         .collect::<HashSet<_>>()
         .len();
     Ok((changes.entries, count))
+}
+
+/// Plan a full install when the seed already placed some outputs. Visit
+/// every link in input and name order, including those in covered rows.
+/// Discard the caller's partial index if the walk fails.
+pub(crate) fn seeded_plan(
+    to: &LexiconTree,
+    seeded: &BTreeSet<String>,
+    mut on_link: impl FnMut(&str, Sha256),
+) -> Result<(BTreeMap<String, Entry>, usize, usize)> {
+    let mut entries = BTreeMap::new();
+    let mut changed = 0;
+    // Count distinct full names, not just the hashes used for downloads.
+    // Group by suffix so we don't keep one String allocation per artifact.
+    let mut names = BTreeMap::<String, HashSet<[u8; 16]>>::new();
+    for row in read_rows(to.scan())? {
+        let (input, value) = row?;
+        let (output, links) = Entry::decode(value)?;
+        let covered = seeded.contains(&input);
+        let mut artifacts = BTreeMap::new();
+        for link in links {
+            let (name, cid) = link?;
+            on_link(&name, cid);
+            let (hash, suffix) = name.split_at(16);
+            let hashes = match names.get_mut(suffix) {
+                Some(hashes) => hashes,
+                None => names.entry(suffix.to_owned()).or_default(),
+            };
+            hashes.insert(hash.as_bytes().try_into().expect("validated Lake hash"));
+            if !covered {
+                artifacts.insert(name, cid);
+            }
+        }
+        if !covered {
+            entries.insert(input, Entry { output, artifacts });
+        }
+        changed += 1;
+    }
+    Ok((entries, changed, names.values().map(HashSet::len).sum()))
 }
 
 /// The part of a transfer needed to publish a revision.
@@ -609,6 +648,46 @@ mod tests {
     }
 
     #[test]
+    fn seeded_plans_filter_only_placement_not_link_order_or_counts() {
+        let cas = MemoryCas::default().into_dyn();
+        let mut rows = inputs(3000);
+        // Repeated names, aliases of a single hash, and a row without links.
+        for (key, entry) in &mut rows {
+            for suffix in ["", ".ir", ".olean.private"] {
+                entry.artifacts.insert(
+                    format!("ffffffffffffffff{suffix}"),
+                    Sha256::of(key.as_bytes()),
+                );
+            }
+        }
+        rows.last_entry().unwrap().get_mut().artifacts.clear();
+        let map = build(cas, &rows).unwrap();
+        let (all, count) = install_plan(None, &map).unwrap();
+        assert_eq!(count, 3002);
+        for stride in [1, 3, 3001] {
+            let mut seeded: BTreeSet<_> = rows.keys().step_by(stride).cloned().collect();
+            seeded.insert("ffffffffffffffff".into());
+            let mut links = Vec::new();
+            let (pending, changed, names) = seeded_plan(&map, &seeded, |name, cid| {
+                links.push((name.to_owned(), cid));
+            })
+            .unwrap();
+            assert_eq!((changed, names), (all.len(), count));
+            assert!(
+                pending
+                    .iter()
+                    .eq(all.iter().filter(|(key, _)| !seeded.contains(*key)))
+            );
+            assert!(
+                links
+                    .iter()
+                    .map(|(k, v)| (k, v))
+                    .eq(all.values().flat_map(|row| &row.artifacts))
+            );
+        }
+    }
+
+    #[test]
     fn replay_preserves_descriptors_and_checks_even_the_last_link() {
         let cas = MemoryCas::default().into_dyn();
         let mut rows = inputs(300);
@@ -741,6 +820,7 @@ mod tests {
         let value = entry("0000000000000001.ir", b"valid").to_value();
         let bad = LexiconTree::build(cas, [(Bytes::from_static(b"not-a-key"), value)]).unwrap();
         assert!(outputs(&bad).is_err());
+        assert!(seeded_plan(&bad, &BTreeSet::new(), |_, _| {}).is_err());
         for base in [None, Some(&empty)] {
             assert!(install_plan(base, &bad).is_err());
             assert!(upload_plan(base, &bad).is_err());
@@ -789,6 +869,10 @@ mod tests {
             Err(Error::Map { .. })
         ));
         assert!(visited > 0 && visited < rows.len());
+        assert!(matches!(
+            seeded_plan(&broken, &BTreeSet::new(), |_, _| {}),
+            Err(Error::Map { .. })
+        ));
         assert!(empty.diff_iter(&broken).unwrap().next().unwrap().is_ok());
         for base in [None, Some(&empty)] {
             assert!(matches!(

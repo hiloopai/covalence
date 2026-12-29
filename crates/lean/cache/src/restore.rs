@@ -282,12 +282,22 @@ impl Session {
                     base = None;
                 }
             }
-            let (mut entries, new_artifacts) = pool::install_plan(base.as_ref(), &target)?;
+            let inputs = seeded.get(&package.name);
+            let (mut entries, changed, new_artifacts) =
+                if let (None, Some(inputs)) = (&base, inputs) {
+                    // With no base, both eager and lazy installs serve the entire
+                    // target. Index it before discarding covered rows. Keep the
+                    // scratch index private until the last link passes validation.
+                    let index = full.get_or_insert_default();
+                    pool::seeded_plan(&target, inputs, |name, cid| index.insert(name, cid))?
+                } else {
+                    let (entries, count) = pool::install_plan(base.as_ref(), &target)?;
+                    let changed = entries.len();
+                    (entries, changed, count)
+                };
             println!(
-                "Lake cache: {}: {} changed entries naming {} new artifacts, {nodes} map nodes fetched",
+                "Lake cache: {}: {changed} changed entries naming {new_artifacts} new artifacts, {nodes} map nodes fetched",
                 package.name,
-                entries.len(),
-                new_artifacts,
             );
             // An unchanged lazy target is already indexed, even when local
             // files were missing. A delta must serve the whole target too.
@@ -307,8 +317,10 @@ impl Session {
                     }
                 }
             }
-            // A seed already mapped these to their unpacked outputs.
-            if let Some(inputs) = seeded.get(&package.name) {
+            // Only a delta still contains rows already placed by the seed.
+            if base.is_some()
+                && let Some(inputs) = inputs
+            {
                 entries.retain(|input, _| !inputs.contains(input));
             }
             if !entries.is_empty() {
@@ -1626,15 +1638,42 @@ mod tests {
         ]);
         let bad = pool::build(local.nodes(), &rows).unwrap().root();
         let empty = pool::build(local.nodes(), &BTreeMap::new()).unwrap().root();
-        local
-            .set_installed(Installed::Mappings, "test", "demo", bad)
-            .unwrap();
         let kv = MemoryKv::default().into_dyn();
         let mut session = Session::new(&project, &kv, "test", local).unwrap();
         session
             .index
             .insert("0123456789abcdef.c", Sha256::of(b"previous"));
         let previous = encode(&session.index).unwrap();
+        // A seed covering even the bad row cannot hide a malformed target
+        // or publish the first row's CID before the walk finishes.
+        let seeded = Seeded::from([(package.name.clone(), rows.keys().cloned().collect())]);
+        for lazy in [true, false] {
+            let error = session
+                .install(
+                    &project,
+                    &[(package.clone(), true, bad)],
+                    lazy,
+                    &seeded,
+                    &BTreeMap::new(),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "malformed revision map entry");
+            assert_eq!(encode(&session.index).unwrap(), previous);
+            assert_eq!(
+                fs::read(session.directory.path().join("index.json")).unwrap(),
+                b"{}"
+            );
+            for level in [Installed::Mappings, Installed::Artifacts] {
+                assert_eq!(
+                    session.local.installed(level, "test", "demo").unwrap(),
+                    None
+                );
+            }
+        }
+        session
+            .local
+            .set_installed(Installed::Mappings, "test", "demo", bad)
+            .unwrap();
         // Check both a staged index and a base whose links are discarded.
         for target in [bad, empty] {
             let error = session
