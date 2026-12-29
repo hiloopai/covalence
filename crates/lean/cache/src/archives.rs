@@ -15,9 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, BufWriter, Seek, Write},
-    os::unix::fs::PermissionsExt,
+    fs, io,
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -200,30 +198,12 @@ pub(crate) fn install(
 /// Download directly to an unpublished, read-only file. A bucket install
 /// can have 64 of these in flight, each of unknown decoded size.
 fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<()> {
-    let staged = tempfile::Builder::new()
-        .prefix(".covalence-")
-        .permissions(fs::Permissions::from_mode(0o400))
-        .tempfile_in(artifacts)
-        .operation("stage Lake artifact")?;
-    let mut output = BufWriter::with_capacity(64 * 1024, staged);
-    let read = blobs.get_to(cid, &mut output);
-    // Don't flush an unchecked prefix on drop if decoding or SHA-256 fails.
-    let (mut staged, tail) = output.into_parts();
-    let len = read?.ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
-    let tail = tail.map_err(|_| Error::Worker)?;
-    staged.write_all(&tail).operation("write Lake artifact")?;
-
-    // Lake seeds its hash with the decoded length. For small artifacts all
-    // bytes are still here. Otherwise read the same descriptor through EOF.
-    if tail.len() as u64 == len {
-        crate::lake_hash::check(name, &tail)?;
-    } else {
-        drop(tail);
-        staged.rewind().operation("rewind Lake artifact")?;
-        let hash = crate::lake_hash::hash_file(staged.as_file_mut(), len, &mut io::sink())
-            .operation("read Lake artifact")?;
-        crate::lake_hash::expect(name, hash)?;
-    }
+    // Share the demand readers' bounded buffers rather than rereading every
+    // artifact larger than 64 KiB from disk once its decoded length is known.
+    let staged = crate::outputs::stage_download(artifacts, name, 64 * 1024, true, |output| {
+        blobs.get_to(cid, output)
+    })?
+    .ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
     if let Err(error) = staged.persist_noclobber(artifacts.join(name))
         && error.error.kind() != io::ErrorKind::AlreadyExists
     {
@@ -768,7 +748,14 @@ mod tests {
     }
 
     #[test]
-    fn a_spilled_download_checks_the_last_byte_and_the_end_of_the_stream() {
+    fn buffered_and_spilled_downloads_check_the_last_byte_and_end_of_stream() {
+        // Overflow the small writer, then overflow the shared scratch too.
+        for len in [200_001, 2 * 1024 * 1024 + 200_001] {
+            check_download(len);
+        }
+    }
+
+    fn check_download(len: usize) {
         let pool = tempfile::tempdir().unwrap();
         let artifacts = tempfile::tempdir().unwrap();
         let dir = artifacts.path();
@@ -776,7 +763,7 @@ mod tests {
             storage::directory_pool(pool.path().to_owned()),
             "lake/test/cas",
         );
-        let mut bytes = vec![7; 200_001];
+        let mut bytes: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
         let cid = Sha256::of(&bytes);
         let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
         let source = tempfile::NamedTempFile::new().unwrap();

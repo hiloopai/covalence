@@ -679,29 +679,36 @@ fn store_error(
     }
 }
 
-// Eight 2 MiB buffers for the whole process, not one per socket reader.
+// Eight 2 MiB buffers for the whole process, not one per transfer.
 // Borrow only when decoded bytes overflow the small writer, never while
 // waiting for the first response. A busy pool just means spilling as usual.
 const SCRATCH_BYTES: usize = 2 * 1024 * 1024;
 const SCRATCH_SLOTS: usize = 8;
-static SCRATCH: LazyLock<Mutex<Vec<Vec<u8>>>> =
-    LazyLock::new(|| Mutex::new(vec![Vec::new(); SCRATCH_SLOTS]));
+type Buffers = Mutex<Vec<Vec<u8>>>;
+static SCRATCH: LazyLock<Buffers> = LazyLock::new(buffers);
 
-struct Scratch(Vec<u8>);
+fn buffers() -> Buffers {
+    Mutex::new(vec![Vec::new(); SCRATCH_SLOTS])
+}
 
-impl Scratch {
-    fn take() -> Option<Self> {
-        let mut bytes = SCRATCH.lock().ok()?.pop()?;
+struct Scratch<'a> {
+    bytes: Vec<u8>,
+    pool: &'a Buffers,
+}
+
+impl<'a> Scratch<'a> {
+    fn take(pool: &'a Buffers) -> Option<Self> {
+        let mut bytes = pool.lock().ok()?.pop()?;
         bytes.reserve_exact(SCRATCH_BYTES);
-        Some(Self(bytes))
+        Some(Self { bytes, pool })
     }
 }
 
-impl Drop for Scratch {
+impl Drop for Scratch<'_> {
     fn drop(&mut self) {
-        if let Ok(mut idle) = SCRATCH.lock() {
-            self.0.clear();
-            idle.push(std::mem::take(&mut self.0));
+        if let Ok(mut idle) = self.pool.lock() {
+            self.bytes.clear();
+            idle.push(std::mem::take(&mut self.bytes));
         }
     }
 }
@@ -710,30 +717,30 @@ impl Drop for Scratch {
 // unlink a temporary file in the same directory for every empty-handed GET.
 struct ArtifactFile<'a> {
     dir: &'a Path,
-    batch: bool,
-    scratch: Option<Scratch>,
+    pool: Option<&'a Buffers>,
+    scratch: Option<Scratch<'a>>,
     file: Option<tempfile::NamedTempFile>,
 }
 
 impl ArtifactFile<'_> {
-    fn create(&self) -> std::io::Result<tempfile::NamedTempFile> {
+    fn create(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         // Only the creating descriptor can write. No stat/chmod pair.
         tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
-            .tempfile_in(self.dir)
+            .tempfile_in(dir)
     }
 
     fn file(&mut self) -> std::io::Result<&mut tempfile::NamedTempFile> {
         Ok(match self.file {
             Some(ref mut file) => file,
-            None => self.file.insert(self.create()?),
+            None => self.file.insert(Self::create(self.dir)?),
         })
     }
 
     fn drain(&mut self) -> std::io::Result<()> {
         if let Some(mut scratch) = self.scratch.take() {
-            self.file()?.write_all(&scratch.0)?;
-            scratch.0.clear();
+            self.file()?.write_all(&scratch.bytes)?;
+            scratch.bytes.clear();
             self.scratch = Some(scratch);
         }
         Ok(())
@@ -743,7 +750,10 @@ impl ArtifactFile<'_> {
         // Lake seeds its hash with the decoded length, known only after
         // the CAS reader has finished checking the digest. Read only the
         // spilled part back, then include both unflushed buffers in order.
-        let buffered = self.scratch.as_ref().map_or(&[][..], |s| s.0.as_slice());
+        let buffered = self
+            .scratch
+            .as_ref()
+            .map_or(&[][..], |s| s.bytes.as_slice());
         let mut file = if let Some(mut file) = self.file.take() {
             file.rewind().operation("rewind staged artifact")?;
             let bytes = file.as_file_mut().chain(buffered).chain(tail);
@@ -756,7 +766,7 @@ impl ArtifactFile<'_> {
             hash.update(buffered);
             hash.update(tail);
             crate::lake_hash::expect(name, hash.finish())?;
-            self.create().operation("stage artifact")?
+            Self::create(self.dir).operation("stage artifact")?
         };
         file.write_all(buffered)
             .operation("write staged artifact")?;
@@ -767,19 +777,19 @@ impl ArtifactFile<'_> {
 
 impl Write for ArtifactFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.batch && self.scratch.is_none() && self.file.is_none() {
-            self.scratch = Scratch::take();
+        if self.scratch.is_none() && self.file.is_none() {
+            self.scratch = self.pool.and_then(Scratch::take);
         }
         if self
             .scratch
             .as_ref()
-            .is_some_and(|s| s.0.len() == SCRATCH_BYTES)
+            .is_some_and(|s| s.bytes.len() == SCRATCH_BYTES)
         {
             self.drain()?;
         }
         if let Some(scratch) = &mut self.scratch {
-            let n = bytes.len().min(SCRATCH_BYTES - scratch.0.len());
-            scratch.0.extend_from_slice(&bytes[..n]);
+            let n = bytes.len().min(SCRATCH_BYTES - scratch.bytes.len());
+            scratch.bytes.extend_from_slice(&bytes[..n]);
             return Ok(n);
         }
         self.file()?.write(bytes)
@@ -792,6 +802,32 @@ impl Write for ArtifactFile<'_> {
             None => Ok(()),
         }
     }
+}
+
+/// Stage one CAS-checked download and verify its Lake name before publication.
+/// Long-lived readers can share extra scratch; one-shot readers skip it.
+pub(crate) fn stage_download(
+    dir: &Path,
+    name: &str,
+    capacity: usize,
+    reuse: bool,
+    read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>>,
+) -> Result<Option<tempfile::NamedTempFile>> {
+    let staging = ArtifactFile {
+        dir,
+        pool: if reuse { Some(&SCRATCH) } else { None },
+        scratch: None,
+        file: None,
+    };
+    let mut output = BufWriter::with_capacity(capacity, staging);
+    let read = read(&mut output);
+    // Don't flush an unchecked prefix on drop after a failed read.
+    let (staging, tail) = output.into_parts();
+    let Some(len) = read? else {
+        return Ok(None);
+    };
+    let tail = tail.map_err(|_| Error::Worker)?;
+    staging.finish(name, len, &tail).map(Some)
 }
 
 /// Immutable state shared by the readers of one output. Only the request
@@ -822,30 +858,22 @@ impl Staging {
         let cid: Sha256 = cid
             .parse()
             .map_err(|_| invalid(format!("output {} names an invalid CID", self.key)))?;
-        let staging = ArtifactFile {
-            dir: &self.artifacts,
-            batch: batch.is_some(),
-            scratch: None,
-            file: None,
-        };
         if let Some(bytes) = self.archives.get(name) {
             crate::lake_hash::check(name, bytes)?;
-            let mut pending = staging.create().operation("stage artifact")?;
+            let mut pending = ArtifactFile::create(&self.artifacts).operation("stage artifact")?;
             pending
                 .write_all(bytes)
                 .operation("stage checked archive")?;
             return Ok(Some(pending));
         }
 
-        let mut output = BufWriter::with_capacity(16 * 1024, staging);
-        let read = crate::demand::body(|| self.blobs.read_to(&cid, &mut output, batch));
-        // Don't flush an unchecked prefix on drop after a failed read.
-        let (staging, tail) = output.into_parts();
-        let Some(len) = read? else {
-            return Ok(None);
-        };
-        let tail = tail.map_err(|_| Error::Worker)?;
-        staging.finish(name, len, &tail).map(Some)
+        stage_download(
+            &self.artifacts,
+            name,
+            16 * 1024,
+            batch.is_some(),
+            |output| crate::demand::body(|| self.blobs.read_to(&cid, output, batch)),
+        )
     }
 }
 
@@ -1989,9 +2017,11 @@ mod tests {
     #[test]
     fn socket_scratch_checks_prefix_and_tail_even_when_full_or_spilled() {
         let dir = tempfile::tempdir().unwrap();
+        // Concurrent eager installs can occupy all the process-wide slots.
+        let pool = buffers();
         let start = || ArtifactFile {
             dir: dir.path(),
-            batch: true,
+            pool: Some(&pool),
             scratch: None,
             file: None,
         };
@@ -2042,6 +2072,9 @@ mod tests {
         assert_eq!(fs::read(file.path()).unwrap(), bytes);
         drop(file);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let idle = pool.lock().unwrap();
+        assert_eq!(idle.len(), SCRATCH_SLOTS);
+        assert!(idle.iter().all(Vec::is_empty));
     }
 
     #[test]
