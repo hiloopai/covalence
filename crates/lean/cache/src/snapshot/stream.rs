@@ -213,7 +213,7 @@ impl Names {
                     names.push('\0');
                 }
                 if retain {
-                    records.insert(key.to_owned(), Record::from_output(record.output()?)?);
+                    records.insert(key.to_owned(), Record::spilled(&bytes[..len]));
                 }
                 Ok(((), len))
             })

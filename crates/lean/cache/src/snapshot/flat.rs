@@ -79,9 +79,27 @@ impl Borrow<str> for Key<'_> {
 
 type Object<'a> = FlatMap<Key<'a>, Field<'a>>;
 
-#[derive(Deserialize, Serialize)]
-#[serde(crate = "covalence_lib_serde::serde", transparent)]
-pub(super) struct Record<'a>(#[serde(borrow)] Object<'a>);
+// A spilled record outlives the sliding window. Keep its checked wire bytes
+// instead of rebuilding an owned tree that a local record hit never uses.
+pub(super) struct Record<'a>(Contents<'a>);
+
+enum Contents<'a> {
+    Parsed(Object<'a>),
+    Spilled(Box<[u8]>),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Record<'a> {
+    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        Object::deserialize(reader).map(|fields| Self(Contents::Parsed(fields)))
+    }
+}
+
+impl Serialize for Record<'_> {
+    fn serialize<S: Serializer>(&self, writer: S) -> Result<S::Ok, S::Error> {
+        self.with_fields(|fields| fields.serialize(writer))
+            .map_err(ser::Error::custom)?
+    }
+}
 
 // Let serde_json parse the tokens and enforce its normal nesting limit.
 // Unlike Value, keep strings borrowed at every depth. Splitting borrowed
@@ -180,6 +198,19 @@ fn record_error(source: serde_json::Error) -> Error {
 }
 
 impl Record<'_> {
+    // Copy one complete canonical record only after the stream reader has
+    // checked service, nesting, and every name, just as for skipped records.
+    pub(super) fn spilled(bytes: &[u8]) -> Record<'static> {
+        Record(Contents::Spilled(bytes.into()))
+    }
+
+    fn with_fields<T>(&self, visit: impl FnOnce(&Object) -> T) -> Result<T, serde_json::Error> {
+        match &self.0 {
+            Contents::Parsed(fields) => Ok(visit(fields)),
+            Contents::Spilled(bytes) => Ok(visit(&serde_json::from_slice(bytes)?)),
+        }
+    }
+
     pub(super) fn from_output(mut record: Value) -> CacheResult<Self> {
         // Feature unification can enable serde_json's preserve_order.
         record.sort_all_objects();
@@ -198,21 +229,37 @@ impl Record<'_> {
                 _ => true,
             }
         }
-        self.0.entries().iter().all(|(_, v)| check(v, 5))
+        self.with_fields(|fields| fields.entries().iter().all(|(_, v)| check(v, 5)))
+            .unwrap_or(false)
     }
 
     pub(super) fn local(&self) -> bool {
-        matches!(self.0.get("service"), None | Some(Field::Null))
+        self.with_fields(|fields| matches!(fields.get("service"), None | Some(Field::Null)))
+            .unwrap_or(false)
     }
 
     pub(super) fn names(&self) -> CacheResult<impl Iterator<Item = Cow<'_, str>>> {
-        let data = self
-            .0
-            .get("data")
-            .ok_or_else(|| invalid("snapshot record lacks data"))?;
-        let mut names = mapping::Names::default();
-        data.collect(&mut names)?;
-        Ok(names.into_files())
+        fn collect<'a>(fields: &'a Object) -> CacheResult<mapping::Names<'a>> {
+            let data = fields
+                .get("data")
+                .ok_or_else(|| invalid("snapshot record lacks data"))?;
+            let mut names = mapping::Names::default();
+            data.collect(&mut names)?;
+            Ok(names)
+        }
+        // The transient tree of a spilled record cannot lend its strings to
+        // the installer. Keep the borrowed path for in-memory roots.
+        let files: Vec<_> = match &self.0 {
+            Contents::Parsed(fields) => collect(fields)?.into_files().collect(),
+            Contents::Spilled(bytes) => {
+                let fields = serde_json::from_slice(bytes).map_err(record_error)?;
+                collect(&fields)?
+                    .into_files()
+                    .map(|name| Cow::Owned(name.into_owned()))
+                    .collect()
+            }
+        };
+        Ok(files.into_iter())
     }
 
     // Only the installer needs an owned JSON record.
@@ -231,7 +278,10 @@ mod tests {
     fn record_borrows_keys_and_nested_names_but_decodes_escapes() {
         let bytes = br#"{"data":{"a\nb":["0123456789abcdef.olean",1]},"extra":["a\tb",-2,1.25]}"#;
         let record: Record = serde_json::from_slice(bytes).unwrap();
-        let (Key(Cow::Borrowed(key)), _) = &record.0.entries()[0] else {
+        let Contents::Parsed(fields) = &record.0 else {
+            panic!("expected parsed record")
+        };
+        let (Key(Cow::Borrowed(key)), _) = &fields.entries()[0] else {
             panic!("copied unescaped record key");
         };
         let files = record.names().unwrap().collect::<Vec<_>>();
@@ -251,6 +301,25 @@ mod tests {
             encode(&Record::from_output(output).unwrap()).unwrap(),
             bytes
         );
+    }
+
+    #[test]
+    fn spilled_record_survives_window_reuse_with_the_same_names_and_fields() {
+        let mut window = encode(&json!({
+            "data": {"a\nb": ["0000000000000001.first", 1, u64::MAX], "extra": null},
+            "meta": ["λ\t", {"n": -1.25}], "service": null
+        }))
+        .unwrap();
+        let expected = window.clone();
+        let stored = Record::spilled(&window);
+        window.fill(0);
+        assert!(stored.local() && stored.within_depth());
+        assert_eq!(
+            stored.names().unwrap().collect::<Vec<_>>(),
+            ["0000000000000001.first", "ffffffffffffffff.art"]
+        );
+        assert_eq!(encode(&stored).unwrap(), expected);
+        assert_eq!(encode(&stored.output().unwrap()).unwrap(), expected);
     }
 
     #[test]
