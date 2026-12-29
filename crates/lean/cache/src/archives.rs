@@ -16,6 +16,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, BufWriter, Seek, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     time::Instant,
 };
@@ -153,7 +155,7 @@ pub(crate) fn install(
         Job::Archive(cid) => unpack_one(blobs, artifacts, cid, &inputs[cid]).map(Some),
         Job::File(name, cid) => {
             if job.needs_transfer(&directory) {
-                fetch(blobs, &artifacts.join(name), cid)?;
+                fetch(blobs, artifacts, name, cid)?;
             }
             Ok(None)
         }
@@ -188,13 +190,39 @@ pub(crate) fn install(
         .collect())
 }
 
-/// Downloads a missing artifact and publishes it unless another writer won.
-fn fetch(blobs: &Blobs, path: &Path, cid: &Sha256) -> Result<()> {
-    let mut bytes = Vec::new();
-    blobs
-        .get_to(cid, &mut bytes)?
-        .ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
-    save_missing(path, &bytes)
+/// Download directly to an unpublished, read-only file. A bucket install
+/// can have 64 of these in flight, each of unknown decoded size.
+fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<()> {
+    let staged = tempfile::Builder::new()
+        .prefix(".covalence-")
+        .permissions(fs::Permissions::from_mode(0o400))
+        .tempfile_in(artifacts)
+        .operation("stage Lake artifact")?;
+    let mut output = BufWriter::with_capacity(64 * 1024, staged);
+    let read = blobs.get_to(cid, &mut output);
+    // Don't flush an unchecked prefix on drop if decoding or SHA-256 fails.
+    let (mut staged, tail) = output.into_parts();
+    let len = read?.ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
+    let tail = tail.map_err(|_| Error::Worker)?;
+    staged.write_all(&tail).operation("write Lake artifact")?;
+
+    // Lake seeds its hash with the decoded length. For small artifacts all
+    // bytes are still here. Otherwise read the same descriptor through EOF.
+    if tail.len() as u64 == len {
+        crate::lake_hash::check(name, &tail)?;
+    } else {
+        drop(tail);
+        staged.rewind().operation("rewind Lake artifact")?;
+        let hash = crate::lake_hash::hash_file(staged.as_file_mut(), len, &mut io::sink())
+            .operation("read Lake artifact")?;
+        crate::lake_hash::expect(name, hash)?;
+    }
+    if let Err(error) = staged.persist_noclobber(artifacts.join(name))
+        && error.error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error.error).operation("save Lake artifact");
+    }
+    Ok(())
 }
 
 /// Writes an archive's files and returns the outputs its trace names.
@@ -356,8 +384,7 @@ pub(crate) fn validate_input(bytes: &[u8], name: &str, input: &str) -> Result<()
     Ok(())
 }
 
-/// Check and publish an artifact after a miss. A second probe after a
-/// download can't exclude a race; the create-only commit keeps the winner.
+/// Check and publish an unpacked file unless another writer won.
 fn save_missing(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path
         .file_name()
@@ -619,6 +646,51 @@ mod tests {
         let retry = transfer_jobs(&directory, jobs.clone()).unwrap();
         let missing = |job: &&Job<'_>| job.needs_transfer(&directory);
         assert!(retry.iter().filter(missing).eq(jobs.iter().filter(missing)));
+    }
+
+    #[test]
+    fn a_spilled_download_checks_the_last_byte_and_the_end_of_the_stream() {
+        let pool = tempfile::tempdir().unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        let dir = artifacts.path();
+        let blobs = Blobs::new(
+            storage::directory_pool(pool.path().to_owned()),
+            "lake/test/cas",
+        );
+        let mut bytes = vec![7; 200_001];
+        let cid = Sha256::of(&bytes);
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let source = tempfile::NamedTempFile::new().unwrap();
+        fs::write(source.path(), &bytes).unwrap();
+        blobs.put_file(&cid, source.path()).unwrap();
+        let (key, frame) = storage::files(pool.path()).into_iter().next().unwrap();
+        let object = pool.path().join(key);
+
+        // The Lake name matches the corrupted bytes, but the CID does not.
+        *bytes.last_mut().unwrap() ^= 1;
+        let wrong = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        fs::write(&object, zstd::encode_all(&bytes[..], 1).unwrap()).unwrap();
+        let err = fetch(&blobs, dir, &wrong, &cid).unwrap_err();
+        assert!(err.to_string().contains("failed its hash check"));
+        // Both hashes match, but the next frame is incomplete.
+        fs::write(&object, [&frame[..], &frame[..4]].concat()).unwrap();
+        assert!(fetch(&blobs, dir, &name, &cid).is_err());
+        fs::write(&object, frame).unwrap();
+        let err = fetch(&blobs, dir, &wrong, &cid).unwrap_err();
+        assert!(err.to_string().contains("Lake hash"));
+        assert!(listing(dir).is_empty());
+
+        fetch(&blobs, dir, &name, &cid).unwrap();
+        let path = dir.join(&name);
+        let winner = fs::File::open(&path).unwrap();
+        fetch(&blobs, dir, &name, &cid).unwrap();
+        assert_eq!(
+            winner.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+        assert_eq!(fs::read(&path).unwrap(), fs::read(source.path()).unwrap());
+        assert!(path.metadata().unwrap().permissions().readonly());
+        assert_eq!(listing(dir).len(), 1);
     }
 
     #[test]
