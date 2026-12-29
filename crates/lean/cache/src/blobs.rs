@@ -219,16 +219,17 @@ impl Blobs {
     #[cfg(test)]
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
         let len = path.metadata().operation("measure Lake artifact")?.len();
-        self.put_file_of_len(cid, path, len)
+        self.put_file_of_len(cid, path, len).map(drop)
     }
 
     /// Upload exactly the planned length. The store checks length, EOF and
     /// CID before sending the frame, even if the file changed after planning.
-    pub fn put_file_of_len(&self, cid: &Sha256, path: &Path, len: u64) -> Result<()> {
+    /// Return whether the conditional write created a new block.
+    pub fn put_file_of_len(&self, cid: &Sha256, path: &Path, len: u64) -> Result<bool> {
         let file = File::open(path).operation(format!("open {}", path.display()))?;
         with_artifact_reader(file, len, |reader| {
             self.store
-                .put_stream(cid, reader, len)
+                .put_new_stream(cid, reader, len)
                 .map_err(artifact_error(cid))
         })
     }
@@ -377,8 +378,16 @@ mod tests {
         let prefix = Sha256::of(&bytes[..262_144]);
         assert!(blobs.put_file_of_len(&prefix, &path, 262_144).is_err());
         assert!(!blobs.has(&prefix).unwrap());
-        blobs.put_file_of_len(&cid, &path, 262_145).unwrap();
+        assert!(blobs.put_file_of_len(&cid, &path, 262_145).unwrap());
+        assert!(!blobs.put_file_of_len(&cid, &path, 262_145).unwrap());
         assert!(blobs.put_file_of_len(&cid, &path, 262_144).is_err());
+        let mut corrupt = bytes.clone();
+        corrupt[262_144] ^= 1;
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(blobs.put_file_of_len(&cid, &path, 262_145).is_err());
+        let mut held = Vec::new();
+        assert_eq!(blobs.get_to(&cid, &mut held).unwrap(), Some(262_145));
+        assert_eq!(held, bytes);
     }
 
     #[test]

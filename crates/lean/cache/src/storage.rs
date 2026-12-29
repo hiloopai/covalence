@@ -587,22 +587,131 @@ const LARGE_UPLOADS: usize = WORKERS - 1;
 const BUCKET_UPLOADS: usize = 48;
 const SMALL_BYTES: u64 = 256 * 1024;
 
+struct Upload {
+    path: PathBuf,
+    cid: Sha256,
+    bytes: u64,
+    probed: bool,
+}
+
+enum Probe {
+    Hit,
+    Miss,
+    Direct(u64),
+}
+
+// Different Lake names can refer to the same block. Probe every such
+// name before writing so our own creates cannot change the miss count.
+fn shared_blocks(wanted: &[(String, Sha256)]) -> HashSet<&Sha256> {
+    let mut seen = HashSet::with_capacity(wanted.len());
+    wanted
+        .iter()
+        .filter_map(|(_, cid)| (!seen.insert(cid)).then_some(cid))
+        .collect()
+}
+
+fn plan_uploads(
+    has: impl Fn(&Sha256) -> Result<bool> + Sync,
+    directory: &Path,
+    wanted: Vec<(String, Sha256)>,
+    workers: usize,
+    bucket: bool,
+) -> Result<(Vec<Upload>, bool)> {
+    let fast = AtomicUsize::new(0);
+    let probe = |cid: &Sha256| {
+        let start = bucket.then(Instant::now);
+        let found = has(cid)?;
+        if start.is_some_and(|t| t.elapsed() < Duration::from_millis(4)) {
+            fast.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(if found { Probe::Hit } else { Probe::Miss })
+    };
+    // Reuse a prefix in Lake hash order. Only speculate on a slow, all-miss
+    // sample, and only if a fallback HEAD per upload worker fits the limit.
+    const SAMPLE: usize = 64;
+    let mut checks = Vec::new();
+    if bucket && workers >= BUCKET_UPLOADS && wanted.len() > 4 * SAMPLE {
+        checks = parallel_with(workers, &wanted[..SAMPLE], |_, (_, cid)| probe(cid))?;
+    }
+    let cold = !checks.is_empty()
+        && checks.iter().all(|p| matches!(p, Probe::Miss))
+        && fast.load(Ordering::Relaxed) <= SAMPLE / 10;
+    let shared = cold.then(|| shared_blocks(&wanted));
+    let rest = parallel_with(workers, &wanted[checks.len()..], |_, (name, cid)| {
+        if let Some(shared) = &shared
+            && !shared.contains(cid)
+            && let Ok(file) = directory.join(name).metadata()
+            && file.is_file()
+            && file.len() <= SMALL_BYTES
+        {
+            return Ok(Probe::Direct(file.len()));
+        }
+        probe(cid)
+    })?;
+    let mut probes = wanted.len();
+    let mut files = Vec::new();
+    for ((name, cid), check) in wanted.into_iter().zip(checks.into_iter().chain(rest)) {
+        if matches!(check, Probe::Hit) {
+            continue;
+        }
+        let path = directory.join(name);
+        let bytes = if let Probe::Direct(len) = check {
+            probes -= 1;
+            len
+        } else {
+            path.metadata().operation("read artifact length")?.len()
+        };
+        files.push(Upload {
+            path,
+            cid,
+            bytes,
+            probed: matches!(check, Probe::Miss),
+        });
+    }
+    // Count only actual probes when choosing the upload width.
+    Ok((files, bucket && fast.into_inner() <= probes / 10))
+}
+
 fn upload_artifacts(
     blobs: &Blobs,
-    missing: &mut [(PathBuf, Sha256, u64)],
+    missing: &mut [Upload],
     slow_bucket: bool,
-) -> Result<u64> {
+    saw_hit: bool,
+) -> Result<(usize, u64)> {
     // Start large bodies before small files can leave them at the tail.
-    missing.sort_unstable_by_key(|(_, _, bytes)| Reverse(*bytes));
-    let put = |_: usize, (path, cid, bytes): &(PathBuf, Sha256, u64)| {
-        blobs.put_file_of_len(cid, path, *bytes)?;
-        Ok(*bytes)
+    missing.sort_unstable_by_key(|file| Reverse(file.bytes));
+    let probe = AtomicBool::new(saw_hit);
+    let put = |_: usize, file: &Upload| {
+        // A losing create switches later workers back to HEAD. This is
+        // only a hint: all writes are conditional, including after HEAD.
+        let mut probed = file.probed;
+        if !probed && probe.load(Ordering::Relaxed) {
+            if blobs.has(&file.cid)? {
+                return Ok(None);
+            }
+            probed = true;
+        }
+        let created = blobs.put_file_of_len(&file.cid, &file.path, file.bytes)?;
+        if !created {
+            probe.store(true, Ordering::Relaxed);
+            // Count a previously observed miss as before, even on a race.
+            if !probed {
+                return Ok(None);
+            }
+        }
+        Ok(Some(file.bytes))
     };
-    let split = missing.partition_point(|(_, _, bytes)| *bytes > SMALL_BYTES);
+    let totals = |sizes: Vec<Option<u64>>| {
+        sizes
+            .into_iter()
+            .flatten()
+            .fold((0, 0), |(n, sum), bytes| (n + 1, sum + bytes))
+    };
+    let split = missing.partition_point(|file| file.bytes > SMALL_BYTES);
     let small_count = missing.len() - split;
     // Keep the full set of multipart slots for large-file dominated batches.
     if !slow_bucket || small_count <= WORKERS || small_count < split {
-        return Ok(parallel(missing, put)?.into_iter().sum());
+        return Ok(totals(parallel(missing, put)?));
     }
     // Overlap small PUTs without waiting for the last multipart upload.
     // Large workers join the small queue once their own queue runs dry.
@@ -623,7 +732,7 @@ fn upload_artifacts(
         })
     };
     let width = BUCKET_UPLOADS.min(split.min(LARGE_UPLOADS) + small_count);
-    Ok(run_workers(width, next, put)?.into_iter().sum())
+    Ok(totals(run_workers(width, next, put)?))
 }
 
 /// Publish one recorded package; `None` if there is nothing to publish.
@@ -706,32 +815,15 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         artifacts: wanted,
     } = pool::upload_plan(parent_map.as_ref(), &map)?;
     let artifact_count = wanted.len();
-    // Use the probes we already need. Only widen if at least 90% of
-    // HEADs took 4 ms or more; extra threads contend on fast stores.
-    let fast = AtomicUsize::new(0);
-    let present = parallel_with(probe_workers, &wanted, |_, (_, cid)| {
-        if !bucket {
-            return blobs.has(cid);
-        }
-        let start = Instant::now();
-        let found = blobs.has(cid)?;
-        if start.elapsed() < Duration::from_millis(4) {
-            fast.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(found)
-    })?;
-    let slow_bucket = bucket && fast.into_inner() <= artifact_count / 10;
-    let mut missing = wanted
-        .into_iter()
-        .zip(present)
-        .filter(|(_, present)| !present)
-        .map(|((name, cid), _)| {
-            let path = artifacts.join(&name);
-            let bytes = path.metadata().operation("read artifact length")?.len();
-            Ok((path, cid, bytes))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let artifact_bytes = upload_artifacts(blobs, &mut missing, slow_bucket)?;
+    let (mut missing, slow_bucket) = plan_uploads(
+        |cid| blobs.has(cid),
+        artifacts,
+        wanted,
+        probe_workers,
+        bucket,
+    )?;
+    let saw_hit = missing.len() != artifact_count;
+    let (uploaded, artifact_bytes) = upload_artifacts(blobs, &mut missing, slow_bucket, saw_hit)?;
     // Artifacts, then nodes children first, then the pointer: a pointer
     // never names an incomplete map.
     let nodes = pool::copy_nodes(&*local.nodes(), remote, map.root())?;
@@ -748,7 +840,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         entries: entry_count,
         changed,
         artifacts: artifact_count,
-        uploaded: missing.len(),
+        uploaded,
         artifact_bytes,
         nodes,
         seconds: started.elapsed().as_secs_f64(),
@@ -897,19 +989,106 @@ mod tests {
             let bytes = vec![i as u8; len as usize];
             let path = dir.path().join(i.to_string());
             fs::write(&path, &bytes).unwrap();
-            plan.push((path, Sha256::of(&bytes), len));
+            plan.push(Upload {
+                path,
+                cid: Sha256::of(&bytes),
+                bytes: len,
+                probed: true,
+            });
             total += len;
         }
         let narrow = MemoryKv::default().into_dyn();
         let wide = MemoryKv::default().into_dyn();
         for (kv, slow) in [(&narrow, false), (&wide, true)] {
             let blobs = pool::blobs(kv.clone(), "test").unwrap();
-            assert_eq!(upload_artifacts(&blobs, &mut plan, slow).unwrap(), total);
-            for (path, cid, len) in &plan {
+            assert_eq!(
+                upload_artifacts(&blobs, &mut plan, slow, false).unwrap(),
+                (plan.len(), total)
+            );
+            for file in &plan {
                 let mut restored = Vec::new();
-                assert_eq!(blobs.get_to(cid, &mut restored).unwrap(), Some(*len));
-                assert_eq!(restored, fs::read(path).unwrap());
+                assert_eq!(
+                    blobs.get_to(&file.cid, &mut restored).unwrap(),
+                    Some(file.bytes)
+                );
+                assert_eq!(restored, fs::read(&file.path).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn cold_probes_skip_only_unsampled_small_unique_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wanted = (0..260u32)
+            .map(|i| {
+                let name = i.to_string();
+                fs::write(dir.path().join(&name), i.to_le_bytes()).unwrap();
+                (name, Sha256::of(&i.to_le_bytes()))
+            })
+            .collect::<Vec<_>>();
+        // An alias of a sampled CID must still see the same pre-upload state.
+        wanted[64].1 = wanted[0].1;
+        for (i, len) in [(65, SMALL_BYTES), (66, SMALL_BYTES + 1)] {
+            fs::write(dir.path().join(i.to_string()), vec![0; len as usize]).unwrap();
+        }
+        let calls = AtomicUsize::new(0);
+        let check = |_: &Sha256| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(5));
+            Ok(false)
+        };
+        let (files, slow) =
+            plan_uploads(check, dir.path(), wanted.clone(), BUCKET_UPLOADS, true).unwrap();
+        assert!(slow);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 66);
+        assert_eq!(files.len(), wanted.len());
+        for (i, file) in files.iter().enumerate() {
+            assert_eq!(file.probed, i <= 64 || i == 66);
+        }
+        // A fallback probe per uploader would exceed this limit.
+        let (files, _) = plan_uploads(check, dir.path(), wanted, BUCKET_UPLOADS - 1, true).unwrap();
+        assert_eq!(calls.into_inner(), 260);
+        assert!(files.iter().all(|f| f.probed));
+    }
+
+    #[test]
+    fn conditional_uploads_count_creates_and_observed_misses_not_hits() {
+        use covalence_kv_memory::MemoryKv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = pool::blobs(MemoryKv::default().into_dyn(), "test").unwrap();
+        for bytes in [b"".as_slice(), b"content"] {
+            let path = dir.path().join("artifact");
+            fs::write(&path, bytes).unwrap();
+            let len = bytes.len() as u64;
+            let mut files = [Upload {
+                path: path.clone(),
+                cid: Sha256::of(bytes),
+                bytes: len,
+                probed: false,
+            }];
+            assert_eq!(
+                upload_artifacts(&blobs, &mut files, true, false).unwrap(),
+                (1, len)
+            );
+            assert_eq!(
+                upload_artifacts(&blobs, &mut files, true, false).unwrap(),
+                (0, 0)
+            );
+            // A prior HEAD miss racing a writer still counts as an upload.
+            files[0].probed = true;
+            assert_eq!(
+                upload_artifacts(&blobs, &mut files, true, false).unwrap(),
+                (1, len)
+            );
+            // Once a hit is known, check first and don't open a held file.
+            files[0].probed = false;
+            fs::remove_file(path).unwrap();
+            assert_eq!(
+                upload_artifacts(&blobs, &mut files, true, true).unwrap(),
+                (0, 0)
+            );
+            assert!(upload_artifacts(&blobs, &mut files, true, false).is_err());
         }
     }
 
