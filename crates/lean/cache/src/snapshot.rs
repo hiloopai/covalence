@@ -568,7 +568,7 @@ mod tests {
         .unwrap()
     }
 
-    fn spilled(text: &[u8], closure: Option<&Closure>) -> Result<Selection<'static, String>> {
+    fn spilled(text: &[u8], closure: Option<&Closure>) -> Result<Selection<'static, Box<str>>> {
         use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(text).unwrap();
@@ -672,15 +672,59 @@ mod tests {
             .artifacts
             .entries()
             .iter()
-            .map(|(k, _)| k)
+            .map(|(k, _)| k.as_ref())
             .collect::<Vec<_>>();
-        assert_eq!(files, [0, 5, 6, 7, 8].map(|i| &names[i]));
+        assert_eq!(files, [0, 5, 6, 7, 8].map(|i| names[i].as_str()));
         assert_eq!(selected.pack_ranges.len(), 1);
         assert_eq!(selected.pack_ranges[0], 1..5);
         let empty = spilled(&bytes, Some(&Closure::new())).unwrap();
         assert!(empty.records["demo"].is_empty() && empty.artifacts.entries().is_empty());
         snapshot.artifacts.0[3].1.cid = Blake3::of(b"x").to_string();
         assert!(spilled(&encode(&snapshot).unwrap(), Some(&closure)).is_err());
+    }
+
+    #[test]
+    fn spill_merges_shared_and_interleaved_names_exactly_once() {
+        let mut snapshot = example();
+        let package = snapshot.packages.get_mut("demo").unwrap();
+        let closure = Closure::from([("demo".into(), BTreeSet::from(["Demo".into()]))]);
+        // Selected-only, skipped-only and shared names, repeated on each side.
+        for (input, files) in [
+            ("0123456789abcdef", vec![1, 3, 5]),
+            ("1111111111111111", vec![0, 2, 3, 4]),
+            ("2222222222222222", vec![2, 3]),
+            ("3333333333333333", vec![1, 3]),
+        ] {
+            package.records.insert(
+                input.into(),
+                Record::from_output(json!({"data": files})).unwrap(),
+            );
+        }
+        package
+            .index
+            .modules
+            .insert("Demo:c".into(), "3333333333333333".into());
+        // Keep files outside packs so only selected keys survive.
+        let name = |i| format!("{i:016x}.art");
+        let artifact = || Artifact {
+            cid: Sha256::of(b"x").to_string(),
+            bytes: 2 * 1024 * 1024,
+        };
+        let mut read = |ids: &[usize]| {
+            let rows = ids.iter().map(|&i| (name(i), artifact())).collect();
+            snapshot.artifacts = artifact_table(rows).unwrap();
+            spilled(&encode(&snapshot).unwrap(), Some(&closure))
+        };
+        let selected = read(&[0, 1, 2, 3, 4, 5]).unwrap();
+        let keys = selected
+            .artifacts
+            .entries()
+            .iter()
+            .map(|(key, _)| key.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [1, 3, 5].map(name));
+        assert!(read(&[0, 1, 2, 3, 4, 5, 6]).is_err());
+        assert!(read(&[0, 1, 3, 4, 5]).is_err());
     }
 
     #[test]

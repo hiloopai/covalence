@@ -120,7 +120,7 @@ pub(super) fn read(
     workspace: &str,
     wanted: &[Package],
     closure: Option<&Closure>,
-) -> Result<Selection<'static, String>> {
+) -> Result<Selection<'static, Box<str>>> {
     file.rewind().operation("rewind snapshot")?;
     let mut input = Window {
         file,
@@ -135,8 +135,6 @@ pub(super) fn read(
     input.eat(&encode(&workspace)?)?;
     input.eat(br#","packages":"#)?;
     let mut packages = BTreeMap::new();
-    // Validated file names are ASCII without NUL. Borrow the coverage index
-    // from a single arena rather than allocating a String per reference.
     let mut names = Names::default();
     let count = input.rows(|name, input| {
         let keep = wanted.iter().any(|pkg| pkg.name == name);
@@ -166,8 +164,8 @@ pub(super) fn read(
 
 #[derive(Default)]
 struct Names {
-    all: String,
-    selected: HashSet<String>,
+    selected: String,
+    skipped: String,
 }
 
 impl Names {
@@ -203,12 +201,16 @@ impl Names {
                 if !record.local() || !record.within_depth() {
                     return Err(invalid("invalid snapshot record"));
                 }
+                // Validated Lake names never contain NUL. Store each reference
+                // once, without a second owned key for the selection index.
+                let names = if retain {
+                    &mut self.selected
+                } else {
+                    &mut self.skipped
+                };
                 for file in record.names()? {
-                    self.all.push_str(&file);
-                    self.all.push('\0');
-                    if retain {
-                        self.selected.insert(file.into_owned());
-                    }
+                    names.push_str(&file);
+                    names.push('\0');
                 }
                 if retain {
                     records.insert(key.to_owned(), Record::from_output(record.output()?)?);
@@ -223,17 +225,32 @@ impl Names {
         Ok(records)
     }
 
-    fn artifacts(self, input: &mut Window) -> Result<Table> {
+    // Merge the two sorted sets in wire order. A shared name consumes one
+    // artifact row, and is needed if any selected record references it.
+    fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
+        fn sorted(names: &str) -> Vec<&str> {
+            let mut keys = names.split_terminator('\0').collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        }
+        let mut selected = sorted(&self.selected).into_iter().peekable();
+        let mut skipped = sorted(&self.skipped).into_iter().peekable();
+        std::iter::from_fn(move || {
+            let key = *selected.peek().into_iter().chain(skipped.peek()).min()?;
+            skipped.next_if_eq(&key);
+            Some((key, selected.next_if_eq(&key).is_some()))
+        })
+    }
+
+    fn artifacts(&self, input: &mut Window) -> Result<Table<'_>> {
         // The exact expected keys are already known. Valid Lake names never
         // need escapes, so matching the sorted set also checks canonical
         // order, uniqueness and coverage in both directions.
         input.eat(br#","artifacts":{"#)?;
-        let mut refs = self.all.split_terminator('\0').collect::<Vec<_>>();
-        refs.sort_unstable();
-        refs.dedup();
         let mut table = Table::default();
         let mut size = Size::default();
-        for (i, key) in refs.into_iter().enumerate() {
+        for (i, (key, keep)) in self.entries().enumerate() {
             if key.ends_with(".ltar") {
                 return Err(invalid("unexpected archive in snapshot"));
             }
@@ -243,9 +260,8 @@ impl Names {
             input.eat(b"\"")?;
             input.eat(key.as_bytes())?;
             input.eat(b"\":")?;
-            let artifact = input.value(|b| canonical::<Artifact>(b))?;
+            let artifact = input.value(|b| canonical::<Artifact<Box<str>>>(b))?;
             artifact.id()?;
-            let keep = self.selected.contains(key);
             if Size::eligible(artifact.bytes) {
                 let total = size.bytes;
                 if size.push(artifact.bytes) {
@@ -257,7 +273,7 @@ impl Names {
             } else if !keep {
                 continue;
             }
-            table.pending.push((key.to_owned(), artifact, keep));
+            table.pending.push((key, artifact, keep));
         }
         table.finish(size.bytes);
         input.eat(b"}")?;
@@ -268,20 +284,20 @@ impl Names {
 // Missing files can only be a subset of selected files. A pack that
 // cannot pay off even for the whole selection never needs its other rows.
 #[derive(Default)]
-struct Table {
-    files: Vec<(String, Artifact)>,
+struct Table<'a> {
+    files: Vec<(Box<str>, Artifact<Box<str>>)>,
     ranges: Vec<std::ops::Range<usize>>,
-    pending: Vec<(String, Artifact, bool)>,
+    pending: Vec<(&'a str, Artifact<Box<str>>, bool)>,
     selected: Size,
 }
 
-impl Table {
+impl Table<'_> {
     fn finish(&mut self, total: u64) {
         let pack = self.selected.worthwhile(total);
         let start = self.files.len();
         for (key, artifact, keep) in self.pending.drain(..) {
             if pack || keep {
-                self.files.push((key, artifact));
+                self.files.push((key.into(), artifact));
             }
         }
         if pack {
