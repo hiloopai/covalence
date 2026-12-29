@@ -317,23 +317,13 @@ impl ArtifactFiles {
     /// Require every named file. A stale upstream install can be fetched
     /// again, but a build needs the first lookup failure for its diagnostic.
     pub(crate) fn check(&self, directory: &Path) -> Result<()> {
-        // Concurrent metadata lookups contend on disk-backed overlays. Only
-        // split large scans on known tmpfs, and leave small hosts serial.
-        let workers =
-            if !self.names.is_empty() && self.rows.len() >= 512 && storage::on_tmpfs(directory) {
-                std::thread::available_parallelism()
-                    .map_or(1, usize::from)
-                    .min(4)
-            } else {
-                1
-            };
-        self.check_with(directory, workers)
-    }
-
-    fn check_with(&self, directory: &Path, workers: usize) -> Result<()> {
         if self.names.is_empty() {
             return Ok(());
         }
+        self.check_with(directory, check_workers(directory, self.rows.len()))
+    }
+
+    fn check_with(&self, directory: &Path, workers: usize) -> Result<()> {
         let dir = crate::local::Directory::new(directory.to_owned(), self.rows.len());
         let check = |range: &Range<usize>| {
             for name in self.names[range.clone()].lines() {
@@ -349,36 +339,57 @@ impl ArtifactFiles {
             }
             Ok(())
         };
-        let mut rows = self.rows.values();
-        if workers == 1 {
-            rows.try_for_each(check)?;
-        } else {
-            // Catch a cleared cache before starting workers. Keep lookup
-            // errors as ordered results, not the first worker to finish.
-            // Only batches *after* a known failure can skip their probes.
-            rows.by_ref().take(32).try_for_each(check)?;
-            let rest: Vec<_> = rows.collect();
-            let batches: Vec<_> = rest.chunks(64).collect();
-            let failed = AtomicUsize::new(batches.len());
-            let errors = storage::parallel_with(workers, &batches, |i, batch| {
-                if i > failed.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                let error = batch.iter().copied().try_for_each(check).err();
-                if error.is_some() {
-                    failed.fetch_min(i, Ordering::Relaxed);
-                }
-                Ok(error)
-            })?;
-            if let Some(error) = errors.into_iter().flatten().next() {
-                return Err(error);
-            }
-        }
+        check_rows(self.rows.values(), workers, check)?;
         if !dir.current() {
             return Err(invalid("artifact directory changed during validation"));
         }
         Ok(())
     }
+}
+
+/// Concurrent metadata lookups contend on disk-backed overlays. Only
+/// split large scans on known tmpfs, and leave small hosts serial.
+pub(crate) fn check_workers(directory: &Path, rows: usize) -> usize {
+    if rows >= 512 && storage::on_tmpfs(directory) {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    } else {
+        1
+    }
+}
+
+/// Check validated rows, reporting the first error in mapping order.
+pub(crate) fn check_rows<T: Copy + Sync>(
+    mut rows: impl Iterator<Item = T>,
+    workers: usize,
+    check: impl Fn(T) -> Result<()> + Sync,
+) -> Result<()> {
+    if workers <= 1 {
+        rows.try_for_each(check)?;
+    } else {
+        // Catch a cleared cache before starting workers. Keep lookup
+        // errors as ordered results, not the first worker to finish.
+        // Only batches *after* a known failure can skip their probes.
+        rows.by_ref().take(32).try_for_each(&check)?;
+        let rest: Vec<_> = rows.collect();
+        let batches: Vec<_> = rest.chunks(64).collect();
+        let failed = AtomicUsize::new(batches.len());
+        let errors = storage::parallel_with(workers, &batches, |i, batch| {
+            if i > failed.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let error = batch.iter().copied().try_for_each(&check).err();
+            if error.is_some() {
+                failed.fetch_min(i, Ordering::Relaxed);
+            }
+            Ok(error)
+        })?;
+        if let Some(error) = errors.into_iter().flatten().next() {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Check that every artifact the final mapping names is a file in `directory`.
@@ -596,6 +607,8 @@ mod tests {
         for missing in [0, 95, 96, 512] {
             let path = dir.path().join(format!("{missing:016x}.art"));
             let serial = files.check_with(dir.path(), 1).unwrap_err();
+            let fallback = files.check_with(dir.path(), 0).unwrap_err();
+            assert_eq!(fallback.to_string(), serial.to_string());
             let parallel = files.check_with(dir.path(), 4).unwrap_err();
             assert_eq!(parallel.to_string(), serial.to_string());
             assert!(parallel.to_string().contains(&path.display().to_string()));

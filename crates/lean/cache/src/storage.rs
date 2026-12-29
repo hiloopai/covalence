@@ -453,14 +453,16 @@ impl<'a> Mapping<'a> {
     fn recorded(path: &Path, directory: &'a Path) -> Result<Self> {
         let rows = mapping::rows(path)?;
         let folder = crate::local::Directory::new(directory.to_owned(), rows.len());
-        for (_, names) in rows.values() {
+        let workers = mapping::check_workers(directory, rows.len());
+        mapping::check_rows(rows.values(), workers, |(_, names)| {
             for name in names {
                 if !folder.is_file(name) {
                     let path = directory.join(name);
                     return Err(invalid(format!("artifact {} is missing", path.display())));
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(Self {
             directory,
             rows,
@@ -536,8 +538,11 @@ fn repository_entries(
         let checking = thread::Builder::new()
             .spawn_scoped(threads, || Mapping::recorded(path, directory))
             .operation("start recorded artifact checks")?;
-        let scan = pool::scan(
-            parent,
+        // The CID table is the only part of the parent we need to keep.
+        // Do not also pin decoded leaves through map construction. A later
+        // diff can still load changed leaves from the local node store.
+        let scan = pool::scan_rows(
+            parent.scan(),
             |_| {},
             |name, cid| {
                 known.insert(name.to_owned(), cid);
@@ -1132,6 +1137,37 @@ mod tests {
     }
 
     #[test]
+    fn recorded_files_are_checked_in_input_order_after_the_last_row_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.jsonl");
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        // Descending inputs; missing names on both sides of a batch boundary.
+        for i in (0..513).rev() {
+            let file = match i {
+                95 | 96 | 512 => i,
+                _ => 0,
+            };
+            text.push_str(&format!("[\"{i:016x}\",{file}]\n"));
+        }
+        let check = || Mapping::recorded(&path, dir.path()).map(|_| ());
+        fs::write(&path, format!("{text}[\"ffffffffffffffff\",\"../bad\"]\n")).unwrap();
+        assert_eq!(
+            check().unwrap_err().to_string(),
+            "invalid artifact filename"
+        );
+        fs::write(&path, text).unwrap();
+        for missing in [0, 95, 96, 512] {
+            let file = dir.path().join(format!("{missing:016x}.art"));
+            assert_eq!(
+                check().unwrap_err().to_string(),
+                format!("artifact {} is missing", file.display())
+            );
+            fs::write(file, b"present").unwrap();
+        }
+        check().unwrap();
+    }
+
+    #[test]
     fn a_repository_checks_the_whole_parent_and_uses_the_last_link_per_name() {
         use covalence_cas_memory::MemoryCas;
 
@@ -1140,7 +1176,7 @@ mod tests {
         let name = "0000000000000001.art";
         let mut recording = format!("\"{}\"\n", mapping::SCHEMA);
         let mut entries = BTreeMap::new();
-        for i in 0_u64..64 {
+        for i in 0_u64..1024 {
             let input = format!("{i:016x}");
             recording.push_str(&format!("[\"{input}\",1]\n"));
             entries.insert(
@@ -1156,8 +1192,8 @@ mod tests {
         let cas = MemoryCas::default().into_dyn();
         let parent = pool::build(cas.clone(), &entries).unwrap();
         let rows = repository_entries(&path, dir.path(), Some(&parent)).unwrap();
-        assert_eq!(rows.len(), 64);
-        let last = Sha256::of(&63_u64.to_le_bytes());
+        assert_eq!(rows.len(), 1024);
+        let last = Sha256::of(&1023_u64.to_le_bytes());
         assert!(rows.values().all(|row| row.artifacts[name] == last));
 
         fs::remove_file(dir.path().join(name)).unwrap();
