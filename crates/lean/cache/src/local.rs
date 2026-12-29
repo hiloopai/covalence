@@ -86,25 +86,34 @@ impl Directory {
 
     /// Like `is_file`, but preserve lookup errors for build diagnostics.
     pub(crate) fn try_is_file(&self, name: &str) -> io::Result<bool> {
+        Ok(self.file_len(name)?.is_some())
+    }
+
+    /// Length of a regular file, or `None` for another kind of entry.
+    pub(crate) fn file_len(&self, name: &str) -> io::Result<Option<u64>> {
         if let Some(dir) = self.relative(name) {
             let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = FileType::from_raw_mode(stat.st_mode);
             if !kind.is_symlink() {
-                return Ok(kind.is_file());
+                return Ok(kind.is_file().then_some(stat.st_size as u64));
             }
             // Resolve leaf symlinks by the full path, including on reads below.
             // Otherwise the parent and leaf get separate symlink limits.
         }
-        Ok(self.path.join(name).metadata()?.is_file())
+        let metadata = self.path.join(name).metadata()?;
+        Ok(metadata.is_file().then_some(metadata.len()))
     }
 
-    fn read(&self, name: &str, bytes: &mut Vec<u8>) -> io::Result<()> {
+    /// Read a validated file name through EOF, reusing storage on relative lookups.
+    pub(crate) fn read(&self, name: &str, bytes: &mut Vec<u8>) -> io::Result<()> {
         if let Some(dir) = self.relative(name) {
             let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             match openat(dir, name, flags, Mode::empty()) {
                 Ok(fd) => {
                     bytes.clear();
-                    fs::File::from(fd).read_to_end(bytes)?;
+                    // Avoid a size query for each small record. The limit
+                    // exceeds any Vec length, so trailing bytes still count.
+                    fs::File::from(fd).take(u64::MAX).read_to_end(bytes)?;
                     return Ok(());
                 }
                 Err(rustix::io::Errno::LOOP) => {}

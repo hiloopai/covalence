@@ -36,6 +36,7 @@ use crate::{
     blobs::Hashing,
     dependencies::{self, Snapshot},
     error::{Error, IoResult, Result, encode, invalid, json},
+    local::Directory,
     mapping,
     project::{Identity, Project, Receipt, package_name},
     storage::{self, parallel},
@@ -156,18 +157,13 @@ fn contents(
     snapshots: Vec<Snapshot>,
     cache: &Path,
 ) -> Result<(Vec<Member>, Vec<Snapshot>)> {
-    let mut seed = Contents {
-        cache,
-        members: Vec::new(),
-        outputs: BTreeSet::new(),
-        artifacts: HashMap::new(),
-        archived: BTreeMap::new(),
-        replaced: 0,
-    };
+    let mut seed = Contents::new(cache);
     for package in receipt.packages.keys() {
-        for (input, recorded) in mapping::outputs(&project.mapping(package))? {
-            seed.add_recorded(format!("outputs/{package}/{input}.json"), &recorded)?;
-        }
+        let rows = mapping::outputs(&project.mapping(package))?;
+        seed.add_package(
+            package,
+            rows.into_iter().map(|(input, data)| (input, Some(data))),
+        )?;
     }
     if seed.replaced > 0 {
         println!(
@@ -182,11 +178,8 @@ fn contents(
             continue;
         }
         let package = package_name(&snapshot.package);
-        let mut complete = true;
-        for input in mapping::inputs(&path)? {
-            complete &= seed.add(format!("outputs/{package}/{input}.json"), true)?;
-        }
-        if complete {
+        let inputs = mapping::inputs(&path)?;
+        if seed.add_package(package, inputs.into_iter().map(|input| (input, None)))? {
             covered.push(snapshot);
         }
     }
@@ -207,62 +200,84 @@ struct Contents<'a> {
     replaced: usize,
 }
 
-impl Contents<'_> {
-    /// Add the output file `name` and the artifacts it names, if they are
-    /// all in the cache; with `mapping`, the output file alone otherwise, as
-    /// Lake fetches its artifacts from the service it names. Whether the
-    /// seed holds it.
-    fn add(&mut self, name: String, mapping: bool) -> Result<bool> {
-        if self.outputs.contains(&name) {
-            return Ok(true);
-        }
-        let Some(output) = self.local(&name)? else {
-            return Ok(false);
-        };
-        self.add_output(name, output, mapping)
-    }
-
-    /// Add the outputs this build recorded for the input of output file
-    /// `name`, with Lake's local output file as their template. The local
-    /// file may name another build's outputs; a host the seed fills trusts
-    /// a record by its input hash alone, so the seed holds what `put`
-    /// publishes for that input, never that.
-    fn add_recorded(&mut self, name: String, recorded: &str) -> Result<bool> {
-        if self.outputs.contains(&name) {
-            return Ok(true);
-        }
-        let Some(mut output) = self.local(&name)? else {
-            return Ok(false);
-        };
-        let recorded: Value = json(recorded.as_bytes())?;
-        // An archive row is a recording that packed one, or a dependency
-        // recorded from the pool's map, whose local file this host's restore
-        // wrote from that archive; either names the same files.
-        if !recorded.is_string() && output["data"] != recorded {
-            self.replaced += 1;
-            output["data"] = recorded;
-        }
-        self.add_output(name, output, false)
-    }
-
-    /// Lake's local output file `name`, if there is one.
-    fn local(&self, name: &str) -> Result<Option<Value>> {
-        match fs::read(self.cache.join(name)) {
-            Ok(bytes) => json(&bytes).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(Error::Io {
-                operation: format!("read {name}"),
-                source,
-            }),
+impl<'a> Contents<'a> {
+    fn new(cache: &'a Path) -> Self {
+        Self {
+            cache,
+            members: Vec::new(),
+            outputs: BTreeSet::new(),
+            artifacts: HashMap::new(),
+            archived: BTreeMap::new(),
+            replaced: 0,
         }
     }
 
-    fn add_output(&mut self, name: String, mut output: Value, mapping: bool) -> Result<bool> {
+    /// Check all inputs of one package. Recorded rows supply the descriptor
+    /// this build published; upstream rows can keep a mapping without its
+    /// artifacts, but need every local output record to cover the snapshot.
+    fn add_package(
+        &mut self,
+        package: &str,
+        rows: impl ExactSizeIterator<Item = (String, Option<String>)>,
+    ) -> Result<bool> {
+        let prefix = format!("outputs/{package}");
+        let outputs = Directory::new(self.cache.join(&prefix), rows.len());
+        let artifacts = Directory::new(self.cache.join("artifacts"), rows.len());
+        let mut bytes = Vec::with_capacity(4096);
+        let mut complete = true;
+        for (input, recorded) in rows {
+            let file = format!("{input}.json");
+            let name = format!("{prefix}/{file}");
+            if self.outputs.contains(&name) {
+                continue;
+            }
+            match outputs.read(&file, &mut bytes) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    complete = false;
+                    continue;
+                }
+                Err(source) => {
+                    return Err(Error::Io {
+                        operation: format!("read {name}"),
+                        source,
+                    });
+                }
+            }
+            let output: Value = json(&bytes)?;
+            if bytes.capacity() > BLOCK_BYTES {
+                bytes = Vec::with_capacity(4096);
+            }
+            complete &= self.add_output(name, output, recorded.as_deref(), &artifacts)?;
+        }
+        if !outputs.current() || !artifacts.current() {
+            return Err(invalid("cache directory changed during seed planning"));
+        }
+        Ok(complete)
+    }
+
+    fn add_output(
+        &mut self,
+        name: String,
+        mut output: Value,
+        recorded: Option<&str>,
+        artifacts: &Directory,
+    ) -> Result<bool> {
+        if let Some(recorded) = recorded {
+            // A local file can name another build's outputs. Keep the
+            // existing string case: a recorded archive may already have
+            // been unpacked into the files the local record names.
+            let recorded: Value = json(recorded.as_bytes())?;
+            if !recorded.is_string() && output["data"] != recorded {
+                self.replaced += 1;
+                output["data"] = recorded;
+            }
+        }
         if let Some(data) = output["data"].as_object_mut() {
             data.remove("l");
         }
         let names = mapping::names(&output["data"])?;
-        if let Some(files) = self.local_artifacts(names) {
+        if let Some(files) = Self::local_artifacts(artifacts, names) {
             if output["data"]
                 .as_str()
                 .is_some_and(|data| data.ends_with(".ltar"))
@@ -272,7 +287,7 @@ impl Contents<'_> {
                 return Ok(true);
             }
             self.artifacts.extend(files);
-        } else if !mapping {
+        } else if recorded.is_some() {
             return Ok(false);
         }
         self.push(name, &output)?;
@@ -280,16 +295,15 @@ impl Contents<'_> {
     }
 
     /// Keep the lengths from the presence checks only for complete outputs.
-    fn local_artifacts(&self, names: Vec<String>) -> Option<Vec<(String, u64)>> {
+    fn local_artifacts(artifacts: &Directory, names: Vec<String>) -> Option<Vec<(String, u64)>> {
         if names.iter().any(|name| executable(name)) {
             return None;
         }
         names
             .into_iter()
             .map(|artifact| {
-                let name = format!("artifacts/{artifact}");
-                let metadata = self.cache.join(&name).metadata().ok()?;
-                metadata.is_file().then_some((name, metadata.len()))
+                let len = artifacts.file_len(&artifact).ok()??;
+                Some((format!("artifacts/{artifact}"), len))
             })
             .collect()
     }
@@ -1140,6 +1154,58 @@ mod tests {
                 "artifacts/e6f0e8e9581aa794.o",
             ])
         );
+    }
+
+    #[test]
+    fn planning_follows_leaf_links_and_checks_even_late_records_of_incomplete_snapshots() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, _, _) = publisher();
+        let cache = dir.path().join("cache");
+        let outputs = cache.join("outputs/p");
+        let artifacts = cache.join("artifacts");
+        let rows = || (0..64).map(|i| (format!("{i:016x}"), None));
+        // Only the last record exists. Still include it, but not the snapshot.
+        let record = outputs.join("record");
+        symlink("record", outputs.join("000000000000003f.json")).unwrap();
+        let link = "0000000000000007.ir";
+        symlink("target", artifacts.join(link)).unwrap();
+        fs::write(artifacts.join("target"), b"contents").unwrap();
+        let text = format!(r#"{{"data":"{link}"}}"#);
+        fs::write(&record, &text).unwrap();
+        let mut seed = Contents::new(&cache);
+        assert!(!seed.add_package("p", rows()).unwrap());
+        assert_eq!(seed.artifacts[&format!("artifacts/{link}")], 8);
+        assert_eq!(seed.members.len(), 1);
+
+        let mut bad = text.into_bytes();
+        bad.resize(2 * BLOCK_BYTES, b' ');
+        bad.push(b'!');
+        fs::write(outputs.join("000000000000003e.json"), bad).unwrap();
+        assert!(matches!(
+            Contents::new(&cache).add_package("p", rows()),
+            Err(Error::Json { .. })
+        ));
+    }
+
+    #[test]
+    fn detached_directories_cannot_supply_seed_members() {
+        for relative in ["outputs/p", "artifacts"] {
+            let (dir, _, _) = publisher();
+            let cache = dir.path().join("cache");
+            let rows = (0..64).map(|i| {
+                if i == 32 {
+                    fs::rename(cache.join(relative), cache.join("old")).unwrap();
+                    fs::create_dir(cache.join(relative)).unwrap();
+                }
+                (format!("{i:016x}"), None)
+            });
+            let error = Contents::new(&cache).add_package("p", rows).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "cache directory changed during seed planning"
+            );
+        }
     }
 
     #[test]
