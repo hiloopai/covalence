@@ -15,7 +15,7 @@ use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
 use covalence_lib_serde::Serialize;
 
-use super::{Artifact, BuildSnapshot, Placement, Selection};
+use super::{Artifact, BuildSnapshot, Placement, Selection, ZSTD_LEVEL};
 use crate::{
     demand,
     error::{Error, IoResult, Result, encode, invalid},
@@ -26,6 +26,30 @@ use crate::{
 // arbitrarily many tiny (including empty) files independently of byte size.
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 512;
+
+// Each level-6 compression workspace costs several MiB. Share them across
+// one publication: only simultaneous compressions need separate contexts,
+// so there can never be more than one per transfer worker.
+#[derive(Default)]
+struct Encoders(Mutex<Vec<zstd::bulk::Compressor<'static>>>);
+
+impl Encoders {
+    // Each call writes an independent frame. Only scratch space survives,
+    // and a failed compressor is discarded. Never lock across I/O or encoding.
+    fn compress(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        let idle = self.0.lock().map_err(|_| Error::Worker)?.pop();
+        let mut compressor = match idle {
+            Some(compressor) => compressor,
+            None => zstd::bulk::Compressor::new(ZSTD_LEVEL)
+                .operation("initialize snapshot pack compressor")?,
+        };
+        let frame = compressor
+            .compress(raw)
+            .operation("compress snapshot pack")?;
+        self.0.lock().map_err(|_| Error::Worker)?.push(compressor);
+        Ok(frame)
+    }
+}
 
 #[derive(Default)]
 struct Pack<'a, S> {
@@ -122,7 +146,7 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
         Ok(())
     }
 
-    fn publish(&self, kv: &dyn Kv, scope: &str, dir: &Path) -> Result<()> {
+    fn publish(&self, kv: &dyn Kv, scope: &str, dir: &Path, encoders: &Encoders) -> Result<()> {
         let key = self.key(scope)?;
         if kv.exists(key.as_bytes()).map_err(store_error)? {
             return Ok(());
@@ -138,8 +162,8 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
         }
         // The shared cache may have changed since publication of the blobs.
         self.verify(&raw)?;
-        let frame =
-            zstd::bulk::compress(&raw, super::ZSTD_LEVEL).operation("compress snapshot pack")?;
+        let frame = encoders.compress(&raw)?;
+        drop(raw);
         kv.put_new(key.as_bytes(), frame.into())
             .map_err(store_error)?;
         Ok(())
@@ -173,8 +197,9 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
 }
 
 pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Result<()> {
+    let encoders = Encoders::default();
     storage::parallel(&plan(snapshot.artifacts.entries()), |_, pack| {
-        pack.publish(kv, &snapshot.scope, dir)
+        pack.publish(kv, &snapshot.scope, dir, &encoders)
     })?;
     Ok(())
 }
@@ -351,6 +376,21 @@ mod tests {
     }
 
     #[test]
+    fn reused_encoder_produces_independent_packs_identical_to_fresh_frames() {
+        let encoders = Encoders::default();
+        let raw = b"module".repeat(MAX_BYTES as usize / 6);
+        for bytes in [&raw[..], b"", b"short", &raw[..32000], &raw[..]] {
+            let frame = encoders.compress(bytes).unwrap();
+            assert_eq!(frame, zstd::bulk::compress(bytes, ZSTD_LEVEL).unwrap());
+            assert_eq!(
+                zstd::bulk::decompress(&frame, MAX_BYTES as usize).unwrap(),
+                bytes
+            );
+        }
+        assert_eq!(encoders.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn verify_the_complete_frame_before_placing_any_file() {
         let kv = MemoryKv::default();
         let (a, first) = artifact(b"one");
@@ -362,12 +402,17 @@ mod tests {
         let key = pack.key("a/b").unwrap();
         let frame = |bytes: &[u8]| zstd::bulk::compress(bytes, 1).unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let encoders = Encoders::default();
         fs::write(dir.path().join(&a), b"one").unwrap();
         fs::write(dir.path().join(&b), b"bad").unwrap();
-        assert!(pack.publish(&kv, "a/b", dir.path()).is_err());
+        assert!(pack.publish(&kv, "a/b", dir.path(), &encoders).is_err());
         assert!(!kv.exists(key.as_bytes()).unwrap());
+        assert!(encoders.0.lock().unwrap().is_empty());
         fs::write(dir.path().join(&b), b"two").unwrap();
-        pack.publish(&kv, "a/b", dir.path()).unwrap();
+        pack.publish(&kv, "a/b", dir.path(), &encoders).unwrap();
+        let retry = Encoders::default();
+        pack.publish(&kv, "a/b", dir.path(), &retry).unwrap();
+        assert!(retry.0.lock().unwrap().is_empty());
         assert_eq!(pack.fetch(&kv, &key).unwrap(), b"onetwo");
         for bad in [
             frame(b"onetw"),
