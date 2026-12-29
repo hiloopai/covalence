@@ -54,6 +54,20 @@ impl SessionIndex {
         self.0.insert(*hash, cid);
     }
 
+    // Compact JSON has 16 hash digits, a 59-byte raw SHA-256 CID, four
+    // quotes, a colon and a separator per row. The last brace replaces
+    // the final comma. This hint only selects the output buffer.
+    fn encoded_size(&self) -> usize {
+        self.0.len().saturating_mul(81).saturating_add(1).max(2)
+    }
+
+    fn write_json(&self, writer: impl Write) -> io::Result<()> {
+        let capacity = self.encoded_size().min(128 << 10);
+        let mut out = io::BufWriter::with_capacity(capacity, writer);
+        serde_json::to_writer(&mut out, self)?;
+        out.flush()
+    }
+
     // Commit only a fully checked walk. Later packages win on collisions.
     fn merge(&mut self, other: Self) {
         if self.0.is_empty() {
@@ -67,12 +81,13 @@ impl SessionIndex {
 impl Serialize for SessionIndex {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         // Duplicate hashes have already taken the last CID in install order.
-        // Sort just the distinct rows for the ordered reader.
-        let mut rows: Vec<_> = self.0.iter().collect();
-        rows.sort_unstable_by_key(|&(hash, _)| hash);
+        // Keep comparisons and the subsequent CID reads local to the sort
+        // buffer. Big-endian integer order is byte order for fixed-width keys.
+        let mut rows: Vec<_> = self.0.iter().map(|(&hash, &cid)| (hash, cid)).collect();
+        rows.sort_unstable_by_key(|&(hash, _)| u128::from_be_bytes(hash));
         let mut map = serializer.serialize_map(Some(rows.len()))?;
         for (hash, cid) in rows {
-            let hash = str::from_utf8(hash).expect("validated Lake hash");
+            let hash = str::from_utf8(&hash).expect("validated Lake hash");
             map.serialize_entry(hash, &format_args!("{cid}"))?;
         }
         map.end()
@@ -166,15 +181,19 @@ impl Session {
     }
 
     fn save_index(&mut self, lazy: bool) -> Result<()> {
-        let bytes = encode(&self.index)?;
-        crate::atomic::write(
-            &self.directory.path().join("index.json"),
-            &bytes,
-            "save artifact index",
-        )?;
-        self.published = if lazy && env::var_os("LAKE_CI_BUCKET").is_some() {
+        const SAVE: &str = "save artifact index";
+        let path = self.directory.path().join("index.json");
+        // Only materialize the JSON when the build can lend it to the service.
+        // Check the actual bytes again before retaining them.
+        self.published = if lazy
+            && LargeIndex::lendable(self.index.encoded_size())
+            && env::var_os("LAKE_CI_BUCKET").is_some()
+        {
+            let bytes = encode(&self.index)?;
+            crate::atomic::write(&path, &bytes, SAVE)?;
             LargeIndex::published(bytes)
         } else {
+            crate::atomic::write_with(&path, SAVE, |file| self.index.write_json(file))?;
             None
         };
         Ok(())
@@ -773,10 +792,14 @@ impl LargeIndex {
         })
     }
 
-    fn published(mut bytes: Vec<u8>) -> Option<Arc<Self>> {
+    fn lendable(size: usize) -> bool {
         // Smaller indexes already fit the service cache. Bound the extra
         // storage even for a very large workspace, and decode only on demand.
-        if bytes.len() <= MAX_CACHED_BYTES || bytes.len() > MAX_BUILD_BYTES {
+        size > MAX_CACHED_BYTES && size <= MAX_BUILD_BYTES
+    }
+
+    fn published(mut bytes: Vec<u8>) -> Option<Arc<Self>> {
+        if !Self::lendable(bytes.len()) {
             return None;
         }
         bytes.shrink_to_fit();
@@ -1527,6 +1550,7 @@ mod tests {
         let mut index = SessionIndex::default();
         let mut expected = BTreeMap::new();
         assert_eq!(encode(&index).unwrap(), b"{}");
+        assert_eq!(index.encoded_size(), 2);
         for (name, byte) in [
             ("ffffffffffffffff.olean.private", b'a'),
             ("0000000000000001", b'b'),
@@ -1541,6 +1565,43 @@ mod tests {
             assert_eq!(actual, encode(&expected).unwrap());
             assert_eq!(ordered_index(&actual).unwrap().get(&name[..16]), Some(&cid));
         }
+    }
+
+    #[test]
+    fn streamed_session_index_matches_sorted_json_across_buffers_and_packages() {
+        let mut index = SessionIndex::default();
+        let mut expected = BTreeMap::new();
+        for package in [0, 1] {
+            let mut incoming = SessionIndex::default();
+            for i in 0..2048u64 {
+                let key = format!("{:016x}", (i + package * 1024).reverse_bits());
+                let cid = Sha256::of(&i.to_le_bytes());
+                incoming.insert(&format!("{key}.olean"), cid);
+                expected.insert(key, cid.to_string());
+            }
+            index.merge(incoming);
+            let mut bytes = Vec::new();
+            index.write_json(&mut bytes).unwrap();
+            assert_eq!(bytes.len(), index.encoded_size());
+            assert_eq!(bytes, encode(&expected).unwrap());
+            assert!(ordered_index(&bytes).is_ok());
+        }
+    }
+
+    #[test]
+    fn session_index_propagates_a_failed_final_flush() {
+        struct Fails;
+        impl Write for Fails {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush failed"))
+            }
+        }
+        let error = SessionIndex::default().write_json(Fails).unwrap_err();
+        assert_eq!(error.to_string(), "flush failed");
     }
 
     #[test]
