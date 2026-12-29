@@ -432,7 +432,10 @@ fn materialize<S: Borrow<str>>(
             Err(e) => return Err(e.error).operation("place snapshot artifact"),
         }
     }
-    let file = file.operation(format!("open {}", path.display()))?;
+    let file = file.map_err(|source| Error::Io {
+        operation: format!("open {}", path.display()),
+        source,
+    })?;
     // The snapshot already supplies the length needed to start the Lake
     // hash. Count the bytes read instead of asking the filesystem again.
     // Read one extra byte so a matching prefix can never pass as a hit.
@@ -565,24 +568,25 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             if dir.canonicalize().operation("locate snapshot outputs")? != dir {
                 return Err(invalid("unsafe snapshot outputs directory"));
             }
+            // Reuse the probe path. Only a miss needs its own destination.
+            let mut path = dir;
             for (input, record) in batch {
                 let Some(record) = record else { continue };
-                let path = dir.join(format!("{input}.json"));
-                if path.exists() {
-                    continue;
-                }
+                path.push(input);
+                path.set_extension("json");
+                let mut hit = path.exists();
                 // Do not delay a fully warm checkout. On the first miss,
                 // wait before planning any transfers, then check again. A
                 // previous installer may have exited at any point. Keep
                 // verifying every remaining file and using atomic creates.
-                if lock.is_none() {
+                if !hit && lock.is_none() {
                     lock = Some(self.install_lock(cache, root)?);
-                    if path.exists() {
-                        continue;
-                    }
+                    hit = path.exists();
                 }
-                let names = record.names()?.collect::<Vec<_>>();
-                records.push((&package.name, input, path, record, names));
+                if !hit {
+                    records.push((&package.name, input, path.clone(), record, record.names()?));
+                }
+                path.pop();
             }
         }
         if records.is_empty() {
@@ -643,7 +647,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             if names
                 .iter()
                 .any(|n| placements[n.as_ref()] == Placement::Missing)
-                || !outputs::install_record(path, &record.output()?, true)?
+                || !outputs::install_record(path, &record.encoded()?, true)?
             {
                 continue;
             }
@@ -789,6 +793,44 @@ mod tests {
     }
 
     #[test]
+    fn both_readers_install_exact_record_bytes_without_clobbering() {
+        let mut snapshot = example();
+        let input = "0123456789abcdef";
+        let mut value = json!({
+            "data": {"a": [null, false], "z": true},
+            "diagnostics": [{"message": "λ\n\t", "n": u64::MAX}, -1.25],
+            "service": null,
+            "unknown": {"data": "not an artifact"},
+        });
+        value.sort_all_objects();
+        let expected = encode(&value).unwrap();
+        snapshot
+            .packages
+            .get_mut("demo")
+            .unwrap()
+            .records
+            .insert(input.into(), Record::from_output(value).unwrap());
+        let bytes = encode(&snapshot).unwrap();
+        let small = BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
+        let large = spilled(&bytes, None).unwrap();
+        for record in [
+            &small.packages["demo"].records[input],
+            large.records["demo"][0].1.as_ref().unwrap(),
+        ] {
+            assert!(record.names().unwrap().is_empty());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("record.json");
+            assert!(outputs::install_record(&path, &record.encoded().unwrap(), true).unwrap());
+            assert_eq!(
+                fs::metadata(&path).unwrap().modified().unwrap(),
+                std::time::UNIX_EPOCH
+            );
+            assert!(!outputs::install_record(&path, b"{}", true).unwrap());
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn spill_validates_unselected_records_and_retains_original_pack_members() {
         let mut snapshot = example();
         let names = (0..10).map(|i| format!("{i:016x}.art")).collect::<Vec<_>>();
@@ -842,7 +884,10 @@ mod tests {
         assert_eq!(selected.records["demo"].len(), 1);
         let (key, body) = &selected.records["demo"][0];
         assert_eq!(key, input);
-        assert_eq!(body.as_ref().unwrap().output().unwrap(), record);
+        assert_eq!(
+            body.as_ref().unwrap().encoded().unwrap(),
+            encode(&record).unwrap()
+        );
         let files = selected
             .artifacts
             .entries()

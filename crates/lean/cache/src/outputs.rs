@@ -831,28 +831,26 @@ fn serve(
             return Ok(false);
         }
     }
-    let placed = install_record(path, &entry.record, matches!(pool, Pool::Prefetch(_)))?;
+    let placed = install_record(
+        path,
+        &encode(&entry.record)?,
+        matches!(pool, Pool::Prefetch(_)),
+    )?;
     if placed {
         crate::demand::installed(entry.artifacts.len(), local);
     }
     Ok(placed)
 }
 
-/// Publish a complete record atomically. Speculative readers never replace
+/// Publish a complete JSON record atomically. Speculative readers never replace
 /// a record written by Lake or a concurrent restore.
-pub(crate) fn install_record(
-    path: &Path,
-    record: &serde_json::Value,
-    speculative: bool,
-) -> Result<bool> {
+pub(crate) fn install_record(path: &Path, bytes: &[u8], speculative: bool) -> Result<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("outputs file has no folder"))?;
     fs::create_dir_all(parent).operation("create Lake outputs folder")?;
     let mut pending = tempfile::NamedTempFile::new_in(parent).operation("stage Lake outputs")?;
-    pending
-        .write_all(&encode(record)?)
-        .operation("write Lake outputs")?;
+    pending.write_all(bytes).operation("write Lake outputs")?;
     installed(pending.as_file())?;
     if speculative {
         if let Err(error) = pending.persist_noclobber(path) {

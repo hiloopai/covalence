@@ -268,33 +268,44 @@ impl Record<'_> {
             .unwrap_or(false)
     }
 
-    pub(super) fn names(&self) -> CacheResult<impl Iterator<Item = Cow<'_, str>>> {
-        fn collect<'a>(fields: &'a Object) -> CacheResult<mapping::Names<'a>> {
-            let data = fields
-                .get("data")
-                .ok_or_else(|| invalid("snapshot record lacks data"))?;
+    pub(super) fn names(&self) -> CacheResult<Vec<Cow<'_, str>>> {
+        fn collect<'a>(data: &'a Field) -> CacheResult<mapping::Names<'a>> {
             let mut names = mapping::Names::default();
             data.collect(&mut names)?;
             Ok(names)
         }
-        // The transient tree of a spilled record cannot lend its strings to
-        // the installer. Keep the borrowed path for in-memory roots.
-        let files: Vec<_> = match &self.0 {
-            Contents::Parsed(fields) => collect(fields)?.into_files().collect(),
+        match &self.0 {
+            Contents::Parsed(fields) => {
+                let data = fields
+                    .get("data")
+                    .ok_or_else(|| invalid("snapshot record lacks data"))?;
+                Ok(collect(data)?.into_files().collect())
+            }
             Contents::Spilled(bytes) => {
-                let fields = serde_json::from_slice(bytes).map_err(record_error)?;
-                collect(&fields)?
+                // Validation already covered the complete record. Rebuild only
+                // the descriptor, not diagnostics and other extension fields.
+                #[derive(Deserialize)]
+                #[serde(crate = "covalence_lib_serde::serde")]
+                struct Descriptor<'a> {
+                    #[serde(borrow)]
+                    data: Field<'a>,
+                }
+                let record: Descriptor = serde_json::from_slice(bytes).map_err(record_error)?;
+                Ok(collect(&record.data)?
                     .into_files()
                     .map(|name| Cow::Owned(name.into_owned()))
-                    .collect()
+                    .collect())
             }
-        };
-        Ok(files.into_iter())
+        }
     }
 
-    // Only the installer needs an owned JSON record.
-    pub(super) fn output(&self) -> CacheResult<Value> {
-        serde_json::to_value(self).map_err(record_error)
+    // The spill reader retained an immutable copy of this exact canonical
+    // record. Install it verbatim; in-memory roots still have their fields.
+    pub(super) fn encoded(&self) -> CacheResult<Cow<'_, [u8]>> {
+        match &self.0 {
+            Contents::Parsed(fields) => crate::error::encode(fields).map(Cow::Owned),
+            Contents::Spilled(bytes) => Ok(Cow::Borrowed(bytes)),
+        }
     }
 }
 
@@ -314,7 +325,7 @@ mod tests {
         let (Key(Cow::Borrowed(key)), _) = &fields.entries()[0] else {
             panic!("copied unescaped record key");
         };
-        let files = record.names().unwrap().collect::<Vec<_>>();
+        let files = record.names().unwrap();
         let [Cow::Owned(hash), Cow::Borrowed(name)] = files.as_slice() else {
             panic!("expected a formatted hash and a borrowed name");
         };
@@ -323,7 +334,9 @@ mod tests {
         for text in [*key, *name] {
             assert!(bytes.as_ptr_range().contains(&text.as_ptr()));
         }
-        let output = record.output().unwrap();
+        let encoded = record.encoded().unwrap();
+        assert_eq!(&*encoded, bytes);
+        let output: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(output["data"]["a\nb"][1], 1);
         assert_eq!(output["extra"][0], "a\tb");
         assert_eq!(encode(&output).unwrap(), bytes);
@@ -345,11 +358,14 @@ mod tests {
         window.fill(0);
         assert!(stored.local() && stored.within_depth());
         assert_eq!(
-            stored.names().unwrap().collect::<Vec<_>>(),
+            stored.names().unwrap(),
             ["0000000000000001.first", "ffffffffffffffff.art"]
         );
         assert_eq!(encode(&stored).unwrap(), expected);
-        assert_eq!(encode(&stored.output().unwrap()).unwrap(), expected);
+        let Cow::Borrowed(bytes) = stored.encoded().unwrap() else {
+            panic!("copied a spilled record");
+        };
+        assert_eq!(bytes, expected);
     }
 
     #[test]
@@ -360,6 +376,7 @@ mod tests {
             let bytes = encode(&json!({"data": data})).unwrap();
             let record: Record = serde_json::from_slice(&bytes).unwrap();
             assert!(record.names().is_err());
+            assert!(Record::spilled(&bytes).names().is_err());
         }
     }
 
@@ -379,10 +396,14 @@ mod tests {
             assert_eq!(bytes, encode(&original).unwrap());
             let reader: Record = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
-                reader.names().unwrap().collect::<Vec<_>>(),
+                reader.names().unwrap(),
                 mapping::names(&original["data"]).unwrap()
             );
-            assert_eq!(encode(&reader.output().unwrap()).unwrap(), bytes);
+            assert_eq!(reader.encoded().unwrap(), bytes);
+            assert_eq!(
+                Record::spilled(&bytes).names().unwrap(),
+                reader.names().unwrap()
+            );
         }
     }
 }
