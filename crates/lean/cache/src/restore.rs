@@ -415,7 +415,7 @@ pub(crate) fn restore(
             .unwrap_or_default();
         let seeding = remote.map(|remote| {
             let (cache, scope, namespace) = (&cache, scope.to_owned(), project.namespace());
-            threads.spawn(move || remote.fetch(&**kv, &scope, &namespace, cache))
+            threads.spawn(move || remote.fetch(&**kv, &scope, &namespace, cache, offline))
         });
         if let Some(checking) = mirrors {
             checking

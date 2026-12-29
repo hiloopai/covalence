@@ -292,10 +292,13 @@ ancestor. Any seed is sound: Lake checks every trace, and the pool's maps add
 the inputs it lacks. Without one, it says so and restores from the pool. A seed holds the whole recorded build, so pass
 `--seed` where the host keeps its cache or builds most of it, such as a
 developer machine or a full-library check, and not for a one-shot runner that
-needs a few targets. It unpacks the 16 streams at once beside Lake's cache,
-checks each against the manifest, then moves the files in: artifacts the cache
-lacks, and every output file, after the upstream snapshots that would rewrite
-them. The pool's maps then install only the inputs the seed does not map. Lake
+needs a few targets. It unpacks up to 16 streams at once beside Lake's cache.
+When restoring from a directory pool into an empty artifact directory outside
+Linux tmpfs, it unpacks up to eight at once to reduce contention. It adds
+missing artifacts as it unpacks, taking back a stream's additions if that
+stream fails its checks. It installs the output files after checking the
+streams against the manifest and installing the upstream snapshots that
+would rewrite them. The pool's maps install only inputs the seed does not map. Lake
 still checks every trace against the sources. A seed that is missing, or fails
 its check because a publish overwrote it mid-read, is reported and the restore
 continues from the pool.

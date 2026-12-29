@@ -38,13 +38,15 @@ use crate::{
     error::{Error, IoResult, Result, encode, invalid, json},
     mapping,
     project::{Identity, Project, Receipt, package_name},
-    storage::parallel,
+    storage::{self, parallel},
 };
 
 /// Seeds kept per repository and scope.
 const SLOTS: [&str; 2] = ["a", "b"];
-/// Streams per seed, which a restore downloads and unpacks at once.
+/// Streams per seed, independent of the number unpacked at once.
 const CHUNKS: usize = 16;
+/// Concurrent streams when populating a new artifact directory from disk.
+const COLD_LOCAL_STREAMS: usize = 8;
 /// Block size for seed artifact reads and the decoded tar stream.
 const BLOCK_BYTES: usize = 64 * 1024;
 /// Compress the separate upstream mapping lists more densely.
@@ -815,6 +817,15 @@ pub(crate) fn find(
     }))
 }
 
+// Project setup may already have created the directory. Stop at the first
+// entry and keep the normal schedule if the probe fails.
+fn empty_artifacts(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 impl Remote {
     /// Download the seed, its artifacts straight into Lake's cache in `cache`
     /// and its output files beside it.
@@ -824,6 +835,7 @@ impl Remote {
         scope: &str,
         repository: &str,
         cache: &Path,
+        offline: bool,
     ) -> Result<Staged> {
         let started = Instant::now();
         let state = cache.join("covalence");
@@ -834,9 +846,19 @@ impl Remote {
         let target = Destination {
             directory: directory.path(),
             artifacts: &artifacts,
-            tmpfs: crate::storage::on_tmpfs(cache),
+            tmpfs: storage::on_tmpfs(cache),
         };
-        let files = parallel(&self.manifest.chunks, |index, chunk| {
+        // On a fresh host every stream creates files in the same directory.
+        // Limit contention there, but keep the full width to hide bucket
+        // latency, on tmpfs, or when we may just be draining warm entries.
+        // This is only a scheduling hint: still stage each missing file
+        // atomically, even if another writer creates the directory first.
+        let width = if offline && !target.tmpfs && empty_artifacts(&artifacts) {
+            COLD_LOCAL_STREAMS
+        } else {
+            storage::WORKERS
+        };
+        let files = storage::parallel_with(width, &self.manifest.chunks, |index, chunk| {
             fetch_chunk(kv, &format!("{prefix}/{index}.tar.zst"), chunk, target)
         })?;
         let revisions = if self.upstream.is_empty() {
@@ -980,7 +1002,7 @@ mod tests {
         cache: &Path,
     ) -> Result<Option<Staged>> {
         find(&**kv, scope, repository, Some(commit), commits)?
-            .map(|remote| remote.fetch(&**kv, scope, repository, cache))
+            .map(|remote| remote.fetch(&**kv, scope, repository, cache, false))
             .transpose()
     }
     const REPOSITORY: &str = "o/r";
@@ -1210,7 +1232,7 @@ mod tests {
         assert_eq!(remote.upstream, BTreeSet::from([snapshot("mathlib")]));
         let host = tempfile::tempdir().unwrap();
         let seeded = remote
-            .fetch(&*kv, SCOPE, REPOSITORY, host.path())
+            .fetch(&*kv, SCOPE, REPOSITORY, host.path(), false)
             .unwrap()
             .install(host.path())
             .unwrap();
@@ -1254,7 +1276,9 @@ mod tests {
         let remote = find(&*kv, SCOPE, REPOSITORY, None, &[commit(2)])
             .unwrap()
             .unwrap();
-        let staged = remote.fetch(&*kv, SCOPE, REPOSITORY, host.path()).unwrap();
+        let staged = remote
+            .fetch(&*kv, SCOPE, REPOSITORY, host.path(), false)
+            .unwrap();
         // A second package needs its own directory, even for the same input.
         let other = "outputs/q/00000000000000aa.json";
         fs::create_dir_all(staged.directory.path().join("outputs/q")).unwrap();
@@ -1416,6 +1440,54 @@ mod tests {
             );
             assert_eq!(fs::read(&warm).unwrap(), b"first");
             assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_bad_final_chunk_on_a_fresh_host_rolls_back_and_can_be_retried() {
+        let kv = MemoryKv::default();
+        let host = tempfile::tempdir().unwrap();
+        let members = (0..CHUNKS)
+            .map(|i| {
+                let bytes = i.to_le_bytes();
+                Member {
+                    name: format!("artifacts/{:016x}.o", crate::lake_hash::of(&bytes)),
+                    bytes: bytes.len() as u64,
+                    inline: Some(bytes.to_vec()),
+                }
+            })
+            .collect();
+        let identity = Identity {
+            scope: SCOPE.into(),
+            revision: commit(1),
+        };
+        put(&kv, &identity, REPOSITORY, members, &[], host.path(), 1).unwrap();
+        let mut remote = find(&kv, SCOPE, REPOSITORY, Some(&commit(1)), &[])
+            .unwrap()
+            .unwrap();
+        let artifacts = host.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let last = remote.manifest.chunks.last_mut().unwrap();
+        let digest = std::mem::replace(&mut last.sha256, "0".repeat(64));
+        let Err(error) = remote.fetch(&kv, SCOPE, REPOSITORY, host.path(), true) else {
+            panic!("accepted a corrupt final chunk");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("seed chunk failed its hash check")
+        );
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), CHUNKS - 1);
+        remote.manifest.chunks.last_mut().unwrap().sha256 = digest;
+        remote
+            .fetch(&kv, SCOPE, REPOSITORY, host.path(), true)
+            .unwrap()
+            .install(host.path())
+            .unwrap();
+        for i in 0..CHUNKS {
+            let bytes = i.to_le_bytes();
+            let name = format!("{:016x}.o", crate::lake_hash::of(&bytes));
+            assert_eq!(fs::read(artifacts.join(name)).unwrap(), bytes);
         }
     }
 
