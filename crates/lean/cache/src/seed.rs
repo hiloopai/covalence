@@ -829,13 +829,21 @@ pub(crate) fn find(
     }))
 }
 
-// Project setup may already have created the directory. Stop at the first
-// entry and keep the normal schedule if the probe fails.
-fn empty_artifacts(path: &Path) -> bool {
-    match fs::read_dir(path) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
+// Count even unrelated entries and private files. Stop at the cutoff,
+// without reading file metadata, and keep full parallelism on probe errors.
+fn fewer_artifacts(path: &Path, limit: usize) -> bool {
+    let mut entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    for _ in 0..limit {
+        match entries.next() {
+            None => return true,
+            Some(Err(_)) => return false,
+            Some(Ok(_)) => {}
+        }
     }
+    false
 }
 
 // On a fresh disk cache the streams contend to create files in one folder.
@@ -845,17 +853,21 @@ fn unpack_width(chunks: &[Chunk], offline: bool, target: Destination<'_>) -> usi
     if target.tmpfs {
         return storage::WORKERS;
     }
-    let width = if offline || chunks.iter().all(|chunk| chunk.bytes > TWO_RANGES) {
-        COLD_DISK_STREAMS
+    let (width, limit) = if offline || chunks.iter().all(|chunk| chunk.bytes > TWO_RANGES) {
+        (COLD_DISK_STREAMS, 1)
     } else if chunks
         .iter()
         .all(|chunk| chunk.files >= DENSE_CHUNK_FILES && chunk.bytes <= ONE_RANGE)
     {
-        SMALL_FILE_STREAMS
+        // A few files left by an interrupted seed do not make a warm
+        // cache. Treat fewer entries than a quarter of the minimum member
+        // count as cold. Cap the probe at 8,192 even for a bogus manifest.
+        let limit = chunks.len().min(CHUNKS) * DENSE_CHUNK_FILES / 4;
+        (SMALL_FILE_STREAMS, limit)
     } else {
         return storage::WORKERS;
     };
-    if empty_artifacts(target.artifacts) {
+    if fewer_artifacts(target.artifacts, limit) {
         width
     } else {
         storage::WORKERS
@@ -1679,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn only_dense_single_range_bucket_chunks_use_four_writers_on_cold_disk() {
+    fn only_dense_single_range_bucket_chunks_use_four_writers_on_sparse_disk() {
         let host = tempfile::tempdir().unwrap();
         let artifacts = host.path().join("artifacts");
         let disk = Destination {
@@ -1711,8 +1723,24 @@ mod tests {
         chunks[0].files += 1;
         assert_eq!(unpack_width(&chunks, false, disk), SMALL_FILE_STREAMS);
         fs::write(artifacts.join("existing"), b"warm").unwrap();
-        assert_eq!(unpack_width(&chunks, false, disk), storage::WORKERS);
+        assert_eq!(unpack_width(&chunks, false, disk), SMALL_FILE_STREAMS);
         assert_eq!(unpack_width(&chunks, true, disk), storage::WORKERS);
+        assert_eq!(unpack_width(&chunks, false, ram), storage::WORKERS);
+
+        // Even a private leftover counts. Check the exact boundary with
+        // one chunk rather than creating a full seed's worth of entries.
+        for i in 1..DENSE_CHUNK_FILES / 4 - 1 {
+            File::create(artifacts.join(i.to_string())).unwrap();
+        }
+        assert_eq!(unpack_width(&chunks[..1], false, disk), SMALL_FILE_STREAMS);
+        File::create(artifacts.join(".covalence-leftover")).unwrap();
+        assert_eq!(unpack_width(&chunks[..1], false, disk), storage::WORKERS);
+        assert_eq!(unpack_width(&chunks, false, disk), SMALL_FILE_STREAMS);
+        let bad = Destination {
+            artifacts: &artifacts.join("existing"),
+            ..disk
+        };
+        assert_eq!(unpack_width(&chunks, false, bad), storage::WORKERS);
     }
 
     #[test]
@@ -1764,6 +1792,18 @@ mod tests {
         };
         assert!(error.to_string().contains("wrong number of files"));
         assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        // Retry with one complete artifact left by an earlier restore.
+        // The count check still applies, and rollback must leave it alone.
+        let bytes = 0_usize.to_le_bytes();
+        let warm = artifacts.join(format!("{:016x}.o", crate::lake_hash::of(&bytes)));
+        fs::write(&warm, bytes).unwrap();
+        let Err(error) = remote.fetch(&kv, SCOPE, REPOSITORY, host.path(), false) else {
+            panic!("accepted inflated file counts on retry");
+        };
+        assert!(error.to_string().contains("wrong number of files"));
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
+        assert_eq!(fs::read(&warm).unwrap(), bytes);
+        fs::remove_file(warm).unwrap();
         for chunk in &mut remote.manifest.chunks {
             chunk.files -= DENSE_CHUNK_FILES;
         }
