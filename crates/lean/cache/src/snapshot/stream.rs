@@ -6,13 +6,14 @@ use std::{
     fs::{self, File},
     io::{Read, Seek},
     path::Path,
+    range::Range,
 };
 
 use covalence_lib_serde::{Deserialize, Serialize};
 
 use super::{
-    Artifact, Batch, Closure, FlatMap, Record, Selection, VERSION, check_encoding, packs::Size,
-    targets,
+    Artifact, Batch, Closure, FlatMap, Record, Selection, VERSION, check_encoding, flat::Key,
+    packs::Size, targets,
 };
 use crate::{
     error::{Error, IoResult, Result, encode, invalid},
@@ -136,7 +137,7 @@ impl Window {
 
     fn rows(&mut self, mut visit: impl FnMut(&str, &mut Self) -> Result<()>) -> Result<usize> {
         self.eat(b"{")?;
-        let mut previous = None;
+        let mut key = String::new();
         let mut count = 0;
         loop {
             self.fill(1)?;
@@ -144,16 +145,21 @@ impl Window {
                 self.start += 1;
                 return Ok(count);
             }
-            if previous.is_some() {
+            if count != 0 {
                 self.eat(b",")?;
             }
-            let key = self.value(|bytes| canonical::<String>(bytes))?;
-            if previous.as_ref().is_some_and(|last| last >= &key) {
-                return Err(invalid("unordered snapshot keys"));
-            }
+            // Borrow unescaped keys while checking order. Only the last key
+            // must survive a window refill; reuse its buffer across rows.
+            self.value(|bytes| {
+                let (Key(next), len) = canonical(bytes)?;
+                if count != 0 && key.as_str() >= next.as_ref() {
+                    return Err(invalid("unordered snapshot keys"));
+                }
+                next.as_ref().clone_into(&mut key);
+                Ok(((), len))
+            })?;
             self.eat(b":")?;
             visit(&key, self)?;
-            previous = Some(key);
             count += 1;
         }
     }
@@ -260,6 +266,68 @@ fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<[u8; 16], boo
     }
 }
 
+// Consecutive Lake outputs often differ only in artifact names. Remember
+// one fully checked canonical record and the exact spans of its data strings.
+// No knowledge of module roles, metadata or a particular Lake version needed.
+#[derive(Default)]
+struct RecordPattern {
+    wire: Vec<u8>,
+    slots: Vec<Range<usize>>,
+}
+
+impl RecordPattern {
+    fn validate(&mut self, bytes: &[u8], mut push: impl FnMut(&str)) -> Result<usize> {
+        if let Some(names) = self.matching(bytes) {
+            for file in names.into_files() {
+                push(&file);
+            }
+            return Ok(self.wire.len());
+        }
+        let (record, len) = canonical::<Record>(bytes)?;
+        if !record.local() || !record.within_depth() {
+            return Err(invalid("invalid snapshot record"));
+        }
+        for file in record.names()? {
+            push(&file);
+        }
+        // Bound scratch space independently of the largest record. Numeric
+        // references and non-borrowed values use the ordinary decoder.
+        self.wire.clear();
+        self.slots.clear();
+        if len <= 4096 && record.file_slots(&bytes[..len], &mut self.slots) {
+            self.wire.extend_from_slice(&bytes[..len]);
+        }
+        Ok(len)
+    }
+
+    fn matching<'a>(&self, bytes: &'a [u8]) -> Option<mapping::Names<'a>> {
+        let len = self.wire.len();
+        if len == 0 || bytes.len() < len {
+            return None;
+        }
+        // Check all fixed bytes first. Even a change to the last metadata
+        // field should fall back before we build a second set of names.
+        let mut start = 0;
+        for slot in &self.slots {
+            if self.wire[start..slot.start] != bytes[start..slot.start] {
+                return None;
+            }
+            start = slot.end;
+        }
+        if self.wire[start..] != bytes[start..len] {
+            return None;
+        }
+        // Only the contents of unescaped strings may vary. A valid file name
+        // cannot contain a quote, escape or control byte. Check every slot in
+        // wire order, even when two hashes coincide in either record.
+        let mut names = mapping::Names::default();
+        for &slot in &self.slots {
+            names.file(str::from_utf8(&bytes[slot]).ok()?).ok()?;
+        }
+        Some(names)
+    }
+}
+
 #[derive(Default)]
 struct Bucket {
     selected: String,
@@ -355,6 +423,7 @@ impl Names {
             mark_listed(cache, name, &mut required, limit);
         }
         let mut records = Vec::new();
+        let mut pattern = RecordPattern::default();
         let count = input.rows(|key, input| {
             if !mapping::hex(key, 16) {
                 return Err(invalid("invalid snapshot input"));
@@ -363,15 +432,7 @@ impl Names {
             let selected = keep && targets.as_ref().is_none_or(|inputs| inputs.contains(key));
             let retain = selected && !listed;
             input.value(|bytes| {
-                let (record, len) = canonical::<Record>(bytes)?;
-                if !record.local() || !record.within_depth() {
-                    return Err(invalid("invalid snapshot record"));
-                }
-                // Validated Lake names never contain NUL. Store each reference
-                // once, without a second owned key for the selection index.
-                for file in record.names()? {
-                    self.push(&file, retain);
-                }
+                let len = pattern.validate(bytes, |file| self.push(file, retain))?;
                 if selected {
                     records.push((
                         key.to_owned(),
@@ -511,6 +572,67 @@ mod tests {
             file,
             buf: row[..split].to_vec(),
             start: 0,
+        }
+    }
+
+    #[test]
+    fn record_pattern_rechecks_each_name_and_rebuilds_aliases_in_wire_order() {
+        let one = "0000000000000001.one";
+        let alias = "0000000000000001.two";
+        let two = "0000000000000002.two";
+        let row = |second: &str| {
+            format!(
+                r#"{{"data":["{one}",{{"x":[true,null,"{second}"]}}],"extra":"{one}","service":null}}"#
+            )
+        };
+        for (first, next, expected) in [(alias, two, vec![one, two]), (two, alias, vec![one])] {
+            let mut pattern = RecordPattern::default();
+            pattern.validate(row(first).as_bytes(), |_| {}).unwrap();
+            let wire = row(next);
+            assert!(pattern.matching(wire.as_bytes()).is_some());
+            for split in 0..=wire.len() {
+                let mut input = window(format!("{wire},").as_bytes(), split);
+                let mut files = Vec::new();
+                input
+                    .value(|bytes| {
+                        let len = pattern.validate(bytes, |file| files.push(file.to_owned()))?;
+                        Ok(((), len))
+                    })
+                    .unwrap();
+                input.eat(b",").unwrap();
+                assert_eq!(files, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn record_pattern_never_accepts_a_changed_envelope_or_an_unsafe_alias() {
+        let wire = r#"{"data":["0123456789abcdef.a","0123456789abcdef.b"],"service":null}"#;
+        let mut pattern = RecordPattern::default();
+        pattern.validate(wire.as_bytes(), |_| {}).unwrap();
+        for bad in [
+            wire.replace(".b", "./"),
+            wire.replace(".b", ".\""),
+            wire.replace(".b", ".\\"),
+            wire.replace("null", "true"),
+            wire.replace("data", "dAta"),
+            wire.replace(",\"service\"", ", \"service\""),
+        ] {
+            assert!(
+                pattern
+                    .validate(bad.as_bytes(), |_| panic!("partial match"))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // A numeric leaf after a file cannot silently disappear on replay.
+        let mixed = br#"{"data":["0123456789abcdef.a",1]}"#;
+        for _ in 0..2 {
+            let mut files = Vec::new();
+            pattern
+                .validate(mixed, |file| files.push(file.to_owned()))
+                .unwrap();
+            assert_eq!(files, ["0000000000000001.art", "0123456789abcdef.a"]);
         }
     }
 

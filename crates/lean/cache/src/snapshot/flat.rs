@@ -5,6 +5,7 @@ use std::{
     borrow::{Borrow, Cow},
     fmt,
     marker::PhantomData,
+    range::Range,
 };
 
 use covalence_lib_serde::serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
@@ -69,7 +70,7 @@ impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> de::Visitor<'de> for Entries
 // values (and publisher-owned strings) need owned storage.
 #[derive(Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(crate = "covalence_lib_serde::serde", transparent)]
-struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+pub(super) struct Key<'a>(#[serde(borrow)] pub(super) Cow<'a, str>);
 
 impl Borrow<str> for Key<'_> {
     fn borrow(&self) -> &str {
@@ -198,6 +199,35 @@ fn record_error(source: serde_json::Error) -> Error {
 }
 
 impl Record<'_> {
+    // Only borrowed strings under `data` can be substituted. Visit all of
+    // them in wire order, including repeated hashes: the next record may
+    // split a shared reference, or introduce an alias of its own.
+    pub(super) fn file_slots(&self, bytes: &[u8], slots: &mut Vec<Range<usize>>) -> bool {
+        fn visit(field: &Field, bytes: &[u8], slots: &mut Vec<Range<usize>>) -> bool {
+            match field {
+                Field::Null | Field::Bool(_) => true,
+                Field::Text(s) => {
+                    let Some(range) = bytes.subslice_range(s.as_bytes()) else {
+                        return false;
+                    };
+                    slots.push(range);
+                    true
+                }
+                Field::Object(fields) => {
+                    fields.entries().iter().all(|(_, v)| visit(v, bytes, slots))
+                }
+                Field::Array(items) => items.iter().all(|v| visit(v, bytes, slots)),
+                Field::Number(_) | Field::Owned(_) => false,
+            }
+        }
+        let Contents::Parsed(fields) = &self.0 else {
+            return false;
+        };
+        fields
+            .get("data")
+            .is_some_and(|data| visit(data, bytes, slots))
+    }
+
     // Copy one complete canonical record only after the stream reader has
     // checked service, nesting, and every name, just as for skipped records.
     pub(super) fn spilled(bytes: &[u8]) -> Record<'static> {
