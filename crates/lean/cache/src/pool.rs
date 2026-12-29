@@ -185,11 +185,20 @@ fn read_rows(rows: Rows) -> Result<impl Iterator<Item = Result<(String, Value)>>
 /// Discard any partial results if the walk fails.
 pub(crate) fn scan(
     map: &LexiconTree,
-    mut on_input: impl FnMut(String),
+    on_input: impl FnMut(String),
     on_link: impl FnMut(&str, Sha256),
 ) -> Result<()> {
     // A base walk can feed a subsequent diff. Keep its leaves cacheable.
-    for row in checked_outputs(map.range(..), on_link)? {
+    scan_rows(map.range(..), on_input, on_link)
+}
+
+/// Check every input and link in the supplied walk. Discard partial results on error.
+pub(crate) fn scan_rows(
+    rows: Rows,
+    mut on_input: impl FnMut(String),
+    on_link: impl FnMut(&str, Sha256),
+) -> Result<()> {
+    for row in checked_outputs(rows, on_link)? {
         on_input(row?.0);
     }
     Ok(())
@@ -570,6 +579,36 @@ mod tests {
     }
 
     #[test]
+    fn streaming_install_checks_all_inputs_and_links_in_order() {
+        let cas = MemoryCas::default().into_dyn();
+        let mut rows = inputs(3000);
+        // Repeated names in different leaves must still reach the index in
+        // input order: the last CID for a hash wins.
+        for (input, entry) in &mut rows {
+            entry
+                .artifacts
+                .insert("ffffffffffffffff.ir".into(), Sha256::of(input.as_bytes()));
+        }
+        let root = build(cas.clone(), &rows).unwrap().root();
+        let map = LexiconTree::open(cas, root);
+        let mut inputs = Vec::new();
+        let mut links = Vec::new();
+        scan_rows(
+            map.scan(),
+            |input| inputs.push(input),
+            |name, cid| links.push((name.to_owned(), cid)),
+        )
+        .unwrap();
+        assert!(inputs.iter().eq(rows.keys()));
+        assert!(
+            links
+                .iter()
+                .map(|(k, v)| (k, v))
+                .eq(rows.values().flat_map(|row| &row.artifacts))
+        );
+    }
+
+    #[test]
     fn replay_preserves_descriptors_and_checks_even_the_last_link() {
         let cas = MemoryCas::default().into_dyn();
         let mut rows = inputs(300);
@@ -593,6 +632,7 @@ mod tests {
         ]));
         let bad = map.insert("ffffffffffffffff".into(), value).unwrap();
         assert!(outputs(&bad).is_err());
+        assert!(scan_rows(bad.scan(), |_| {}, |_, _| {}).is_err());
     }
 
     #[test]
@@ -743,6 +783,12 @@ mod tests {
         let empty = build(partial.clone(), &BTreeMap::new()).unwrap();
         let broken = LexiconTree::open(partial, root);
         assert!(matches!(outputs(&broken), Err(Error::Map { .. })));
+        let mut visited = 0;
+        assert!(matches!(
+            scan_rows(broken.scan(), |_| visited += 1, |_, _| {}),
+            Err(Error::Map { .. })
+        ));
+        assert!(visited > 0 && visited < rows.len());
         assert!(empty.diff_iter(&broken).unwrap().next().unwrap().is_ok());
         for base in [None, Some(&empty)] {
             assert!(matches!(

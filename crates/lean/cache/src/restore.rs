@@ -254,10 +254,19 @@ impl Session {
                 // Validate the entire map before checking local files, even if
                 // the first file is missing. Keep only the inputs and, for an
                 // unchanged lazy target, the links we must serve.
-                full = (lazy && installed.root() == *root).then(SessionIndex::default);
+                let unchanged = installed.root() == *root;
+                full = (lazy && unchanged).then(SessionIndex::default);
+                // Equal roots need no leaves for the diff. Stream them rather
+                // than retaining a decoded copy of the installed map. If the
+                // files are missing, the full reinstall will read them again.
+                let rows = if unchanged {
+                    installed.scan()
+                } else {
+                    installed.range(..)
+                };
                 let mut inputs = Vec::new();
-                pool::scan(
-                    installed,
+                pool::scan_rows(
+                    rows,
                     |input| inputs.push(input),
                     |name, cid| {
                         if let Some(index) = &mut full {
@@ -284,7 +293,7 @@ impl Session {
             // files were missing. A delta must serve the whole target too.
             if lazy && base.is_some() && full.is_none() {
                 let mut index = SessionIndex::default();
-                pool::scan(&target, |_| {}, |name, cid| index.insert(name, cid))?;
+                pool::scan_rows(target.scan(), |_| {}, |name, cid| index.insert(name, cid))?;
                 full = Some(index);
             }
             if let Some(index) = full {
