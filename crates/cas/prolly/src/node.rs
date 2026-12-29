@@ -66,7 +66,9 @@ pub(crate) fn encode<L: Layout>(
     encoder: &NodeEncoder<'_>,
 ) -> Result<Block, Error> {
     let bytes = encoder(&L::encode(node)?)?;
-    Value::decode_with_profile(&bytes, DecodeProfile::Bdasl)?;
+    // Check the encoder's actual output before hashing it, including for
+    // custom encoders. We don't need a second owned copy of the node.
+    Value::visit_with_profile(&bytes, DecodeProfile::Bdasl, |_, _, _| {})?;
     let cid = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &bytes);
     Ok((cid, bytes.into()))
 }
@@ -75,4 +77,39 @@ pub(crate) fn encode<L: Layout>(
 pub(crate) fn decode<L: Layout>(bytes: &[u8]) -> Option<NodeOf<L>> {
     let node = L::decode(Value::decode_with_profile(bytes, DecodeProfile::Bdasl).ok()?)?;
     node.valid().then_some(node)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use covalence_cas_memory::MemoryCas;
+    use covalence_lib_dasl::MAX_DEPTH;
+
+    use super::*;
+    use crate::LexiconTree;
+
+    #[test]
+    fn invalid_encoder_output_never_reaches_the_store() {
+        let cas = Arc::new(MemoryCas::default());
+        let mut too_deep = vec![0x81; MAX_DEPTH];
+        too_deep.push(0x80);
+        for bytes in [
+            vec![0xa1, 0x61, b'a'],                   // missing value
+            vec![0xa2, 0x61, b'a', 0, 0x61, b'a', 1], // duplicate key
+            vec![0x81, 0xd8, 42, 0x41, 0],            // incomplete CID
+            vec![0x18, 1],                            // non-minimal integer
+            too_deep,
+        ] {
+            let result = LexiconTree::build_with_encoder(cas.clone(), [], &|_| Ok(bytes.clone()));
+            assert!(matches!(result, Err(Error::Encode { .. })));
+        }
+        let result = LexiconTree::build_with_encoder(cas.clone(), [], &|node| {
+            let mut bytes = node.encode()?;
+            bytes.push(0xf6); // valid node followed by another value
+            Ok(bytes)
+        });
+        assert!(matches!(result, Err(Error::Encode { .. })));
+        assert!(cas.is_empty());
+    }
 }
