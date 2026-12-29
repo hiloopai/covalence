@@ -29,7 +29,8 @@ fn check(codec: Compression) {
     let empty = Sha256::of(b"");
     assert!(sha.put_stream(&empty, &mut &b"!"[..], 0).is_err());
     assert!(!sha.contains(&empty).unwrap());
-    sha.put_stream(&empty, &mut &b""[..], 0).unwrap();
+    assert!(sha.put_new_stream(&empty, &mut &b""[..], 0).unwrap());
+    assert!(!sha.put_new_stream(&empty, &mut &b""[..], 0).unwrap());
     assert_eq!(sha.read_block(&empty, &mut Vec::new()).unwrap(), Some(0));
     let a = Blake3::of(b"hello");
     let b = Sha256::of(b"hello");
@@ -38,13 +39,19 @@ fn check(codec: Compression) {
             "pool/sha2-256/ftze3os7wcrq4jxihmvmlopctynrmhs4d6tuexttaqzwfe4ltasa/bytes"
         )
     );
-    b3.put_stream(&a, &mut &b"hello"[..], 5).unwrap();
+    assert!(b3.put_new_stream(&a, &mut &b"hello"[..], 5).unwrap());
+    assert!(!b3.put_new_stream(&a, &mut &b"hello"[..], 5).unwrap());
     assert!(!sha.contains(&b).unwrap());
     for mut bytes in [b"hello!".as_slice(), b"hell", b"wrong"] {
         assert!(sha.put_stream(&b, &mut bytes, 5).is_err());
         assert!(!sha.contains(&b).unwrap());
     }
-    sha.put_stream(&b, &mut &b"hello"[..], 5).unwrap();
+    assert!(sha.put_new_stream(&b, &mut &b"hello"[..], 5).unwrap());
+    assert!(!sha.put_new_stream(&b, &mut &b"hello"[..], 5).unwrap());
+    // An incumbent is not permission to accept a bad source.
+    for mut bytes in [b"hello!".as_slice(), b"hell", b"wrong"] {
+        assert!(sha.put_new_stream(&b, &mut bytes, 5).is_err());
+    }
     let key = sha.key(&b);
     let encoded = kv.get(key.as_bytes()).unwrap().unwrap();
     assert_eq!(kv.get(b3.key(&a).as_bytes()).unwrap().unwrap(), encoded);

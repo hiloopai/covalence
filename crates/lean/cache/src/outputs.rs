@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Instant,
@@ -284,6 +284,13 @@ impl Drop for TransferSlot<'_> {
     }
 }
 
+// Sample the first two files as before, then learn from each buffered
+// file's position in Lake hash order across this bucket batch. Cover a
+// module's usual fanout without growing with arbitrary output descriptors.
+fn bucket_probes() -> [AtomicBool; 16] {
+    std::array::from_fn(|index| AtomicBool::new(index < 2))
+}
+
 #[derive(Default)]
 struct Transfers {
     lengths: BTreeMap<String, u64>,
@@ -300,6 +307,7 @@ impl Transfers {
         blobs: &crate::blobs::Blobs,
         names: Vec<String>,
         large: Option<&LargeTransfers>,
+        probes: &[AtomicBool],
     ) -> Result<bool> {
         let mut remaining = BUFFER_BYTES;
         let mut saw_hit = false;
@@ -317,15 +325,20 @@ impl Transfers {
                     .read_to_end(&mut bytes)
                     .operation("read output constituent")?;
                 remaining -= len;
-                // Only skip HEAD after two misses, and only until a hit.
-                let done = blobs.publish_artifact(
-                    &name,
-                    std::io::Cursor::new(&bytes),
-                    len,
-                    index < 2 || saw_hit,
-                )?;
+                // Only a hint: racing updates can cost a HEAD or one
+                // losing conditional PUT. After any hit, probe the rest
+                // of this output even if another worker is still cold.
+                // Do not train on that warm suffix: the next output
+                // reaching this position without a hit may be cold.
+                let hint = probes.get(index).filter(|_| !saw_hit);
+                let probe = saw_hit || hint.map_or(index < 2, |p| p.load(Ordering::Relaxed));
+                let (cid, hit) =
+                    blobs.publish_artifact(&name, std::io::Cursor::new(&bytes), len, probe)?;
+                if let Some(next) = hint {
+                    next.store(hit, Ordering::Relaxed);
+                }
                 self.kept.insert(name.clone(), bytes);
-                done
+                (cid, hit)
             } else {
                 let _slot = large.map(LargeTransfers::acquire);
                 blobs.publish_artifact(&name, file, len, true)?
@@ -351,6 +364,7 @@ pub(crate) fn publish(
     let bucket = storage::local_pool()?.is_none();
     let blobs = crate::pool::blobs(kv.clone(), scope)?;
     let large = bucket.then(LargeTransfers::default);
+    let probes = bucket.then(bucket_probes);
     // Move each record into its pool entry. Only names and outcomes are
     // needed for the report after the snapshot consumes those entries.
     let publish_one = |(package, input, record): (String, String, serde_json::Value)| {
@@ -361,6 +375,8 @@ pub(crate) fn publish(
             &blobs,
             mapping::names(&record["data"])?,
             large.as_ref(),
+            // A directory probe is cheap; keep sampling each output.
+            probes.as_ref().map_or(&[], |hints| hints.as_slice()),
         )? {
             return Ok(((package, input, Published::Incomplete), None));
         }
@@ -1730,6 +1746,53 @@ mod tests {
         assert!(statuses().is_empty());
         assert_eq!(outcomes[0].2, Published::Held);
         assert_eq!(first[0].entry, retry[0].entry);
+    }
+
+    #[test]
+    fn bucket_probes_learn_from_creates_and_stop_speculating_on_a_loss() {
+        let bucket = tempfile::tempdir().unwrap();
+        let (server, kv) = test_bucket(bucket.path());
+        let cache = tempfile::tempdir().unwrap();
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let mut names = Vec::new();
+        for byte in 0..4 {
+            let name = format!("{:016x}.art", crate::lake_hash::of(&[byte]));
+            fs::write(artifacts.join(&name), [byte]).unwrap();
+            names.push(name);
+        }
+        names.sort();
+        let blobs = crate::pool::blobs(kv, "test").unwrap();
+        let probes = bucket_probes();
+        let upload = |batch: &[String]| {
+            let mut files = Transfers::default();
+            assert!(
+                files
+                    .upload(cache.path(), &blobs, batch.to_vec(), None, &probes)
+                    .unwrap()
+            );
+            std::mem::take(&mut *server.conditional_writes.lock().unwrap())
+                .into_iter()
+                .map(|(_, status)| status)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(upload(&names[1..]), [200, 200, 200]);
+        // Cold hints encounter a warm output. Only its first file pays
+        // for a failed conditional write; the following output pays none.
+        assert_eq!(upload(&names[1..]), [412]);
+        assert!(upload(&names[1..]).is_empty());
+        // The warm suffix did not change how we probe a cold prefix.
+        // Insert one absent file ahead of the others: the second file
+        // now reports the loss, and we still probe everything after it.
+        assert_eq!(upload(&names), [200, 412]);
+        assert_eq!(upload(&names), [412]);
+        // Even a warm hint must not suppress the local check.
+        fs::write(artifacts.join(&names[0]), b"bad").unwrap();
+        assert!(
+            Transfers::default()
+                .upload(cache.path(), &blobs, names, None, &probes)
+                .is_err()
+        );
     }
 
     #[test]

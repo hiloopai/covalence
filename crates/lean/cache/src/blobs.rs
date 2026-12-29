@@ -122,7 +122,7 @@ impl Blobs {
     }
 
     /// Check the Lake name and address the bytes, then reuse the same source
-    /// on a miss. Return the CID and whether a presence probe saved a write.
+    /// on a miss. Return the CID and whether the key was already taken.
     /// Without a probe, the store still checks the CID and only creates
     /// absent blocks.
     pub fn publish_artifact(
@@ -133,14 +133,15 @@ impl Blobs {
         probe: bool,
     ) -> Result<(Sha256, bool)> {
         let cid = check_artifact(name, &mut input, len)?;
-        let hit = probe && self.has(&cid)?;
-        if !hit {
-            input.rewind().operation("rewind Lake artifact")?;
-            self.store
-                .put_stream(&cid, &mut input, len)
-                .map_err(artifact_error(&cid))?;
+        if probe && self.has(&cid)? {
+            return Ok((cid, true));
         }
-        Ok((cid, hit))
+        input.rewind().operation("rewind Lake artifact")?;
+        let created = self
+            .store
+            .put_new_stream(&cid, &mut input, len)
+            .map_err(artifact_error(&cid))?;
+        Ok((cid, !created))
     }
 
     pub fn put_file(&self, cid: &Sha256, path: &Path) -> Result<()> {
@@ -275,7 +276,7 @@ mod tests {
         };
         assert!(publish(&bytes[1..]).is_err());
         assert!(publish(b"already storeD").is_err());
-        assert_eq!(publish(bytes).unwrap(), (cid, false));
+        assert_eq!(publish(bytes).unwrap(), (cid, true));
         assert_eq!(kv.get(key.as_bytes()).unwrap().unwrap().as_ref(), frame);
     }
 

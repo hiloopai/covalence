@@ -506,14 +506,27 @@ impl<S: Hashed<Digest = [u8; 32]>> KvCas<S> {
     /// Check and store a stream of exactly `len` bytes, requiring EOF.
     /// Never replaces an existing block. A mismatch fails even on a hit.
     pub fn put_stream(&self, cid: &Cid<S>, reader: &mut dyn Read, len: u64) -> Result<(), Error> {
+        self.put_new_stream(cid, reader, len).map(drop)
+    }
+
+    /// Like [`Self::put_stream`], but report whether this call created the block.
+    ///
+    /// `false` means the backend already had the key. The supplied stream is
+    /// still checked through EOF; the stored bytes are not read or verified.
+    pub fn put_new_stream(
+        &self,
+        cid: &Cid<S>,
+        reader: &mut dyn Read,
+        len: u64,
+    ) -> Result<bool, Error> {
         if !self.compression.is_identity() {
             let mut file = self.compression.stage(reader, expected(cid, len))?;
             let encoded_len = file.stream_position().map_err(io_error)?;
             file.rewind().map_err(io_error)?;
-            self.kv
+            return self
+                .kv
                 .put_new_from(self.key(cid).as_bytes(), &mut file, encoded_len)
-                .map_err(backend)?;
-            return Ok(());
+                .map_err(backend);
         }
         // No read hands over the last byte of nothing, so check it here.
         if len == 0 && Cid::<S>::of(&[]) != *cid {
@@ -527,12 +540,12 @@ impl<S: Hashed<Digest = [u8; 32]>> KvCas<S> {
         }
         let key = self.key(cid);
         match self.kv.put_new_from(key.as_bytes(), &mut checked, len) {
-            Ok(true) => Ok(()),
+            Ok(true) => Ok(true),
             // A store that finds the block may stop reading. Read and check
             // the rest anyway, so that success shows the caller had the bytes
             // rather than only their CID.
             Ok(false) => match io::copy(&mut checked, &mut io::sink()) {
-                Ok(_) if checked.verified().is_some() => Ok(()),
+                Ok(_) if checked.verified().is_some() => Ok(false),
                 Ok(_) => Err(Error::Io {
                     source: io::ErrorKind::UnexpectedEof.into(),
                 }),
