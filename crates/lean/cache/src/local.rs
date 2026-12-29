@@ -7,7 +7,9 @@
 //! last installed too. A restore then transfers only the difference.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -15,6 +17,7 @@ use std::{
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -44,6 +47,80 @@ impl Installed {
 pub(crate) struct Local {
     directory: PathBuf,
     nodes: Arc<dyn Cas>,
+}
+
+// Reuse the path lookup, never a directory listing or a file result. A
+// searchable directory need not be readable, so keep the path fallback.
+struct Directory {
+    path: PathBuf,
+    handle: Option<fs::File>,
+}
+
+impl Directory {
+    fn new(path: PathBuf, inputs: usize) -> Self {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // For a handful of records the open and identity checks cost more
+        // than walking the parent path. The count is only a hint.
+        let handle = if inputs >= 32 {
+            open(&path, flags, Mode::empty()).ok().map(Into::into)
+        } else {
+            None
+        };
+        Self { path, handle }
+    }
+
+    // Don't let a short relative lookup make an otherwise overlong full
+    // path look usable to Lake. Leave long paths to the OS as before.
+    fn relative(&self, name: &str) -> Option<&fs::File> {
+        const SHORT_PATH: usize = 1024;
+        self.handle
+            .as_ref()
+            .filter(|_| self.path.as_os_str().len() + 1 + name.len() < SHORT_PATH)
+    }
+
+    fn is_file(&self, name: &str) -> bool {
+        let Some(dir) = self.relative(name) else {
+            return self.path.join(name).is_file();
+        };
+        // Resolve leaf symlinks by the full path, including on reads below.
+        // Otherwise the parent and leaf get separate symlink limits.
+        let Ok(stat) = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return false;
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        kind.is_file() || (kind.is_symlink() && self.path.join(name).is_file())
+    }
+
+    fn read(&self, name: &str, bytes: &mut Vec<u8>) -> io::Result<()> {
+        if let Some(dir) = self.relative(name) {
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            match openat(dir, name, flags, Mode::empty()) {
+                Ok(fd) => {
+                    bytes.clear();
+                    fs::File::from(fd).read_to_end(bytes)?;
+                    return Ok(());
+                }
+                Err(rustix::io::Errno::LOOP) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        *bytes = fs::read(self.path.join(name))?;
+        Ok(())
+    }
+
+    // A host may clear or replace a cache directory during the scan. Don't
+    // accept an install on the strength of files in a detached directory.
+    fn current(&self) -> bool {
+        let Some(dir) = &self.handle else {
+            return true;
+        };
+        let Ok(before) = dir.metadata() else {
+            return false;
+        };
+        self.path
+            .metadata()
+            .is_ok_and(|now| before.dev() == now.dev() && before.ino() == now.ino())
+    }
 }
 
 impl Local {
@@ -130,34 +207,39 @@ impl Local {
         package: &str,
         inputs: impl IntoIterator<Item = &'a str>,
     ) -> Result<bool> {
-        let outputs = self.directory.join("outputs").join(package);
-        let artifacts = self.directory.join("artifacts");
-        for input in inputs {
-            let path = outputs.join(format!("{input}.json"));
-            if matches!(level, Installed::Mappings) {
-                if !path.is_file() {
+        let inputs = inputs.into_iter();
+        let count = inputs.size_hint().0;
+        let outputs = Directory::new(self.directory.join("outputs").join(package), count);
+        if matches!(level, Installed::Mappings) {
+            for input in inputs {
+                if !outputs.is_file(&format!("{input}.json")) {
                     return Ok(false);
                 }
-                continue;
             }
-            let record = match fs::read(&path) {
-                Ok(record) => record,
+            return Ok(outputs.current());
+        }
+        let artifacts = Directory::new(self.directory.join("artifacts"), count);
+        let mut bytes = Vec::new();
+        for input in inputs {
+            let name = format!("{input}.json");
+            match outputs.read(&name, &mut bytes) {
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(source) => {
                     return Err(Error::Io {
-                        operation: format!("read {}", path.display()),
+                        operation: format!("read {}", outputs.path.join(name).display()),
                         source,
                     });
                 }
-            };
-            let record: serde_json::Value = crate::error::json(&record)?;
+            }
+            let record: serde_json::Value = crate::error::json(&bytes)?;
             for name in mapping::names(&record["data"])? {
-                if !artifacts.join(name).is_file() {
+                if !artifacts.is_file(&name) {
                     return Ok(false);
                 }
             }
         }
-        Ok(true)
+        Ok(outputs.current() && artifacts.current())
     }
 
     /// The root whose `level` was last installed for `package` in `scope`.
@@ -234,5 +316,92 @@ mod tests {
         // Lake's artifacts emptied by hand: the record no longer holds.
         fs::remove_dir_all(&artifacts).unwrap();
         assert!(!check(Installed::Artifacts));
+    }
+
+    #[test]
+    fn a_replaced_cache_directory_cannot_vouch_for_the_install() {
+        for (level, replace) in [
+            (Installed::Mappings, "outputs/demo"),
+            (Installed::Artifacts, "outputs/demo"),
+            (Installed::Artifacts, "artifacts"),
+        ] {
+            let cache = tempfile::tempdir().unwrap();
+            let local = Local::at(cache.path().to_owned()).unwrap();
+            let outputs = cache.path().join("outputs/demo");
+            let artifacts = cache.path().join("artifacts");
+            fs::create_dir_all(&outputs).unwrap();
+            fs::create_dir_all(&artifacts).unwrap();
+            let inputs = (0..64).map(|i| format!("{i:016x}")).collect::<Vec<_>>();
+            for input in &inputs {
+                fs::write(
+                    outputs.join(format!("{input}.json")),
+                    format!(r#"{{"data":"{input}.ir"}}"#),
+                )
+                .unwrap();
+                fs::write(artifacts.join(format!("{input}.ir")), "ok").unwrap();
+            }
+            let names = || inputs.iter().map(String::as_str);
+            assert!(local.intact(level, "demo", names()).unwrap());
+            let inputs = names().inspect(|input| {
+                if *input == "0000000000000020" {
+                    let dir = cache.path().join(replace);
+                    fs::rename(&dir, cache.path().join("old")).unwrap();
+                    fs::create_dir(dir).unwrap();
+                }
+            });
+            assert!(!local.intact(level, "demo", inputs).unwrap());
+        }
+    }
+
+    #[test]
+    fn eager_checks_read_each_record_through_eof_and_follow_file_links() {
+        use std::os::unix::fs::symlink;
+
+        let cache = tempfile::tempdir().unwrap();
+        let local = Local::at(cache.path().to_owned()).unwrap();
+        let outputs = cache.path().join("outputs/demo");
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir_all(&outputs).unwrap();
+        fs::create_dir_all(&artifacts).unwrap();
+        let inputs = ["0000000000000000", "1111111111111111"];
+        let check = || {
+            local.intact(
+                Installed::Artifacts,
+                "demo",
+                inputs.into_iter().cycle().take(64),
+            )
+        };
+        let data = r#"{"data":"0123456789abcdef.ir"}"#;
+        let long = format!("{data}{}", " ".repeat(65536));
+        fs::write(outputs.join("0000000000000000.json"), &long).unwrap();
+        symlink("record", outputs.join("1111111111111111.json")).unwrap();
+        fs::write(outputs.join("record"), data).unwrap();
+        symlink("target", artifacts.join("0123456789abcdef.ir")).unwrap();
+        assert!(!check().unwrap());
+        fs::write(artifacts.join("target"), "ok").unwrap();
+        assert!(check().unwrap());
+        fs::write(outputs.join("record"), long + "!").unwrap();
+        assert!(matches!(check(), Err(Error::Json { .. })));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_and_leaf_share_the_symlink_limit() {
+        use std::os::unix::fs::symlink;
+
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path();
+        fs::write(root.join("0"), "ok").unwrap();
+        for i in 1..=40 {
+            symlink((i - 1).to_string(), root.join(i.to_string())).unwrap();
+        }
+        symlink(".", root.join("parent")).unwrap();
+        let dir = Directory::new(root.join("parent"), 64);
+        let mut bytes = Vec::new();
+        assert!(dir.is_file("39"));
+        dir.read("39", &mut bytes).unwrap();
+        assert_eq!(bytes, b"ok");
+        assert!(!dir.is_file("40"));
+        assert!(dir.read("40", &mut bytes).is_err());
     }
 }
