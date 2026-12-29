@@ -17,7 +17,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -147,7 +147,7 @@ fn contents(
         cache,
         members: Vec::new(),
         outputs: BTreeSet::new(),
-        artifacts: BTreeSet::new(),
+        artifacts: HashMap::new(),
         archived: BTreeMap::new(),
         replaced: 0,
     };
@@ -186,7 +186,8 @@ struct Contents<'a> {
     members: Vec<Member>,
     /// The output files added or awaiting their archive's files.
     outputs: BTreeSet<String>,
-    artifacts: BTreeSet<String>,
+    /// Artifact lengths for binning. `write_chunk` checks the actual bytes.
+    artifacts: HashMap<String, u64>,
     /// Outputs that are only an archive in the cache, by output file.
     archived: BTreeMap<String, Value>,
     /// Local output files that named other outputs than the recording.
@@ -248,31 +249,36 @@ impl Contents<'_> {
             data.remove("l");
         }
         let names = mapping::names(&output["data"])?;
-        let local = !names.iter().any(|artifact| executable(artifact))
-            && names
-                .iter()
-                .all(|artifact| self.cache.join("artifacts").join(artifact).is_file());
-        if local
-            && output["data"]
+        if let Some(files) = self.local_artifacts(names) {
+            if output["data"]
                 .as_str()
                 .is_some_and(|data| data.ends_with(".ltar"))
-        {
-            self.outputs.insert(name.clone());
-            self.archived.insert(name, output);
-            return Ok(true);
-        }
-        if !(local || mapping) {
+            {
+                self.outputs.insert(name.clone());
+                self.archived.insert(name, output);
+                return Ok(true);
+            }
+            self.artifacts.extend(files);
+        } else if !mapping {
             return Ok(false);
-        }
-        if local {
-            self.artifacts.extend(
-                names
-                    .into_iter()
-                    .map(|artifact| format!("artifacts/{artifact}")),
-            );
         }
         self.push(name, &output)?;
         Ok(true)
+    }
+
+    /// Keep the lengths from the presence checks only for complete outputs.
+    fn local_artifacts(&self, names: Vec<String>) -> Option<Vec<(String, u64)>> {
+        if names.iter().any(|name| executable(name)) {
+            return None;
+        }
+        names
+            .into_iter()
+            .map(|artifact| {
+                let name = format!("artifacts/{artifact}");
+                let metadata = self.cache.join(&name).metadata().ok()?;
+                metadata.is_file().then_some((name, metadata.len()))
+            })
+            .collect()
     }
 
     fn push(&mut self, name: String, output: &Value) -> Result<()> {
@@ -299,26 +305,26 @@ impl Contents<'_> {
                 .get(&name)
                 .ok_or_else(|| invalid(format!("{name} names an archive that did not unpack")))?;
             output["data"] = json(descriptor.as_bytes())?;
-            self.artifacts.extend(
-                mapping::names(&output["data"])?
-                    .into_iter()
-                    .map(|artifact| format!("artifacts/{artifact}")),
-            );
+            for artifact in mapping::names(&output["data"])? {
+                let path = format!("artifacts/{artifact}");
+                if let Entry::Vacant(entry) = self.artifacts.entry(path) {
+                    let name = entry.key();
+                    let metadata = self
+                        .cache
+                        .join(name)
+                        .metadata()
+                        .operation(format!("read {name}"))?;
+                    entry.insert(metadata.len());
+                }
+            }
             self.push(name, &output)?;
         }
-        for name in std::mem::take(&mut self.artifacts) {
-            let bytes = self
-                .cache
-                .join(&name)
-                .metadata()
-                .operation(format!("read {name}"))?
-                .len();
-            self.members.push(Member {
+        self.members
+            .extend(self.artifacts.into_iter().map(|(name, bytes)| Member {
                 name,
                 bytes,
                 inline: None,
-            });
-        }
+            }));
         Ok(self.members)
     }
 }
@@ -1005,6 +1011,49 @@ mod tests {
             pooled: BTreeSet::new(),
         };
         (dir, project, receipt)
+    }
+
+    #[test]
+    fn an_incomplete_output_contributes_none_of_its_artifacts() {
+        let (dir, project, receipt) = publisher();
+        let cache = dir.path().join("cache");
+        // The olean is present, but the second name is not a file.
+        let path = cache.join("artifacts/a84401232eb136a6.ilean");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(path).unwrap();
+        let (members, _) = contents(&project, &receipt, Vec::new(), &cache).unwrap();
+        let names: BTreeSet<_> = members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "outputs/p/00000000000000bb.json",
+                "artifacts/e6f0e8e9581aa794.o",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_change_after_planning_cannot_publish_a_seed() {
+        let kv = MemoryKv::default();
+        publish_at(&kv, 1);
+        let (dir, project, mut receipt) = publisher();
+        receipt.identity.revision = commit(2);
+        let cache = dir.path().join("cache");
+        let path = cache.join("artifacts/a84401232eb136a6.ilean");
+        for (bytes, reason) in [("wrong", "holds other bytes"), ("cut", "changed while")] {
+            let (members, _) = contents(&project, &receipt, Vec::new(), &cache).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let error =
+                put(&kv, &receipt.identity, REPOSITORY, members, &[], &cache, 6).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            fs::write(&path, b"ilean").unwrap();
+        }
+        let kept = manifests(&kv, SCOPE, REPOSITORY)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, manifest)| manifest.map(|m| m.commit))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [commit(1)]);
     }
 
     #[test]
