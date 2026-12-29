@@ -240,12 +240,9 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
                 if !missing.contains(name) {
                     continue;
                 }
-                let Some(mut file) = folder
-                    .stage_missing(name)
-                    .operation("stage snapshot pack member")?
-                else {
-                    continue;
-                };
+                // Already missing in the batch scan. Only count a successful
+                // atomic create: a race winner still needs individual verification.
+                let mut file = folder.stage(name).operation("stage snapshot pack member")?;
                 file.writer()
                     .write_all(bytes)
                     .operation("write snapshot pack member")?;

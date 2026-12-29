@@ -8,7 +8,8 @@ mod stream;
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs, io,
+    fs,
+    io::{self, Read},
     path::Path,
     sync::Arc,
 };
@@ -25,7 +26,7 @@ use flat::{FlatMap, Record};
 use crate::{
     blobs, demand,
     error::{Error, IoResult, Result, encode, invalid},
-    mapping, modules, outputs,
+    lake_hash, mapping, modules, outputs,
     outputs::prefetch,
     pool,
     project::{Package, Project},
@@ -397,7 +398,22 @@ fn materialize<S: Borrow<str>>(
         }
     }
     let file = file.operation(format!("open {}", path.display()))?;
-    if blobs::hash_open_artifact(name, file, &path)? != (cid, artifact.bytes) {
+    // The snapshot already supplies the length needed to start the Lake
+    // hash. Count the bytes read instead of asking the filesystem again.
+    // Read one extra byte so a matching prefix can never pass as a hit.
+    let mut reader =
+        lake_hash::Checking::new(file.take(artifact.bytes.saturating_add(1)), artifact.bytes);
+    let mut hashing = blobs::Hashing::new(io::sink());
+    io::copy(&mut reader, &mut hashing).operation("hash Lake artifact")?;
+    let (_, digest, len) = hashing.finish();
+    if len != artifact.bytes {
+        return Err(invalid(format!(
+            "cannot verify Lake hash for {name}: expected {} bytes, stopped after {len}",
+            artifact.bytes
+        )));
+    }
+    lake_hash::expect(name, reader.finish())?;
+    if &digest != cid.digest() {
         return Err(invalid("local artifact does not match snapshot"));
     }
     Ok(Placement::Local)
@@ -1167,6 +1183,36 @@ mod tests {
         }
         assert_eq!(missing_files(dir, &names), expected);
         assert_eq!(missing_files(dir, &names[..2]), BTreeSet::from([names[1]]));
+    }
+
+    #[test]
+    fn local_snapshot_hits_require_exact_eof_even_at_a_buffer_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = pool::blobs(MemoryKv::default().into_dyn(), "a/b").unwrap();
+        let staging = outputs::Staging::plain(tmp.path().to_owned(), blobs);
+        for size in [0, 8192, 128 * 1024] {
+            let mut bytes = vec![42; size];
+            let name = format!("{:016x}.art", lake_hash::of(&bytes));
+            let path = tmp.path().join(&name);
+            let artifact = Artifact {
+                cid: Sha256::of(&bytes).to_string(),
+                bytes: size as u64,
+            };
+            let place = || materialize(&staging, tmp.path(), &name, &artifact);
+            fs::write(&path, &bytes).unwrap();
+            assert!(matches!(place(), Ok(Placement::Local)));
+            // Both hashes match the prefix. The trailing byte must still fail.
+            bytes.push(0);
+            fs::write(&path, &bytes).unwrap();
+            let error = place().err().unwrap().to_string();
+            assert!(error.contains("Lake hash"));
+            assert!(error.contains(&format!("stopped after {}", size + 1)));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            if size > 0 {
+                fs::write(&path, &bytes[..size - 1]).unwrap();
+                assert!(place().is_err());
+            }
+        }
     }
 
     #[test]

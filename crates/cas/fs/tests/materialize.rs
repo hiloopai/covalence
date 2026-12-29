@@ -94,6 +94,7 @@ fn batch_names_are_flat_and_cannot_replace_another_writer() -> io::Result<()> {
     let folder = covalence_cas_fs::materialize::Folder::open(dir.path())?;
     for bad in ["", ".", "..", "../outside", "nested/name", "/absolute"] {
         assert!(folder.stage_missing(bad).is_err());
+        assert!(folder.stage(bad).is_err());
     }
     let mut first = folder.stage_missing("block")?.unwrap();
     let second = folder.stage_missing("block")?.unwrap();
@@ -102,6 +103,11 @@ fn batch_names_are_flat_and_cannot_replace_another_writer() -> io::Result<()> {
     assert!(first.commit()?);
     assert!(!second.commit()?);
     assert!(folder.stage_missing("block")?.is_none());
+    // A stale listing may say the destination is absent. The atomic
+    // create, not the listing, still decides who owns the name.
+    let mut late = folder.stage("block")?;
+    late.writer().write_all(b"stale")?;
+    assert!(!late.commit()?);
     assert_eq!(fs::read(dir.path().join("block"))?, b"complete");
     Ok(())
 }

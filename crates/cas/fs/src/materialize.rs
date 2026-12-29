@@ -157,13 +157,29 @@ impl<'a> Folder<'a> {
     /// Stage a single file name with [`Mode::CreateReadOnly`].
     /// Returns `None` for a warm hit. A concurrent writer may still win at commit.
     pub fn stage_missing(&self, name: &str) -> io::Result<Option<Staged>> {
-        if Path::new(name).file_name() != Some(name.as_ref()) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let path = self.path.join(name);
+        let path = self.path_for(name)?;
         if path.try_exists()? {
             return Ok(None);
         }
+        self.stage_path(path).map(Some)
+    }
+
+    /// Stage a single read-only file without probing the destination first.
+    ///
+    /// Use this after a batch existence check. [`Staged::commit`] still
+    /// returns `false` instead of replacing a file created in the meantime.
+    pub fn stage(&self, name: &str) -> io::Result<Staged> {
+        self.stage_path(self.path_for(name)?)
+    }
+
+    fn path_for(&self, name: &str) -> io::Result<PathBuf> {
+        if Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(self.path.join(name))
+    }
+
+    fn stage_path(&self, path: PathBuf) -> io::Result<Staged> {
         // Avoid serializing creates in large, flat artifact directories. Link
         // the complete file into the same open directory in one operation.
         #[cfg(target_os = "linux")]
@@ -176,11 +192,11 @@ impl<'a> Folder<'a> {
                 Mode::from_raw_mode(0o444),
             ) {
                 Ok(fd) => {
-                    return Ok(Some(Staged {
+                    return Ok(Staged {
                         path,
                         file: fd.into(),
                         target: Target::Unnamed(self.handle.clone()),
-                    }));
+                    });
                 }
                 Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::ISDIR) => {
                     self.named_only
@@ -189,7 +205,7 @@ impl<'a> Folder<'a> {
                 Err(error) => return Err(error.into()),
             }
         }
-        Mode::CreateReadOnly.stage(&path).map(Some)
+        Mode::CreateReadOnly.stage(&path)
     }
 }
 
