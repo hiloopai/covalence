@@ -209,26 +209,63 @@ fn visit_diff(
     Ok(replaced)
 }
 
+struct Changes {
+    entries: BTreeMap<String, Entry>,
+    replaced: HashSet<Sha256>,
+}
+
+impl Changes {
+    fn between(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Self> {
+        let mut changed = BTreeMap::new();
+        let replaced = if let Some(from) = from {
+            visit_diff(from, to, |key, entry| {
+                changed.insert(key, entry);
+            })?
+        } else {
+            changed = entries(to)?;
+            HashSet::new()
+        };
+        Ok(Self {
+            entries: changed,
+            replaced,
+        })
+    }
+
+    fn new_links(&self) -> impl Iterator<Item = (&String, &Sha256)> {
+        self.entries
+            .values()
+            .flat_map(|entry| &entry.artifacts)
+            .filter(|(_, cid)| !self.replaced.contains(*cid))
+    }
+}
+
 /// The minimal transfer from the map at `from`, if any, to `to`: Prolly's
 /// root-to-root diff, which skips the subtrees both maps share unread.
 pub fn transfer(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Transfer> {
-    let mut transfer = Transfer::default();
-    let replaced = if let Some(from) = from {
-        visit_diff(from, to, |key, entry| {
-            transfer.entries.insert(key, entry);
-        })?
-    } else {
-        transfer.entries = entries(to)?;
-        HashSet::new()
-    };
-    for entry in transfer.entries.values() {
-        for (name, cid) in &entry.artifacts {
-            if !replaced.contains(cid) {
-                transfer.artifacts.insert(name.clone(), *cid);
-            }
-        }
+    let changes = Changes::between(from, to)?;
+    let mut artifacts = BTreeMap::new();
+    for (name, cid) in changes.new_links() {
+        artifacts.insert(name.clone(), *cid);
     }
-    Ok(transfer)
+    Ok(Transfer {
+        entries: changes.entries,
+        artifacts,
+    })
+}
+
+/// Return changed entries and the number of distinct new artifact names.
+/// Installation needs only the count for reporting, not a second owned map.
+pub(crate) fn install_plan(
+    from: Option<&LexiconTree>,
+    to: &LexiconTree,
+) -> Result<(BTreeMap<String, Entry>, usize)> {
+    let changes = Changes::between(from, to)?;
+    let count = changes
+        .new_links()
+        .map(|(name, _)| name)
+        .collect::<HashSet<_>>()
+        .len();
+    Ok((changes.entries, count))
 }
 
 /// The part of a transfer needed to publish a revision.
@@ -414,6 +451,8 @@ mod tests {
         .collect();
         let new = build(cas, &rows).unwrap();
         assert_eq!(transfer(None, &new).unwrap().artifacts.len(), 3);
+        assert_eq!(install_plan(None, &new).unwrap(), (rows.clone(), 3));
+        assert_eq!(install_plan(Some(&old), &new).unwrap(), (rows.clone(), 2));
         let delta = transfer(Some(&old), &new).unwrap();
         assert_eq!(delta.entries, rows);
         assert_eq!(
@@ -444,6 +483,7 @@ mod tests {
         .collect();
         let new = build(cas, &rows).unwrap();
         for (base, expected) in [(None, b"reused".as_slice()), (Some(&old), b"last")] {
+            assert_eq!(install_plan(base, &new).unwrap(), (rows.clone(), 2));
             let plan = upload_plan(base, &new).unwrap();
             assert_eq!(plan.changed, 4);
             assert_eq!(
@@ -466,6 +506,7 @@ mod tests {
         let value = entry("0000000000000001.ir", b"valid").to_value();
         let bad = LexiconTree::build(cas, [(Bytes::from_static(b"not-a-key"), value)]).unwrap();
         for base in [None, Some(&empty)] {
+            assert!(install_plan(base, &bad).is_err());
             assert!(upload_plan(base, &bad).is_err());
         }
     }
@@ -479,6 +520,7 @@ mod tests {
         let bad = build(cas, &rows).unwrap();
         assert!(upload_plan(None, &bad).is_err());
         for (from, to) in [(&empty, &bad), (&bad, &empty)] {
+            assert!(install_plan(Some(from), to).is_err());
             assert!(upload_plan(Some(from), to).is_err());
             assert!(transfer(Some(from), to).is_err());
         }
@@ -505,6 +547,10 @@ mod tests {
         let broken = LexiconTree::open(partial, root);
         assert!(empty.diff_iter(&broken).unwrap().next().unwrap().is_ok());
         for base in [None, Some(&empty)] {
+            assert!(matches!(
+                install_plan(base, &broken),
+                Err(Error::Map { .. })
+            ));
             assert!(matches!(upload_plan(base, &broken), Err(Error::Map { .. })));
         }
         assert!(matches!(

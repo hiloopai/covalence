@@ -157,26 +157,25 @@ impl Session {
                     full = Some(entries);
                 }
             }
-            let transfer = pool::transfer(base.as_ref(), &target)?;
+            let (mut entries, new_artifacts) = pool::install_plan(base.as_ref(), &target)?;
             println!(
                 "Lake cache: {}: {} changed entries naming {} new artifacts, {nodes} map nodes fetched",
                 package.name,
-                transfer.entries.len(),
-                transfer.artifacts.len(),
+                entries.len(),
+                new_artifacts,
             );
-            drop(transfer.artifacts);
             // Eager installs serve only the transfer. Lazy installs serve the
             // whole target: the transfer without a base, the checked map for
             // an unchanged root, or a separate read only for a delta.
             if lazy && base.is_some() && full.is_none() {
                 full = Some(pool::entries(&target)?);
             }
-            for entry in full.as_ref().unwrap_or(&transfer.entries).values() {
+            for entry in full.as_ref().unwrap_or(&entries).values() {
                 for (name, cid) in &entry.artifacts {
                     self.index.insert(name[..16].to_owned(), cid.to_string());
                 }
             }
-            let mut entries = transfer.entries;
+            drop(full);
             // A seed already mapped these to their unpacked outputs.
             if let Some(inputs) = seeded.get(&package.name) {
                 entries.retain(|input, _| !inputs.contains(input));
