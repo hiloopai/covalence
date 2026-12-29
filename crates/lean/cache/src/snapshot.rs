@@ -9,15 +9,15 @@ use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
-    io::{self, Read},
+    io::{self, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
 };
 
-use covalence_cas_kv::Compression;
-use covalence_cas_trait::{Cas, Put};
+use covalence_cas_kv::{Compression, KvCas};
+use covalence_cas_trait::Cas;
 use covalence_kv_trait::Kv;
-use covalence_lib_cid::{Blake3, Sha256};
+use covalence_lib_cid::{Blake3, Format, Sha256};
 use covalence_lib_serde::{Deserialize, Serialize};
 use tempfile::{SpooledData, spooled_tempfile};
 
@@ -25,7 +25,7 @@ use flat::{FlatMap, Record};
 
 use crate::{
     blobs, demand,
-    error::{Error, IoResult, Result, encode, invalid},
+    error::{Error, IoResult, Result, invalid},
     lake_hash, mapping, modules, outputs,
     outputs::prefetch,
     pool,
@@ -210,6 +210,33 @@ impl<S: Borrow<str> + Ord> BuildSnapshot<'_, S> {
 }
 
 impl BuildSnapshot<'_> {
+    // Buffer the many short writes from the canonical JSON serializer, both
+    // when measuring the root and when feeding it to the store.
+    fn write_root(&self, writer: impl Write) -> Result<()> {
+        let mut writer = BufWriter::with_capacity(64 * 1024, writer);
+        serde_json::to_writer(&mut writer, self).map_err(|source| Error::Json {
+            operation: "encode build snapshot".into(),
+            source,
+        })?;
+        writer.flush().operation("flush build snapshot")
+    }
+
+    // Serialize again only on a miss. The pipe bounds outstanding JSON;
+    // KvCas checks the length, EOF and digest before the conditional write.
+    fn upload(&self, cas: &KvCas, root: &Blake3, len: u64) -> Result<()> {
+        std::thread::scope(|scope| {
+            let (mut reader, writer) = io::pipe().operation("open build snapshot pipe")?;
+            let encoding = std::thread::Builder::new()
+                .spawn_scoped(scope, move || self.write_root(writer))
+                .operation("start build snapshot encoder")?;
+            let stored = cas.put_stream(root, &mut reader, len).map_err(cas_error);
+            // Release a blocked writer even if the store stopped reading.
+            drop(reader);
+            let encoded = encoding.join().map_err(|_| Error::Worker)?;
+            stored.and(encoded)
+        })
+    }
+
     fn publish(&self, kv: &Arc<dyn Kv>, artifacts: &Path) -> Result<Report> {
         self.validate(&self.scope, &self.workspace)?;
         // Even an existing v1 root can gain packs without moving the hint.
@@ -217,8 +244,16 @@ impl BuildSnapshot<'_> {
             eprintln!("Lake cache: incomplete snapshot packs: {error}");
         }
         let key = pointer(&self.scope, &self.workspace)?;
-        let bytes = encode(self)?;
-        let root = Blake3::of(&bytes);
+        // A matching hint and block need just the address. Do not retain
+        // a second copy of every record and diagnostic to compute it.
+        let mut hash = blake3::Hasher::new();
+        self.write_root(&mut hash)?;
+        let root = Blake3::new(Format::BLAKE3, hash.finalize().as_bytes()).map_err(|source| {
+            Error::Cid {
+                operation: "address build snapshot".into(),
+                source,
+            }
+        })?;
         let cas =
             pool::store(kv.clone(), &self.scope)?.with_compression(Compression::zstd(ZSTD_LEVEL));
         // An identical retry needs no writes. Concurrent publishers can
@@ -227,7 +262,7 @@ impl BuildSnapshot<'_> {
             != Some(root.to_string().as_bytes())
             || !cas.has(&root.into()).map_err(cas_error)?
         {
-            Put::<Blake3>::put(&cas, bytes.into()).map_err(cas_error)?;
+            self.upload(&cas, &root, hash.count())?;
             kv.put(key.as_bytes(), root.to_string().into())
                 .map_err(store_error)?;
         }
@@ -675,7 +710,8 @@ pub(crate) fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use covalence_cas_trait::Get;
+    use crate::error::encode;
+    use covalence_cas_trait::{Get, Put};
     use covalence_kv_memory::MemoryKv;
     use serde_json::json;
 
@@ -954,6 +990,31 @@ mod tests {
         )
         .unwrap();
         assert!(fetch(&kv, "a/b", "o/r").is_err());
+    }
+
+    #[test]
+    fn streamed_publication_checks_the_entire_second_encoding_before_storage() {
+        let kv = MemoryKv::default().into_dyn();
+        let cas = pool::store(kv.clone(), "a/b")
+            .unwrap()
+            .with_compression(Compression::zstd(ZSTD_LEVEL));
+        let mut snapshot = example();
+        snapshot.packages.get_mut("demo").unwrap().records.insert(
+            "0123456789abcdef".into(),
+            Record::from_output(json!({"data": null, "log": ["λ\n".repeat(100_000)]})).unwrap(),
+        );
+        let bytes = encode(&snapshot).unwrap();
+        let root = Blake3::of(&bytes);
+        let len = bytes.len() as u64;
+        // The first case closes the pipe while the encoder still has work.
+        for (id, size) in [(root, 1), (root, len + 1), (Blake3::of(b"other"), len)] {
+            assert!(snapshot.upload(&cas, &id, size).is_err());
+            assert!(!cas.has(&id.into()).unwrap());
+        }
+        snapshot.publish(&kv, Path::new(".")).unwrap();
+        let (published, stored) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
+        assert_eq!(published, root);
+        assert_eq!(memory(&stored), bytes);
     }
 
     #[test]

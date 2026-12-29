@@ -2531,6 +2531,7 @@ dependencies = [
 name = "covalence-lean-cache"
 version = "0.1.0-dev.23"
 dependencies = [
+ "blake3",
  "covalence-cas-fs",
  "covalence-cas-kv",
  "covalence-cas-memory",
