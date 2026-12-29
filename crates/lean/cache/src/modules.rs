@@ -384,17 +384,13 @@ impl Sources {
             modules.push(name.to_owned());
         }
         for glob in globs {
-            let (prefix, itself) = match (glob.strip_suffix(".+"), glob.strip_suffix(".*")) {
-                (Some(prefix), _) => (prefix, false),
-                (_, Some(prefix)) => (prefix, true),
-                _ => {
-                    modules.push(glob);
-                    continue;
-                }
-            };
-            if itself {
-                modules.push(prefix.to_owned());
+            let pattern = Glob::parse(&glob);
+            if let Some(name) = pattern.exact {
+                modules.push(name.to_owned());
             }
+            let Some(prefix) = pattern.below else {
+                continue;
+            };
             let dir = source.join(prefix.replace('.', "/"));
             if let Ok(files) = crate::project::files(&dir, "lean") {
                 modules.extend(files.into_iter().filter_map(|file| {
@@ -418,18 +414,29 @@ struct Library {
     source: PathBuf,
 }
 
-/// Whether glob `glob` matches `module`: `X.+` its strict submodules, `X.*`
-/// also `X`, and any other glob `X` alone.
-fn glob_matches(glob: &str, module: &str) -> bool {
-    let below = |prefix: &str| {
-        module
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('.'))
-    };
-    match (glob.strip_suffix(".+"), glob.strip_suffix(".*")) {
-        (Some(prefix), _) => below(prefix),
-        (_, Some(prefix)) => module == prefix || below(prefix),
-        _ => module == glob,
+/// A Lake glob can name one module, its strict submodules, or both.
+struct Glob<'a> {
+    exact: Option<&'a str>,
+    below: Option<&'a str>,
+}
+
+impl<'a> Glob<'a> {
+    fn parse(glob: &'a str) -> Self {
+        let (exact, below) = match (glob.strip_suffix(".+"), glob.strip_suffix(".*")) {
+            (Some(prefix), _) => (None, Some(prefix)),
+            (_, Some(prefix)) => (Some(prefix), Some(prefix)),
+            _ => (Some(glob), None),
+        };
+        Self { exact, below }
+    }
+
+    fn matches(&self, module: &str) -> bool {
+        self.exact == Some(module)
+            || self.below.is_some_and(|prefix| {
+                module
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
     }
 }
 
@@ -462,22 +469,50 @@ impl Library {
             .collect()
     }
 
-    /// Whether Lake counts `module` as this library's own, as
-    /// `LeanLibConfig.isBuildableModule` does: a glob matches it, or a root
-    /// is a prefix of it and a glob matches that root.
-    fn claims(&self, module: &str) -> bool {
-        self.globs.iter().any(|glob| glob_matches(glob, module))
-            || self.roots.iter().any(|root| {
-                (module == root || glob_matches(&format!("{root}.+"), module))
-                    && self.globs.iter().any(|glob| glob_matches(glob, root))
-            })
-    }
-
     /// The roots under which the library claims every module.
     fn claimed_roots(&self) -> impl Iterator<Item = &String> {
-        self.roots
-            .iter()
-            .filter(|root| self.globs.iter().any(|glob| glob_matches(glob, root)))
+        self.roots.iter().filter(|root| {
+            self.globs
+                .iter()
+                .any(|glob| Glob::parse(glob).matches(root))
+        })
+    }
+}
+
+/// Library positions in declaration order, by exact module or strict prefix.
+/// Like `LeanLibConfig.isBuildableModule`, a matching glob claims the module,
+/// and a glob matching a library root also claims all its descendants.
+#[derive(Default)]
+struct Claims<'a> {
+    exact: BTreeMap<&'a str, Vec<usize>>,
+    below: BTreeMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Claims<'a> {
+    fn add(&mut self, index: usize, glob: &'a str) {
+        let pattern = Glob::parse(glob);
+        if let Some(name) = pattern.exact {
+            self.exact.entry(name).or_default().push(index);
+        }
+        if let Some(prefix) = pattern.below {
+            self.below.entry(prefix).or_default().push(index);
+        }
+    }
+
+    fn owners(&self, module: &str, owners: &mut Vec<usize>) {
+        owners.clear();
+        if let Some(matches) = self.exact.get(module) {
+            owners.extend(matches);
+        }
+        for (end, _) in module.match_indices('.') {
+            if let Some(matches) = self.below.get(&module[..end]) {
+                owners.extend(matches);
+            }
+        }
+        // Several globs or roots can name the same library. Keep distinct
+        // declarations even when their names coincide.
+        owners.sort_unstable();
+        owners.dedup();
     }
 }
 
@@ -510,9 +545,14 @@ pub(crate) fn one_library(project: &Project, packages: &[Package]) -> Result<()>
         // Every module a library lists, and every module under a root whose
         // whole subtree a library claims.
         let mut modules = BTreeSet::new();
-        for library in &libraries {
+        let mut claims = Claims::default();
+        for (index, library) in libraries.iter().enumerate() {
+            for glob in &library.globs {
+                claims.add(index, glob);
+            }
             modules.extend(sources.target_modules(&config, &dir, &library.name));
             for root in library.claimed_roots() {
+                claims.below.entry(root).or_default().push(index);
                 modules.insert(root.clone());
                 let folder = library.source.join(root.replace('.', "/"));
                 for file in crate::project::files(&folder, "lean")? {
@@ -529,13 +569,14 @@ pub(crate) fn one_library(project: &Project, packages: &[Package]) -> Result<()>
                 }
             }
         }
+        let mut owners = Vec::new();
         for module in modules {
-            let owners = libraries
-                .iter()
-                .filter(|library| library.claims(&module))
-                .map(|library| library.name.as_str())
-                .collect::<Vec<_>>();
+            claims.owners(&module, &mut owners);
             if owners.len() > 1 {
+                let owners = owners
+                    .iter()
+                    .map(|&i| libraries[i].name.as_str())
+                    .collect::<Vec<_>>();
                 shared.push(format!(
                     "{module} (package {}): {}",
                     package.name,
@@ -807,7 +848,38 @@ mod tests {
     }
 
     #[test]
+    fn claims_keep_declaration_order_and_count_each_library_once() {
+        let config = r#"name = "demo"
+[[lean_lib]]
+name = "First"
+globs = ["A.+", "A.B.*", "A.B"]
+[[lean_lib]]
+name = "Other"
+roots = ["A"]
+globs = ["A.B"]
+[[lean_lib]]
+name = "First"
+globs = ["A.*"]
+"#;
+        let dir = workspace(&[
+            ("lakefile.toml", config),
+            ("A/B.lean", ""),
+            ("A/B/C.lean", ""),
+            ("AB/C.lean", ""),
+        ]);
+        let message = check(&dir).unwrap_err().to_string();
+        assert!(message.contains("2 module(s)"), "{message}");
+        assert!(
+            message.ends_with(
+                "A.B (package demo): First, Other, First\n  A.B.C (package demo): First, First"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn globs_match_lakes_forms() {
+        let glob_matches = |glob: &str, module: &str| Glob::parse(glob).matches(module);
         assert!(glob_matches("A.+", "A.B.C"));
         assert!(!glob_matches("A.+", "A"));
         assert!(glob_matches("A.*", "A"));
