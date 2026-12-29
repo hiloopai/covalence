@@ -11,7 +11,7 @@
 // hashes it recomputes); `LGZ2` streams only; safe Rust without zerocopy;
 // malformed input is an error instead of a panic; strings are written straight
 // from the input instead of through a scratch buffer; omit the final file
-// copies for trace-only readers.
+// copies for trace-only readers; reuse the region for the largest module part.
 // License: Apache-2.0, full text in LICENSE-leangz
 
 //! The `lgz` object codec for `.olean` files.
@@ -266,8 +266,8 @@ fn lean_version(major: u8, minor: u8, patch: u8, rc_m1: u8) -> String {
 
 /// Decodes an `LGZ2` stream into its `parts` `.olean` files: one, or the
 /// `.olean`, `.olean.server` and `.olean.private` of a module.
-pub(crate) fn decompress(stream: &[u8], parts: usize, keep_files: bool) -> Result<Vec<Vec<u8>>> {
-    let mut input = Input::new(stream);
+pub(crate) fn decompress(stream: Vec<u8>, parts: usize, keep_files: bool) -> Result<Vec<Vec<u8>>> {
+    let mut input = Input::new(&stream);
     let magic = input.array::<4>()?;
     if &magic != MAGIC {
         return Err(unsupported("lgz magic", u32::from_be_bytes(magic).into()));
@@ -323,20 +323,39 @@ pub(crate) fn decompress(stream: &[u8], parts: usize, keep_files: bool) -> Resul
         buf.extend_from_within(0..header_size);
         buf[extra + base_pos..][..8].copy_from_slice(&(base + extra as u64).to_le_bytes());
     }
-    // Later parts can refer to earlier objects. Only the final copies into
-    // separate files are optional, not the reconstruction above.
+    // Later parts can refer to earlier objects. Finish the whole region
+    // before moving any bytes, even when only checking a trace.
     if !keep_files {
         return Ok(Vec::new());
     }
-    let mut buf = decoder.buf;
-    if let [only] = &ranges[..] {
-        buf.truncate(only.end);
-        return Ok(vec![buf]);
+    if ranges.len() == 1 {
+        return Ok(vec![decoder.buf]);
     }
-    Ok(ranges
-        .into_iter()
-        .map(|range| buf[range].to_vec())
-        .collect())
+    let mut buf = std::mem::take(&mut decoder.buf);
+    drop(decoder);
+    drop(stream);
+
+    // Copy only the smaller parts out of the padded region. The private
+    // olean usually dominates, but any part can be the largest.
+    let (largest, range) = ranges
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, part)| part.len())
+        .expect("decoded at least one part");
+    let mut files = Vec::with_capacity(ranges.len());
+    for (index, part) in ranges.iter().enumerate() {
+        if index != largest {
+            files.push(buf[part.clone()].to_vec());
+        }
+    }
+    if range.start != 0 {
+        buf.copy_within(range.clone(), 0);
+    }
+    buf.truncate(range.len());
+    // Don't retain the padding or an oversized reservation from the header.
+    buf.shrink_to_fit();
+    files.insert(largest, buf);
+    Ok(files)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1094,6 +1113,54 @@ fn to_usize(n: u64) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn module_stream() -> Vec<u8> {
+        let mut stream = MAGIC.to_vec();
+        stream.extend(1u32.to_le_bytes()); // base address in 64 KiB units
+        stream.extend((1u64 << 20).to_le_bytes()); // larger than the decoded region
+        stream.extend([0; 40]);
+        stream.extend([1, 4, 37, 0, 255]);
+        stream
+    }
+
+    #[test]
+    fn module_files_keep_their_order_bases_and_exact_extents() {
+        for sizes in [[65537u32, 5, 9], [9, 65537, 5], [5, 9, 65537], [0; 3]] {
+            let mut stream = module_stream();
+            for (size, byte) in sizes.into_iter().zip(1u8..) {
+                stream.extend([BYTE_ARRAY, INT4]);
+                stream.extend(size.to_le_bytes());
+                stream.extend(std::iter::repeat_n(byte, size as usize));
+            }
+            let files = decompress(stream, 3, true).unwrap();
+            assert_eq!(files.len(), 3);
+            let mut base = 1u64 << 16;
+            for ((file, size), byte) in files.iter().zip(sizes).zip(1u8..) {
+                let size = size as usize;
+                assert_eq!(&file[80..88], &base.to_le_bytes());
+                assert_eq!(&file[88..96], &(base + 96).to_le_bytes());
+                assert_eq!(file.len(), 120 + size.next_multiple_of(8));
+                assert_eq!(&file[120..120 + size], vec![byte; size]);
+                assert!(file[120 + size..].iter().all(|&b| b == 0));
+                base += (file.len() as u64).next_multiple_of(1 << 16);
+            }
+        }
+    }
+
+    #[test]
+    fn later_parts_can_only_reference_previously_saved_objects() {
+        let mut stream = module_stream();
+        stream.extend([SAVE, BYTE_ARRAY, UINT0, BACKREF0, BACKREF0]);
+        let files = decompress(stream.clone(), 3, true).unwrap();
+        for file in &files[1..] {
+            assert_eq!(file.len(), 96);
+            assert_eq!(&file[88..], &files[0][88..96]);
+        }
+        *stream.last_mut().unwrap() = BACKREF0 + 1;
+        for keep_files in [true, false] {
+            assert!(decompress(stream.clone(), 3, keep_files).is_err());
+        }
+    }
 
     #[test]
     fn lean_versions_encode_release_candidates() {

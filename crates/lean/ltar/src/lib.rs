@@ -298,7 +298,7 @@ fn decode(input: &mut Input<'_>, compression: u8, target: Target) -> Result<Vec<
                 .and_then(|mut decoder| decoder.read_to_end(&mut stream))
                 .context(ZstdSnafu { what: "an olean" })?;
             let parts = if compression == LGZ { 1 } else { 3 };
-            lgz::decompress(&stream, parts, matches!(target, Target::File))?
+            lgz::decompress(stream, parts, matches!(target, Target::File))?
         }
         HASH_PLAIN => {
             let stored = input.u64()?;
