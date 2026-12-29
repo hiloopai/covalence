@@ -729,19 +729,7 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, options: PublishOptio
         .seed_level
         .map(|level| seed::publish(project, &**kv, &receipt, local.directory(), level))
         .transpose()?;
-    let build = match crate::builds::Manifest::load(&project.build_manifest())? {
-        Some(manifest) if crate::builds::tree(project)?.as_ref() == Some(&manifest.tree) => {
-            let key = crate::builds::key(project, scope, &manifest.lake, &manifest.tree)?;
-            // Any build of the tree serves; one that checked fewer targets
-            // gives way.
-            let published = crate::builds::Manifest::get(&**kv, &key)?;
-            if !published.is_some_and(|published| published.covers(&manifest.targets)) {
-                manifest.put(&**kv, &key)?;
-            }
-            Some(manifest.files.len())
-        }
-        _ => None,
-    };
+    let build = crate::builds::publish(project, &**kv, scope)?;
     // The source tree goes last: a record says its targets built and were
     // published at that tree.
     // The source tree is the repository's; its root workspace's record names

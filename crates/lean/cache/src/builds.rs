@@ -59,65 +59,128 @@ const DIRECTORY_WORKERS: usize = 32;
 /// Unlike probes, links and atomic renames contend on the same directories.
 const PLACEMENT_WORKERS: usize = 8;
 
+/// A build manifest with the files needed to restore it.
+pub(crate) type Manifest = Build<BTreeMap<String, Content>>;
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
-pub(crate) enum Content {
+pub(crate) enum Content<S = String> {
     /// A hard link to this file of Lake's artifact cache.
-    Link(String),
+    Link(S),
     /// A file with these contents.
-    Text(String),
+    Text(S),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-pub(crate) struct Manifest {
+pub(crate) struct Build<F> {
     pub lake: String,
     pub tree: String,
     /// The Lake targets the build checked.
     pub targets: Vec<String>,
     /// Every file under the build folders, by path from the workspace root.
-    #[serde(deserialize_with = "read_files")]
-    pub files: BTreeMap<String, Content>,
+    #[serde(bound(deserialize = "F: FileTable"), deserialize_with = "read_files")]
+    pub files: F,
 }
 
-// Manifests are written in path order. Let BTreeMap build from the whole
-// run rather than searching from the root for every successive path.
-fn read_files<'de, D: de::Deserializer<'de>>(
-    reader: D,
-) -> std::result::Result<BTreeMap<String, Content>, D::Error> {
-    struct Files;
+// Both readers use the same manifest schema. Only a restore needs to
+// retain the published files; a publisher just checks them for validity.
+trait FileTable: Sized {
+    fn read<'de, M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error>;
+}
 
-    impl<'de> de::Visitor<'de> for Files {
-        type Value = BTreeMap<String, Content>;
+fn read_files<'de, D: de::Deserializer<'de>, F: FileTable>(
+    reader: D,
+) -> std::result::Result<F, D::Error> {
+    struct Files<F>(std::marker::PhantomData<F>);
+
+    impl<'de, F: FileTable> de::Visitor<'de> for Files<F> {
+        type Value = F;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a map")
         }
 
-        fn visit_map<M: de::MapAccess<'de>>(
-            self,
-            mut map: M,
-        ) -> std::result::Result<Self::Value, M::Error> {
-            let mut ordered = Vec::new();
-            while let Some((path, content)) = map.next_entry::<String, Content>()? {
-                if ordered.last().is_some_and(|(prev, _)| prev >= &path) {
-                    // Older readers accept arbitrary order and keep the last
-                    // value for a repeated path. Resume ordinary insertion
-                    // rather than relying on collect's choice of duplicate.
-                    let mut files: BTreeMap<_, _> = ordered.into_iter().collect();
-                    files.insert(path, content);
-                    while let Some((path, content)) = map.next_entry()? {
-                        files.insert(path, content);
-                    }
-                    return Ok(files);
-                }
-                ordered.push((path, content));
-            }
-            Ok(ordered.into_iter().collect())
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> std::result::Result<F, M::Error> {
+            F::read(map)
         }
     }
 
-    reader.deserialize_map(Files)
+    reader.deserialize_map(Files(std::marker::PhantomData))
+}
+
+// Manifests are written in path order. Let BTreeMap build from the whole
+// run rather than searching from the root for every successive path.
+impl FileTable for BTreeMap<String, Content> {
+    fn read<'de, M: de::MapAccess<'de>>(mut map: M) -> std::result::Result<Self, M::Error> {
+        let mut ordered = Vec::new();
+        while let Some((path, content)) = map.next_entry::<String, Content>()? {
+            if ordered.last().is_some_and(|(prev, _)| prev >= &path) {
+                // Older readers accept arbitrary order and keep the last
+                // value for a repeated path. Resume ordinary insertion
+                // rather than relying on collect's choice of duplicate.
+                let mut files: BTreeMap<_, _> = ordered.into_iter().collect();
+                files.insert(path, content);
+                while let Some((path, content)) = map.next_entry()? {
+                    files.insert(path, content);
+                }
+                return Ok(files);
+            }
+            ordered.push((path, content));
+        }
+        Ok(ordered.into_iter().collect())
+    }
+}
+
+struct CheckedString;
+
+impl<'de> Deserialize<'de> for CheckedString {
+    fn deserialize<D: de::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
+        // Require a valid string (including escapes and UTF-8), not an
+        // arbitrary JSON value. Discard it only after decoding it as such.
+        reader.deserialize_str(de::IgnoredAny).map(|_| Self)
+    }
+}
+
+struct CheckedFiles;
+
+impl FileTable for CheckedFiles {
+    fn read<'de, M: de::MapAccess<'de>>(mut map: M) -> std::result::Result<Self, M::Error> {
+        // Even duplicate paths must have valid contents, through the last entry.
+        while map.next_key::<CheckedString>()?.is_some() {
+            map.next_value::<Content<CheckedString>>()?;
+        }
+        Ok(Self)
+    }
+}
+
+/// Whether a published build already checked all the requested targets.
+fn published_covers(kv: &dyn Kv, key: &str, targets: &[String], scratch: Vec<u8>) -> Result<bool> {
+    Ok(Build::<CheckedFiles>::get(kv, key, scratch)?.is_some_and(|build| build.covers(targets)))
+}
+
+impl<F> Build<F> {
+    /// Whether the build checked every one of `targets`; none asks for no
+    /// particular target.
+    pub fn covers(&self, targets: &[String]) -> bool {
+        targets.iter().all(|target| self.targets.contains(target))
+    }
+
+    /// The published manifest at `key`, if any.
+    fn get(kv: &dyn Kv, key: &str, mut raw: Vec<u8>) -> Result<Option<Self>>
+    where
+        Self: de::DeserializeOwned,
+    {
+        let Some(bytes) = kv
+            .get(key.as_bytes())
+            .map_err(store_error("read build manifest"))?
+        else {
+            return Ok(None);
+        };
+        raw.clear();
+        zstd::stream::copy_decode(&bytes[..], &mut raw).operation("decode build manifest")?;
+        json(&raw).map(Some)
+    }
 }
 
 fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
@@ -236,6 +299,22 @@ pub(crate) fn key(project: &Project, scope: &str, lake: &str, tree: &str) -> Res
     ))
 }
 
+/// Publish the recorded build of this clean tree and report its file count.
+pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Option<usize>> {
+    let Some((manifest, scratch)) = Manifest::load(&project.build_manifest())? else {
+        return Ok(None);
+    };
+    if tree(project)?.as_ref() != Some(&manifest.tree) {
+        return Ok(None);
+    }
+    let key = key(project, scope, &manifest.lake, &manifest.tree)?;
+    // Any build of the tree serves; one that checked fewer targets gives way.
+    if !published_covers(kv, &key, &manifest.targets, scratch)? {
+        manifest.put(kv, &key)?;
+    }
+    Ok(Some(manifest.files.len()))
+}
+
 /// The published manifest of this clean tree's build by `lake`, if it
 /// checked every one of `targets`.
 pub(crate) fn find(
@@ -249,7 +328,7 @@ pub(crate) fn find(
         return Ok(None);
     };
     Ok(
-        Manifest::get(kv, &key(project, scope, lake, &tree)?)?.filter(|manifest| {
+        Manifest::get(kv, &key(project, scope, lake, &tree)?, Vec::new())?.filter(|manifest| {
             manifest.tree == tree && manifest.lake == lake && manifest.covers(targets)
         }),
     )
@@ -445,7 +524,7 @@ impl Manifest {
             }
             Ok(None)
         };
-        let mut files = BTreeMap::new();
+        let mut files = BTreeMap::<String, Content>::new();
         let mut executables = 0;
         let mut reader = InlineReader::default();
         for folder in packages.iter().filter_map(folder) {
@@ -579,9 +658,11 @@ impl Manifest {
         })
     }
 
-    pub fn load(path: &Path) -> Result<Option<Self>> {
+    // The manifest owns its strings. Keep the file buffer as scratch to
+    // decompress the published build of the same tree, usually of similar size.
+    fn load(path: &Path) -> Result<Option<(Self, Vec<u8>)>> {
         match fs::read(path) {
-            Ok(bytes) => json(&bytes).map(Some),
+            Ok(bytes) => Ok(Some((json(&bytes)?, bytes))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(Error::Io {
                 operation: format!("read {}", path.display()),
@@ -590,19 +671,7 @@ impl Manifest {
         }
     }
 
-    /// The published manifest at `key`, if any.
-    pub fn get(kv: &dyn Kv, key: &str) -> Result<Option<Self>> {
-        let Some(bytes) = kv
-            .get(key.as_bytes())
-            .map_err(store_error("read build manifest"))?
-        else {
-            return Ok(None);
-        };
-        let raw = zstd::decode_all(&bytes[..]).operation("decode build manifest")?;
-        json(&raw).map(Some)
-    }
-
-    pub fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
+    fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
         const ENCODE: &str = "encode build manifest";
         let mut encoder = zstd::Encoder::new(Vec::new(), 9).operation(ENCODE)?;
         self.write_json(&mut encoder, 128 * 1024)
@@ -610,12 +679,6 @@ impl Manifest {
         let bytes = encoder.finish().operation(ENCODE)?;
         kv.put(key.as_bytes(), Bytes::from(bytes))
             .map_err(store_error("publish build manifest"))
-    }
-
-    /// Whether the build checked every one of `targets`; none asks for no
-    /// particular target.
-    pub fn covers(&self, targets: &[String]) -> bool {
-        targets.iter().all(|target| self.targets.contains(target))
     }
 
     /// Whether `artifacts` holds every artifact this manifest links.
@@ -782,7 +845,58 @@ mod tests {
             manifest.put(&kv, "build").unwrap();
             let frame = kv.get(b"build").unwrap().unwrap();
             assert_eq!(&frame[..], zstd::encode_all(&json[..], 9).unwrap());
-            assert_eq!(Manifest::get(&kv, "build").unwrap().unwrap(), manifest);
+            assert_eq!(
+                Manifest::get(&kv, "build", Vec::new()).unwrap().unwrap(),
+                manifest
+            );
+        }
+    }
+
+    #[test]
+    fn publication_checks_the_whole_manifest_even_when_the_targets_match() {
+        let kv = covalence_kv_memory::MemoryKv::default();
+        let covers = |targets: &[String]| published_covers(&kv, "build", targets, vec![0; 1024]);
+        let write = |raw: &[u8]| {
+            let frame = zstd::encode_all(raw, 1).unwrap();
+            kv.put(b"build", Bytes::from(frame.clone())).unwrap();
+            frame
+        };
+        assert!(!covers(&[]).unwrap());
+        let valid = br#"{"lake":"l","tree":"t","targets":["A","B"],"files":{"Z":{"link":"z"},"A":{"text":"\u03bb\n"},"\u0041":{"link":"a"}}}"#;
+        let mut frame = write(valid);
+        let full = Manifest::get(&kv, "build", Vec::new()).unwrap().unwrap();
+        // The published file can also outgrow the local buffer.
+        assert!(published_covers(&kv, "build", &["A".into()], vec![0; 1]).unwrap());
+        for targets in [
+            vec![],
+            vec!["B".into(), "A".into()],
+            vec!["A".into(), "C".into()],
+        ] {
+            assert_eq!(covers(&targets).unwrap(), full.covers(&targets));
+        }
+        // A matching first frame cannot hide a malformed suffix.
+        let extra = zstd::encode_all(&b"null"[..], 1).unwrap();
+        kv.put(b"build", Bytes::from([&frame[..], &extra].concat()))
+            .unwrap();
+        assert!(covers(&[]).is_err());
+        frame.pop();
+        kv.put(b"build", Bytes::from(frame)).unwrap();
+        assert!(covers(&[]).is_err());
+
+        for files in [
+            r#"[]"#,
+            r#"{"A":{"link":null},"A":{"link":"ok"}}"#,
+            r#"{"A":{"link":"a"},"Z":{"unknown":"z"}}"#,
+            r#"{"A":{"text":42}}"#,
+            r#"{"A":{"text":"\ud800"}}"#,
+            r#"{"\udcff":{"text":"x"}}"#,
+            r#"{"A":{"text":"x"}} ,"files":{}"#,
+            r#"{} ,"unexpected":0"#,
+        ] {
+            let raw = format!(r#"{{"lake":"l","tree":"t","targets":["A"],"files":{files}}}"#);
+            write(raw.as_bytes());
+            assert!(Manifest::get(&kv, "build", Vec::new()).is_err(), "{files}");
+            assert!(covers(&["A".into()]).is_err(), "{files}");
         }
     }
 
@@ -991,7 +1105,7 @@ mod tests {
         assert!(!manifest.covers(&["B".into()]));
         let path = temporary.path().join("manifest.json");
         manifest.save(&path).unwrap();
-        assert_eq!(Manifest::load(&path).unwrap().unwrap(), manifest);
+        assert_eq!(Manifest::load(&path).unwrap().unwrap().0, manifest);
 
         let two = temporary.path().join("two");
         fs::create_dir_all(two.join(".lake/build")).unwrap();
