@@ -210,24 +210,29 @@ fn read_order(root: &Path, objects: Vec<String>) -> Result<Vec<String>> {
 }
 
 fn delta_order(objects: Vec<String>, bases: &[Option<usize>]) -> Vec<String> {
-    let mut tip = vec![true; objects.len()];
-    for &base in bases.iter().flatten() {
-        tip[base] = false;
+    // Keep all deltas sharing a base together. Following each tip back to
+    // its base separately can send siblings to different Git processes or
+    // let the base fall out of the delta cache between them.
+    let mut children = vec![Vec::new(); objects.len()];
+    let mut stack = Vec::new();
+    for (i, base) in bases.iter().enumerate() {
+        match base {
+            Some(parent) => children[*parent].push(i),
+            None => stack.push(i),
+        }
     }
     let mut pending: Vec<_> = objects.into_iter().map(Some).collect();
     let mut order = Vec::with_capacity(pending.len());
-    // Walk from tips, then cover any leftovers. Taking each object once
-    // handles shared bases and keeps even cyclic hints finite.
-    let all = 0..pending.len();
-    for start in all.clone().filter(|&i| tip[i]).chain(all) {
-        let mut next = Some(start);
-        while let Some(i) = next
-            && let Some(object) = pending[i].take()
-        {
+    // Reverse a depth-first walk to read descendants before their bases.
+    while let Some(i) = stack.pop() {
+        if let Some(object) = pending[i].take() {
             order.push(object);
-            next = bases[i];
+            stack.extend(&children[i]);
         }
     }
+    order.reverse();
+    // Cyclic hints have no root. Read those components in input order.
+    order.extend(pending.into_iter().flatten());
     order
 }
 
@@ -704,7 +709,26 @@ mod tests {
         let bases = [None, Some(0), Some(0), Some(1), Some(5), Some(4)];
         assert_eq!(
             delta_order(objects.into(), &bases),
-            ["right", "base", "tip", "left", "x", "y"]
+            ["tip", "left", "right", "base", "x", "y"]
+        );
+    }
+
+    #[test]
+    fn interleaved_delta_families_stay_together_in_dependency_order() {
+        let objects = ["a", "b", "a1", "b1", "a2", "b2", "a11", "b11"].map(String::from);
+        let bases = [
+            None,
+            None,
+            Some(0),
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+        ];
+        assert_eq!(
+            delta_order(objects.into(), &bases),
+            ["a11", "a1", "a2", "a", "b11", "b1", "b2", "b"]
         );
     }
 
