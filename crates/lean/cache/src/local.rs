@@ -7,17 +7,19 @@
 //! last installed too. A restore then transfers only the difference.
 
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, open, openat, statat};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -72,7 +74,7 @@ impl Directory {
 
     // Don't let a short relative lookup make an otherwise overlong full
     // path look usable to Lake. Leave long paths to the OS as before.
-    fn relative(&self, name: &str) -> Option<&fs::File> {
+    fn relative(&self, name: &OsStr) -> Option<&fs::File> {
         const SHORT_PATH: usize = 1024;
         self.handle
             .as_ref()
@@ -89,23 +91,44 @@ impl Directory {
         Ok(self.file_len(name)?.is_some())
     }
 
+    // Use the full path for leaf symlinks, including on reads below.
+    // Otherwise the parent and leaf get separate symlink limits.
+    fn stat(&self, name: &OsStr) -> io::Result<Option<Stat>> {
+        let Some(dir) = self.relative(name) else {
+            return Ok(None);
+        };
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok((!FileType::from_raw_mode(stat.st_mode).is_symlink()).then_some(stat))
+    }
+
     /// Length of a regular file, or `None` for another kind of entry.
     pub(crate) fn file_len(&self, name: &str) -> io::Result<Option<u64>> {
-        if let Some(dir) = self.relative(name) {
-            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if let Some(stat) = self.stat(name.as_ref())? {
             let kind = FileType::from_raw_mode(stat.st_mode);
-            if !kind.is_symlink() {
-                return Ok(kind.is_file().then_some(stat.st_size as u64));
-            }
-            // Resolve leaf symlinks by the full path, including on reads below.
-            // Otherwise the parent and leaf get separate symlink limits.
+            return Ok(kind.is_file().then_some(stat.st_size as u64));
         }
         let metadata = self.path.join(name).metadata()?;
         Ok(metadata.is_file().then_some(metadata.len()))
     }
 
+    /// Modification time of a single file name, following symlinks.
+    pub(crate) fn modified(&self, name: impl AsRef<OsStr>) -> io::Result<SystemTime> {
+        let name = name.as_ref();
+        if let Some(stat) = self.stat(name)?
+            && let Ok(seconds) = u64::try_from(stat.st_mtime)
+            && let Ok(nanos) = u32::try_from(stat.st_mtime_nsec)
+            && nanos < 1_000_000_000
+            && let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+        {
+            return Ok(time);
+        }
+        // Let std resolve links and handle pre-epoch or unusual timestamps.
+        self.path.join(name).metadata()?.modified()
+    }
+
     /// Read a validated file name through EOF, reusing storage on relative lookups.
-    pub(crate) fn read(&self, name: &str, bytes: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn read(&self, name: impl AsRef<OsStr>, bytes: &mut Vec<u8>) -> io::Result<()> {
+        let name = name.as_ref();
         if let Some(dir) = self.relative(name) {
             let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             match openat(dir, name, flags, Mode::empty()) {
@@ -413,6 +436,11 @@ mod tests {
         symlink(".", root.join("parent")).unwrap();
         let dir = Directory::new(root.join("parent"), 64);
         let mut bytes = Vec::new();
+        assert_eq!(
+            dir.modified("39").unwrap(),
+            root.join("0").metadata().unwrap().modified().unwrap()
+        );
+        assert!(dir.modified("40").is_err());
         assert!(dir.is_file("39"));
         dir.read("39", &mut bytes).unwrap();
         assert_eq!(bytes, b"ok");

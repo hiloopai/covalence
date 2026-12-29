@@ -35,6 +35,7 @@ use covalence_lib_serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, IoResult, Result, encode, invalid, json},
+    local::Directory,
     mapping,
     project::Project,
     restore::{IndexCache, Request},
@@ -133,23 +134,33 @@ fn traced(
     since: Option<std::time::SystemTime>,
 ) -> Result<BTreeSet<(String, String)>> {
     let mut inputs = BTreeSet::new();
+    let mut bytes = Vec::new();
     for (package, build) in builds {
-        for trace in crate::project::files(build, "trace")? {
-            let written = fs::metadata(&trace)
-                .and_then(|trace| trace.modified())
-                .map_err(|source| Error::Io {
+        let traces = crate::project::files(build, "trace")?;
+        // The walk emits siblings together. Keep only one directory open.
+        for group in traces.chunk_by(|a, b| a.parent() == b.parent()) {
+            let parent = group[0].parent().expect("build entry has a parent");
+            let dir = Directory::new(parent.to_owned(), group.len());
+            for trace in group {
+                let name = trace.file_name().expect("build entry has a name");
+                let error = |source| Error::Io {
                     operation: format!("read {}", trace.display()),
                     source,
-                })?;
-            if since.is_some_and(|since| written < since) {
-                continue;
+                };
+                let written = dir.modified(name).map_err(error)?;
+                if since.is_some_and(|since| written < since) {
+                    continue;
+                }
+                dir.read(name, &mut bytes).map_err(error)?;
+                if let Some(input) = crate::modules::trace::input_bytes(&bytes)
+                    && mapping::hex(&input, 16)
+                {
+                    inputs.insert((package.clone(), input));
+                }
             }
-            let Some(input) =
-                crate::modules::trace::input(&trace)?.filter(|input| mapping::hex(input, 16))
-            else {
-                continue;
-            };
-            inputs.insert((package.clone(), input));
+            if !dir.current() {
+                return Err(invalid("build directory changed while reading Lake traces"));
+            }
         }
     }
     Ok(inputs)
@@ -165,47 +176,58 @@ fn records(
 ) -> Result<Built> {
     let mut found = Vec::new();
     let mut unfinished = 0;
-    for (package, input) in traced(builds, since)?.difference(served) {
-        let (package, input) = (package.clone(), input.clone());
-        let path = outputs.join(&package).join(format!("{input}.json"));
-        let written = match fs::metadata(&path).and_then(|record| record.modified()) {
-            Ok(written) => written,
-            // A trace of a target Lake keeps no output record of.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(Error::Io {
-                    operation: format!("read {}", path.display()),
-                    source,
-                });
-            }
-        };
-        if since.is_some_and(|since| written < since) {
-            continue;
-        }
-        let bytes = fs::read(&path).operation(format!("read {}", path.display()))?;
-        let record: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(record) => record,
-            // Lake writes a record in place, and every checkout on a host
-            // shares its cache: one that ends early is another build's, still
-            // being written, which that build's `put` publishes.
-            Err(error) if error.is_eof() => {
-                unfinished += 1;
+    let inputs = traced(builds, since)?;
+    let pending = inputs.difference(served).collect::<Vec<_>>();
+    let mut bytes = Vec::new();
+    for group in pending.chunk_by(|a, b| a.0 == b.0) {
+        let folder = outputs.join(&group[0].0);
+        let dir = Directory::new(folder.clone(), group.len());
+        for &(package, input) in group {
+            let name = format!("{input}.json");
+            let operation = || format!("read {}", folder.join(&name).display());
+            let io_error = |source| Error::Io {
+                operation: operation(),
+                source,
+            };
+            let written = match dir.modified(&name) {
+                Ok(written) => written,
+                // A trace of a target Lake keeps no output record of.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(io_error(source)),
+            };
+            if since.is_some_and(|since| written < since) {
                 continue;
             }
-            Err(source) => {
-                return Err(Error::Json {
-                    operation: format!("read {}", path.display()),
-                    source,
-                });
+            dir.read(&name, &mut bytes).map_err(io_error)?;
+            let record: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(record) => record,
+                // Lake writes a record in place, and every checkout on a host
+                // shares its cache: one that ends early is another build's, still
+                // being written, which that build's `put` publishes.
+                Err(error) if error.is_eof() => {
+                    unfinished += 1;
+                    continue;
+                }
+                Err(source) => {
+                    return Err(Error::Json {
+                        operation: operation(),
+                        source,
+                    });
+                }
+            };
+            // Lake writes `"service": null` for what it built itself, and packs no
+            // archive when it builds: an output naming one is a module Lake
+            // unpacked from an archive it was given, which the pool holds.
+            if record["service"].is_string() || names_an_archive(&record["data"]) {
+                continue;
             }
-        };
-        // Lake writes `"service": null` for what it built itself, and packs no
-        // archive when it builds: an output naming one is a module Lake
-        // unpacked from an archive it was given, which the pool holds.
-        if record["service"].is_string() || names_an_archive(&record["data"]) {
-            continue;
+            found.push((package.clone(), input.clone(), record));
         }
-        found.push((package, input, record));
+        if !dir.current() {
+            return Err(invalid(
+                "output directory changed while reading Lake records",
+            ));
+        }
     }
     if unfinished > 0 {
         println!(
@@ -1427,6 +1449,48 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_large_scan_checks_both_timestamps_and_reads_through_eof() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use std::time::{Duration, SystemTime};
+
+        let keys = (0..64).map(|n| format!("{n:016x}")).collect::<Vec<_>>();
+        let (root, builds) = checkout(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        let lib = builds[0].1.join("lib/lean/Demo");
+        let output = root.path().join("demo");
+        fs::create_dir(&output).unwrap();
+        let record = |i: usize| output.join(format!("{}.json", keys[i]));
+        let valid = r#"{"service":null,"data":true}"#;
+        for i in 0..64 {
+            fs::write(record(i), valid).unwrap();
+        }
+        let since = SystemTime::UNIX_EPOCH + Duration::new(1000, 123456789);
+        let stale = since - Duration::from_nanos(1);
+        let date = |path, time| fs::File::open(path).unwrap().set_modified(time).unwrap();
+        date(lib.join("M0.trace"), stale);
+        date(record(1), stale);
+        date(lib.join("M2.trace"), since);
+        date(record(2), since);
+        fs::rename(
+            lib.join("M2.trace"),
+            lib.join(std::ffi::OsStr::from_bytes(b"\xff.trace")),
+        )
+        .unwrap();
+        fs::rename(record(2), output.join("target")).unwrap();
+        symlink("target", record(2)).unwrap();
+        let scan = || records(root.path(), &builds, Some(since), &BTreeSet::new());
+        let found = scan().unwrap();
+        assert_eq!(
+            found.iter().map(|row| &row.1).collect::<Vec<_>>(),
+            keys[2..].iter().collect::<Vec<_>>()
+        );
+
+        fs::write(record(63), format!("{valid}{}!", " ".repeat(65536))).unwrap();
+        assert!(matches!(scan(), Err(Error::Json { .. })));
+        fs::write(record(63), "{").unwrap();
+        assert_eq!(scan().unwrap().len(), 61);
     }
 
     #[test]

@@ -12,7 +12,12 @@ use crate::error::Error;
 
 /// Old stubs and malformed traces name no input. File errors still fail the scan.
 pub(crate) fn input(path: &Path) -> crate::error::Result<Option<String>> {
-    Ok(decode(&read(path)?, None))
+    Ok(input_bytes(&read(path)?))
+}
+
+/// Extract the input from an already read trace, validating through EOF.
+pub(crate) fn input_bytes(bytes: &[u8]) -> Option<String> {
+    decode(bytes, None)
 }
 
 /// Read the input and its output descriptor together for build recording.
