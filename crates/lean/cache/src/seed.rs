@@ -152,7 +152,7 @@ fn contents(
         replaced: 0,
     };
     for package in receipt.packages.keys() {
-        for (input, (recorded, _)) in mapping::rows(&project.mapping(package))? {
+        for (input, recorded) in mapping::outputs(&project.mapping(package))? {
             seed.add_recorded(format!("outputs/{package}/{input}.json"), &recorded)?;
         }
     }
@@ -170,7 +170,7 @@ fn contents(
         }
         let package = package_name(&snapshot.package);
         let mut complete = true;
-        for input in mapping::rows(&path)?.keys() {
+        for input in mapping::inputs(&path)? {
             complete &= seed.add(format!("outputs/{package}/{input}.json"), true)?;
         }
         if complete {

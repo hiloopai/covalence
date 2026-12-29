@@ -689,10 +689,7 @@ impl Project {
 fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Index> {
     use serde_json::Value;
 
-    let mut rows = mapping::rows(mapping)?
-        .into_iter()
-        .map(|(input, (output, _))| (input, output))
-        .collect::<BTreeMap<_, _>>();
+    let mut rows = mapping::outputs(mapping)?;
     let original = rows.len();
     let mut traced = BTreeMap::new();
     let mut index = Index::default();

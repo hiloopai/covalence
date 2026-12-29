@@ -126,9 +126,9 @@ fn installed(local: &Local, level: Installed, snapshot: &Snapshot) -> Result<boo
     let mut intact = revisions.is_file();
     if intact && matches!(level, Installed::Artifacts) {
         let artifacts = local.directory().join("artifacts");
-        intact = mapping::rows(&revisions)?
+        intact = mapping::artifacts(&revisions)?
             .values()
-            .flat_map(|(_, names)| names)
+            .flatten()
             .all(|name| artifacts.join(name).is_file());
     }
     if !intact {
@@ -253,10 +253,7 @@ fn unpack_snapshot(project: &Project, local: &Local, package: &str, revision: &s
             revisions.display()
         )));
     }
-    let outputs = mapping::rows(&revisions)?
-        .into_iter()
-        .map(|(input, (output, _))| (input, output))
-        .collect();
+    let outputs = mapping::outputs(&revisions)?;
     let unpacked = archives::expand(&local.directory().join("artifacts"), &outputs)?;
     if unpacked.is_empty() {
         return Ok(());

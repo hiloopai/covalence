@@ -49,8 +49,8 @@ impl Index {
     /// input of its recorded `mapping`. A module's trace is
     /// `lib/lean/<A>/<B>.trace` for module `A.B`.
     pub fn record(build: &Path, mapping: &Path) -> Result<Self> {
-        let inputs = mapping::rows(mapping)?;
-        Self::traced(build, |input| inputs.contains_key(input))
+        let inputs = mapping::inputs(mapping)?;
+        Self::traced(build, |input| inputs.contains(input))
     }
 
     /// Index only traces whose inputs belong to this publication.

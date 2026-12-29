@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
@@ -78,6 +78,16 @@ impl<'a> Names<'a> {
         self.0.into_values()
     }
 
+    fn from_output(value: &'a Value) -> Result<Self> {
+        let mut names = Self::default();
+        names.collect(value)?;
+        Ok(names)
+    }
+
+    fn into_owned(self) -> Vec<String> {
+        self.into_files().map(Cow::into_owned).collect()
+    }
+
     fn collect(&mut self, value: &'a Value) -> Result<()> {
         match value {
             Value::Null | Value::Bool(_) => Ok(()),
@@ -91,17 +101,48 @@ impl<'a> Names<'a> {
 
 /// The artifact file names an output descriptor names.
 pub(crate) fn names(output: &Value) -> Result<Vec<String>> {
-    let mut files = Names::default();
-    files.collect(output)?;
-    Ok(files.into_files().map(Cow::into_owned).collect())
+    Ok(Names::from_output(output)?.into_owned())
 }
 
 /// The schema of the Lake mapping files this tool reads and writes.
 pub(crate) const SCHEMA: &str = "2026-03-17";
 
+fn descriptor(output: &Value) -> Result<String> {
+    serde_json::to_string(output).map_err(|source| crate::error::Error::Json {
+        operation: "write Lake output descriptor".into(),
+        source,
+    })
+}
+
 /// Each row of a Lake mapping: its input hash, its output descriptor as JSON,
 /// and the file names of the artifacts the descriptor names.
 pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, (String, Vec<String>)>> {
+    read(mapping, |output, names| {
+        Ok((descriptor(output)?, names.into_owned()))
+    })
+}
+
+/// Checked output descriptors by input hash, without retaining artifact lists.
+pub(crate) fn outputs(mapping: &Path) -> Result<BTreeMap<String, String>> {
+    read(mapping, |output, _| descriptor(output))
+}
+
+/// Checked artifact names by input hash, without retaining descriptor JSON.
+pub(crate) fn artifacts(mapping: &Path) -> Result<BTreeMap<String, Vec<String>>> {
+    read(mapping, |_, names| Ok(names.into_owned()))
+}
+
+/// The input hashes of a fully checked mapping.
+pub(crate) fn inputs(mapping: &Path) -> Result<BTreeSet<String>> {
+    Ok(read(mapping, |_, _| Ok(()))?.into_keys().collect())
+}
+
+// Check every descriptor before projecting the row, even for input-only
+// readers. No caller sees a partial mapping if a later row is invalid.
+fn read<T>(
+    mapping: &Path,
+    keep: impl Fn(&Value, Names<'_>) -> Result<T>,
+) -> Result<BTreeMap<String, T>> {
     let mut lines =
         BufReader::new(File::open(mapping).operation("open Lake output mappings")?).lines();
     let header = lines
@@ -115,13 +156,8 @@ pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, (String, Vec<Strin
     for line in lines {
         let line = line.operation("read mapping entry")?;
         let (input, output): (String, Value) = json(line.as_bytes())?;
-        let files = names(&output)?;
-        let output =
-            serde_json::to_string(&output).map_err(|source| crate::error::Error::Json {
-                operation: "write Lake output descriptor".into(),
-                source,
-            })?;
-        if !hex(&input, 16) || rows.insert(input, (output, files)).is_some() {
+        let row = keep(&output, Names::from_output(&output)?)?;
+        if !hex(&input, 16) || rows.insert(input, row).is_some() {
             return Err(invalid("invalid or duplicate Lake input mapping"));
         }
     }
@@ -142,9 +178,9 @@ pub(crate) fn write<'a>(
 
 /// Check that every artifact the final mapping names is a file in `directory`.
 pub(crate) fn check_artifacts(mapping: &Path, directory: &Path) -> Result<()> {
-    rows(mapping)?
+    artifacts(mapping)?
         .into_values()
-        .flat_map(|(_, names)| names)
+        .flatten()
         .try_for_each(|name| {
             let path = directory.join(name);
             if !path
@@ -185,6 +221,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(super::rows(&copy).unwrap(), rows);
+    }
+
+    #[test]
+    fn mapping_views_keep_the_same_order_and_first_name_per_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map");
+        let first = "0000000000000001";
+        let last = "ffffffffffffffff";
+        let output = r#"["0000000000000002.ir",{"nested":[1,"0000000000000002.c",null]}]"#;
+        fs::write(
+            &path,
+            format!("\"{SCHEMA}\"\n[\"{last}\", {output}]\n[\"{first}\",false]\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inputs(&path).unwrap().into_iter().collect::<Vec<_>>(),
+            [first, last]
+        );
+        let records = outputs(&path).unwrap();
+        assert_eq!(records[first], "false");
+        assert_eq!(records[last], output);
+        let files = artifacts(&path).unwrap();
+        assert!(files[first].is_empty());
+        assert_eq!(files[last], ["0000000000000001.art", "0000000000000002.ir"]);
+    }
+
+    #[test]
+    fn all_views_check_late_rows_before_probing_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map");
+        let first = r#"["0000000000000000","0000000000000000.missing"]"#;
+        for bad in [
+            r#"["0000000000000001",[1,"0000000000000001../bad"]]"#,
+            r#"["0000000000000001",{"nested":[-1]}]"#,
+            r#"["0000000000000000",false]"#,
+            r#"["bad",null]"#,
+            "[",
+        ] {
+            fs::write(&path, format!("\"{SCHEMA}\"\n{first}\n{bad}\n")).unwrap();
+            let expected = rows(&path).unwrap_err().to_string();
+            assert_eq!(inputs(&path).unwrap_err().to_string(), expected);
+            assert_eq!(outputs(&path).unwrap_err().to_string(), expected);
+            assert_eq!(artifacts(&path).unwrap_err().to_string(), expected);
+            assert_eq!(
+                check_artifacts(&path, dir.path()).unwrap_err().to_string(),
+                expected
+            );
+        }
     }
 
     #[test]

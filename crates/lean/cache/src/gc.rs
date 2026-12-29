@@ -194,7 +194,7 @@ impl Reach {
         if !snapshot.mapping.is_file() {
             return Ok(());
         }
-        for (input, (_, names)) in mapping::rows(&snapshot.mapping)? {
+        for (input, names) in mapping::artifacts(&snapshot.mapping)? {
             self.inputs.insert((snapshot.package.clone(), input));
             self.names.extend(names);
         }
