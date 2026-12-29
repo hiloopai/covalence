@@ -461,6 +461,40 @@ fn materialize<S: Borrow<str>>(
     Ok(Placement::Local)
 }
 
+// Bound both the scratch space and the work outstanding on a failed check.
+const HIT_BATCH: usize = 4096;
+const MIN_PARALLEL_HITS: usize = 512;
+
+fn check_hits<'a, S: Borrow<str> + Sync>(
+    staging: &outputs::Staging,
+    dir: &Path,
+    hits: &[(&'a str, &Artifact<S>)],
+    placements: &mut BTreeMap<&'a str, Placement>,
+) -> Result<()> {
+    if hits.len() < MIN_PARALLEL_HITS {
+        for &(name, artifact) in hits {
+            placements.insert(name, materialize(staging, dir, name, artifact)?);
+        }
+        return Ok(());
+    }
+    // Keep each scan contiguous. Return each run's result in input order
+    // so multiple corrupt hits still report the first failure by name.
+    const READERS: usize = 4;
+    let runs = hits
+        .chunks(hits.len().div_ceil(READERS))
+        .collect::<Vec<_>>();
+    let checked = storage::parallel_with(READERS, &runs, |_, run| {
+        Ok(run
+            .iter()
+            .map(|&(name, artifact)| Ok((name, materialize(staging, dir, name, artifact)?)))
+            .collect::<Result<Vec<_>>>())
+    })?;
+    for run in checked {
+        placements.extend(run?);
+    }
+    Ok(())
+}
+
 type Closure = BTreeMap<String, BTreeSet<String>>;
 
 // Keep all selected input keys in wire order for the install lock. None denotes a
@@ -587,10 +621,12 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         let mut placements = packs::restore(self, store.as_ref(), &artifacts, &missing)?;
         let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
-        // A warm batch can otherwise put 128 network workers on tiny
-        // local reads in one directory. Check these in name order instead.
-        // Presence is only a scheduling hint: materialize still verifies
-        // every hit and handles a file that appeared or disappeared.
+        // Don't put 128 network workers on tiny local reads. Broad tmpfs
+        // scans can overlap hashing before the first individual download;
+        // on disk parallel opens in the same directory contend instead.
+        let batch_hits =
+            remaining.len() - missing.len() >= MIN_PARALLEL_HITS && storage::on_tmpfs(&artifacts);
+        let mut hits = Vec::new();
         let mut pending = Vec::new();
         let mut small_downloads = 0;
         for name in remaining {
@@ -601,16 +637,22 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                 .artifacts
                 .get(name)
                 .ok_or_else(|| invalid("unknown snapshot artifact"))?;
-            if artifact.bytes <= 64 * 1024 {
-                if !missing.contains(name) {
-                    placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
-                    continue;
+            let small = artifact.bytes <= 64 * 1024;
+            if !small || missing.contains(name) {
+                small_downloads += usize::from(small);
+                pending.push((name, artifact));
+            } else if batch_hits {
+                hits.push((name, artifact));
+                if hits.len() == HIT_BATCH {
+                    check_hits(&staging, &artifacts, &hits, &mut placements)?;
+                    hits.clear();
                 }
-                small_downloads += 1;
+            } else {
+                placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
             }
-            pending.push((name, artifact));
         }
         drop(missing);
+        check_hits(&staging, &artifacts, &hits, &mut placements)?;
         // Many small creates in one tmpfs directory contend on metadata.
         // Keep full parallelism for bucket reads and large-file batches.
         const TMPFS_WRITERS: usize = 10;
@@ -1426,6 +1468,58 @@ mod tests {
             .unwrap();
         assert!(error.to_string().contains("does not match snapshot"));
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn batched_hits_recheck_disappearances_and_report_corruption_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let blobs = pool::blobs(MemoryKv::default().into_dyn(), "a/b").unwrap();
+        let mut files = BTreeMap::new();
+        for i in 0..=MIN_PARALLEL_HITS {
+            let bytes = i.to_le_bytes();
+            let name = format!("{:016x}.art", lake_hash::of(&bytes));
+            fs::write(dir.join(&name), bytes).unwrap();
+            files.insert(
+                name,
+                Artifact {
+                    cid: Sha256::of(&bytes).to_string(),
+                    bytes: bytes.len() as u64,
+                },
+            );
+        }
+        let hits = files
+            .iter()
+            .map(|(name, artifact)| (name.as_str(), artifact))
+            .collect::<Vec<_>>();
+        // Two entries disappeared after listing. Only one is in the pool.
+        let (first, artifact) = hits[0];
+        let last = hits.last().unwrap().0;
+        blobs
+            .put_file(&artifact.id().unwrap(), &dir.join(first))
+            .unwrap();
+        fs::remove_file(dir.join(first)).unwrap();
+        fs::remove_file(dir.join(last)).unwrap();
+        let staging = outputs::Staging::plain(dir.to_owned(), blobs);
+        let mut placed = BTreeMap::new();
+        check_hits(&staging, dir, &hits, &mut placed).unwrap();
+        assert_eq!(placed.len(), hits.len());
+        assert!(placed[first] == Placement::Downloaded);
+        assert!(placed[last] == Placement::Missing);
+        assert!(
+            hits[1..hits.len() - 1]
+                .iter()
+                .all(|&(name, _)| placed[name] == Placement::Local)
+        );
+
+        // A failure early in another run must not mask an earlier name.
+        let earlier = hits[100].0;
+        let later = hits[260].0;
+        for name in [earlier, later] {
+            fs::write(dir.join(name), [0xff; size_of::<usize>()]).unwrap();
+        }
+        let error = check_hits(&staging, dir, &hits, &mut BTreeMap::new()).unwrap_err();
+        assert!(error.to_string().contains(earlier));
     }
 
     #[test]
