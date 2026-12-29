@@ -21,7 +21,7 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -249,109 +249,91 @@ pub(crate) struct Resolved {
     pub lengths: BTreeMap<String, u64>,
 }
 
-type PendingUpload = (String, mpsc::Receiver<Result<(Sha256, bool)>>);
+// Spend the same 48 requests on independent outputs instead of waiting
+// for groups of two or three files within each one. Directory pools still
+// use the normal 16 workers.
+const PUBLISHERS: usize = 3 * storage::WORKERS;
+const BUFFER_BYTES: u64 = 64 * 1024;
 
-/// Buffered files share the output's 64 KiB budget. Keep at most two
-/// helpers alongside each of the 16 publishers, and finish them before
-/// streaming a file or publishing a record: either can need the publisher's
-/// entire share of the S3 upload budget.
+/// Reserve one of the bucket's sixteen 16 MiB upload shares for all
+/// buffered files together (48 × 64 KiB before Zstandard framing). Each
+/// streamed file or output commit can take a whole share on its own.
+#[derive(Default)]
+struct LargeTransfers {
+    busy: Mutex<usize>,
+    ready: Condvar,
+}
+
+struct TransferSlot<'a>(&'a LargeTransfers);
+
+impl LargeTransfers {
+    fn acquire(&self) -> TransferSlot<'_> {
+        let mut busy = self
+            .ready
+            .wait_while(self.busy.lock().unwrap(), |n| *n >= storage::WORKERS - 1)
+            .unwrap();
+        *busy += 1;
+        TransferSlot(self)
+    }
+}
+
+impl Drop for TransferSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() -= 1;
+        self.0.ready.notify_one();
+    }
+}
+
 #[derive(Default)]
 struct Transfers {
-    pending: Vec<PendingUpload>,
     lengths: BTreeMap<String, u64>,
-    kept: BTreeMap<String, Bytes>,
+    kept: BTreeMap<String, Vec<u8>>,
     artifacts: BTreeMap<String, String>,
-    saw_hit: bool,
 }
 
 impl Transfers {
-    /// Use a single snapshot for hashing, conditional upload and both
-    /// normalization passes. Large files still stream, always with a probe.
+    /// Use one snapshot for hashing, conditional upload and both
+    /// normalization passes. Stream larger files, always with a probe.
     fn upload(
         &mut self,
         cache: &Path,
-        blobs: &Arc<crate::blobs::Blobs>,
+        blobs: &crate::blobs::Blobs,
         names: Vec<String>,
-        bucket: bool,
+        large: Option<&LargeTransfers>,
     ) -> Result<bool> {
-        let mut remaining = 64 * 1024;
-        let count = names.len();
+        let mut remaining = BUFFER_BYTES;
+        let mut saw_hit = false;
         for (index, name) in names.into_iter().enumerate() {
             let path = cache.join("artifacts").join(&name);
             let Some(meta) = path.metadata().ok().filter(fs::Metadata::is_file) else {
-                // Another build supplies this input.
                 return Ok(false);
             };
             let file = fs::File::open(&path).operation("open output constituent")?;
             let len = meta.len();
             self.lengths.insert(name.clone(), len);
-            if len <= remaining {
+            let (cid, hit) = if len <= remaining {
                 let mut bytes = Vec::with_capacity(len as usize + 1);
                 file.take(len + 1)
                     .read_to_end(&mut bytes)
                     .operation("read output constituent")?;
                 remaining -= len;
-                let bytes = Bytes::from(bytes);
-                self.kept.insert(name.clone(), bytes.clone());
-                // Wait for both probes before deciding whether to skip HEADs.
-                let overlap = bucket && index != 1 && index + 1 < count;
-                self.buffered(blobs, name, bytes, len, overlap)?;
+                // Only skip HEAD after two misses, and only until a hit.
+                let done = blobs.publish_artifact(
+                    &name,
+                    std::io::Cursor::new(&bytes),
+                    len,
+                    index < 2 || saw_hit,
+                )?;
+                self.kept.insert(name.clone(), bytes);
+                done
             } else {
-                self.finish()?;
-                let done = blobs.publish_artifact(&name, file, len, true)?;
-                self.record(name, done);
-            }
+                let _slot = large.map(LargeTransfers::acquire);
+                blobs.publish_artifact(&name, file, len, true)?
+            };
+            saw_hit |= hit;
+            self.artifacts.insert(name, cid.to_string());
         }
         Ok(true)
-    }
-
-    fn record(&mut self, name: String, (cid, hit): (Sha256, bool)) {
-        self.saw_hit |= hit;
-        self.artifacts.insert(name, cid.to_string());
-    }
-
-    /// Drain even after failure, returning the first error in Lake hash order.
-    fn finish(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        for (name, worker) in std::mem::take(&mut self.pending) {
-            let done = worker.recv().unwrap_or(Err(Error::Worker));
-            result = result.and_then(|()| done.map(|file| self.record(name, file)));
-        }
-        result
-    }
-
-    fn buffered(
-        &mut self,
-        blobs: &Arc<crate::blobs::Blobs>,
-        name: String,
-        bytes: Bytes,
-        len: u64,
-        overlap: bool,
-    ) -> Result<()> {
-        // Probe the first two files together. After two misses only a
-        // streamed file can report a hit and turn probes back on.
-        let probe = self.artifacts.len() < 2 || self.saw_hit;
-        let put = move |store: &crate::blobs::Blobs, file: &str, body: Bytes| {
-            store.publish_artifact(file, std::io::Cursor::new(body), len, probe)
-        };
-        if overlap && self.pending.len() < 2 {
-            let store = blobs.clone();
-            let file = name.clone();
-            let body = bytes.clone();
-            let (send, recv) = mpsc::channel();
-            if workers::dispatch(move || {
-                let _ = send.send(put(&store, &file, body));
-            })
-            .is_ok()
-            {
-                self.pending.push((name, recv));
-                return Ok(());
-            }
-        }
-        let done = put(blobs, &name, bytes);
-        self.finish()?;
-        self.record(name, done?);
-        Ok(())
     }
 }
 
@@ -367,22 +349,27 @@ pub(crate) fn publish(
 ) -> Result<(Vec<Outcome>, Vec<Resolved>)> {
     let started = Instant::now();
     let bucket = storage::local_pool()?.is_none();
-    let blobs = Arc::new(crate::pool::blobs(kv.clone(), scope)?);
+    let blobs = crate::pool::blobs(kv.clone(), scope)?;
+    let large = bucket.then(LargeTransfers::default);
     // Move each record into its pool entry. Only names and outcomes are
     // needed for the report after the snapshot consumes those entries.
-    let results = storage::parallel_owned(found, |_, (package, input, record)| {
+    let publish_one = |(package, input, record): (String, String, serde_json::Value)| {
         let key = key(scope, &package, &input)?;
         let mut files = Transfers::default();
-        let complete = files.upload(cache, &blobs, mapping::names(&record["data"])?, bucket);
-        // Even a missing file or a local read error can follow a failed PUT.
-        files.finish()?;
-        if !complete? {
+        if !files.upload(
+            cache,
+            &blobs,
+            mapping::names(&record["data"])?,
+            large.as_ref(),
+        )? {
             return Ok(((package, input, Published::Incomplete), None));
         }
         let entry = Entry {
             record,
             artifacts: files.artifacts,
         };
+        // Include unbounded incumbent reads in the same limit as streams.
+        let _slot = large.as_ref().map(LargeTransfers::acquire);
         let (outcome, entry) =
             publish_entry(kv.as_ref(), &blobs, &key, &input, entry, |name, writer| {
                 if let Some(bytes) = files.kept.get(name) {
@@ -400,7 +387,18 @@ pub(crate) fn publish(
             lengths: files.lengths,
         });
         Ok(((package, input, outcome), resolved))
-    })?;
+    };
+    let results = if bucket {
+        // parallel_with visits each index once and returns results in input
+        // order. Move (rather than clone) each record before doing any I/O.
+        let jobs: Vec<_> = found.into_iter().map(|job| Mutex::new(Some(job))).collect();
+        storage::parallel_with(PUBLISHERS, &jobs, |_, job| {
+            let job = job.lock().unwrap().take().unwrap();
+            publish_one(job)
+        })?
+    } else {
+        storage::parallel_owned(found, |_, job| publish_one(job))?
+    };
     let mut published = Vec::with_capacity(results.len());
     let mut entries = Vec::with_capacity(results.len());
     let mut created = 0;
@@ -1735,7 +1733,45 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_helper_precedes_later_errors_or_missing_files_and_blocks_the_record() {
+    fn bucket_publication_keeps_input_order_across_streams_retries_and_gaps() {
+        let bucket = tempfile::tempdir().unwrap();
+        let (_server, kv) = test_bucket(bucket.path());
+        let cache = tempfile::tempdir().unwrap();
+        let artifacts = cache.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let mut batch = Built::new();
+        for i in 0..2 * PUBLISHERS {
+            let len = if i % 2 == 0 { BUFFER_BYTES + 1 } else { 1 };
+            let bytes = vec![i as u8; len as usize];
+            let name = format!("{:016x}.art", crate::lake_hash::of(&bytes));
+            if i % 3 != 0 {
+                fs::write(artifacts.join(&name), bytes).unwrap();
+            }
+            let record = serde_json::json!({"data":name});
+            batch.push(("demo".into(), format!("{i:016x}"), record));
+        }
+        for expected in [Published::Created, Published::Held] {
+            let (outcomes, entries) =
+                publish(cache.path(), kv.clone(), "test", batch.clone()).unwrap();
+            let mut entries = entries.iter();
+            assert_eq!(outcomes.len(), batch.len());
+            for (i, (_, input, result)) in outcomes.iter().enumerate() {
+                assert_eq!(input, &batch[i].1);
+                if i % 3 == 0 {
+                    assert_eq!(result, &Published::Incomplete);
+                } else {
+                    assert_eq!(result, &expected);
+                    let entry = entries.next().unwrap();
+                    assert_eq!(&entry.input, input);
+                    assert_eq!(entry.entry.record, batch[i].2);
+                }
+            }
+            assert!(entries.next().is_none());
+        }
+    }
+
+    #[test]
+    fn corruption_precedes_later_errors_or_missing_files_and_blocks_the_record() {
         let bucket = tempfile::tempdir().unwrap();
         let (server, kv) = test_bucket(bucket.path());
         let cache = tempfile::tempdir().unwrap();
@@ -1749,9 +1785,8 @@ mod tests {
         }
         names.sort();
         let input = "0000000000000001";
-        // The third and fourth files go to helpers, the fifth runs inline.
-        // A later success cannot allow the output through, nor can a missing
-        // fourth file hide the earlier corruption behind `Incomplete`.
+        // A missing fourth file must not hide earlier corruption behind
+        // `Incomplete`, and no later file should be published.
         fs::write(artifacts.join(&names[2]), b"torn").unwrap();
         fs::write(artifacts.join(&names[3]), b"bad").unwrap();
         for missing in [false, true] {
@@ -1776,6 +1811,7 @@ mod tests {
                     .iter()
                     .all(|key| key.contains("/cas/"))
             );
+            assert_eq!(server.writes.lock().unwrap().len(), 2);
         }
     }
 
