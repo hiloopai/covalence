@@ -1202,12 +1202,7 @@ fn a_failed_seed_with_no_matching_map_can_be_retried() {
     assert!(retried.contains("Lake cache: seeded"), "{retried}");
 }
 
-#[test]
-fn concurrent_seeded_restores_on_one_host_seed_once() {
-    let fixture = Fixture::new();
-    fixture.build();
-    checked(fixture.cli("put").arg("--seed"));
-    fixture.reset_local();
+fn concurrent_gets(fixture: &Fixture, args: &[&str]) -> Vec<Output> {
     // Four checkouts of this commit on one fresh host restore at once.
     let checkouts = (0..4)
         .map(|index| {
@@ -1221,7 +1216,7 @@ fn concurrent_seeded_restores_on_one_host_seed_once() {
         .map(|copy| {
             fixture
                 .cli("get")
-                .args(["--seed", "--", "Demo"])
+                .args(args)
                 .current_dir(copy)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -1229,14 +1224,24 @@ fn concurrent_seeded_restores_on_one_host_seed_once() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let logs = runs
-        .into_iter()
+    runs.into_iter()
         .map(|run| {
             let output = run.wait_with_output().unwrap();
-            let text = log(&output);
-            assert!(output.status.success(), "{text}");
-            text
+            assert!(output.status.success(), "{}", log(&output));
+            output
         })
+        .collect()
+}
+
+#[test]
+fn concurrent_seeded_restores_on_one_host_seed_once() {
+    let fixture = Fixture::new();
+    fixture.build();
+    checked(fixture.cli("put").arg("--seed"));
+    fixture.reset_local();
+    let logs = concurrent_gets(&fixture, &["--seed", "--", "Demo"])
+        .iter()
+        .map(log)
         .collect::<Vec<_>>();
     let seeded = logs
         .iter()
@@ -2403,6 +2408,54 @@ fn snapshot_prefills_only_the_target_closure_without_per_input_reads() {
     let outputs = fixture.root.join(".lake/build/lib/lean/Demo");
     assert!(outputs.join("A.olean").exists());
     assert!(!outputs.join("B.olean").exists());
+}
+
+#[test]
+fn simultaneous_snapshot_restores_check_every_root_but_share_one_install() {
+    let fixture = Fixture::new();
+    checked(fixture.lake().args(["build", "--wfail", "Demo"]));
+    checked(fixture.cli("put").arg("--outputs-only"));
+    fixture.reset_local();
+    fixture.server.reads.lock().unwrap().clear();
+    let mut installed = Vec::new();
+    for output in concurrent_gets(&fixture, &["--json"]) {
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let report: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(report["snapshot"]["status"], "restored");
+        installed.push(report["snapshot"]["installed"].as_u64().unwrap());
+    }
+    installed.sort_unstable();
+    assert_eq!(installed, [0, 0, 0, 3]);
+    let reads = fixture.server.reads.lock().unwrap().clone();
+    assert_eq!(
+        reads.iter().filter(|k| k.contains("/cas/blake3/")).count(),
+        4
+    );
+    assert_eq!(reads.iter().filter(|k| k.contains("/packs/v1/")).count(), 1);
+    assert!(!reads.iter().any(|k| k.contains("/cas/sha2-256/")));
+
+    // An old lock file is not evidence of success. Remove one record;
+    // even a corrupt local hit must now be checked again for that record.
+    let records = fixture.cache.join("outputs/demo");
+    let record = fs::read_dir(&records)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let output: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let artifact = fixture
+        .cache
+        .join("artifacts")
+        .join(output["data"]["o"][0].as_str().unwrap());
+    fs::remove_file(&record).unwrap();
+    fs::remove_file(&artifact).unwrap();
+    fs::write(&artifact, b"corrupt").unwrap();
+    let retry = fixture.cli("get").output().unwrap();
+    assert!(!retry.status.success(), "{}", log(&retry));
+    assert!(log(&retry).contains("Lake hash"), "{}", log(&retry));
+    assert!(!record.exists());
+    assert_eq!(fs::read(artifact).unwrap(), b"corrupt");
 }
 
 #[test]

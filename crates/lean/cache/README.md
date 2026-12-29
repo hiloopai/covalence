@@ -398,6 +398,12 @@ keeps the root object alongside revision map nodes.
   selected files' CIDs, sizes and Lake hashes before installing records,
   without replacing existing files. A missing artifact leaves its records
   for demand. Corrupt artifacts and local installation errors fail the run.
+- Checkouts sharing a cache each validate the root. On the first missing
+  record, concurrent restores of the same selection wait for one installer,
+  then check which records still need work. A failed installer leaves no
+  success marker. Waiters can retry together. The cache uses at most 256
+  advisory lock files for this; unrelated selections can occasionally
+  wait on the same lock.
 - An absent, unreadable or invalid snapshot leaves normal discovery in
   place. Lake checks the actual inputs and still fetches or builds what it
   lacks. Older clients can ignore snapshots and packs.

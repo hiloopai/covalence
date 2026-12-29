@@ -410,14 +410,54 @@ impl<'a> BuildSnapshot<'a, &'a str> {
 }
 
 impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
+    // One host can start many checkouts of the same snapshot together.
+    // Stripe by root and selected inputs so unrelated work can progress,
+    // without leaving an inode for every root or target combination. A
+    // collision only delays a scan: the files never carry cache state.
+    fn install_lock(&self, cache: &Path, root: &Blake3) -> Result<fs::File> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut hash = DefaultHasher::new();
+        root.digest().hash(&mut hash);
+        for (package, records) in &self.records {
+            package.hash(&mut hash);
+            for input in records.keys() {
+                input.hash(&mut hash);
+            }
+        }
+        let folder = cache.join("covalence/locks");
+        fs::create_dir_all(&folder).operation("create snapshot lock folder")?;
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(folder.join(format!("snapshot-{:02x}.lock", hash.finish() as u8)))
+            .operation("open snapshot install lock")?;
+        // Followers resume together. Even a failed or incomplete install
+        // must not turn N retries into N sequential remote timeouts.
+        match file.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => {
+                file.lock_shared().operation("wait for snapshot install")?;
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).operation("lock snapshot install");
+            }
+        }
+        Ok(file)
+    }
+
     fn install(
         &self,
+        root: &Blake3,
         project: &Project,
         packages: &[Package],
         kv: &Arc<dyn Kv>,
         cache: &Path,
     ) -> Result<(usize, usize)> {
         let mut records = Vec::new();
+        let mut lock = None;
         for package in packages {
             let Some(batch) = self.records.get(&package.name).filter(|r| !r.is_empty()) else {
                 continue;
@@ -431,6 +471,16 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                 let path = dir.join(format!("{input}.json"));
                 if path.exists() {
                     continue;
+                }
+                // Do not delay a fully warm checkout. On the first miss,
+                // wait before planning any transfers, then check again. A
+                // previous installer may have exited at any point. Keep
+                // verifying every remaining file and using atomic creates.
+                if lock.is_none() {
+                    lock = Some(self.install_lock(cache, root)?);
+                    if path.exists() {
+                        continue;
+                    }
                 }
                 let names = record.names()?.collect::<Vec<_>>();
                 records.push((&package.name, input, path, record, names));
@@ -544,14 +594,14 @@ pub(crate) fn restore(
             };
             snapshot
                 .select(closure)
-                .install(project, packages, kv, cache)?
+                .install(&root, project, packages, kv, cache)?
         }
         SpooledData::OnDisk(file) => {
             let selection = match stream::read(file, scope, &workspace, packages, closure) {
                 Ok(snapshot) => snapshot,
                 Err(error) => return fallback(error),
             };
-            selection.install(project, packages, kv, cache)?
+            selection.install(&root, project, packages, kv, cache)?
         }
     };
     Ok(Report::Restored {
