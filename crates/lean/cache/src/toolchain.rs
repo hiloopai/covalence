@@ -48,8 +48,10 @@ use crate::{
 /// nightlies.
 const RELEASES: &str = "https://release.lean-lang.org";
 const CAS: &str = "lake/toolchains/cas";
-/// 8 MiB ranges of the archive read at once.
-const PARTS: usize = 16;
+/// A single decoder consumes the archive in order. Keep up to four 8 MiB
+/// ranges in flight so downloads overlap unpacking without queuing more
+/// than 32 MiB of compressed payload alongside a concurrent seed restore.
+const PARTS: usize = 4;
 
 /// A release toolchain, as elan installs it.
 #[derive(Debug, PartialEq, Eq)]
@@ -856,6 +858,22 @@ mod tests {
         assert!(install(&release, |directory| from_pool(&kv, &cid, directory, None)).is_err());
         assert!(!release.home.exists());
         assert_eq!(left(), 0, "a staging directory was left behind");
+
+        // Keeping the download must not publish unchecked bytes or evict
+        // the previous archive when the final digest fails.
+        let cache = work.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let previous = cache.join("previous.tar.zst");
+        fs::write(&previous, b"previous").unwrap();
+        let kept = cache.join(format!("{cid}.tar.zst"));
+        let result = install(&release, |directory| {
+            from_pool(&kv, &cid, directory, Some(&kept))
+        });
+        assert!(result.is_err());
+        assert_eq!(left(), 0);
+        assert_eq!(fs::read(&previous).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+
         kv.put(key.as_bytes(), fs::read(&archive).unwrap().into())
             .unwrap();
         install(&release, |directory| from_pool(&kv, &cid, directory, None)).unwrap();
