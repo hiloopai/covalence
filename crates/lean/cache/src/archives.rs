@@ -19,6 +19,8 @@ use std::{
     io::{self, BufWriter, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::Instant,
 };
 
@@ -151,14 +153,19 @@ pub(crate) fn install(
     } else {
         jobs
     };
-    let done = storage::parallel_with(workers, &jobs, |_, job| match job {
-        Job::Archive(cid) => unpack_one(blobs, artifacts, cid, &inputs[cid]).map(Some),
-        Job::File(name, cid) => {
-            if job.needs_transfer(&directory) {
-                fetch(blobs, artifacts, name, cid)?;
+    let split = workers > DIRECTORY_WORKERS && inputs.len() > DIRECTORY_WORKERS;
+    let done = with_unpackers(artifacts, split, |unpackers| {
+        storage::parallel_with(workers, &jobs, |_, job| match job {
+            Job::Archive(cid) => {
+                unpack_one(blobs, artifacts, cid, &inputs[cid], unpackers).map(Some)
             }
-            Ok(None)
-        }
+            Job::File(name, cid) => {
+                if job.needs_transfer(&directory) {
+                    fetch(blobs, artifacts, name, cid)?;
+                }
+                Ok(None)
+            }
+        })
     })?;
     if !directory.current() {
         return Err(invalid("artifact directory changed during installation"));
@@ -225,13 +232,91 @@ fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<()
     Ok(())
 }
 
+/// One verified archive, still compressed in Lake's own format.
+struct Download<'a> {
+    bytes: Vec<u8>,
+    cid: &'a Sha256,
+    inputs: &'a [&'a str],
+    reply: mpsc::Sender<Result<String>>,
+}
+
+// Bucket latency needs many concurrent GETs, but expanding as many modules
+// at once multiplies decoder memory and contends on one directory. Keep the
+// large allocations on a small set of threads. A rendezvous and a reply per
+// archive keep each transfer responsible for just one job until placement
+// finishes, including error propagation and result ordering.
+fn with_unpackers<'a, T>(
+    artifacts: &Path,
+    split: bool,
+    transfer: impl FnOnce(Option<&mpsc::SyncSender<Download<'a>>>) -> Result<T>,
+) -> Result<T> {
+    if !split {
+        return transfer(None);
+    }
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel::<Download<'a>>(0);
+        let receive = Arc::new(Mutex::new(receive));
+        let mut workers = Vec::new();
+        for _ in 0..DIRECTORY_WORKERS {
+            let receive = receive.clone();
+            workers.push(
+                thread::Builder::new()
+                    .name("lake-cache-unpack".into())
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            // Release the receiver lock before unpacking.
+                            let job = receive.lock().unwrap().recv();
+                            let Ok(job) = job else { break };
+                            let result =
+                                place(artifacts, &job.bytes, &job.cid.to_string(), job.inputs);
+                            drop(job.bytes);
+                            let _ = job.reply.send(result);
+                        }
+                    })
+                    .operation("start Lake archive unpacker")?,
+            );
+        }
+        // If all unpackers exit unexpectedly, blocked senders must wake up.
+        drop(receive);
+        let result = transfer(Some(&send));
+        drop(send);
+        let mut failed = false;
+        for worker in workers {
+            failed |= worker.join().is_err();
+        }
+        if failed {
+            return Err(Error::Worker);
+        }
+        result
+    })
+}
+
 /// Writes an archive's files and returns the outputs its trace names.
-fn unpack_one(blobs: &Blobs, artifacts: &Path, cid: &Sha256, inputs: &[&str]) -> Result<String> {
+fn unpack_one<'a>(
+    blobs: &Blobs,
+    artifacts: &Path,
+    cid: &'a Sha256,
+    inputs: &'a [&'a str],
+    unpackers: Option<&mpsc::SyncSender<Download<'a>>>,
+) -> Result<String> {
     let mut bytes = Vec::new();
     blobs
         .get_to(cid, &mut bytes)?
         .ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
-    place(artifacts, &bytes, &cid.to_string(), inputs)
+    if let Some(unpackers) = unpackers {
+        let (reply, answer) = mpsc::channel();
+        unpackers
+            .send(Download {
+                bytes,
+                cid,
+                inputs,
+                reply,
+            })
+            .map_err(|_| Error::Worker)?;
+        answer.recv().map_err(|_| Error::Worker)?
+    } else {
+        place(artifacts, &bytes, &cid.to_string(), inputs)
+    }
 }
 
 /// Lake's output descriptor for each row of `rows`, such as an upstream
@@ -476,6 +561,40 @@ mod tests {
         entries.remove("0123456789abcde0");
         assert!(install(&blobs, artifacts.path(), &entries).is_ok());
         assert!(!listing(artifacts.path()).is_empty());
+    }
+
+    #[test]
+    fn bucket_unpackers_return_late_validation_errors_and_allow_retry() {
+        let staging = tempfile::tempdir().unwrap();
+        let path = staging.path().join("archive");
+        let bytes = retained_fixture(1);
+        let cid = Sha256::of(&bytes);
+        fs::write(&path, bytes).unwrap();
+        let blobs = Blobs::new(MemoryKv::default().into_dyn(), "lake/test/cas");
+        blobs.put_file(&cid, &path).unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        let inputs = ["0000000000000001", "0000000000000002"];
+        // Exercise the handoff even when tests run with a directory pool.
+        // More requests than transfer slots force the unpackers to be reused.
+        let jobs = [(); storage::ARCHIVE_WORKERS + 1];
+        let run = |bad| {
+            with_unpackers(artifacts.path(), true, |unpackers| {
+                storage::parallel_with(storage::ARCHIVE_WORKERS, &jobs, |i, _| {
+                    let count = if bad && i == jobs.len() - 1 { 2 } else { 1 };
+                    unpack_one(&blobs, artifacts.path(), &cid, &inputs[..count], unpackers)
+                })
+            })
+        };
+        let error = run(true).unwrap_err();
+        assert!(error.to_string().contains("contradicting requested input"));
+        let before = listing(artifacts.path());
+        assert!(!before.is_empty());
+        assert_eq!(
+            run(false).unwrap(),
+            vec![fixture_outputs().to_string(); jobs.len()]
+        );
+        assert_eq!(run(true).unwrap_err().to_string(), error.to_string());
+        assert_eq!(listing(artifacts.path()), before);
     }
 
     #[test]
