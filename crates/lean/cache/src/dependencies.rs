@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use covalence_lib_serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use crate::{
     archives,
     error::{IoResult, Result, invalid},
     local::{Installed, Local},
-    mapping,
+    mapping, pool,
     project::{Package, Project, Source, package_name, run},
     restore::Session,
     seed::Seeded,
@@ -39,7 +40,7 @@ pub(crate) fn fetch(project: &Project, kv: &Arc<dyn Kv>, targets: &[String]) -> 
     let lazy = !targets.is_empty();
     let mut session = Session::new(project, kv, &scope, Local::open(project)?)?;
     upstream(project, session.local(), lazy, &BTreeSet::new())?;
-    let installs = pins(project, kv, &session)?;
+    let installs = resolve_pins(project, kv, &session, None)?;
     session.install(
         project,
         &installs,
@@ -166,11 +167,29 @@ impl Snapshot {
 }
 
 /// Each Git dependency with a published build of its pin, and that build's
-/// map root.
+/// map root. On a fresh host, overlap slow map reads with seed download.
 pub(crate) fn pins(
     project: &Project,
     kv: &Arc<dyn Kv>,
     session: &Session,
+) -> Result<Vec<(Package, bool, Cid<Bdasl>)>> {
+    // With fast reads, competing with seed extraction for disk time can
+    // cost more than the round trips saved. Sample the pointer GETs we
+    // already need. Require even the fastest hit to take at least 16 ms.
+    let bucket = std::env::var_os(storage::POOL_DIR).is_none_or(|dir| dir.is_empty());
+    resolve_pins(
+        project,
+        kv,
+        session,
+        bucket.then_some(Duration::from_millis(16)),
+    )
+}
+
+fn resolve_pins(
+    project: &Project,
+    kv: &Arc<dyn Kv>,
+    session: &Session,
+    prefetch_after: Option<Duration>,
 ) -> Result<Vec<(Package, bool, Cid<Bdasl>)>> {
     let pinned = project
         .packages()?
@@ -184,12 +203,38 @@ pub(crate) fn pins(
             Source::Repository => None,
         })
         .collect::<Result<Vec<_>>>()?;
-    let roots = storage::parallel(&pinned, |_, (_, key)| storage::pointer(&**kv, key))?;
-    Ok(pinned
+    let roots = storage::parallel(&pinned, |_, (_, key)| {
+        let start = Instant::now();
+        let root = storage::pointer(&**kv, key)?;
+        Ok(root.map(|root| (root, start.elapsed())))
+    })?;
+    let fastest = roots.iter().flatten().map(|(_, time)| *time).min();
+    let installs: Vec<_> = pinned
         .into_iter()
         .zip(roots)
-        .filter_map(|((package, _), root)| root.map(|root| (package, false, root)))
-        .collect())
+        .filter_map(|((package, _), hit)| hit.map(|(root, _)| (package, false, root)))
+        .collect();
+    // A seed stages outputs privately while we look up the pins. Their
+    // absence is only a cold-cache hint, never a reason to skip install.
+    if let (Some(limit), Some(time)) = (prefetch_after, fastest)
+        && time >= limit
+        && !session.local().directory().join("outputs").exists()
+    {
+        let remote = pool::store(kv.clone(), session.scope())?;
+        let local = session.local().nodes();
+        // Each tree already downloads its levels in parallel. Keep one
+        // tree in flight and let later pins reuse any shared subtrees.
+        // Session::install still checks each root and installs mappings
+        // and markers in order, after the seed.
+        let mut nodes = 0;
+        for (_, _, root) in &installs {
+            nodes += pool::download_nodes(&remote, &*local, *root)?;
+        }
+        if nodes > 0 {
+            println!("Lake cache: prefetched {nodes} dependency map nodes");
+        }
+    }
+    Ok(installs)
 }
 
 /// The upstream snapshots of this workspace's Git dependencies, which
@@ -273,6 +318,77 @@ fn unpack_snapshot(project: &Project, local: &Local, package: &str, revision: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_pins_cache_checked_nodes_but_do_not_install_the_map() {
+        use covalence_kv_memory::MemoryKv;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_owned(),
+            repository: "o/workspace".into(),
+            workspace: String::new(),
+            record: dir.path().join("record"),
+            lean: crate::toolchain::Lean::default(),
+        };
+        let rev = "a".repeat(40);
+        let git = |name| {
+            serde_json::json!({
+                "type": "git", "url": "o/lib", "rev": rev, "name": name
+            })
+        };
+        let manifest = serde_json::json!({
+            "name": "root", "packages": [git("b"), git("unpublished"), git("a")]
+        });
+        fs::write(dir.path().join("lake-manifest.json"), manifest.to_string()).unwrap();
+        let kv = MemoryKv::default().into_dyn();
+        let remote = Arc::new(pool::store(kv.clone(), "scope").unwrap());
+        let root = pool::build(remote.clone(), &BTreeMap::new())
+            .unwrap()
+            .root();
+        for name in ["a", "b"] {
+            let key = pool::revision_key("scope", "o/lib", &rev, name).unwrap();
+            kv.put(key.as_bytes(), root.to_string().into()).unwrap();
+        }
+        let cache = dir.path().join("cache");
+        let local = Local::at(cache.clone()).unwrap();
+        let session = Session::new(&project, &kv, "scope", local).unwrap();
+        let key = remote.key(&root.raw_blake3().unwrap());
+        let saved = kv.get(key.as_bytes()).unwrap().unwrap();
+        kv.put(key.as_bytes(), "broken".into()).unwrap();
+        // A warm lookup defers the read to install. On a cold bucket
+        // lookup corruption must fail early, even if two pins share a root.
+        fs::create_dir(cache.join("outputs")).unwrap();
+        let resolve = |limit| resolve_pins(&project, &kv, &session, limit);
+        let slow = Some(Duration::ZERO);
+        let expected = resolve(slow).unwrap();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected[0].0.name, "b");
+        assert_eq!(expected[1].0.name, "a");
+        fs::remove_dir(cache.join("outputs")).unwrap();
+        assert_eq!(resolve(None).unwrap(), expected);
+        assert_eq!(resolve(Some(Duration::MAX)).unwrap(), expected);
+        assert!(matches!(
+            resolve(slow),
+            Err(crate::error::Error::Cas { .. })
+        ));
+        kv.put(key.as_bytes(), saved).unwrap();
+        assert_eq!(resolve(slow).unwrap(), expected);
+        let local = session.local();
+        assert!(local.nodes().has(&root.into()).unwrap());
+        kv.erase(key.as_bytes()).unwrap();
+        assert_eq!(resolve(slow).unwrap(), expected);
+        assert!(!cache.join("outputs").exists());
+        for (package, _, _) in expected {
+            for level in [Installed::Mappings, Installed::Artifacts] {
+                assert_eq!(
+                    local.installed(level, "scope", &package.name).unwrap(),
+                    None
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_incomplete_snapshot_is_a_miss_but_a_bad_mapping_is_an_error() {
