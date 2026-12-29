@@ -329,6 +329,40 @@ enum Placement {
     Missing,
 }
 
+// For a broad restore, read directory entries in batches instead of issuing
+// a stat per artifact. `names` is sorted and unique. Keep one byte per name,
+// not a second copy of the directory, and bound work on unrelated builds.
+// These hints only schedule reads: materialize still checks every local file.
+fn missing_files<'a>(dir: &Path, names: &[&'a str]) -> BTreeSet<&'a str> {
+    let mut seen = vec![false; names.len()];
+    let mut complete = false;
+    if names.len() >= 512
+        && let Ok(mut entries) = fs::read_dir(dir)
+    {
+        for _ in 0..=names.len() {
+            let Some(entry) = entries.next() else {
+                complete = true;
+                break;
+            };
+            let Ok(entry) = entry else { break };
+            if let Some(name) = entry.file_name().to_str()
+                && let Ok(i) = names.binary_search(&name)
+            {
+                seen[i] = true;
+            }
+        }
+    }
+    // A partial or failed listing says nothing about the remaining names.
+    names
+        .iter()
+        .copied()
+        .zip(seen)
+        .filter_map(|(name, present)| {
+            (!present && (complete || !dir.join(name).exists())).then_some(name)
+        })
+        .collect()
+}
+
 /// Install a file only after both its CID and its Lake name check out.
 /// A concurrent writer wins; check its bytes just like a local hit.
 fn materialize<S: Borrow<str>>(
@@ -339,11 +373,12 @@ fn materialize<S: Borrow<str>>(
 ) -> Result<Placement> {
     let path = dir.join(name);
     let cid = artifact.id()?;
-    if !path.exists() {
-        let Some(file) = staging.stage(name, artifact.cid.borrow(), None)? else {
+    let mut file = fs::File::open(&path);
+    if matches!(&file, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        let Some(staged) = staging.stage(name, artifact.cid.borrow(), None)? else {
             return Ok(Placement::Missing);
         };
-        if file
+        if staged
             .as_file()
             .metadata()
             .operation("stat snapshot artifact")?
@@ -352,13 +387,16 @@ fn materialize<S: Borrow<str>>(
         {
             return Err(invalid("wrong-length snapshot artifact"));
         }
-        match file.persist_noclobber(&path) {
+        match staged.persist_noclobber(&path) {
             Ok(_) => return Ok(Placement::Downloaded),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                file = fs::File::open(&path)
+            }
             Err(e) => return Err(e.error).operation("place snapshot artifact"),
         }
     }
-    if blobs::hash_artifact(name, &path)? != (cid, artifact.bytes) {
+    let file = file.operation(format!("open {}", path.display()))?;
+    if blobs::hash_open_artifact(name, file, &path)? != (cid, artifact.bytes) {
         return Err(invalid("local artifact does not match snapshot"));
     }
     Ok(Placement::Local)
@@ -505,11 +543,7 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             .collect::<Vec<_>>();
         remaining.sort_unstable();
         remaining.dedup();
-        let missing = remaining
-            .iter()
-            .filter(|name| !artifacts.join(name).exists())
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let missing = missing_files(&artifacts, &remaining);
         let mut placements = packs::restore(self, store.as_ref(), &artifacts, &missing)?;
         let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
@@ -1025,6 +1059,34 @@ mod tests {
     }
 
     #[test]
+    fn broad_scan_and_bounded_fallback_find_the_same_missing_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let keys = (0..600)
+            .map(|i| format!("{i:016x}.art"))
+            .collect::<Vec<_>>();
+        let names = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(missing_files(dir, &names).len(), names.len());
+        for name in names.iter().step_by(2) {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        let expected = names
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(missing_files(dir, &names), expected);
+        // More unrelated entries than the scan budget. No dependence on
+        // native directory order, including when no selected entry is seen.
+        for name in &names {
+            fs::write(dir.join(format!("other-{name}")), b"").unwrap();
+        }
+        assert_eq!(missing_files(dir, &names), expected);
+        assert_eq!(missing_files(dir, &names[..2]), BTreeSet::from([names[1]]));
+    }
+
+    #[test]
     fn missing_files_and_wrong_lengths_never_install_and_warm_files_are_checked() {
         let kv = MemoryKv::default().into_dyn();
         let blobs = pool::blobs(kv.clone(), "a/b").unwrap();
@@ -1051,6 +1113,21 @@ mod tests {
         artifact.bytes = len;
         assert!(place(&artifact).unwrap() == Placement::Downloaded);
         assert!(place(&artifact).unwrap() == Placement::Local);
+        artifact.bytes += 1;
+        assert!(place(&artifact).is_err());
+        artifact.bytes = len;
+        let wrong = Sha256::of(b"oops").to_string();
+        assert!(
+            place(&Artifact {
+                cid: wrong.as_str(),
+                bytes: len
+            })
+            .is_err()
+        );
+        fs::remove_file(&dst).unwrap();
+        // A local error other than NotFound must not turn into a download.
+        std::os::unix::fs::symlink(&dst, &dst).unwrap();
+        assert!(matches!(place(&artifact), Err(Error::Io { .. })));
         fs::remove_file(&dst).unwrap();
         fs::write(&dst, b"oops").unwrap();
         assert!(place(&artifact).is_err());

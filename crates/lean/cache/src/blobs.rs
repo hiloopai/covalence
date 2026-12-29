@@ -77,6 +77,11 @@ pub(crate) fn cid(digest: &[u8]) -> Result<Sha256> {
 /// length, in one read; fails unless the bytes are what the name says.
 pub(crate) fn hash_artifact(name: &str, path: &Path) -> Result<(Sha256, u64)> {
     let file = File::open(path).operation(format!("open {}", path.display()))?;
+    hash_open_artifact(name, file, path)
+}
+
+/// Check and address an artifact using the descriptor opened by the caller.
+pub(crate) fn hash_open_artifact(name: &str, file: File, path: &Path) -> Result<(Sha256, u64)> {
     let len = file
         .metadata()
         .operation(format!("read {}", path.display()))?
