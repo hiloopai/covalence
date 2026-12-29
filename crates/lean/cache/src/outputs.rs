@@ -635,6 +635,47 @@ fn store_error(
     }
 }
 
+// A snapshot can outlive thousands of individual blobs. Don't create and
+// unlink a temporary file in the same directory for every empty-handed GET.
+// Spill on the first write through the buffer, or on a successful empty hit.
+struct ArtifactFile<'a> {
+    dir: &'a Path,
+    file: Option<tempfile::NamedTempFile>,
+}
+
+impl ArtifactFile<'_> {
+    fn create(&self) -> std::io::Result<tempfile::NamedTempFile> {
+        // Only the creating descriptor can write. No stat/chmod pair.
+        tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
+            .tempfile_in(self.dir)
+    }
+
+    fn finish(self) -> std::io::Result<tempfile::NamedTempFile> {
+        match self.file {
+            Some(file) => Ok(file),
+            None => self.create(),
+        }
+    }
+}
+
+impl Write for ArtifactFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(self.create()?),
+        };
+        file.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.file {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Immutable state shared by the readers of one output. Only the request
 /// thread installs the staged files, in order.
 pub(crate) struct Staging {
@@ -663,34 +704,39 @@ impl Staging {
         let cid: Sha256 = cid
             .parse()
             .map_err(|_| invalid(format!("output {} names an invalid CID", self.key)))?;
-        // Create the owner-only staging file read-only, keeping the original
-        // writable descriptor. No stat/chmod pair per artifact.
-        let mut pending = tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
-            .tempfile_in(&self.artifacts)
-            .operation("stage artifact")?;
+        let staging = ArtifactFile {
+            dir: &self.artifacts,
+            file: None,
+        };
         if let Some(bytes) = self.archives.get(name) {
             crate::lake_hash::check(name, bytes)?;
+            let mut pending = staging.create().operation("stage artifact")?;
             pending
                 .write_all(bytes)
                 .operation("stage checked archive")?;
-        } else {
-            // Lake needs the decoded length before hashing. If the whole
-            // checked block is still buffered, avoid reopening it to hash it.
-            let mut output = std::io::BufWriter::with_capacity(16 * 1024, pending.as_file_mut());
-            let Some(len) = crate::demand::body(|| self.blobs.read_to(&cid, &mut output, batch))?
-            else {
-                return Ok(None);
-            };
-            let buffered = output.buffer().len() as u64 == len;
-            if buffered {
-                crate::lake_hash::check(name, output.buffer())?;
-            }
-            output.flush().operation("write staged artifact")?;
-            drop(output);
-            if !buffered {
-                crate::lake_hash::check_file(name, pending.path())?;
-            }
+            return Ok(Some(pending));
+        }
+
+        let mut output = std::io::BufWriter::with_capacity(16 * 1024, staging);
+        let read = crate::demand::body(|| self.blobs.read_to(&cid, &mut output, batch));
+        // Don't flush an unchecked prefix on drop after a failed read.
+        let (staging, tail) = output.into_parts();
+        let Some(len) = read? else {
+            return Ok(None);
+        };
+        // Lake needs the decoded length before hashing. If the whole
+        // checked block is still buffered, avoid reopening it to hash it.
+        let tail = tail.map_err(|_| Error::Worker)?;
+        let buffered = tail.len() as u64 == len;
+        if buffered {
+            crate::lake_hash::check(name, &tail)?;
+        }
+        let mut pending = staging.finish().operation("stage artifact")?;
+        pending
+            .write_all(&tail)
+            .operation("write staged artifact")?;
+        if !buffered {
+            crate::lake_hash::check_file(name, pending.path())?;
         }
         Ok(Some(pending))
     }
@@ -1701,6 +1747,57 @@ mod tests {
         );
         assert_eq!(served_lines(&served).unwrap(), 1);
         assert_eq!(served_lines(&fresh.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_miss_skips_staging_but_an_empty_hit_needs_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file in place of the staging directory makes even an
+        // attempt to create a temporary observable, regardless of permissions.
+        let path = dir.path().join("not-a-directory");
+        fs::write(&path, b"").unwrap();
+        let blobs = crate::pool::blobs(MemoryKv::default().into_dyn(), "linux-x86_64/s").unwrap();
+        let stage = Staging::plain(path.clone(), blobs);
+        let name = format!("{:016x}.olean", crate::lake_hash::of(b""));
+        let cid = Sha256::of(b"");
+        assert!(
+            stage
+                .stage(&name, &cid.to_string(), None)
+                .unwrap()
+                .is_none()
+        );
+        // A successful zero-byte read also writes nothing to the buffer,
+        // but it must try to stage the file and report the I/O error.
+        stage.blobs.put_file(&cid, &path).unwrap();
+        assert!(matches!(
+            stage.stage(&name, &cid.to_string(), None),
+            Err(Error::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn a_late_cas_mismatch_removes_the_spilled_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let pool = dir.path().join("pool");
+        let kv = crate::storage::directory_pool(pool.clone());
+        let blobs = crate::pool::blobs(kv, "linux-x86_64/s").unwrap();
+        let mut bytes = vec![7; 200_001];
+        let cid = Sha256::of(&bytes);
+        let path = dir.path().join("source");
+        fs::write(&path, &bytes).unwrap();
+        blobs.put_file(&cid, &path).unwrap();
+        // A complete frame and a matching Lake name, but the final byte
+        // differs from the one addressed by the CID.
+        *bytes.last_mut().unwrap() ^= 1;
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let key = files(&pool).into_keys().next().unwrap();
+        fs::write(pool.join(key), zstd::encode_all(&bytes[..], 1).unwrap()).unwrap();
+        let stage = Staging::plain(artifacts.clone(), blobs);
+        let err = stage.stage(&name, &cid.to_string(), None).unwrap_err();
+        assert!(err.to_string().contains("failed its hash check"));
+        assert_eq!(fs::read_dir(artifacts).unwrap().count(), 0);
     }
 
     #[test]
