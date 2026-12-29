@@ -57,7 +57,7 @@ const DENSE_CHUNK_FILES: usize = 2048;
 /// count on that parallelism when every chunk needs at least three ranges.
 const ONE_RANGE: u64 = 8 * 1024 * 1024;
 const TWO_RANGES: u64 = 2 * ONE_RANGE;
-/// Block size for seed artifact reads and the decoded tar stream.
+/// Block size for artifact I/O and the compressed seed queue.
 const BLOCK_BYTES: usize = 64 * 1024;
 /// Compress the separate upstream mapping lists more densely.
 const REVISIONS_LEVEL: i32 = 9;
@@ -642,7 +642,8 @@ fn unpack(reader: impl Read, target: Destination<'_>, added: &mut Vec<PathBuf>) 
         io::copy(&mut entry, &mut file).operation("write seed file")?;
         crate::outputs::installed(&file)?;
     }
-    // Drain the padding so the download can finish checking the chunk.
+    // Drain past tar padding to check the final Zstandard frame and let
+    // the download finish hashing the compressed stream.
     io::copy(&mut archive.into_inner(), &mut io::sink()).operation("read seed chunk")?;
     Ok(files)
 }
@@ -680,15 +681,7 @@ fn add(
 /// the rest into `directory`. A chunk that fails takes its artifacts back.
 fn fetch_chunk(kv: &dyn Kv, key: &str, chunk: &Chunk, target: Destination<'_>) -> Result<usize> {
     let mut added = Vec::new();
-    let result = if target.tmpfs {
-        // Two queued blocks per chunk, 2 MiB queued across all 16 downloads.
-        let pipe = crate::blobs::archive_pipe::<BLOCK_BYTES>(2);
-        fetch_checked(kv, key, chunk, target, &mut added, pipe)
-    } else {
-        let (reader, writer) = io::pipe().operation("open seed pipe")?;
-        let pipe = (io::BufReader::with_capacity(BLOCK_BYTES, reader), writer);
-        fetch_checked(kv, key, chunk, target, &mut added, pipe)
-    };
+    let result = fetch_checked(kv, key, chunk, target, &mut added);
     if result.is_err() {
         for path in &added {
             if let Err(error) = fs::remove_file(path) {
@@ -708,31 +701,27 @@ fn fetch_checked(
     chunk: &Chunk,
     target: Destination<'_>,
     added: &mut Vec<PathBuf>,
-    (reader, writer): (impl Read + Send, impl Write),
 ) -> Result<usize> {
+    // Send compressed blocks, not the much larger decoded tar. At most
+    // 2 MiB queued over all 16 downloads, plus the active buffers.
+    let (reader, writer) = crate::blobs::archive_pipe::<BLOCK_BYTES>(2);
     thread::scope(|scope| {
         let unpacking = scope.spawn(move || {
-            let mut added = Vec::new();
-            let result = unpack(reader, target, &mut added);
-            (added, result)
+            let decoder = zstd::stream::read::Decoder::new(reader).operation("start Zstandard")?;
+            unpack(decoder, target, added)
         });
+        // Flush the final partial block on success. Drop the writer before
+        // joining on every path, or the reader can wait forever for EOF.
         let downloaded = (|| {
-            let decoder = zstd::stream::write::Decoder::new(writer).operation("start Zstandard")?;
-            let mut hashing = Hashing::new(decoder);
+            let mut hashing = Hashing::new(writer);
             let found = kv
                 .get_to(key.as_bytes(), &mut hashing)
                 .map_err(store_error("download seed chunk"))?;
-            let (mut decoder, sha256, bytes) = hashing.finish();
-            decoder.flush().operation("finish seed chunk")?;
+            let (mut writer, sha256, bytes) = hashing.finish();
+            writer.flush().operation("finish seed chunk")?;
             Ok::<_, Error>((found, sha256, bytes))
         })();
-        let unpacked = match unpacking.join() {
-            Ok((mine, result)) => {
-                added.extend(mine);
-                result
-            }
-            Err(_) => Err(Error::Worker),
-        };
+        let unpacked = unpacking.join().unwrap_or(Err(Error::Worker));
         let (found, sha256, bytes) = match (downloaded, &unpacked) {
             (Ok(downloaded), _) => downloaded,
             // Either side failing breaks the other's stream; report both.
@@ -1593,11 +1582,15 @@ mod tests {
             member("6de4304e616908fa.olean", b"first".to_vec()),
             member("1c5115b155354754.olean", vec![1; 300_000]),
             member("a84401232eb136a6.ilean", b"wrong".to_vec()),
-            // Leave more than the queue can hold after the bad member.
-            // The failed unpack must unblock the decoder before rollback.
-            member("8ffce7b4372bd7df.o", vec![2; 655_360]),
+            // Leave more compressed data than the queue can hold. The
+            // failed unpack must unblock the download before rollback.
+            member(
+                "8ffce7b4372bd7df.o",
+                (0..200_000_u32).flat_map(u32::to_le_bytes).collect(),
+            ),
         ];
         let (mut file, chunk) = write_chunk(&members, host.path(), 1).unwrap();
+        assert!(chunk.bytes > 3 * BLOCK_BYTES as u64);
         let kv = MemoryKv::default();
         kv.put_from(b"chunk", &mut file, chunk.bytes).unwrap();
         for tmpfs in [false, true] {
@@ -1614,6 +1607,43 @@ mod tests {
             assert_eq!(fs::read(&warm).unwrap(), b"first");
             assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_truncated_frame_after_tar_padding_rolls_back_a_matching_chunk() {
+        use sha2::Digest;
+
+        let host = tempfile::tempdir().unwrap();
+        let artifacts = host.path().join("artifacts");
+        let target = Destination {
+            directory: host.path(),
+            artifacts: &artifacts,
+            tmpfs: false,
+        };
+        let name = "6de4304e616908fa.olean";
+        let member = Member {
+            name: format!("artifacts/{name}"),
+            bytes: 5,
+            inline: Some(b"first".to_vec()),
+        };
+        let (mut file, _) = write_chunk(&[member], host.path(), 1).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes.extend(zstd::encode_all(&[0; 512][..], 1).unwrap());
+        let fetch = |mut data: &[u8]| {
+            let kv = MemoryKv::default();
+            let chunk = Chunk {
+                bytes: data.len() as u64,
+                sha256: data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(data)),
+                files: 1,
+            };
+            kv.put_from(b"chunk", &mut data, chunk.bytes).unwrap();
+            fetch_chunk(&kv, "chunk", &chunk, target)
+        };
+        assert!(fetch(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
+        assert_eq!(fetch(&bytes).unwrap(), 1);
+        assert_eq!(fs::read(artifacts.join(name)).unwrap(), b"first");
     }
 
     #[test]
