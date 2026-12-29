@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -120,7 +120,7 @@ fn tracked(root: &Path, commit: &str) -> Result<Vec<(String, String)>> {
 
 /// Feed one request per object to Git while draining its replies.
 fn cat_file(
-    root: &Path,
+    git: &mut Command,
     objects: &[String],
     mode: &str,
     read: impl FnOnce(&mut dyn BufRead) -> Result<()>,
@@ -128,8 +128,7 @@ fn cat_file(
     if objects.is_empty() {
         return Ok(());
     }
-    let mut child = Command::new("git")
-        .current_dir(root)
+    let mut child = git
         .args(["cat-file", mode, "--buffer"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -179,7 +178,9 @@ fn read_order(root: &Path, objects: Vec<String>) -> Result<Vec<String>> {
     let mut bases = Vec::with_capacity(objects.len());
     let (sample, rest) = objects.split_at(BATCH);
     let query = |group: &[String], bases: &mut Vec<Option<usize>>| {
-        cat_file(root, group, "--batch-check=%(deltabase)", |reader| {
+        let mut git = Command::new("git");
+        git.current_dir(root);
+        cat_file(&mut git, group, "--batch-check=%(deltabase)", |reader| {
             let mut line = String::new();
             for _ in group {
                 line.clear();
@@ -226,41 +227,104 @@ fn delta_order(objects: Vec<String>, bases: &[Option<usize>]) -> Vec<String> {
     order
 }
 
-/// Read every requested object in order, checking Git's response even
-/// when the pack or its delta layout changed since the metadata pass.
+/// Check the requested ID, type and framing before accepting a blob.
+/// Even when only hashing, never read into the next reply or accept EOF
+/// as the end of a short body.
+fn read_blob<T>(
+    stdout: &mut dyn BufRead,
+    header: &mut String,
+    object: &str,
+    body: impl FnOnce(&mut dyn Read, usize) -> io::Result<T>,
+) -> Result<T> {
+    header.clear();
+    stdout.read_line(header).operation("read git cat-file")?;
+    let mut fields = header.split_whitespace();
+    let size = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(name), Some("blob"), Some(size), None) if name == object => size,
+        _ => return Err(invalid(format!("git cat-file did not return {object}"))),
+    };
+    let size = size
+        .parse::<usize>()
+        .map_err(|_| invalid("bad git cat-file size"))?;
+    let mut blob = stdout.take(size as u64);
+    let data = body(&mut blob, size).operation("read git object")?;
+    if blob.limit() != 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof)).operation("read git object");
+    }
+    let mut newline = [0];
+    stdout
+        .read_exact(&mut newline)
+        .operation("read git object")?;
+    if newline != *b"\n" {
+        return Err(invalid("bad git cat-file delimiter"));
+    }
+    Ok(data)
+}
+
 fn read_objects(
     root: &Path,
     objects: &[String],
     mut each: impl FnMut(usize, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
-    cat_file(root, objects, "--batch", |stdout| {
+    let mut git = Command::new("git");
+    cat_file(git.current_dir(root), objects, "--batch", |stdout| {
         let mut header = String::new();
         for (index, object) in objects.iter().enumerate() {
-            header.clear();
-            stdout
-                .read_line(&mut header)
-                .operation("read git cat-file")?;
-            let mut fields = header.split_whitespace();
-            let size = match (fields.next(), fields.next(), fields.next(), fields.next()) {
-                (Some(name), Some("blob"), Some(size), None) if name == object => size,
-                _ => return Err(invalid(format!("git cat-file did not return {object}"))),
-            };
-            let size = size
-                .parse::<usize>()
-                .map_err(|_| invalid("bad git cat-file size"))?;
-            let mut data = vec![0; size];
-            stdout.read_exact(&mut data).operation("read git object")?;
-            let mut newline = [0];
-            stdout
-                .read_exact(&mut newline)
-                .operation("read git object")?;
-            if newline != *b"\n" {
-                return Err(invalid("bad git cat-file delimiter"));
-            }
+            let data = read_blob(stdout, &mut header, object, |blob, size| {
+                let mut data = vec![0; size];
+                blob.read_exact(&mut data)?;
+                Ok(data)
+            })?;
             each(index, data)?;
         }
         Ok(())
     })
+}
+
+// Only the upload pass needs the bytes. Stream each snapshot blob into
+// its hash so concurrent readers don't each retain a full blob.
+fn hash_blob(blob: &mut dyn Read, _: usize) -> io::Result<Cid> {
+    let mut hash = blake3::Hasher::new();
+    io::copy(blob, &mut hash)?;
+    let digest = hash.finalize().into();
+    Ok(Cid::<Bdasl>::from_digest(Codec::Raw, HashFn::Blake3, digest).into())
+}
+
+fn hash_objects(git: &mut Command, objects: &[String]) -> Result<Vec<Cid>> {
+    let mut cids = Vec::with_capacity(objects.len());
+    cat_file(git, objects, "--batch", |stdout| {
+        let mut header = String::new();
+        for object in objects {
+            cids.push(read_blob(stdout, &mut header, object, hash_blob)?);
+        }
+        Ok(())
+    })?;
+    Ok(cids)
+}
+
+// Git expands a pack's deltas serially. Split only large trees, keeping
+// contiguous runs in delta order so each Git process can reuse its bases.
+fn snapshot_cids(root: &Path, objects: &[String]) -> Result<Vec<Cid>> {
+    const MIN_GROUP: usize = 4096;
+    const MAX_READERS: usize = 4;
+    let width = (objects.len() / MIN_GROUP)
+        .min(MAX_READERS)
+        .min(thread::available_parallelism().map_or(1, usize::from));
+    if width < 2 {
+        return hash_objects(Command::new("git").current_dir(root), objects);
+    }
+    let groups = objects
+        .chunks(objects.len().div_ceil(width))
+        .collect::<Vec<_>>();
+    let parts = parallel(&groups, |_, group| {
+        // Don't multiply Git's default delta cache by the reader count.
+        // Budget at most 64 MiB across these readers, not the upload pass.
+        let mut git = Command::new("git");
+        git.current_dir(root)
+            .args(["-c", "core.deltaBaseCacheLimit=16m"]);
+        hash_objects(&mut git, group)
+    })?;
+    Ok(parts.into_iter().flatten().collect())
 }
 
 /// The CIDs of a published tree's files.
@@ -396,11 +460,7 @@ fn snapshot(root: &Path, commit: &str) -> Result<Snapshot> {
         .cloned()
         .collect::<Vec<_>>();
     let objects = read_order(root, objects)?;
-    let mut cids = Vec::with_capacity(objects.len());
-    read_objects(root, &objects, |_, data| {
-        cids.push(Cid::from(covalence_lib_cid::Blake3::of(&data)));
-        Ok(())
-    })?;
+    let cids = snapshot_cids(root, &objects)?;
     Ok((entries, objects.into_iter().zip(cids).collect()))
 }
 
@@ -573,6 +633,72 @@ mod tests {
             delta_order(objects.into(), &bases),
             ["right", "base", "tip", "left", "x", "y"]
         );
+    }
+
+    #[test]
+    fn streaming_hashes_respect_blob_boundaries_and_reject_bad_replies() {
+        let mut header = String::new();
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for size in [0, 1, 8191, 8192, 8193, 1_048_577] {
+            let bytes = [b'\n', 0, 255]
+                .into_iter()
+                .cycle()
+                .take(size)
+                .collect::<Vec<_>>();
+            writeln!(input, "id blob {size}").unwrap();
+            input.extend_from_slice(&bytes);
+            input.push(b'\n');
+            expected.push(Cid::from(covalence_lib_cid::Blake3::of(&bytes)));
+        }
+        let mut reader = input.as_slice();
+        for cid in expected {
+            assert_eq!(
+                read_blob(&mut reader, &mut header, "id", hash_blob).unwrap(),
+                cid
+            );
+        }
+        assert!(reader.is_empty());
+        for reply in [
+            "other blob 1\nx\n",
+            "id tree 1\nx\n",
+            "id missing\n",
+            "id blob x\nx\n",
+            "id blob 1 extra\nx\n",
+            "id blob 5\nx\n",
+            "id blob 1\nx",
+            "id blob 1\nxy",
+        ] {
+            assert!(
+                read_blob(&mut reply.as_bytes(), &mut header, "id", hash_blob).is_err(),
+                "{reply:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_snapshots_keep_request_order_and_fail_on_a_late_non_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        let contents = ["", "first\n", "second"];
+        for (i, text) in contents.iter().enumerate() {
+            std::fs::write(root.join(i.to_string()), text).unwrap();
+        }
+        git(root, &["add", "."]);
+        let ids = [":0", ":1", ":2"].map(|path| git(root, &["rev-parse", path]));
+        let cids = contents.map(|text| Cid::from(covalence_lib_cid::Blake3::of(text.as_bytes())));
+        // Exercise uneven groups without creating thousands of loose objects.
+        let mut objects = ids.into_iter().cycle().take(16_385).collect::<Vec<_>>();
+        let actual = snapshot_cids(root, &objects).unwrap();
+        assert!(
+            actual
+                .into_iter()
+                .eq(cids.into_iter().cycle().take(objects.len()))
+        );
+        objects.push(git(root, &["write-tree"]));
+        let error = snapshot_cids(root, &objects).unwrap_err();
+        assert!(error.to_string().contains(objects.last().unwrap()));
     }
 
     #[test]
