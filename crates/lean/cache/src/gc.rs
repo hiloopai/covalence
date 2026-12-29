@@ -25,8 +25,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions, TryLockError},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -169,7 +170,7 @@ struct Reach {
 }
 
 impl Reach {
-    fn scope(&mut self, local: &Local, scope: &str) -> Result<()> {
+    fn scope(&mut self, local: &Local, scope: &str, track: bool) -> Result<()> {
         let mut roots = BTreeSet::new();
         for level in LEVELS {
             let directory = local.directory().join("covalence").join(level).join(scope);
@@ -182,16 +183,32 @@ impl Reach {
             }
         }
         for (package, root) in roots {
-            for (input, entry) in pool::entries(&LexiconTree::open(local.nodes(), root))? {
-                self.names.extend(entry.artifacts.into_keys());
-                self.inputs.insert((package.clone(), input));
+            // Always validate every key and link. A failed walk aborts the
+            // sweep before any of the partial reachability data is used.
+            let map = LexiconTree::open(local.nodes(), root);
+            if track {
+                pool::scan(
+                    &map,
+                    |input| {
+                        self.inputs.insert((package.clone(), input));
+                    },
+                    |name, _| {
+                        self.names.insert(name.to_owned());
+                    },
+                )?;
+            } else {
+                pool::scan(&map, |_| {}, |_, _| {})?;
             }
         }
         Ok(())
     }
 
-    fn snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
+    fn snapshot(&mut self, snapshot: &Snapshot, track: bool) -> Result<()> {
         if !snapshot.mapping.is_file() {
+            return Ok(());
+        }
+        if !track {
+            mapping::inputs(&snapshot.mapping)?;
             return Ok(());
         }
         for (input, names) in mapping::artifacts(&snapshot.mapping)? {
@@ -308,16 +325,49 @@ fn record_names(bytes: &[u8], path: &Path) -> Result<Vec<String>> {
     mapping::names(data)
 }
 
-/// Every artifact name the output records under `outputs` name.
-fn live_names(outputs: &Path) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
+/// Protect artifacts named by any remaining record, including local builds.
+/// Even with no candidates, check every record before finishing the sweep.
+fn exclude_live(outputs: &Path, candidates: &mut BTreeSet<String>) -> Result<()> {
+    // Two readers overlap small file opens without multiplying contention
+    // in the same directory. Keep small packages on the calling thread.
+    const PARALLEL_RECORDS: usize = 1024;
+    let candidates = Mutex::new(candidates);
+    let check = |records: &[(PathBuf, String)]| -> Result<()> {
+        let mut bytes = Vec::with_capacity(4096);
+        for (path, _) in records {
+            // Reuse the buffer without asking for each file's size. Take
+            // uses the generic read loop; its limit exceeds Vec's maximum
+            // length, so we still read through EOF, including trailing junk.
+            bytes.clear();
+            File::open(path)
+                .and_then(|file| file.take(u64::MAX).read_to_end(&mut bytes))
+                .operation("read Lake output record")?;
+            let names = record_names(&bytes, path)?;
+            // Don't pin an unusually large record for the rest of the scan.
+            if bytes.capacity() > 64 * 1024 {
+                bytes = Vec::with_capacity(4096);
+            }
+            let mut candidates = candidates.lock().unwrap();
+            for name in names {
+                candidates.remove(&name);
+            }
+        }
+        Ok(())
+    };
     for (package, _) in children(outputs)? {
-        for (path, _) in children(&package)? {
-            let bytes = fs::read(&path).operation("read Lake output record")?;
-            names.extend(record_names(&bytes, &path)?);
+        let records = children(&package)?;
+        if records.len() < PARALLEL_RECORDS {
+            check(&records)?;
+            continue;
+        }
+        // Check disjoint runs concurrently but report errors in directory
+        // order. No artifact is removed until every run has succeeded.
+        let (first, second) = records.split_at(records.len() / 2);
+        for result in crate::storage::parallel_with(2, &[first, second], |_, run| Ok(check(run)))? {
+            result?;
         }
     }
-    Ok(names)
+    Ok(())
 }
 
 /// Delete `path`, if it is there; its size, if it was.
@@ -409,19 +459,22 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
         }
     }
 
+    // Low disk can trigger a sweep even when nothing has aged out. In
+    // that case check the kept maps but don't index their contents.
+    let evicting = !deleted.is_empty() || !dead_snapshots.is_empty();
     let mut keep = Reach::default();
     for scope in kept.keys() {
-        keep.scope(&local, scope)?;
+        keep.scope(&local, scope, evicting)?;
     }
     for snapshot in &kept_snapshots {
-        keep.snapshot(snapshot)?;
+        keep.snapshot(snapshot, evicting)?;
     }
     let mut lose = Reach::default();
     for scope in deleted.keys() {
-        lose.scope(&local, scope)?;
+        lose.scope(&local, scope, true)?;
     }
     for snapshot in &dead_snapshots {
-        lose.snapshot(snapshot)?;
+        lose.snapshot(snapshot, true)?;
     }
 
     // Records first, so an artifact goes only when no record names it.
@@ -445,13 +498,10 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
             records += 1;
         }
     }
-    let live = live_names(&outputs)?;
+    exclude_live(&outputs, &mut candidates)?;
     let artifacts_directory = directory.join("artifacts");
     let (mut artifacts, mut bytes) = (0, 0);
-    for name in candidates
-        .iter()
-        .filter(|name| !live.contains(*name) && !keep.names.contains(*name))
-    {
+    for name in candidates.difference(&keep.names) {
         if let Some(size) = remove(&artifacts_directory.join(name))? {
             artifacts += 1;
             bytes += size;
@@ -693,6 +743,107 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn kept_maps_and_local_records_independently_protect_artifacts() {
+        let cache = Cache::new();
+        let local = "0000000000000001.art";
+        let mapped = "0000000000000002.olean";
+        let stale = "0000000000000003.ir";
+        cache.scope(
+            OLD,
+            OLD_TOOLCHAIN,
+            30,
+            &[("000000000000000a", &[local, mapped, stale])],
+        );
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[("000000000000000b", &[mapped])]);
+        let outputs = cache.path.join("outputs/pkg");
+        fs::remove_file(outputs.join("000000000000000b.json")).unwrap();
+        fs::write(outputs.join("000000000000000c.json"), br#"{"data":[1,1]}"#).unwrap();
+
+        let report = sweep(&cache.path, cutoff()).unwrap().unwrap();
+        assert_eq!(
+            (report.records, report.artifacts, report.bytes),
+            (1, 1, stale.len() as u64)
+        );
+        assert!(!cache.path.join("artifacts").join(stale).exists());
+        for name in [local, mapped] {
+            assert_eq!(
+                fs::read(cache.path.join("artifacts").join(name)).unwrap(),
+                name.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn no_eviction_still_checks_map_links_and_snapshot_descriptors() {
+        let cache = Cache::new();
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        let bad = BTreeMap::from([(
+            "000000000000000a".to_owned(),
+            Entry {
+                output: "null".to_owned(),
+                artifacts: BTreeMap::from([
+                    ("0000000000000001.ir".to_owned(), Sha256::of(b"good")),
+                    ("bad/name".to_owned(), Sha256::of(b"bad")),
+                ]),
+            },
+        )]);
+        let root = pool::build(cache.local.nodes(), &bad).unwrap().root();
+        cache
+            .local
+            .set_installed(Installed::Artifacts, NEW, "pkg", root)
+            .unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert_eq!(error.to_string(), "malformed revision map entry");
+
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        cache.snapshot(
+            "dep",
+            NEW_TOOLCHAIN,
+            1,
+            "000000000000000b",
+            "000000000000000b.ir",
+        );
+        let mapping = cache.path.join(format!("revisions/dep/{:0>40}.jsonl", 1));
+        fs::write(
+            mapping,
+            format!(
+                "\"{}\"\n[\"000000000000000b\",\"../bad\"]\n",
+                mapping::SCHEMA
+            ),
+        )
+        .unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid artifact filename");
+    }
+
+    #[test]
+    fn parallel_records_protect_names_and_reject_trailing_data_even_without_candidates() {
+        let cache = Cache::new();
+        let outputs = cache.path.join("outputs");
+        let package = outputs.join("pkg");
+        fs::create_dir_all(&package).unwrap();
+        for i in 0..1024 {
+            fs::write(
+                package.join(format!("{i:016x}.json")),
+                format!(r#"{{"data":"{i:016x}.ir"}}"#),
+            )
+            .unwrap();
+        }
+        let mut candidates = (0..1024).map(|i| format!("{i:016x}.ir")).collect();
+        exclude_live(&outputs, &mut candidates).unwrap();
+        assert!(candidates.is_empty());
+
+        let mut record = br#"{"data":null}"#.to_vec();
+        record.resize(128 * 1024, b' ');
+        record.push(b'!');
+        fs::write(package.join("0000000000000000.json"), record).unwrap();
+        assert!(matches!(
+            exclude_live(&outputs, &mut candidates),
+            Err(Error::Json { .. })
+        ));
     }
 
     #[test]
