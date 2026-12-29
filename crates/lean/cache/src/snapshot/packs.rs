@@ -5,9 +5,13 @@ use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     path::Path,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use covalence_cas_fs::materialize::Folder;
@@ -48,6 +52,27 @@ impl Encoders {
             .operation("compress snapshot pack")?;
         self.0.lock().map_err(|_| Error::Worker)?.push(compressor);
         Ok(frame)
+    }
+}
+
+// Pack GETs use a single range. Bound each compressed body as before, but
+// touch only the bytes received, not a full output-sized buffer per read.
+struct Frame {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for Frame {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -169,19 +194,31 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
         Ok(())
     }
 
-    fn fetch(&self, kv: &dyn Kv, key: &str) -> Option<Vec<u8>> {
-        // A fixed writer bounds even the directory backend (its default
-        // get_range reads the entire object). Reject trailing frames too.
-        let mut frame = vec![0; zstd::zstd_safe::compress_bound(self.bytes as usize)];
-        let len = kv
-            .get_to(key.as_bytes(), &mut frame.as_mut_slice())
-            .ok()??;
-        let frame = frame.get(..usize::try_from(len).ok()?)?;
-        if zstd::zstd_safe::find_frame_compressed_size(frame).ok()? != frame.len() {
+    fn frame(&self, kv: &dyn Kv, key: &str) -> Option<Vec<u8>> {
+        let limit = zstd::zstd_safe::compress_bound(self.bytes as usize);
+        let mut frame = Frame {
+            bytes: Vec::with_capacity(limit),
+            limit,
+        };
+        let len = kv.get_to(key.as_bytes(), &mut frame).ok()??;
+        let bytes = frame.bytes;
+        if bytes.len() as u64 != len
+            || zstd::zstd_safe::find_frame_compressed_size(&bytes).ok()? != bytes.len()
+        {
             return None;
         }
-        let raw = zstd::bulk::decompress(frame, self.bytes as usize).ok()?;
-        self.verify(&raw).ok()?;
+        Some(bytes)
+    }
+
+    fn decode<'b>(&self, frame: &[u8], scratch: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+        let size = self.bytes as usize;
+        if scratch.len() < size {
+            scratch.reserve_exact(size - scratch.len());
+            scratch.resize(size, 0);
+        }
+        let len = zstd::bulk::decompress_to_buffer(frame, &mut scratch[..size]).ok()?;
+        let raw = &scratch[..len];
+        self.verify(raw).ok()?;
         Some(raw)
     }
 
@@ -222,21 +259,35 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
     if packs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // Keep reads, decoding and verification parallel. Commit one verified
-    // pack at a time: racing thousands of tiny creates in the same flat
-    // directory contends on its metadata. Each worker holds at most one
-    // decoded pack while waiting, with no additional queue.
+    // Stripe the jobs over four reusable 1 MiB buffers only after each
+    // GET. Always lock the destination last: concurrent creates in one flat
+    // directory contend on its metadata. No lock spans a store read.
+    let scratch = [const { Mutex::new(Vec::new()) }; 4];
     let folder = Mutex::new(Folder::open(dir).operation("open snapshot artifacts")?);
-    let placed = storage::parallel(&packs, |_, pack| {
+    let install = |i: usize, pack: &Pack<'a, S>, sample: Option<&AtomicUsize>| {
         let key = pack.key(&snapshot.scope)?;
         let mut placed = Vec::new();
         demand::body(|| -> Result<_> {
             // Only a pack failure is a miss. Local errors must propagate.
-            let Some(raw) = pack.fetch(kv, &key) else {
+            let timer = sample.map(|count| (count, Instant::now()));
+            let frame = pack.frame(kv, &key);
+            if let Some((slow, start)) = timer
+                && start.elapsed() >= Duration::from_millis(12)
+            {
+                slow.fetch_add(1, Ordering::Relaxed);
+            }
+            let Some(frame) = frame else {
                 return Ok(None);
             };
+            let mut buffer = scratch[i % scratch.len()]
+                .lock()
+                .map_err(|_| Error::Worker)?;
+            let Some(raw) = pack.decode(&frame, &mut buffer) else {
+                return Ok(None);
+            };
+            drop(frame);
             let folder = folder.lock().map_err(|_| Error::Worker)?;
-            for (name, _, bytes) in pack.slices(&raw) {
+            for (name, _, bytes) in pack.slices(raw) {
                 if !missing.contains(name) {
                     continue;
                 }
@@ -253,7 +304,28 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
             Ok(Some(pack.bytes))
         })?;
         Ok(placed)
-    })?;
+    };
+    // Only sample large bucket batches. Use the first wave of real reads,
+    // including misses, without counting time waiting to decode or commit.
+    // Each pack fits one range; doubling the readers still stays below the
+    // individual snapshot download budget and does not widen decoding.
+    let directory = std::env::var_os(storage::POOL_DIR).is_some_and(|dir| !dir.is_empty());
+    let probe = if !directory && packs.len() >= 8 * storage::WORKERS {
+        storage::WORKERS
+    } else {
+        0
+    };
+    let (first, rest) = packs.split_at(probe);
+    let slow = AtomicUsize::new(0);
+    let mut placed = storage::parallel(first, |i, pack| install(i, pack, Some(&slow)))?;
+    let width = if slow.into_inner() >= storage::WORKERS * 3 / 4 {
+        2 * storage::WORKERS
+    } else {
+        storage::WORKERS
+    };
+    placed.extend(storage::parallel_with(width, rest, |i, pack| {
+        install(i, pack, None)
+    })?);
     Ok(placed.into_iter().flatten().collect())
 }
 
@@ -373,6 +445,74 @@ mod tests {
     }
 
     #[test]
+    fn frame_limit_applies_across_writes_even_with_spare_capacity() {
+        let mut frame = Frame {
+            bytes: Vec::with_capacity(128),
+            limit: 6,
+        };
+        frame.write_all(b"one").unwrap();
+        assert!(frame.write_all(b"four").is_err());
+        frame.write_all(b"two").unwrap();
+        assert!(frame.write_all(b"!").is_err());
+        assert_eq!(frame.bytes, b"onetwo");
+    }
+
+    #[test]
+    fn reused_buffers_keep_concurrent_packs_and_misses_independent() {
+        let kv = MemoryKv::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = BTreeMap::new();
+        let mut entries = Vec::new();
+        for i in 0..260u16 {
+            let bytes = i.to_le_bytes().repeat(1 + i as usize);
+            let (name, artifact) = artifact(&bytes);
+            files.insert(name.clone(), bytes);
+            entries.push((name, artifact));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let snapshot = Selection {
+            scope: "a/b".into(),
+            records: BTreeMap::new(),
+            pack_ranges: (0..entries.len()).step_by(2).map(|i| i..i + 2).collect(),
+            artifacts: crate::snapshot::flat::FlatMap(entries.into()),
+        };
+        let mut expected = BTreeSet::new();
+        for (i, range) in snapshot.pack_ranges.iter().enumerate() {
+            let packs = plan(&snapshot.artifacts.entries()[range.clone()]);
+            let pack = &packs[0];
+            let mut raw = Vec::new();
+            for &(name, _) in &pack.files {
+                raw.extend_from_slice(&files[name]);
+            }
+            match i % 7 {
+                0 => continue,
+                1 => {
+                    raw.pop();
+                }
+                2 => {
+                    raw.push(0);
+                }
+                3 => {
+                    *raw.last_mut().unwrap() ^= 1;
+                }
+                _ => expected.extend(pack.files.iter().map(|pair| pair.0)),
+            }
+            kv.put(
+                pack.key(&snapshot.scope).unwrap().as_bytes(),
+                zstd::bulk::compress(&raw, 1).unwrap().into(),
+            )
+            .unwrap();
+        }
+        let missing = files.keys().map(String::as_str).collect();
+        let placed = restore(&snapshot, &kv, dir.path(), &missing).unwrap();
+        assert_eq!(placed.keys().copied().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), expected.len());
+        for name in expected {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), files[name]);
+        }
+    }
+
+    #[test]
     fn reused_encoder_produces_independent_packs_identical_to_fresh_frames() {
         let encoders = Encoders::default();
         let raw = b"module".repeat(MAX_BYTES as usize / 6);
@@ -410,7 +550,9 @@ mod tests {
         let retry = Encoders::default();
         pack.publish(&kv, "a/b", dir.path(), &retry).unwrap();
         assert!(retry.0.lock().unwrap().is_empty());
-        assert_eq!(pack.fetch(&kv, &key).unwrap(), b"onetwo");
+        let mut scratch = Vec::new();
+        let frame_bytes = pack.frame(&kv, &key).unwrap();
+        assert_eq!(pack.decode(&frame_bytes, &mut scratch).unwrap(), b"onetwo");
         for bad in [
             frame(b"onetw"),
             frame(b"onetwox"),
@@ -420,7 +562,11 @@ mod tests {
             vec![0; 1024],
         ] {
             kv.put(key.as_bytes(), bad.into()).unwrap();
-            assert!(pack.fetch(&kv, &key).is_none());
+            assert!(
+                pack.frame(&kv, &key)
+                    .and_then(|f| pack.decode(&f, &mut scratch))
+                    .is_none()
+            );
         }
         pack.files.swap(0, 1);
         assert_ne!(pack.key("a/b").unwrap(), key);
