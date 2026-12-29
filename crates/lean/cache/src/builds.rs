@@ -66,17 +66,17 @@ const PLACEMENT_WORKERS: usize = 6;
 /// Recording needs random access to look up companion hash files.
 pub(crate) type Manifest = Build<BTreeMap<String, Content>>;
 
-/// A restore only scans the paths and hands them to the placement workers.
+/// Placement only scans the paths and hands them to the workers.
 /// Neither the paths nor the contents need room to grow.
-pub(crate) type Placement = Build<Vec<(Box<str>, Content<Box<str>>)>>;
+type Placement = Build<Vec<(Box<str>, Content<Box<str>>)>>;
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", rename_all = "lowercase")]
-pub(crate) enum Content<S = String> {
+pub(crate) enum Content<S = String, T = S> {
     /// A hard link to this file of Lake's artifact cache.
     Link(S),
     /// A file with these contents.
-    Text(S),
+    Text(T),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -122,13 +122,13 @@ fn read_files<'de, D: de::Deserializer<'de>, F: FileTable<'de>>(
 
 // Manifests are written in path order. Keep that run directly for
 // placement instead of building a tree and then indexing it again.
-fn read_entries<'de, M: de::MapAccess<'de>, S: Ord + Deserialize<'de>, F>(
+fn read_entries<'de, M: de::MapAccess<'de>, S: Ord + Deserialize<'de>, V: Deserialize<'de>, F>(
     mut map: M,
-    ordered: impl FnOnce(Vec<(S, Content<S>)>) -> F,
-    unordered: impl FnOnce(BTreeMap<S, Content<S>>) -> F,
+    ordered: impl FnOnce(Vec<(S, V)>) -> F,
+    unordered: impl FnOnce(BTreeMap<S, V>) -> F,
 ) -> std::result::Result<F, M::Error> {
     let mut entries = Vec::new();
-    while let Some((path, content)) = map.next_entry::<S, Content<S>>()? {
+    while let Some((path, content)) = map.next_entry::<S, V>()? {
         if entries.last().is_some_and(|(prev, _)| prev >= &path) {
             // Older readers accept arbitrary order and keep the last
             // value for a repeated path. Resume ordinary insertion
@@ -145,7 +145,7 @@ fn read_entries<'de, M: de::MapAccess<'de>, S: Ord + Deserialize<'de>, F>(
     Ok(ordered(entries))
 }
 
-impl<'de> FileTable<'de> for Vec<(Box<str>, Content<Box<str>>)> {
+impl<'de, K: Ord + Deserialize<'de>, V: Deserialize<'de>> FileTable<'de> for Vec<(K, V)> {
     fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
         read_entries(map, |entries| entries, |files| files.into_iter().collect())
     }
@@ -169,7 +169,7 @@ struct RecordedFiles<'a>(Vec<(Recorded<'a>, Content<Recorded<'a>>)>);
 
 impl<'de> FileTable<'de> for RecordedFiles<'de> {
     fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
-        read_entries(map, Self, |files| Self(files.into_iter().collect()))
+        Vec::read(map).map(Self)
     }
 }
 
@@ -185,7 +185,36 @@ impl<'de> Deserialize<'de> for CheckedString {
     fn deserialize<D: de::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
         // Require a valid string (including escapes and UTF-8), not an
         // arbitrary JSON value. Discard it only after decoding it as such.
-        reader.deserialize_str(de::IgnoredAny).map(|_| Self)
+        reader.deserialize_str(Self)
+    }
+}
+
+impl de::Visitor<'_> for CheckedString {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+}
+
+// An occupied build needs only the links for presence checks. Borrow paths
+// until the usual ordering and last-key-wins rules have resolved duplicates.
+type Links = Build<Vec<Box<str>>>;
+
+impl<'de> FileTable<'de> for Vec<Box<str>> {
+    fn read<M: de::MapAccess<'de>>(map: M) -> std::result::Result<Self, M::Error> {
+        let entries = Vec::<(Recorded<'de>, Content<Box<str>, CheckedString>)>::read(map)?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|(_, content)| match content {
+                Content::Link(name) => Some(name),
+                Content::Text(CheckedString) => None,
+            })
+            .collect())
     }
 }
 
@@ -244,15 +273,13 @@ impl io::Write for Comparison<'_> {
     }
 }
 
-fn read_published(kv: &dyn Kv, key: &str, destination: impl io::Write) -> Result<bool> {
-    let Some(bytes) = kv
-        .get(key.as_bytes())
-        .map_err(store_error("read build manifest"))?
-    else {
-        return Ok(false);
-    };
-    zstd::stream::copy_decode(&bytes[..], destination).operation("decode build manifest")?;
-    Ok(true)
+fn published(kv: &dyn Kv, key: &str) -> Result<Option<Bytes>> {
+    kv.get(key.as_bytes())
+        .map_err(store_error("read build manifest"))
+}
+
+fn decompress(frame: &[u8], destination: impl io::Write) -> Result<()> {
+    zstd::stream::copy_decode(frame, destination).operation("decode build manifest")
 }
 
 // Keep the coverage query tied to the bytes whose targets we checked.
@@ -275,9 +302,10 @@ impl<'a> Recording<'a> {
             matched: 0,
             different: None,
         };
-        if !read_published(kv, key, &mut comparison)? {
+        let Some(frame) = published(kv, key)? else {
             return Ok(false);
-        }
+        };
+        decompress(&frame, &mut comparison)?;
         // Only exact equality through EOF proves both validity and coverage.
         // A shorter publication can be a valid manifest or truncated JSON.
         let raw = match &comparison.different {
@@ -317,16 +345,17 @@ impl<F> Build<F> {
         true
     }
 
-    /// The published manifest at `key`, if any.
-    fn get(kv: &dyn Kv, key: &str) -> Result<Option<Self>>
+    fn decode(frame: &[u8]) -> Result<Self>
     where
         Self: de::DeserializeOwned,
     {
         let mut raw = Vec::new();
-        if !read_published(kv, key, &mut raw)? {
-            return Ok(None);
-        }
-        json(&raw).map(Some)
+        decompress(frame, &mut raw)?;
+        json(&raw)
+    }
+
+    fn matches(&self, lake: &str, tree: &str, targets: &[String]) -> bool {
+        self.tree == tree && self.lake == lake && self.covers(targets)
     }
 }
 
@@ -478,7 +507,7 @@ pub(crate) fn find(
     scope: &str,
     version: &str,
     targets: &[String],
-) -> Result<Option<Placement>> {
+) -> Result<Option<Restore>> {
     // Hash the Lake binaries while Git checks the worktree. Always join
     // and report digest errors first, even for a dirty tree.
     let (lake, tree) = std::thread::scope(|threads| {
@@ -490,11 +519,69 @@ pub(crate) fn find(
     let Some(tree) = tree? else {
         return Ok(None);
     };
-    Ok(
-        Placement::get(kv, &key(project, scope, &lake, &tree)?)?.filter(|manifest| {
-            manifest.tree == tree && manifest.lake == lake && manifest.covers(targets)
-        }),
-    )
+    let Some(frame) = published(kv, &key(project, scope, &lake, &tree)?)? else {
+        return Ok(None);
+    };
+    Restore::prepare(project, frame, &lake, &tree, targets)
+}
+
+fn occupied(project: &Project) -> bool {
+    fs::read_dir(project.root.join(".lake/build")).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// A checked build, ready to place or expecting to reuse the existing folders.
+pub(crate) enum Restore {
+    /// The folders looked empty. Keep every file for placement.
+    Ready(Placement),
+    /// Keep only links and the original compressed manifest until placement.
+    Occupied { build: Links, frame: Bytes },
+}
+
+impl Restore {
+    fn prepare(
+        project: &Project,
+        frame: Bytes,
+        lake: &str,
+        tree: &str,
+        targets: &[String],
+    ) -> Result<Option<Self>> {
+        if occupied(project) {
+            let build = Links::decode(&frame)?;
+            Ok(build
+                .matches(lake, tree, targets)
+                .then_some(Self::Occupied { build, frame }))
+        } else {
+            let build = Placement::decode(&frame)?;
+            Ok(build
+                .matches(lake, tree, targets)
+                .then_some(Self::Ready(build)))
+        }
+    }
+
+    /// Whether the cache holds every linked artifact, even for an existing build.
+    pub fn present(&self, artifacts: &Path) -> Result<bool> {
+        match self {
+            Self::Ready(build) => build.present(artifacts),
+            Self::Occupied { build, .. } => {
+                Placement::links_present(artifacts, build.files.iter().map(AsRef::as_ref))
+            }
+        }
+    }
+
+    /// Reuse or place the build after checking that its artifacts are present.
+    pub fn place(&self, project: &Project, packages: &[Package], artifacts: &Path) -> Result<bool> {
+        match self {
+            Self::Ready(build) => build.place(project, packages, artifacts),
+            Self::Occupied { build, frame } => {
+                if let Some(result) = build.existing(project) {
+                    return Ok(result);
+                }
+                // The folder check was only a hint. If the build disappeared,
+                // recover the files from the same bytes, not a new store read.
+                Placement::decode(frame)?.place(project, packages, artifacts)
+            }
+        }
+    }
 }
 
 /// A package's build folder from the workspace root, its `..` resolved
@@ -837,10 +924,17 @@ impl<F: Serialize> Build<F> {
 impl Placement {
     /// Whether `artifacts` holds every artifact this manifest links.
     pub fn present(&self, artifacts: &Path) -> Result<bool> {
-        let mut links = self.files.iter().filter_map(|(_, content)| match content {
+        let links = self.files.iter().filter_map(|(_, content)| match content {
             Content::Link(name) => Some(name.as_ref()),
             Content::Text(_) => None,
         });
+        Self::links_present(artifacts, links)
+    }
+
+    fn links_present<'a>(
+        artifacts: &Path,
+        mut links: impl Iterator<Item = &'a str>,
+    ) -> Result<bool> {
         // A cold cache can rule out placement before we index the whole build.
         let Some(first) = links.next() else {
             return Ok(true);
@@ -880,19 +974,10 @@ impl Placement {
     /// call it when [`Self::present`] holds.
     pub fn place(&self, project: &Project, packages: &[Package], artifacts: &Path) -> Result<bool> {
         let started = Instant::now();
+        if let Some(result) = self.existing(project) {
+            return Ok(result);
+        }
         let marker = project.root.join(PLACED);
-        if fs::read_to_string(&marker).is_ok_and(|placed| placed == self.mark()) {
-            println!(
-                "Lake cache: the build folders hold the build of tree {} already",
-                self.tree
-            );
-            return Ok(true);
-        }
-        if fs::read_dir(project.root.join(".lake/build"))
-            .is_ok_and(|mut entries| entries.next().is_some())
-        {
-            return Ok(false);
-        }
         let folders = packages.iter().filter_map(folder).collect::<Vec<_>>();
         // Paths are sorted, so most consecutive files belong to the same
         // package. Check that folder first, still validating every path.
@@ -954,6 +1039,19 @@ impl Placement {
         );
         Ok(true)
     }
+}
+
+impl<F> Build<F> {
+    fn existing(&self, project: &Project) -> Option<bool> {
+        if fs::read_to_string(project.root.join(PLACED)).is_ok_and(|placed| placed == self.mark()) {
+            println!(
+                "Lake cache: the build folders hold the build of tree {} already",
+                self.tree
+            );
+            return Some(true);
+        }
+        occupied(project).then_some(false)
+    }
 
     fn mark(&self) -> String {
         format!("{} {}", self.lake, self.tree)
@@ -998,7 +1096,7 @@ mod tests {
             manifest.put(&kv, "build").unwrap();
             let frame = kv.get(b"build").unwrap().unwrap();
             assert_eq!(&frame[..], zstd::encode_all(&json[..], 9).unwrap());
-            assert_eq!(Manifest::get(&kv, "build").unwrap().unwrap(), manifest);
+            assert_eq!(Manifest::decode(&frame).unwrap(), manifest);
         }
     }
 
@@ -1068,7 +1166,7 @@ mod tests {
         assert!(!covers(&[]).unwrap());
         let valid = br#"{"lake":"l","tree":"t","targets":["A","B"],"files":{"Z":{"link":"z"},"A":{"text":"\u03bb\n"},"\u0041":{"link":"a"}}}"#;
         let mut frame = write(valid);
-        let full = Manifest::get(&kv, "build").unwrap().unwrap();
+        let full = Manifest::decode(&frame).unwrap();
         // Check both an exact retry and a larger published file.
         assert!(
             Recording::parse(valid)
@@ -1104,13 +1202,17 @@ mod tests {
             r#"{} ,"unexpected":0"#,
         ] {
             let raw = format!(r#"{{"lake":"l","tree":"t","targets":["A"],"files":{files}}}"#);
-            write(raw.as_bytes());
+            let frame = write(raw.as_bytes());
             assert!(
                 serde_json::from_str::<Build<RecordedFiles<'_>>>(&raw).is_err(),
                 "{files}"
             );
-            assert!(Manifest::get(&kv, "build").is_err(), "{files}");
-            assert!(Placement::get(&kv, "build").is_err(), "{files}");
+            assert!(Manifest::decode(&frame).is_err(), "{files}");
+            assert_eq!(
+                Links::decode(&frame).unwrap_err().to_string(),
+                Placement::decode(&frame).unwrap_err().to_string(),
+                "{files}"
+            );
             assert!(covers(&["A".into()]).is_err(), "{files}");
         }
     }
@@ -1177,6 +1279,14 @@ mod tests {
             let expected: BTreeMap<String, Content> = json(files.as_bytes()).unwrap();
             let text = manifest(files);
             assert_eq!(json::<Manifest>(text.as_bytes()).unwrap().files, expected);
+            let links: Vec<Box<str>> = expected
+                .values()
+                .filter_map(|value| match value {
+                    Content::Link(name) => Some(name.as_str().into()),
+                    Content::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(json::<Links>(text.as_bytes()).unwrap().files, links);
             assert_eq!(
                 json::<Placement>(text.as_bytes()).unwrap().files,
                 json::<BTreeMap<Box<str>, Content<Box<str>>>>(files.as_bytes())
@@ -1193,7 +1303,55 @@ mod tests {
             let text = manifest(files);
             assert!(json::<Manifest>(text.as_bytes()).is_err());
             assert!(json::<Placement>(text.as_bytes()).is_err());
+            assert!(json::<Links>(text.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn occupied_build_rechecks_links_and_recovers_inline_files_after_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = project(tmp.path());
+        let packages = [Package {
+            name: "root".into(),
+            dir: "".into(),
+            source: Source::Repository,
+        }];
+        let marker = tmp.path().join(PLACED);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, "l t").unwrap();
+        let raw = br#"{"lake":"l","tree":"t","targets":["A"],"files":{
+            ".lake/build/Z":{"link":"ignored"},
+            ".lake/build/A":{"link":"a"},
+            ".lake/build/\u005a":{"text":"\u03bb\n"}}}"#;
+        let frame = Bytes::from(zstd::encode_all(&raw[..], 1).unwrap());
+        let prepare = |lake, tree, target: &str| {
+            Restore::prepare(&project, frame.clone(), lake, tree, &[target.to_owned()]).unwrap()
+        };
+        assert!(prepare("other", "t", "A").is_none());
+        assert!(prepare("l", "other", "A").is_none());
+        assert!(prepare("l", "t", "B").is_none());
+        let restore = prepare("l", "t", "A").unwrap();
+        assert!(matches!(restore, Restore::Occupied { .. }));
+        assert!(!restore.present(tmp.path()).unwrap());
+        fs::write(tmp.path().join("a"), "artifact").unwrap();
+        assert!(restore.present(tmp.path()).unwrap());
+        let place = || restore.place(&project, &packages, tmp.path()).unwrap();
+        assert!(place());
+        assert!(!tmp.path().join(".lake/build/A").exists());
+        fs::write(&marker, "other").unwrap();
+        assert!(!place());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "other");
+        fs::remove_dir_all(marker.parent().unwrap()).unwrap();
+        assert!(place());
+        assert_eq!(
+            fs::read(tmp.path().join(".lake/build/A")).unwrap(),
+            b"artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(".lake/build/Z")).unwrap(),
+            "λ\n"
+        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), "l t");
     }
 
     #[test]
