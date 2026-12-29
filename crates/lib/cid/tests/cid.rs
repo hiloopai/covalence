@@ -244,6 +244,38 @@ fn conversions_keep_the_cid() {
 }
 
 #[test]
+fn longest_packed_text_and_oversize_errors() {
+    let max = Multicodec((1 << 63) - 1);
+    let format = Format {
+        codec: max,
+        hash: max,
+    };
+    let cid = Cid64::new(format, &[0xff; 64]).unwrap();
+    let mut bytes = cid.to_bytes();
+    assert_eq!(bytes.len(), 84);
+    let text = text_of(&bytes);
+    round_trips(cid, &text);
+    let mixed = text.replacen('a', "A", 1);
+    assert!(matches!(mixed.parse::<Cid64>(), Err(Error::Text)));
+
+    // One byte beyond the inline buffer. A trailing byte is malformed,
+    // but a matching length makes this a valid CID we cannot store.
+    bytes.push(0);
+    assert!(matches!(
+        text_of(&bytes).parse::<Cid64>(),
+        Err(Error::Malformed)
+    ));
+    bytes[19] = 65;
+    let mut large = text_of(&bytes);
+    assert!(
+        matches!(large.parse::<Cid64>(), Err(Error::Unsupported { format: f, len: 65 }) if f == format)
+    );
+    large.pop();
+    large.push('!');
+    assert!(matches!(large.parse::<Cid64>(), Err(Error::Text)));
+}
+
+#[test]
 fn rejects_bad_text() {
     let text = sample().to_string();
     let body = &text[1..];
@@ -318,7 +350,9 @@ proptest! {
     #[test]
     fn packed_round_trips(cid in packed()) {
         prop_assert_eq!(Cid64::from_bytes(&cid.to_bytes()).unwrap(), cid);
-        prop_assert_eq!(cid.to_string().parse::<Cid64>().unwrap(), cid);
+        let text = text_of(&cid.to_bytes());
+        prop_assert_eq!(cid.to_string(), text.as_str());
+        prop_assert_eq!(text.parse::<Cid64>().unwrap(), cid);
         prop_assert_eq!(Cid32::try_from(cid).is_ok(), cid.digest().len() <= 32);
     }
 }

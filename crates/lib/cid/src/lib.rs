@@ -56,6 +56,11 @@ pub type Blake3 = Cid<storage::Blake3>;
 /// A raw CID with a SHA-256 hash.
 pub type Sha256 = Cid<storage::Sha256>;
 
+// Every sealed CID format fits in Packed64. Unpadded base32 uses five
+// bits per character, plus the multibase prefix.
+const MAX_BINARY: usize = size_of::<Cid64>();
+const MAX_TEXT: usize = 1 + (MAX_BINARY * 8).div_ceil(5);
+
 impl<S: Storage> Cid<S> {
     /// Stored bytes that are valid for `S`.
     const fn stored(bytes: S::Bytes) -> Self {
@@ -180,6 +185,19 @@ impl<S: CidFormat> Cid<S> {
         [S::header(&self.bytes), self.digest().as_ref()].concat()
     }
 
+    // Share the exact Display spelling with the parser's canonicality check.
+    fn text<'a>(&self, buf: &'a mut [u8; MAX_TEXT]) -> &'a [u8] {
+        let header = S::header(&self.bytes);
+        let digest = self.digest().as_ref();
+        let binary = storage::pad::<MAX_BINARY>(&[header, digest]);
+        let bytes = &binary[..header.len() + digest.len()];
+        let text = &mut buf[..1 + BASE32_NOPAD_NOCASE.encode_len(bytes.len())];
+        text[0] = b'b';
+        BASE32_NOPAD_NOCASE.encode_mut(bytes, &mut text[1..]);
+        text.make_ascii_lowercase();
+        text
+    }
+
     /// The codec and hash function.
     pub fn format(&self) -> Format {
         let (format, ..) = storage::parse_header(S::header(&self.bytes)).expect("a valid header");
@@ -231,11 +249,24 @@ impl<S: CidFormat> FromStr for Cid<S> {
 
     fn from_str(text: &str) -> Result<Self, Error> {
         let body = text.strip_prefix('b').ok_or(Error::Text)?;
-        let bytes = BASE32_NOPAD_NOCASE
-            .decode(body.as_bytes())
+        let len = BASE32_NOPAD_NOCASE
+            .decode_len(body.len())
             .map_err(|_| Error::Text)?;
-        let cid = Self::from_bytes(&bytes)?;
-        ensure!(cid.to_string() == text, TextSnafu);
+        let mut buf = [0; MAX_BINARY];
+        // A larger input may still be a well-formed but unsupported CID.
+        // Decode it as before to preserve the distinction from malformed text.
+        let mut large;
+        let bytes = if let Some(bytes) = buf.get_mut(..len) {
+            bytes
+        } else {
+            large = vec![0; len];
+            &mut large[..]
+        };
+        let n = BASE32_NOPAD_NOCASE
+            .decode_mut(body.as_bytes(), bytes)
+            .map_err(|_| Error::Text)?;
+        let cid = Self::from_bytes(&bytes[..n])?;
+        ensure!(cid.text(&mut [0; MAX_TEXT]) == text.as_bytes(), TextSnafu);
         Ok(cid)
     }
 }
@@ -243,9 +274,8 @@ impl<S: CidFormat> FromStr for Cid<S> {
 /// `b` and lowercase, unpadded base32.
 impl<S: CidFormat> fmt::Display for Cid<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut text = BASE32_NOPAD_NOCASE.encode(&self.to_bytes());
-        text.make_ascii_lowercase();
-        write!(f, "b{text}")
+        let mut buf = [0; MAX_TEXT];
+        f.write_str(str::from_utf8(self.text(&mut buf)).expect("base32 is ASCII"))
     }
 }
 
