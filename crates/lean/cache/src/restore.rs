@@ -673,6 +673,9 @@ type Index = BTreeMap<String, Sha256>;
 #[derive(Default)]
 pub(crate) struct IndexCache {
     saved: RwLock<Option<Arc<CachedIndex>>>,
+    // Let cold readers compare against the input even while the writer
+    // is parsing it. Only `saved` can supply a validated map.
+    pending: Mutex<Weak<Vec<u8>>>,
     in_flight: Mutex<Weak<LargeIndex>>,
 }
 
@@ -684,6 +687,32 @@ struct LargeIndex {
 }
 
 impl IndexCache {
+    fn pending_input(&self) -> Option<Arc<Vec<u8>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    fn decode_bounded(&self, bytes: Arc<Vec<u8>>) -> Result<Arc<Index>> {
+        // Another reader may have installed these bytes since our snapshot.
+        let mut saved = self.saved.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = &*saved
+            && (Arc::ptr_eq(&previous.bytes, &bytes) || previous.bytes == bytes)
+        {
+            return Ok(previous.decoded.clone());
+        }
+        // Publish only the immutable input. If decoding fails, the last
+        // reader drops it and the previous validated entry stays intact.
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&bytes);
+        let decoded = Arc::new(decode_index(&bytes)?);
+        *saved = Some(Arc::new(CachedIndex {
+            bytes,
+            decoded: decoded.clone(),
+        }));
+        Ok(decoded)
+    }
+
     fn decode_large(&self, bytes: Vec<u8>) -> Result<Arc<Index>> {
         let mut slot = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = slot.upgrade() {
@@ -718,7 +747,7 @@ impl IndexCache {
 }
 
 struct CachedIndex {
-    bytes: Box<[u8]>,
+    bytes: Arc<Vec<u8>>,
     decoded: Arc<Index>,
 }
 
@@ -757,9 +786,14 @@ fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     // reading independently rather than queuing unrelated files behind it.
     let file = fs::File::open(path).operation(READ)?;
     let previous = cache.saved.try_read().ok().and_then(|slot| slot.clone());
-    let bytes = if let Some(previous) = previous {
+    let mut bytes = if let Some(previous) = previous {
         let Some(bytes) = changed_index(file, &previous.bytes).operation(READ)? else {
             return Ok(previous.decoded.clone());
+        };
+        bytes
+    } else if let Some(input) = cache.pending_input() {
+        let Some(bytes) = changed_index(file, &input).operation(READ)? else {
+            return cache.decode_bounded(input);
         };
         bytes
     } else {
@@ -771,19 +805,8 @@ fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     if bytes.len() > MAX_CACHED_BYTES {
         return cache.decode_large(bytes);
     }
-    // Another reader may have installed these bytes since our snapshot.
-    let mut saved = cache.saved.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(previous) = &*saved
-        && *previous.bytes == bytes
-    {
-        return Ok(previous.decoded.clone());
-    }
-    let decoded = Arc::new(decode_index(&bytes)?);
-    *saved = Some(Arc::new(CachedIndex {
-        bytes: bytes.into_boxed_slice(),
-        decoded: decoded.clone(),
-    }));
-    Ok(decoded)
+    bytes.shrink_to_fit();
+    cache.decode_bounded(Arc::new(bytes))
 }
 
 // Session writes an ordered map of unescaped hashes and CID strings. Parse
@@ -1388,6 +1411,39 @@ mod tests {
         assert!(!Arc::ptr_eq(&original, &longer));
         write("{}");
         assert!(!Arc::ptr_eq(&longer, &load().unwrap()));
+    }
+
+    #[test]
+    fn pending_index_shares_input_but_never_authorizes_a_download() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.json");
+        let cache = IndexCache::default();
+        let load = || index(&path, Some(&cache));
+        // Model a reader that published its input but has not installed a map.
+        let publish = |bytes| {
+            let input = Arc::new(bytes);
+            *cache.pending.lock().unwrap() = Arc::downgrade(&input);
+            input
+        };
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        let bad = publish(encode(&json!({"a":first.to_string(), "b":"bad"})).unwrap());
+        fs::write(&path, &*bad).unwrap();
+        assert!(load().is_err());
+        assert!(cache.saved.read().unwrap().is_none());
+        drop(bad);
+        assert!(cache.pending_input().is_none());
+
+        let row = |cid: Sha256| encode(&json!({"a":cid.to_string()})).unwrap();
+        let input = publish(row(first));
+        fs::write(&path, &*input).unwrap();
+        assert_eq!(load().unwrap()["a"], first);
+        let saved = cache.saved.write().unwrap().take().unwrap();
+        assert!(Arc::ptr_eq(&input, &saved.bytes));
+
+        // Same length, different bytes: do not return the pending mapping.
+        fs::write(&path, row(second)).unwrap();
+        assert_eq!(load().unwrap()["a"], second);
     }
 
     #[test]
