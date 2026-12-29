@@ -533,6 +533,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         true,
         &known,
     )?);
+    drop(known);
     if entries.is_empty() {
         return Ok(None);
     }
@@ -543,12 +544,15 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     {
         return Ok(None);
     }
+    // The transfer reads the stored map. Keep only the counts for the
+    // report, not both copies of every row during a full publication.
+    let entry_count = entries.len();
+    drop(entries);
     let transfer = pool::transfer(parent_map.as_ref(), &map)?;
-    let wanted = transfer
-        .artifacts
-        .iter()
-        .map(|(name, cid)| (name.clone(), *cid))
-        .collect::<Vec<_>>();
+    let changed = transfer.entries.len();
+    drop(transfer.entries);
+    let wanted = transfer.artifacts.into_iter().collect::<Vec<_>>();
+    let artifact_count = wanted.len();
     let present = parallel_with(probe_workers, &wanted, |_, (_, cid)| blobs.has(cid))?;
     let mut missing = wanted
         .into_iter()
@@ -581,9 +585,9 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         commit,
         root: map.root().to_string(),
         parent: parent.map(|(commit, _)| commit),
-        entries: entries.len(),
-        changed: transfer.entries.len(),
-        artifacts: transfer.artifacts.len(),
+        entries: entry_count,
+        changed,
+        artifacts: artifact_count,
         uploaded: missing.len(),
         artifact_bytes,
         nodes,

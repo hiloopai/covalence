@@ -102,21 +102,16 @@ fn cas_error(operation: &'static str) -> impl FnOnce(covalence_cas_trait::Error)
 }
 
 impl Entry {
-    fn to_value(&self) -> Result<Value> {
+    fn to_value(&self) -> Value {
         let artifacts = self
             .artifacts
             .iter()
-            .map(|(name, cid)| {
-                Ok((
-                    name.clone(),
-                    Value::Link(cid.cast().map_err(cid_error("link artifact"))?),
-                ))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Value::Map(BTreeMap::from([
+            .map(|(name, &cid)| (name.clone(), Value::Link(cid.into())))
+            .collect();
+        Value::Map(BTreeMap::from([
             ("output".into(), Value::String(self.output.clone())),
             ("artifacts".into(), Value::Map(artifacts)),
-        ])))
+        ]))
     }
 
     fn from_value(value: Value) -> Result<Self> {
@@ -154,15 +149,14 @@ fn input(key: &[u8]) -> Result<String> {
 
 /// Store a revision map of `entries`, keyed by Lake input hash.
 pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<LexiconTree> {
+    // Check all keys before the first store write, then let Prolly pull
+    // values as it fills each leaf instead of holding a second full map.
+    if entries.keys().any(|input| !mapping::hex(input, 16)) {
+        return Err(invalid("invalid Lake input hash"));
+    }
     let entries = entries
         .iter()
-        .map(|(input, entry)| {
-            if !mapping::hex(input, 16) {
-                return Err(invalid("invalid Lake input hash"));
-            }
-            Ok((Bytes::copy_from_slice(input.as_bytes()), entry.to_value()?))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .map(|(input, entry)| (Bytes::copy_from_slice(input.as_bytes()), entry.to_value()));
     LexiconTree::build(cas, entries).map_err(map_error("build revision map"))
 }
 
@@ -313,6 +307,18 @@ mod tests {
         assert_eq!(entries(&map).unwrap(), all);
         let bad = BTreeMap::from([("xyz".to_owned(), entry("000000000000000a.ltar", b"a"))]);
         assert!(build(cas, &bad).is_err());
+    }
+
+    #[test]
+    fn a_late_invalid_input_fails_before_storing_any_nodes() {
+        let cas = Arc::new(MemoryCas::default());
+        let mut all = inputs(3000);
+        all.insert(
+            "fffffffffffffffA".into(),
+            entry("000000000000000a.ltar", b"a"),
+        );
+        assert!(build(cas.clone(), &all).is_err());
+        assert!(cas.is_empty());
     }
 
     #[test]
