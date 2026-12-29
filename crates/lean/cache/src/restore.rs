@@ -88,6 +88,7 @@ pub(crate) struct Session {
     remote: KvCas,
     blobs: Blobs,
     index: SessionIndex,
+    published: Option<Arc<LargeIndex>>,
     /// Whether a Lake run has loaded the workspace alone.
     configured: bool,
 }
@@ -109,16 +110,17 @@ impl Session {
             settings,
             "write Lake cache configuration",
         )?;
-        let session = Self {
+        let mut session = Self {
             directory,
             scope: scope.to_owned(),
             local,
             remote: pool::store(kv.clone(), scope)?,
             blobs: pool::blobs(kv.clone(), scope)?,
             index: SessionIndex::default(),
+            published: None,
             configured: false,
         };
-        session.save_index()?;
+        session.save_index(false)?;
         Ok(session)
     }
 
@@ -131,12 +133,19 @@ impl Session {
         &self.scope
     }
 
-    fn save_index(&self) -> Result<()> {
+    fn save_index(&mut self, lazy: bool) -> Result<()> {
+        let bytes = encode(&self.index)?;
         crate::atomic::write(
             &self.directory.path().join("index.json"),
-            encode(&self.index)?,
+            &bytes,
             "save artifact index",
-        )
+        )?;
+        self.published = if lazy && env::var_os("LAKE_CI_BUCKET").is_some() {
+            LargeIndex::published(bytes)
+        } else {
+            None
+        };
+        Ok(())
     }
 
     /// Lake, configured to fetch through this session.
@@ -265,7 +274,7 @@ impl Session {
                 files.push((package, *root_package, file));
             }
         }
-        self.save_index()?;
+        self.save_index(lazy)?;
         if files.len() > 1 {
             self.configure(project)?;
         }
@@ -316,10 +325,17 @@ impl Session {
     /// Build `targets` strictly. Lake takes each artifact from its local
     /// cache, else downloads it the first time the build needs it, else
     /// builds the module.
-    pub fn build(&self, project: &Project, targets: &[String]) -> Result<()> {
+    pub fn build(self, project: &Project, targets: &[String]) -> Result<()> {
+        let mut command = self.lake(project)?;
+        // No more installs. Release the construction map before Lake can
+        // ask for its first artifact. Keep the session directory alive.
+        drop(self.index);
+        if let Some(index) = &self.published {
+            index.lend();
+        }
         run(
             "Lake target restore",
-            self.lake(project)?.args(["build", "--wfail"]).args(targets),
+            command.args(["build", "--wfail"]).args(targets),
         )
     }
 }
@@ -679,22 +695,52 @@ pub(crate) struct IndexCache {
     in_flight: Mutex<Weak<LargeIndex>>,
 }
 
-// Above the retention limit, share only a decoding already in progress.
-// The service itself never owns these bytes or the resulting map.
+// The socket cache retains at most one input, up to about 200k entries.
+const MAX_CACHED_BYTES: usize = 16 << 20;
+// Bound the serialized copy kept by the producing build too (~400k entries).
+const MAX_BUILD_BYTES: usize = 32 << 20;
+
+// A build can lend the socket service its own serialized index across
+// successive waves of downloads. The service owns neither it nor its map.
+// Concurrent builds may displace the hint: every reader must still compare
+// its own file through EOF. Never register bytes supplied by a request.
+static BUILD_INDEX: Mutex<Weak<LargeIndex>> = Mutex::new(Weak::new());
+
 struct LargeIndex {
     bytes: Vec<u8>,
     decoded: Mutex<Option<Arc<Index>>>,
 }
 
 impl LargeIndex {
+    fn new(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            decoded: Mutex::new(None),
+        })
+    }
+
+    fn published(mut bytes: Vec<u8>) -> Option<Arc<Self>> {
+        // Smaller indexes already fit the service cache. Bound the extra
+        // storage even for a very large workspace, and decode only on demand.
+        if bytes.len() <= MAX_CACHED_BYTES || bytes.len() > MAX_BUILD_BYTES {
+            return None;
+        }
+        bytes.shrink_to_fit();
+        Some(Self::new(bytes))
+    }
+
+    fn lend(self: &Arc<Self>) {
+        *BUILD_INDEX.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(self);
+    }
+
     fn result(&self) -> Result<Arc<Index>> {
-        let shared = self
-            .decoded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        // If the first decode failed, report our own error as usual.
-        shared.map_or_else(|| decode_index(&self.bytes).map(Arc::new), Ok)
+        let mut shared = self.decoded.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(decoded) = &*shared {
+            return Ok(decoded.clone());
+        }
+        let decoded = Arc::new(decode_index(&self.bytes)?);
+        *shared = Some(decoded.clone());
+        Ok(decoded)
     }
 }
 
@@ -706,15 +752,21 @@ impl IndexCache {
             .upgrade()
     }
 
-    // Above the retention cap, compare against an overlapping reader's
-    // input. File length is only a hint to avoid displacing the small-index
-    // fast path. Only an exact comparison through EOF can reuse the result.
+    // Compare against an overlapping reader or the build's published bytes.
+    // File length is only a hint to avoid displacing the small-index fast
+    // path. Only an exact comparison through EOF can reuse the result.
     fn large_input(&self, file: &fs::File) -> Option<Arc<LargeIndex>> {
         let active = self
             .in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .upgrade()?;
+            .upgrade()
+            .or_else(|| {
+                BUILD_INDEX
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .upgrade()
+            })?;
         let meta = file.metadata().ok()?;
         (meta.is_file() && meta.len() == active.bytes.len() as u64).then_some(active)
     }
@@ -751,17 +803,10 @@ impl IndexCache {
             drop(bytes);
             return active.result();
         }
-        let active = Arc::new(LargeIndex {
-            bytes,
-            decoded: Mutex::new(None),
-        });
-        // Take the per-input lock before advertising the work.
-        let mut shared = active.decoded.lock().unwrap_or_else(|e| e.into_inner());
+        let active = LargeIndex::new(bytes);
         *slot = Arc::downgrade(&active);
         drop(slot);
-        let decoded = Arc::new(decode_index(&active.bytes)?);
-        *shared = Some(decoded.clone());
-        Ok(decoded)
+        active.result()
     }
 }
 
@@ -795,8 +840,6 @@ fn changed_index(mut input: impl Read, previous: &[u8]) -> io::Result<Option<Vec
 }
 
 fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
-    // Retain at most one input of up to 16 MiB (about 200k typical entries).
-    const MAX_CACHED_BYTES: usize = 16 << 20;
     const READ: &str = "read artifact index";
     let Some(cache) = cache else {
         return decode_index(&fs::read(path).operation(READ)?).map(Arc::new);
@@ -1607,6 +1650,45 @@ mod tests {
         assert!(Arc::ptr_eq(&load(), &saved));
         drop(active);
         assert!(cache.in_flight.lock().unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn a_build_lends_only_its_exact_index_across_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let cache = IndexCache::default();
+        let load = || index(&path, Some(&cache));
+        let first = Sha256::of(b"first");
+        let second = Sha256::of(b"second");
+        let padded = |cid: Sha256| {
+            let mut bytes = vec![b' '; MAX_CACHED_BYTES];
+            bytes.extend(encode(&json!({"key": cid.to_string()})).unwrap());
+            bytes
+        };
+        assert!(LargeIndex::published(vec![0; MAX_CACHED_BYTES]).is_none());
+        assert!(LargeIndex::published(vec![0; MAX_BUILD_BYTES + 1]).is_none());
+        let published = LargeIndex::published(padded(first)).unwrap();
+        published.lend();
+        assert!(published.decoded.lock().unwrap().is_none());
+        fs::write(&path, &published.bytes).unwrap();
+        let original = load().unwrap();
+        assert_eq!(original["key"], first);
+        assert!(Arc::ptr_eq(&original, &load().unwrap()));
+        assert!(cache.saved.read().unwrap().is_none());
+
+        let mut changed = padded(second);
+        assert_eq!(changed.len(), published.bytes.len());
+        fs::write(&path, &changed).unwrap();
+        assert_eq!(load().unwrap()["key"], second);
+        *changed.last_mut().unwrap() = b'!';
+        fs::write(&path, changed).unwrap();
+        assert!(load().is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(load().is_err());
+        fs::write(&path, &published.bytes).unwrap();
+        assert!(Arc::ptr_eq(&original, &load().unwrap()));
+        drop(published);
+        assert!(!Arc::ptr_eq(&original, &load().unwrap()));
     }
 
     #[test]
