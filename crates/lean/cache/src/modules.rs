@@ -141,45 +141,38 @@ impl Index {
     }
 }
 
-/// `source` without its comments, line breaks kept.
-fn uncommented(source: &str) -> String {
-    let mut text = String::with_capacity(source.len());
-    let mut depth = 0usize;
-    let mut chars = source.chars().peekable();
+/// Strip comments from one header line, carrying nested block depth across lines.
+fn uncommented<'a>(line: &'a str, depth: &mut usize, scratch: &'a mut String) -> &'a str {
+    if *depth == 0 && !line.contains('-') {
+        return line;
+    }
+    scratch.clear();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
-        let next = chars.peek().copied();
-        if depth > 0 {
-            match (c, next) {
-                ('-', Some('/')) => {
-                    chars.next();
-                    depth -= 1;
-                }
-                ('/', Some('-')) => {
-                    chars.next();
-                    depth += 1;
-                }
-                ('\n', _) => text.push('\n'),
-                _ => {}
-            }
-            continue;
-        }
-        match (c, next) {
+        match (c, chars.peek()) {
             ('/', Some('-')) => {
                 chars.next();
-                depth = 1;
+                *depth += 1;
             }
-            ('-', Some('-')) => while chars.next_if(|&c| c != '\n').is_some() {},
-            _ => text.push(c),
+            ('-', Some('/')) if *depth > 0 => {
+                chars.next();
+                *depth -= 1;
+            }
+            ('-', Some('-')) if *depth == 0 => break,
+            _ if *depth == 0 => scratch.push(c),
+            _ => {}
         }
     }
-    text
+    scratch
 }
 
 /// The modules a Lean file imports, from its header.
 pub(crate) fn imports(source: &str) -> Vec<String> {
     let mut modules = Vec::new();
-    for line in uncommented(source).lines() {
-        let line = line.trim();
+    let mut depth = 0;
+    let mut scratch = String::new();
+    for line in source.lines() {
+        let line = uncommented(line, &mut depth, &mut scratch).trim();
         if line.is_empty() || line == "module" || line == "prelude" {
             continue;
         }
@@ -736,6 +729,17 @@ mod tests {
                 "Std"
             ]
         );
+    }
+
+    #[test]
+    fn header_comments_keep_line_boundaries_and_nested_depth() {
+        let source = "module -- /- not a block\r\n\
+                      /- outer /- inner -/\r\nimport Hidden\n--/ public import A\n\
+                      im/- joined -/port «β-γ».B -- import Hidden\n\
+                      import C /- across\nlines -/ import D\n\
+                      def x := 0\nimport TooLate";
+        assert_eq!(imports(source), ["A", "β-γ.B", "C", "D"]);
+        assert_eq!(imports("import A\n/- open\nimport Hidden"), ["A"]);
     }
 
     fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
