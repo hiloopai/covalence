@@ -9,10 +9,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     thread,
     time::Instant,
 };
@@ -619,7 +619,7 @@ type Index = BTreeMap<String, Sha256>;
 /// evidence that the set of permitted artifacts is unchanged.
 #[derive(Default)]
 pub(crate) struct IndexCache {
-    saved: Mutex<Option<CachedIndex>>,
+    saved: RwLock<Option<Arc<CachedIndex>>>,
     in_flight: Mutex<Weak<LargeIndex>>,
 }
 
@@ -669,29 +669,67 @@ struct CachedIndex {
     decoded: Arc<Index>,
 }
 
+// Check the entire input, including EOF, without a copy per concurrent hit.
+// On a mismatch keep the matching prefix and finish reading the same file.
+fn changed_index(mut input: impl Read, previous: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut buffer = [0; 64 * 1024];
+    let mut offset = 0;
+    loop {
+        let n = match input.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 {
+            return Ok((offset != previous.len()).then(|| previous[..offset].to_vec()));
+        }
+        if !previous[offset..].starts_with(&buffer[..n]) {
+            let mut bytes = Vec::with_capacity(offset + n);
+            bytes.extend_from_slice(&previous[..offset]);
+            bytes.extend_from_slice(&buffer[..n]);
+            input.read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+        offset += n;
+    }
+}
+
 fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
     // Retain at most one input of up to 16 MiB (about 200k typical entries).
     const MAX_CACHED_BYTES: usize = 16 << 20;
-    let bytes = fs::read(path).operation("read artifact index")?;
+    const READ: &str = "read artifact index";
     let Some(cache) = cache else {
-        return decode_index(&bytes).map(Arc::new);
+        return decode_index(&fs::read(path).operation(READ)?).map(Arc::new);
+    };
+    // Compare hits outside the lock. If another request is decoding, keep
+    // reading independently rather than queuing unrelated files behind it.
+    let file = fs::File::open(path).operation(READ)?;
+    let previous = cache.saved.try_read().ok().and_then(|slot| slot.clone());
+    let bytes = if let Some(previous) = previous {
+        let Some(bytes) = changed_index(file, &previous.bytes).operation(READ)? else {
+            return Ok(previous.decoded.clone());
+        };
+        bytes
+    } else {
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes).operation(READ)?;
+        bytes
     };
     if bytes.len() > MAX_CACHED_BYTES {
         return cache.decode_large(bytes);
     }
-    // Decode once even on a burst of initial requests. No file or network
-    // operations run under the lock.
-    let mut saved = cache.saved.lock().unwrap_or_else(|e| e.into_inner());
+    // Another reader may have installed these bytes since our snapshot.
+    let mut saved = cache.saved.write().unwrap_or_else(|e| e.into_inner());
     if let Some(previous) = &*saved
         && *previous.bytes == bytes
     {
         return Ok(previous.decoded.clone());
     }
     let decoded = Arc::new(decode_index(&bytes)?);
-    *saved = Some(CachedIndex {
+    *saved = Some(Arc::new(CachedIndex {
         bytes: bytes.into_boxed_slice(),
         decoded: decoded.clone(),
-    });
+    }));
     Ok(decoded)
 }
 
@@ -1115,6 +1153,42 @@ mod tests {
         assert!(load().is_err());
         fs::remove_file(&path).unwrap();
         assert!(load().is_err());
+    }
+
+    #[test]
+    fn index_reuse_requires_exact_bytes_through_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.json");
+        let cache = IndexCache::default();
+        let load = || index(&path, Some(&cache));
+        let prefix = " ".repeat(512 * 1024);
+        let write = |tail: &str| fs::write(&path, format!("{prefix}{tail}")).unwrap();
+        write("{}");
+        let original = load().unwrap();
+        assert!(Arc::ptr_eq(&original, &load().unwrap()));
+        for invalid in ["{", "{!", "{}!", r#"{"other":"bad"}"#] {
+            write(invalid);
+            assert!(load().is_err());
+        }
+        write("{} ");
+        let longer = load().unwrap();
+        assert!(!Arc::ptr_eq(&original, &longer));
+        write("{}");
+        assert!(!Arc::ptr_eq(&longer, &load().unwrap()));
+    }
+
+    #[test]
+    fn short_index_reads_are_not_eof() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("failed read"))
+            }
+        }
+        let split = || b"{".as_slice().chain(b"}".as_slice());
+        assert!(changed_index(split(), b"{}").unwrap().is_none());
+        assert!(changed_index(split().chain(Broken), b"{}").is_err());
+        assert!(changed_index(split().chain(Broken), b"[]").is_err());
     }
 
     #[test]
