@@ -2,7 +2,7 @@
 //! their original pack groups need to survive validation.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{Read, Seek},
     path::Path,
@@ -13,11 +13,11 @@ use covalence_lib_serde::{Deserialize, Serialize};
 
 use super::{
     Artifact, Batch, Closure, FlatMap, Record, Selection, VERSION, check_encoding, flat::Key,
-    packs::Size, targets,
+    packs::Size,
 };
 use crate::{
     error::{Error, IoResult, Result, encode, invalid},
-    mapping, modules,
+    mapping,
     project::Package,
 };
 
@@ -258,9 +258,22 @@ fn input_key(key: &str) -> Result<[u8; 16]> {
         .map_err(|_| invalid("invalid snapshot module input"))
 }
 
+// Multiple modules or facets may name the same input. Selection is the
+// union of those matches; a directory listing is only an installation hint.
+#[derive(Default)]
+struct Indexed {
+    selected: bool,
+    listed: bool,
+}
+
 // Reuse the module index coverage check. Bound work on unrelated builds;
 // unindexed inputs and incomplete listings use normal installation.
-fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<[u8; 16], bool>, limit: usize) {
+fn mark_listed(
+    cache: &Path,
+    package: &str,
+    required: &mut HashMap<[u8; 16], Indexed>,
+    limit: usize,
+) {
     let dir = cache.join("outputs").join(package);
     if dir.canonicalize().is_ok_and(|p| p == dir)
         && let Ok(entries) = fs::read_dir(dir)
@@ -271,7 +284,7 @@ fn mark_listed(cache: &Path, package: &str, required: &mut HashMap<[u8; 16], boo
                 && let Some(key) = name.strip_suffix(".json")
                 && let Some(hit) = required.get_mut(key.as_bytes())
             {
-                *hit = true;
+                hit.listed = true;
             }
         }
     }
@@ -422,34 +435,46 @@ impl Names {
         if name.contains('/') {
             return Err(invalid("invalid snapshot package"));
         }
-        input.eat(br#"{"index":"#)?;
-        // Only a targeted package needs module-to-input lookups. Otherwise
-        // check the canonical index in wire order, keeping just the distinct
-        // inputs required for coverage and the optional listing hints.
-        let mut required = HashMap::new();
-        let index;
-        let targets = if keep && closure.is_some() {
-            index = input.value(|b| canonical::<modules::Index>(b))?;
-            required.reserve(index.modules.len());
-            for key in index.modules.values() {
-                required.insert(input_key(key)?, false);
-            }
-            targets(&index, closure, name)
-        } else {
-            input.eat(br#"{"modules":"#)?;
-            input.rows(|_, input| {
-                let key = input.value(|b| {
-                    let (key, len) = canonical::<&str>(b)?;
-                    Ok((input_key(key)?, len))
-                })?;
-                required.insert(key, false);
-                Ok(())
+        input.eat(br#"{"index":{"modules":"#)?;
+        // Stream the index even for targeted restores. Keep only the distinct
+        // inputs needed for coverage, not a second module map or target set.
+        let wanted = closure.filter(|_| keep).and_then(|c| c.get(name));
+        let longest = wanted
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        let mut required = HashMap::<_, Indexed>::new();
+        let mut matched = 0;
+        input.rows(|module, input| {
+            let key = input.value(|b| {
+                let (key, len) = canonical::<&str>(b)?;
+                Ok((input_key(key)?, len))
             })?;
-            input.eat(b"}")?;
-            None
+            let entry = required.entry(key).or_default();
+            // Invert Index::inputs: an exact module or any ':' facet counts.
+            // Bound prefix probes by local target lengths, not a remote key.
+            if !entry.selected
+                && wanted.is_some_and(|modules| {
+                    modules.contains(module)
+                        || module
+                            .match_indices(':')
+                            .take_while(|(i, _)| *i <= longest)
+                            .any(|(i, _)| modules.contains(&module[..i]))
+                })
+            {
+                entry.selected = true;
+                matched += 1;
+            }
+            Ok(())
+        })?;
+        input.eat(br#"},"records":"#)?;
+        let limit = if closure.is_some() {
+            matched
+        } else {
+            required.len()
         };
-        input.eat(br#","records":"#)?;
-        let limit = targets.as_ref().map_or(required.len(), HashSet::len);
         if keep
             && limit >= 512
             && let Some(cache) = cache
@@ -462,9 +487,9 @@ impl Names {
             if !mapping::hex(key, 16) {
                 return Err(invalid("invalid snapshot input"));
             }
-            let listed = required.remove(key.as_bytes()).unwrap_or(false);
-            let selected = keep && targets.as_ref().is_none_or(|inputs| inputs.contains(key));
-            let retain = selected && !listed;
+            let entry = required.remove(key.as_bytes()).unwrap_or_default();
+            let selected = keep && (closure.is_none() || entry.selected);
+            let retain = selected && !entry.listed;
             input.value(|bytes| {
                 let len = pattern.validate(bytes, |file| self.push(file, retain))?;
                 if selected {
@@ -709,6 +734,49 @@ mod tests {
             r#"{"modules":{},"extra":{}}"#,
         ] {
             check(bad, false);
+        }
+    }
+
+    #[test]
+    fn targeted_stream_matches_index_lookups_for_aliases_and_facets() {
+        use crate::modules::Index;
+        use serde_json::json;
+
+        // Aliases before and after matching names must not erase selection.
+        let modules = [
+            ("A", 1),
+            ("Demo", 1),
+            ("Demo.Nested", 2),
+            ("Demo:", 3),
+            ("Demo:c.o:export", 4),
+            ("DemoX", 5),
+            ("Z", 4),
+            ("λ\n:ir", 6),
+        ];
+        let index = Index {
+            modules: modules
+                .into_iter()
+                .map(|(m, k)| (m.into(), format!("{k:016x}")))
+                .collect(),
+        };
+        // Include an unindexed output, selected only on a full restore.
+        let records = (0..=6)
+            .map(|k| (format!("{k:016x}"), json!({"data":null})))
+            .collect::<BTreeMap<_, _>>();
+        let bytes = encode(&json!({"index":index,"records":records})).unwrap();
+        for target in ["Demo", "Demo:c.o", "Demo.Nested", "λ\n", "Absent"] {
+            let closure = Closure::from([("demo".into(), [target.into()].into())]);
+            let expected = super::super::targets(&index, Some(&closure), "demo").unwrap();
+            let mut input = window(&bytes, bytes.len() / 3);
+            let batch = Names::new()
+                .package("demo", &mut input, true, Some(&closure), None)
+                .unwrap();
+            assert!(
+                batch.iter().map(|(key, _)| key.as_str()).eq(records
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| expected.contains(key)))
+            );
         }
     }
 
