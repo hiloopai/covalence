@@ -545,14 +545,13 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     {
         return Ok(None);
     }
-    // The transfer reads the stored map. Keep only the counts for the
-    // report, not both copies of every row during a full publication.
+    // The upload plan reads the stored map. Keep only the row count for the report.
     let entry_count = entries.len();
     drop(entries);
-    let transfer = pool::transfer(parent_map.as_ref(), &map)?;
-    let changed = transfer.entries.len();
-    drop(transfer.entries);
-    let wanted = transfer.artifacts.into_iter().collect::<Vec<_>>();
+    let pool::UploadPlan {
+        changed,
+        artifacts: wanted,
+    } = pool::upload_plan(parent_map.as_ref(), &map)?;
     let artifact_count = wanted.len();
     let present = parallel_with(probe_workers, &wanted, |_, (_, cid)| blobs.has(cid))?;
     let mut missing = wanted

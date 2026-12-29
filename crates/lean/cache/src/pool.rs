@@ -160,15 +160,19 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
     LexiconTree::build(cas, entries).map_err(map_error("build revision map"))
 }
 
-/// Every entry of a revision map.
-pub fn entries(map: &LexiconTree) -> Result<BTreeMap<String, Entry>> {
-    map.range(..)
+fn read_entries(map: &LexiconTree) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
+    Ok(map
+        .range(..)
         .map_err(map_error("read revision map"))?
         .map(|item| {
             let (key, value) = item.map_err(map_error("read revision map"))?;
             Ok((input(&key)?, Entry::from_value(value)?))
-        })
-        .collect()
+        }))
+}
+
+/// Every entry of a revision map.
+pub fn entries(map: &LexiconTree) -> Result<BTreeMap<String, Entry>> {
+    read_entries(map)?.collect()
 }
 
 /// What turns a host holding one revision map into one holding another.
@@ -181,33 +185,42 @@ pub struct Transfer {
     pub artifacts: BTreeMap<String, Sha256>,
 }
 
+// Visit changed rows in input order. Finish the walk before selecting
+// artifacts: a later removal may supply an earlier addition's CID, or a
+// later node may fail checks.
+fn visit_diff(
+    from: &LexiconTree,
+    to: &LexiconTree,
+    mut visit: impl FnMut(String, Entry),
+) -> Result<HashSet<Sha256>> {
+    let mut replaced = HashSet::new();
+    let diff = from
+        .diff_iter(to)
+        .map_err(map_error("diff revision maps"))?;
+    for change in diff {
+        let change = change.map_err(map_error("diff revision maps"))?;
+        if let Some(old) = change.old {
+            replaced.extend(Entry::from_value(old)?.artifacts.into_values());
+        }
+        if let Some(new) = change.new {
+            visit(input(&change.key)?, Entry::from_value(new)?);
+        }
+    }
+    Ok(replaced)
+}
+
 /// The minimal transfer from the map at `from`, if any, to `to`: Prolly's
 /// root-to-root diff, which skips the subtrees both maps share unread.
 pub fn transfer(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Transfer> {
     let mut transfer = Transfer::default();
-    let mut replaced = HashSet::new();
-    match from {
-        None => transfer.entries = entries(to)?,
-        Some(from) => {
-            // Validate and consume each change without retaining the whole diff.
-            // Finish the walk before selecting artifacts: a later removal may
-            // supply an earlier addition's CID, or a later node may fail checks.
-            let diff = from
-                .diff_iter(to)
-                .map_err(map_error("diff revision maps"))?;
-            for change in diff {
-                let change = change.map_err(map_error("diff revision maps"))?;
-                if let Some(old) = change.old {
-                    replaced.extend(Entry::from_value(old)?.artifacts.into_values());
-                }
-                if let Some(new) = change.new {
-                    transfer
-                        .entries
-                        .insert(input(&change.key)?, Entry::from_value(new)?);
-                }
-            }
-        }
-    }
+    let replaced = if let Some(from) = from {
+        visit_diff(from, to, |key, entry| {
+            transfer.entries.insert(key, entry);
+        })?
+    } else {
+        transfer.entries = entries(to)?;
+        HashSet::new()
+    };
     for entry in transfer.entries.values() {
         for (name, cid) in &entry.artifacts {
             if !replaced.contains(cid) {
@@ -216,6 +229,40 @@ pub fn transfer(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Transfer
         }
     }
     Ok(transfer)
+}
+
+/// The part of a transfer needed to publish a revision.
+#[derive(Default)]
+pub(crate) struct UploadPlan {
+    /// Number of added or changed inputs, including those with no new artifacts.
+    pub(crate) changed: usize,
+    /// New artifacts in file name order.
+    pub(crate) artifacts: Vec<(String, Sha256)>,
+}
+
+/// Count changed rows and move their links straight into the probe queue.
+pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<UploadPlan> {
+    let mut plan = UploadPlan::default();
+    let mut add = |_, entry: Entry| {
+        plan.changed += 1;
+        plan.artifacts.extend(entry.artifacts);
+    };
+    if let Some(from) = from {
+        let replaced = visit_diff(from, to, add)?;
+        plan.artifacts.retain(|(_, cid)| !replaced.contains(cid));
+    } else {
+        for row in read_entries(to)? {
+            let (key, entry) = row?;
+            add(key, entry);
+        }
+    }
+    let artifacts = &mut plan.artifacts;
+    // Match transfer's last eligible input per name. Stable sorting after
+    // reversal puts that input first in each run of equal names.
+    artifacts.reverse();
+    artifacts.sort_by(|a, b| a.0.cmp(&b.0));
+    artifacts.dedup_by(|a, b| a.0 == b.0);
+    Ok(plan)
 }
 
 /// Copy the nodes of the map at `root` that `to` lacks from `from`, children
@@ -376,13 +423,63 @@ mod tests {
     }
 
     #[test]
+    fn upload_plan_keeps_the_last_eligible_link_per_name_in_name_order() {
+        let cas = MemoryCas::default().into_dyn();
+        let name = "0000000000000002.ir";
+        let other = "0000000000000001.c";
+        let old = build(
+            cas.clone(),
+            &BTreeMap::from([("ffffffffffffffff".into(), entry(other, b"reused"))]),
+        )
+        .unwrap();
+        let rows = [
+            entry(name, b"first"),
+            entry(other, b"last"),
+            entry(name, b"last"),
+            entry(name, b"reused"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| (format!("{i:016x}"), entry))
+        .collect();
+        let new = build(cas, &rows).unwrap();
+        for (base, expected) in [(None, b"reused".as_slice()), (Some(&old), b"last")] {
+            let plan = upload_plan(base, &new).unwrap();
+            assert_eq!(plan.changed, 4);
+            assert_eq!(
+                plan.artifacts,
+                [
+                    (other.into(), Sha256::of(b"last")),
+                    (name.into(), Sha256::of(expected)),
+                ]
+            );
+        }
+        let unchanged = upload_plan(Some(&new), &new).unwrap();
+        assert_eq!(unchanged.changed, 0);
+        assert!(unchanged.artifacts.is_empty());
+    }
+
+    #[test]
+    fn upload_plan_checks_input_keys_even_though_it_does_not_keep_them() {
+        let cas = MemoryCas::default().into_dyn();
+        let empty = build(cas.clone(), &BTreeMap::new()).unwrap();
+        let value = entry("0000000000000001.ir", b"valid").to_value();
+        let bad = LexiconTree::build(cas, [(Bytes::from_static(b"not-a-key"), value)]).unwrap();
+        for base in [None, Some(&empty)] {
+            assert!(upload_plan(base, &bad).is_err());
+        }
+    }
+
+    #[test]
     fn transfers_reject_malformed_entries_on_either_side_of_a_diff() {
         let cas = MemoryCas::default().into_dyn();
         let empty = build(cas.clone(), &BTreeMap::new()).unwrap();
         let mut rows = inputs(300);
         rows.insert("ffffffffffffffff".into(), entry("bad.art", b"bad"));
         let bad = build(cas, &rows).unwrap();
+        assert!(upload_plan(None, &bad).is_err());
         for (from, to) in [(&empty, &bad), (&bad, &empty)] {
+            assert!(upload_plan(Some(from), to).is_err());
             assert!(transfer(Some(from), to).is_err());
         }
     }
@@ -407,6 +504,9 @@ mod tests {
         let empty = build(partial.clone(), &BTreeMap::new()).unwrap();
         let broken = LexiconTree::open(partial, root);
         assert!(empty.diff_iter(&broken).unwrap().next().unwrap().is_ok());
+        for base in [None, Some(&empty)] {
+            assert!(matches!(upload_plan(base, &broken), Err(Error::Map { .. })));
+        }
         assert!(matches!(
             transfer(Some(&empty), &broken),
             Err(Error::Map { .. })
