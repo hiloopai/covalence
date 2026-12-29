@@ -49,15 +49,16 @@ pub(crate) struct Local {
     nodes: Arc<dyn Cas>,
 }
 
-// Reuse the path lookup, never a directory listing or a file result. A
-// searchable directory need not be readable, so keep the path fallback.
-struct Directory {
+/// Reuse the path lookup, never a directory listing or a file result.
+/// Check `current` before accepting a scan's results.
+pub(crate) struct Directory {
     path: PathBuf,
     handle: Option<fs::File>,
 }
 
 impl Directory {
-    fn new(path: PathBuf, inputs: usize) -> Self {
+    /// Use full paths for small scans or a search-only directory.
+    pub(crate) fn new(path: PathBuf, inputs: usize) -> Self {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         // For a handful of records the open and identity checks cost more
         // than walking the parent path. The count is only a hint.
@@ -78,7 +79,8 @@ impl Directory {
             .filter(|_| self.path.as_os_str().len() + 1 + name.len() < SHORT_PATH)
     }
 
-    fn is_file(&self, name: &str) -> bool {
+    /// Check a single validated file name, following symlinks as usual.
+    pub(crate) fn is_file(&self, name: &str) -> bool {
         let Some(dir) = self.relative(name) else {
             return self.path.join(name).is_file();
         };
@@ -108,9 +110,8 @@ impl Directory {
         Ok(())
     }
 
-    // A host may clear or replace a cache directory during the scan. Don't
-    // accept an install on the strength of files in a detached directory.
-    fn current(&self) -> bool {
+    /// Reject files found in a directory detached during the scan.
+    pub(crate) fn current(&self) -> bool {
         let Some(dir) = &self.handle else {
             return true;
         };
