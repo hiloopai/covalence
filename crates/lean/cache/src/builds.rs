@@ -28,7 +28,7 @@ use covalence_lib_serde::{Deserialize, Serialize, serde::de};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{Error, IoResult, Result, encode, invalid, json},
+    error::{Error, IoResult, Result, invalid, json},
     mapping, overlay,
     project::{Package, Project, digest, output},
     storage::parallel_with,
@@ -560,8 +560,23 @@ impl Manifest {
         Ok(None)
     }
 
+    // Buffer the serializer's small writes, not a second copy of every trace.
+    // Drain the buffer explicitly so a final write error cannot be lost on
+    // drop. Don't flush the underlying compressor before finishing its frame.
+    fn write_json(&self, destination: impl io::Write, capacity: usize) -> io::Result<()> {
+        let mut writer = io::BufWriter::with_capacity(capacity, destination);
+        serde_json::to_writer(&mut writer, self)?;
+        writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        Ok(())
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
-        crate::atomic::write(path, encode(self)?, "save build manifest")
+        // Batch filesystem writes more coarsely than in-memory compression.
+        crate::atomic::write_with(path, "save build manifest", |file| {
+            self.write_json(file, 8 * 1024 * 1024)
+        })
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>> {
@@ -588,7 +603,11 @@ impl Manifest {
     }
 
     pub fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
-        let bytes = zstd::encode_all(&encode(self)?[..], 9).operation("encode build manifest")?;
+        const ENCODE: &str = "encode build manifest";
+        let mut encoder = zstd::Encoder::new(Vec::new(), 9).operation(ENCODE)?;
+        self.write_json(&mut encoder, 128 * 1024)
+            .operation(ENCODE)?;
+        let bytes = encoder.finish().operation(ENCODE)?;
         kv.put(key.as_bytes(), Bytes::from(bytes))
             .map_err(store_error("publish build manifest"))
     }
@@ -739,6 +758,49 @@ mod tests {
             repository: "o/r".into(),
             record: root.join("record"),
             lean: crate::toolchain::Lean::default(),
+        }
+    }
+
+    #[test]
+    fn manifest_writers_preserve_json_and_the_published_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest");
+        let kv = covalence_kv_memory::MemoryKv::default();
+        let mut manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec!["A".into()],
+            files: BTreeMap::from([("A.olean".into(), Content::Link("a.olean".into()))]),
+        };
+        for copies in [1, 32_768] {
+            manifest
+                .files
+                .insert("A.trace".into(), Content::Text("λ\"\n".repeat(copies)));
+            let json = crate::error::encode(&manifest).unwrap();
+            manifest.save(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), json);
+            manifest.put(&kv, "build").unwrap();
+            let frame = kv.get(b"build").unwrap().unwrap();
+            assert_eq!(&frame[..], zstd::encode_all(&json[..], 9).unwrap());
+            assert_eq!(Manifest::get(&kv, "build").unwrap().unwrap(), manifest);
+        }
+    }
+
+    #[test]
+    fn manifest_writing_reports_errors_including_the_last_buffer() {
+        let mut manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: Vec::new(),
+            files: BTreeMap::new(),
+        };
+        for len in [1, 256 * 1024] {
+            manifest
+                .files
+                .insert("A.trace".into(), Content::Text("x".repeat(len)));
+            let mut short = [0; 16];
+            let error = manifest.write_json(&mut short[..], 1024).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
         }
     }
 
