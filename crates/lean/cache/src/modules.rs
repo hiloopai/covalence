@@ -23,11 +23,15 @@ use std::{
 
 use covalence_kv_trait::Kv;
 use covalence_lib_data::Bytes;
-use covalence_lib_serde::{Deserialize, Serialize, serde::de};
+use covalence_lib_serde::{
+    Deserialize, Serialize,
+    serde::{Serializer, de},
+};
 
 use crate::{
     error::{Error, IoResult, Result, encode, json},
     mapping,
+    pool::Entry,
     project::{Package, Project, Source},
 };
 
@@ -102,27 +106,11 @@ impl Index {
         )
     }
 
-    pub fn load(path: &Path) -> Result<Option<Self>> {
-        match fs::read(path) {
-            Ok(bytes) => json(&bytes).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(Error::Io {
-                operation: format!("read {}", path.display()),
-                source,
-            }),
-        }
-    }
-
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).operation("create module index directory")?;
         }
         crate::atomic::write(path, encode(self)?, "save module index")
-    }
-
-    /// The published index at `key`, if any.
-    pub fn get(kv: &dyn Kv, key: &str) -> Result<Option<Self>> {
-        Self::read(kv, key)?.as_deref().map(json).transpose()
     }
 
     fn read(kv: &dyn Kv, key: &str) -> Result<Option<Vec<u8>>> {
@@ -134,12 +122,6 @@ impl Index {
         };
         let raw = zstd::decode_all(&bytes[..]).operation("decode module index")?;
         Ok(Some(raw))
-    }
-
-    pub fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
-        let bytes = zstd::encode_all(&encode(self)?[..], 3).operation("encode module index")?;
-        kv.put(key.as_bytes(), Bytes::from(bytes))
-            .map_err(store_error("publish module index"))
     }
 }
 
@@ -672,13 +654,24 @@ pub(crate) fn one_library(project: &Project, packages: &[Package]) -> Result<()>
     )))
 }
 
-// Index::put writes a sorted map. Borrow its strings in that order for
-// binary search instead of building an owned tree for a few lookups.
-#[derive(Deserialize)]
+// Both the recording and the published index store a sorted map. Borrow
+// its strings in that order for binary search and linear merges.
+#[derive(Default, Deserialize, Serialize)]
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
 struct SortedIndex<'a> {
-    #[serde(borrow, deserialize_with = "sorted_rows")]
+    #[serde(
+        borrow,
+        deserialize_with = "sorted_rows",
+        serialize_with = "write_rows"
+    )]
     modules: Vec<(&'a str, &'a str)>,
+}
+
+fn write_rows<S: Serializer>(
+    rows: &[(&str, &str)],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_map(rows.iter().copied())
 }
 
 fn sorted_rows<'de, D: de::Deserializer<'de>>(
@@ -709,6 +702,111 @@ fn sorted_rows<'de, D: de::Deserializer<'de>>(
         }
     }
     reader.deserialize_map(Rows)
+}
+
+impl<'a> SortedIndex<'a> {
+    fn parse(raw: &'a [u8], fallback: &'a mut Index) -> Result<Self> {
+        if let Ok(index) = serde_json::from_slice(raw) {
+            return Ok(index);
+        }
+        // Escapes need owned strings. Let the original decoder resolve
+        // duplicate and unordered keys and report malformed input.
+        *fallback = json(raw)?;
+        Ok(Self {
+            modules: fallback
+                .modules
+                .iter()
+                .map(|(name, input)| (name.as_str(), input.as_str()))
+                .collect(),
+        })
+    }
+
+    /// Keep the recorded row on ties, even when its input will be filtered out.
+    fn merge(&mut self, existing: &Self) {
+        let mut merged = Vec::with_capacity(existing.modules.len() + self.modules.len());
+        let mut old = existing.modules.iter().copied().peekable();
+        for &(name, input) in &self.modules {
+            while let Some(row) = old.next_if(|&(key, _)| key < name) {
+                merged.push(row);
+            }
+            old.next_if(|&(key, _)| key == name);
+            merged.push((name, input));
+        }
+        merged.extend(old);
+        self.modules = merged;
+    }
+
+    fn retain_mapped(&mut self, entries: &BTreeMap<String, Entry>) {
+        // Inputs are hashes, so name order scatters lookups across the tree.
+        // Only build a borrowed lookup table when it costs at most one key
+        // per probe. A narrow recording can cover very little of a map.
+        if entries.len() <= self.modules.len() {
+            let keys: HashSet<_> = entries.keys().map(String::as_str).collect();
+            self.modules.retain(|&(_, input)| keys.contains(input));
+        } else {
+            self.modules
+                .retain(|&(_, input)| entries.contains_key(input));
+        }
+    }
+
+    fn put(&self, kv: &dyn Kv, key: &str) -> Result<()> {
+        let bytes = zstd::encode_all(&encode(self)?[..], 3).operation("encode module index")?;
+        kv.put(key.as_bytes(), Bytes::from(bytes))
+            .map_err(store_error("publish module index"))
+    }
+}
+
+/// Publish only mapped modules. Git pins accumulate contributions from
+/// different publishers; repository packages replace the previous index.
+pub(crate) fn publish(
+    project: &Project,
+    kv: &dyn Kv,
+    scope: &str,
+    package: &Package,
+    commit: &str,
+    entries: &BTreeMap<String, Entry>,
+) -> Result<()> {
+    let path = project.modules(&package.name);
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(Error::Io {
+                operation: format!("read {}", path.display()),
+                source,
+            });
+        }
+    };
+    let mut local = Index::default();
+    let mut recorded = SortedIndex::parse(&raw, &mut local)?;
+    let key = project.modules_key(scope, package, commit)?;
+    let published = Index::read(kv, &key)?;
+    let mut remote = Index::default();
+    // Equal bytes have already passed the full local decoder. The union
+    // is identical too, but removing unmapped inputs can still change it.
+    if published.as_deref() == Some(&raw) {
+        let before = recorded.modules.len();
+        recorded.retain_mapped(entries);
+        if recorded.modules.len() == before {
+            return Ok(());
+        }
+    } else {
+        let existing = match published.as_deref() {
+            Some(bytes) => SortedIndex::parse(bytes, &mut remote)?,
+            None => SortedIndex::default(),
+        };
+        if matches!(package.source, Source::Git { .. }) && !existing.modules.is_empty() {
+            recorded.merge(&existing);
+        }
+        recorded.retain_mapped(entries);
+        if recorded.modules == existing.modules {
+            return Ok(());
+        }
+    }
+    if recorded.modules.is_empty() {
+        return Ok(());
+    }
+    recorded.put(kv, &key)
 }
 
 /// Count exact hits, but select facet inputs even for absent module keys.
@@ -1321,6 +1419,85 @@ globs = ["A.*"]
     }
 
     #[test]
+    fn publication_resolves_overrides_before_filtering_and_preserves_wire_bytes() {
+        let dir = workspace(&[]);
+        let project = Project {
+            root: dir.path().to_owned(),
+            repository: "example/demo".into(),
+            workspace: String::new(),
+            record: dir.path().to_owned(),
+            lean: Default::default(),
+        };
+        let commit = "a".repeat(40);
+        let mut package = Package {
+            name: "demo".into(),
+            source: Source::Git {
+                repository: project.repository.clone(),
+                commit: commit.clone(),
+            },
+            dir: PathBuf::new(),
+        };
+        let entries = ["old", "new", "kept"]
+            .map(|input| {
+                (
+                    input.to_owned(),
+                    Entry {
+                        output: String::new(),
+                        artifacts: BTreeMap::new(),
+                    },
+                )
+            })
+            .into();
+        let kv = covalence_kv_memory::MemoryKv::default();
+        let key = project.modules_key("t", &package, &commit).unwrap();
+        let path = project.modules(&package.name);
+        let frame = |raw: &str| zstd::encode_all(raw.as_bytes(), 3).unwrap();
+        let read = || kv.get(key.as_bytes()).unwrap().unwrap();
+        let run = |package: &Package| publish(&project, &kv, "t", package, &commit, &entries);
+        run(&package).unwrap();
+        assert!(Index::read(&kv, &key).unwrap().is_none());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = r#"{"modules":{"A":"old","B":"old","C":"kept","Z":"kept"}}"#;
+        let updated = r#"{"modules":{"A":"new","B":"missing","D":"new"}}"#;
+        for recorded in [
+            updated,
+            r#"{"modules":{"D":"new","B":"missing","A":"old","\u0041":"n\u0065w"}}"#,
+        ] {
+            kv.put(key.as_bytes(), frame(old).into()).unwrap();
+            fs::write(&path, recorded).unwrap();
+            run(&package).unwrap();
+            assert_eq!(
+                &read()[..],
+                frame(r#"{"modules":{"A":"new","C":"kept","D":"new","Z":"kept"}}"#)
+            );
+        }
+        // Identical documents can still contain a now unmapped input.
+        kv.put(key.as_bytes(), frame(updated).into()).unwrap();
+        fs::write(&path, updated).unwrap();
+        run(&package).unwrap();
+        let expected = frame(r#"{"modules":{"A":"new","D":"new"}}"#);
+        assert_eq!(&read()[..], expected);
+        package.source = Source::Repository;
+        kv.put(key.as_bytes(), frame(old).into()).unwrap();
+        run(&package).unwrap();
+        assert_eq!(&read()[..], expected);
+        fs::write(&path, r#"{"modules":{"A":"missing"}}"#).unwrap();
+        run(&package).unwrap();
+        assert_eq!(&read()[..], expected);
+
+        // Replacement must still validate the complete previous document.
+        for bad in [
+            frame(r#"{"modules":{"A":"old","Z":false}}"#),
+            frame(old)[..6].to_vec(),
+        ] {
+            kv.put(key.as_bytes(), bad.clone().into()).unwrap();
+            fs::write(&path, updated).unwrap();
+            assert!(run(&package).is_err());
+            assert_eq!(&read()[..], bad);
+        }
+    }
+
+    #[test]
     fn indexes_record_modules_whose_trace_names_a_recorded_input() {
         let dir = tempfile::tempdir().unwrap();
         let build = dir.path().join("build");
@@ -1361,11 +1538,13 @@ globs = ["A.*"]
             ["00000000000000bb"]
         );
         let kv = covalence_kv_memory::MemoryKv::default();
-        index.put(&kv, "lake/t/modules/o/r/c/demo").unwrap();
-        let read = Index::get(&kv, "lake/t/modules/o/r/c/demo")
+        let key = "lake/t/modules/o/r/c/demo";
+        SortedIndex::parse(&encode(&index).unwrap(), &mut Index::default())
             .unwrap()
+            .put(&kv, key)
             .unwrap();
+        let read: Index = json(&Index::read(&kv, key).unwrap().unwrap()).unwrap();
         assert_eq!(read.modules, index.modules);
-        assert!(Index::get(&kv, "absent").unwrap().is_none());
+        assert!(Index::read(&kv, "absent").unwrap().is_none());
     }
 }
