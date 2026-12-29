@@ -231,35 +231,54 @@ pub(crate) struct Sources {
 /// One import walk over a stable set of sources, in package order.
 pub(crate) struct Search<'s> {
     roots: &'s [(String, PathBuf)],
-    // Namespace -> first folder that might contain it. Wait for a second
-    // use before probing directories; a unique name needs no extra I/O.
-    starts: BTreeMap<String, Option<usize>>,
+    namespaces: BTreeMap<String, Namespace>,
+}
+
+// Only probe as far as the first match requires. A later module may
+// need to continue the search past all previously seen candidates.
+#[derive(Default)]
+struct Namespace {
+    checked: usize,
+    candidates: Vec<usize>,
+}
+
+impl Namespace {
+    fn candidate(&mut self, roots: &[(String, PathBuf)], name: &str, slot: usize) -> Option<usize> {
+        if let Some(&i) = self.candidates.get(slot) {
+            return Some(i);
+        }
+        // A missing A/B.lean says nothing about A/C.lean. Skip a folder
+        // only if A itself is absent. Keep even dangling symlinks.
+        while self.checked < roots.len() {
+            let i = self.checked;
+            self.checked += 1;
+            let path = roots[i].1.join(name);
+            if !path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                self.candidates.push(i);
+                return Some(i);
+            }
+        }
+        None
+    }
 }
 
 impl<'s> Search<'s> {
-    fn start(&mut self, module: &str) -> usize {
-        let Some((namespace, _)) = module.split_once('.') else {
-            return 0;
-        };
-        if self.roots.len() < 2 || namespace.is_empty() || module.contains(['/', '\\', '\0']) {
-            return 0;
+    fn namespace<'a>(&mut self, module: &'a str) -> Option<(&'a str, &mut Namespace)> {
+        let (name, _) = module.split_once('.')?;
+        if self.roots.len() < 2 || name.is_empty() || module.contains(['/', '\\', '\0']) {
+            return None;
         }
-        let Some(start) = self.starts.get_mut(namespace) else {
-            self.starts.insert(namespace.to_owned(), None);
-            return 0;
-        };
-        // A missing A/B.lean says nothing about A/C.lean. Skip a folder
-        // only if A itself is absent. Stop even at a dangling symlink.
-        *start.get_or_insert_with(|| {
-            self.roots
-                .iter()
-                .take_while(|(_, root)| {
-                    root.join(namespace)
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                })
-                .count()
-        })
+        // A unique name needs no extra I/O. Start probing directories
+        // only when a second module uses the same namespace.
+        if !self.namespaces.contains_key(name) {
+            self.namespaces
+                .insert(name.to_owned(), Namespace::default());
+            return None;
+        }
+        self.namespaces.get_mut(name).map(|entry| (name, entry))
     }
 
     /// The package and file of `module`, if a source folder holds it.
@@ -274,8 +293,14 @@ impl<'s> Search<'s> {
     pub fn lookup(&mut self, module: &str) -> Lookup<'s> {
         let relative = format!("{}.lean", module.replace('.', "/"));
         let mut miss = Lookup::Absent;
-        let start = self.start(module);
-        for (package, root) in &self.roots[start..] {
+        let roots = self.roots;
+        let mut namespace = self.namespace(module);
+        let candidates = (0..roots.len()).map_while(|slot| match &mut namespace {
+            Some((name, entry)) => entry.candidate(roots, name, slot),
+            None => Some(slot),
+        });
+        for i in candidates {
+            let (package, root) = &roots[i];
             let path = root.join(&relative);
             match path.metadata() {
                 Ok(meta) if meta.is_file() => return Lookup::Found(package, path),
@@ -326,7 +351,7 @@ impl Sources {
     pub fn search(&self) -> Search<'_> {
         Search {
             roots: &self.roots,
-            starts: BTreeMap::new(),
+            namespaces: BTreeMap::new(),
         }
     }
 
@@ -1146,6 +1171,54 @@ globs = ["A.*"]
         let mut next = sources.search();
         assert_eq!(next.find("Space.A").unwrap().0, "last");
         assert_eq!(next.find("Space.C").unwrap().0, "early");
+    }
+
+    #[test]
+    fn split_namespace_probes_only_as_far_as_needed_and_keeps_root_order() {
+        let dir = workspace(&[
+            ("first/N/A.lean", ""),
+            ("gap/Other.lean", ""),
+            ("middle/N/B.lean", ""),
+            ("last/N/A.lean", ""),
+            ("last/N/B.lean", ""),
+            ("last/N/C.lean", ""),
+        ]);
+        let sources = Sources {
+            roots: ["first", "gap", "middle", "last"]
+                .map(|name| (name.to_owned(), dir.path().join(name)))
+                .into(),
+        };
+        let mut search = sources.search();
+        assert_eq!(search.find("N.A").unwrap().0, "first");
+        assert_eq!(search.namespaces["N"].checked, 0);
+        assert_eq!(search.find("N.B").unwrap().0, "middle");
+        assert_eq!(search.namespaces["N"].checked, 3);
+        assert_eq!(search.find("N.C").unwrap().0, "last");
+        assert_eq!(search.namespaces["N"].candidates, [0, 2, 3]);
+        assert!(matches!(search.lookup("N.D"), Lookup::Absent));
+        assert_eq!(search.find("N.B").unwrap().0, "middle");
+        assert_eq!(search.find("N.A").unwrap().0, "first");
+    }
+
+    #[test]
+    fn uncertain_and_dangling_namespaces_after_a_gap_are_still_searched() {
+        let dir = workspace(&[("N/A.lean", ""), ("last/N/B.lean", "")]);
+        let root = dir.path();
+        fs::create_dir(root.join("links")).unwrap();
+        std::os::unix::fs::symlink("../missing", root.join("links/N")).unwrap();
+        let sources = Sources {
+            roots: ["", "gap", "links", "last"]
+                .map(|name| (name.to_owned(), root.join(name)))
+                .into(),
+        };
+        let mut search = sources.search();
+        assert!(search.find("N.A").is_some());
+        assert!(matches!(search.lookup("N.C"), Lookup::Absent));
+        // A dangling link is not a missing namespace. A later lookup
+        // must see errors through the link, not remember an absent root.
+        std::os::unix::fs::symlink("missing", root.join("missing")).unwrap();
+        assert!(matches!(search.lookup("N.D"), Lookup::Uncertain));
+        assert_eq!(search.find("N.B").unwrap().0, "last");
     }
 
     #[test]
