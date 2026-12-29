@@ -1058,11 +1058,13 @@ fn target_restore_fetches_only_the_target_closure_and_then_works_offline() {
 }
 
 #[test]
-fn publication_options_require_the_corresponding_write() {
+fn cache_options_require_the_corresponding_operation() {
     let fixture = Fixture::new();
     fixture.build();
     for (action, args, flag) in [
-        ("put", &[][..], "--seed-level"),
+        ("get", &[][..], "--defer-seed-up-to"),
+        ("put", &["--seed"], "--defer-seed-up-to"),
+        ("put", &[], "--seed-level"),
         ("get", &["--seed"], "--seed-level"),
         ("put", &["--outputs-only"], "--head-workers"),
         ("get", &[], "--head-workers"),
@@ -1077,6 +1079,98 @@ fn publication_options_require_the_corresponding_write() {
         assert!(log(&output).contains(flag), "{}", log(&output));
     }
     assert!(fixture.server.writes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_small_module_closure_defers_the_seed_until_a_broad_restore() {
+    let fixture = Fixture::new();
+    fixture.build();
+    fixture.publish();
+    let expected = oleans(&fixture.root);
+    fixture.reset_local();
+    let start = fixture.server.reads.lock().unwrap().len();
+    let narrow = ["--seed", "--defer-seed-up-to", "1", "--", "+Demo.A"];
+    let restored = log(&checked(fixture.cli("get").args(narrow)));
+    assert!(restored.contains("deferring seed"), "{restored}");
+    assert!(!restored.contains("Built Demo"), "{restored}");
+    let reads = fixture.server.reads.lock().unwrap()[start..].to_vec();
+    assert!(reads.iter().any(|key| key.contains("/cas/sha2-256/")));
+    assert!(!reads.iter().any(|key| key.ends_with(".tar.zst")));
+    assert_restored(&fixture, &expected[..3]);
+    assert!(
+        !fixture
+            .root
+            .join(".lake/build/lib/lean/Demo/B.trace")
+            .exists()
+    );
+    // Even a caller without the option can still seed this host once.
+    let broad = log(&checked(fixture.cli("get").args(["--seed", "--", "Demo"])));
+    assert!(broad.contains("Lake cache: seeded"), "{broad}");
+    assert!(!broad.contains("Built Demo"), "{broad}");
+    assert_restored(&fixture, &expected);
+    let warm = log(&checked(fixture.cli("get").args(narrow)));
+    assert!(!warm.contains("Lake cache: seeded"), "{warm}");
+    assert!(!warm.contains("deferring seed"), "{warm}");
+}
+
+#[test]
+fn deferring_the_seed_still_checks_the_proof_and_the_size_limit() {
+    let fixture = Fixture::new();
+    fixture.build();
+    fixture.publish();
+    fixture.reset_local();
+    let options = ["--seed", "--defer-seed-up-to", "1", "--"];
+    let broad = log(&checked(fixture.cli("get").args(options).arg("+Demo")));
+    assert!(broad.contains("Lake cache: seeded"), "{broad}");
+    fixture.reset_local();
+    fs::write(
+        fixture.root.join("Demo/A.lean"),
+        "module\npublic theorem bad : False := True.intro\n",
+    )
+    .unwrap();
+    let bad = fixture
+        .cli("get")
+        .args(options)
+        .arg("+Demo.A")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let text = log(&bad);
+    assert!(
+        text.contains("deferring seed") && text.contains("False"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_deferred_seed_never_masks_a_corrupt_artifact() {
+    let fixture = Fixture::new();
+    fixture.build();
+    fixture.publish();
+    let trace: Value = serde_json::from_slice(
+        &fs::read(fixture.root.join(".lake/build/lib/lean/Demo/A.trace")).unwrap(),
+    )
+    .unwrap();
+    let name = trace["outputs"]["i"].as_str().unwrap();
+    let object = fixture.pool_object(&fixture.cache.join("artifacts").join(name));
+    let mut bytes = zstd::decode_all(fs::read(&object).unwrap().as_slice()).unwrap();
+    bytes[0] ^= 1;
+    fs::write(object, zstd::encode_all(bytes.as_slice(), 1).unwrap()).unwrap();
+    fixture.reset_local();
+    let args = ["--seed", "--defer-seed-up-to", "1", "--", "+Demo.A"];
+    let output = fixture.cli("get").args(args).output().unwrap();
+    assert!(!output.status.success(), "{}", log(&output));
+    assert!(log(&output).contains("deferring seed"), "{}", log(&output));
+    assert!(!fixture.cache.join("artifacts").join(name).exists());
+    // No matching revision: the original seed is still usable, not a
+    // substitute for validating the corrupt object in the request above.
+    let shallow = log(&checked(
+        fixture
+            .cli("get")
+            .env("COVALENCE_LAKE_COMMITS", "1".repeat(40))
+            .args(args),
+    ));
+    assert!(shallow.contains("Lake cache: seeded"), "{shallow}");
 }
 
 #[test]

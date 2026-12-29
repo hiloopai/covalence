@@ -295,7 +295,22 @@ so a later shallow checkout need not seed again. This hint is not a map.
 A host upgraded with only a package map may take one extra seed on the
 first such checkout.
 
-The seed downloads while the Git dependencies check out and the upstream
+On a cold host that also runs small checks, `get --seed --defer-seed-up-to 5000
+-- +Demo.A` can postpone the seed. The limit counts workspace modules across
+packages, not files, bytes or toolchain imports. Only explicit `+Module`
+targets qualify. There must be a matching revision map, no upstream snapshots
+in the seed and an exact module index hit for each module found in the source
+walk, including the targets. Otherwise the usual seed policy applies.
+
+Deferral uses the same prefetch as an unseeded targeted restore. It installs
+full mappings and lets Lake check inputs, fetch missed artifacts and build
+changed sources as usual. The import walk is a prediction, not a build check.
+The host leaves both seed guards cold: another narrow restore may reinstall
+the root map, but a later broad one can still take the seed. Choosing a limit
+trades bulk writes for individual artifact requests and can delay the start
+of a seed download until after dependency checkout and the import walk.
+
+By default the seed downloads while the Git dependencies check out and the upstream
 snapshots install. The client prefers the restored commit's seed,
 else the nearest seeded commit it searched, else the newest seed, since the
 slots turn over with every publish and an older checkout rarely has a seeded

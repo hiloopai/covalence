@@ -144,6 +144,8 @@ pub(crate) struct Session {
     published: Option<Arc<LargeIndex>>,
     /// Whether a Lake run has loaded the workspace alone.
     configured: bool,
+    /// Do not let a narrow prefetch suppress the next cold seed.
+    deferred_seed: bool,
 }
 
 impl Session {
@@ -172,6 +174,7 @@ impl Session {
             index: SessionIndex::default(),
             published: None,
             configured: false,
+            deferred_seed: false,
         };
         session.save_index(false)?;
         Ok(session)
@@ -379,7 +382,13 @@ impl Session {
         } else {
             &[Installed::Mappings, Installed::Artifacts]
         };
-        for (package, _, root) in installs {
+        for (package, root_package, root) in installs {
+            // The installed root doubles as the host's seed guard. Still
+            // install every mapping, but leave that guard cold until a
+            // normal restore, including one by an older client.
+            if self.deferred_seed && *root_package {
+                continue;
+            }
             for level in levels {
                 self.local
                     .set_installed(*level, &self.scope, &package.name, *root)?;
@@ -433,6 +442,7 @@ pub(crate) fn restore(
     kv: &Arc<dyn Kv>,
     targets: &[String],
     seed: bool,
+    defer_seed_up_to: Option<usize>,
     started: Instant,
 ) -> Result<snapshot::Report> {
     let packages = project.packages()?;
@@ -465,10 +475,18 @@ pub(crate) fn restore(
             None => false,
         };
         let mut mirrors = Some(mirrors);
-        if present && let Some(checking) = mirrors.take() {
-            checking
-                .join()
-                .unwrap_or(Err(crate::error::Error::Worker))?;
+        let mut checked_out = None;
+        let mut checkout = || -> Result<()> {
+            if let Some(checking) = mirrors.take() {
+                checking
+                    .join()
+                    .unwrap_or(Err(crate::error::Error::Worker))?;
+                checked_out = Some(started.elapsed());
+            }
+            Ok(())
+        };
+        if present {
+            checkout()?;
         }
         if present
             && let Some(manifest) = &manifest
@@ -502,7 +520,7 @@ pub(crate) fn restore(
         } else {
             None
         };
-        let remote = if seeding_lock.is_some() {
+        let mut remote = if seeding_lock.is_some() {
             let commit = nearest.as_ref().map(|(commit, _)| commit.as_str());
             match seed::find(&**kv, scope, &namespace, commit, &commits) {
                 // A pool that serves outputs alone need not serve seed metadata.
@@ -515,6 +533,27 @@ pub(crate) fn restore(
         } else {
             None
         };
+        // Only an opt-in cold candidate needs sources before starting the
+        // download. Reuse the normal prefetch plan, even above the limit.
+        let mut planned = None;
+        let mut deferred_seed = false;
+        if let (Some(limit), Some((commit, _)), Some(candidate)) =
+            (defer_seed_up_to, &nearest, &remote)
+            && candidate.upstream.is_empty()
+            && lazy
+            && targets.iter().all(|t| t.starts_with('+'))
+        {
+            checkout()?;
+            let plan = modules::prefetch(project, &**kv, scope, &packages, Some(commit), targets)?;
+            if plan.can_defer_seed(targets, limit) {
+                println!(
+                    "Lake cache: deferring seed for at most {limit} indexed workspace modules"
+                );
+                deferred_seed = true;
+                remote = None;
+            }
+            planned = Some(plan);
+        }
         let covered = remote
             .as_ref()
             .map(|remote| remote.upstream.clone())
@@ -523,13 +562,10 @@ pub(crate) fn restore(
             let (cache, scope) = (&cache, scope.to_owned());
             threads.spawn(move || remote.fetch(&**kv, &scope, &namespace, cache, offline))
         });
-        if let Some(checking) = mirrors {
-            checking
-                .join()
-                .unwrap_or(Err(crate::error::Error::Worker))?;
-        }
-        let checked_out = started.elapsed();
+        checkout()?;
+        let checked_out = checked_out.expect("joined Git checkout");
         let mut session = Session::new(project, kv, scope, local)?;
+        session.deferred_seed = deferred_seed;
         println!(
             "Lake cache: started in {:.1} s: toolchain at {:.1} s, published build at {:.1} s, Git dependencies at {:.1} s",
             started.elapsed().as_secs_f64(),
@@ -549,7 +585,7 @@ pub(crate) fn restore(
         let current = nearest
             .as_ref()
             .is_some_and(|(_, root)| installed == Some(*root));
-        let prefetching = (lazy && !current).then(|| {
+        let prefetching = (lazy && !current && planned.is_none()).then(|| {
             let commit = nearest.as_ref().map(|(commit, _)| commit.clone());
             let (packages, scope) = (&packages, scope.to_owned());
             threads.spawn(move || {
@@ -621,13 +657,13 @@ pub(crate) fn restore(
             Some(prefetching) => prefetching
                 .join()
                 .unwrap_or(Err(crate::error::Error::Worker))?,
-            None => modules::Prefetch::default(),
+            None => planned.unwrap_or_default(),
         };
         session.install(project, &installs, lazy, &seeded, &prefetch.inputs)?;
         // A later shallow checkout of this workspace shouldn't take a
         // full seed again. The marker never serves as a diff base.
         let mapped_root = installs.iter().any(|(_, root_package, _)| *root_package);
-        if (took_seed || mapped_root) && !marker.is_file() {
+        if !deferred_seed && (took_seed || mapped_root) && !marker.is_file() {
             mark_warm(&marker)?;
         }
         drop(seeding_lock);

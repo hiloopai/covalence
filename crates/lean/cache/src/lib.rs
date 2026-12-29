@@ -66,6 +66,10 @@ struct Cli {
     /// this build's seed for such hosts.
     #[arg(long)]
     seed: bool,
+    /// With `get --seed`, defer the seed for explicit +Module targets whose
+    /// indexed workspace import closure contains at most N modules.
+    #[arg(long, value_name = "N")]
+    defer_seed_up_to: Option<std::num::NonZeroUsize>,
     /// With `put --seed`, Zstandard level for new seed chunks (default: 6).
     /// Negative levels favor speed; 0 uses Zstandard's default.
     #[arg(
@@ -123,6 +127,9 @@ fn execute(cli: Cli) -> Result<()> {
     let publish_options = cli.publish_options()?;
     if cli.json.is_some() && !matches!(cli.action, Action::Put | Action::Get) {
         return Err(invalid("--json applies to put and get"));
+    }
+    if cli.defer_seed_up_to.is_some() && !(cli.seed && matches!(cli.action, Action::Get)) {
+        return Err(invalid("--defer-seed-up-to applies to get --seed"));
     }
     let mut snapshot = snapshot::Report::Skipped;
     let started = std::time::Instant::now();
@@ -252,7 +259,14 @@ fn execute(cli: Cli) -> Result<()> {
             Action::Get => {
                 project.forget_receipt()?;
                 let fetches = outputs::start(&project)?;
-                snapshot = restore::restore(&project, &store()?, &cli.targets, cli.seed, started)?;
+                snapshot = restore::restore(
+                    &project,
+                    &store()?,
+                    &cli.targets,
+                    cli.seed,
+                    cli.defer_seed_up_to.map(usize::from),
+                    started,
+                )?;
                 fetches.report()?;
                 drop(in_use);
                 gc::after_restore(&cache)

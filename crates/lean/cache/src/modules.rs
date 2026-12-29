@@ -854,6 +854,24 @@ fn select(raw: &[u8], modules: &BTreeSet<String>) -> Result<(usize, BTreeSet<Str
 pub(crate) struct Prefetch {
     pub closure: BTreeMap<String, BTreeSet<String>>,
     pub inputs: BTreeMap<String, BTreeSet<String>>,
+    indexed: usize,
+}
+
+impl Prefetch {
+    /// Only explicit modules: a library, executable or facet can build much
+    /// more than the imports visible from its namesake source file.
+    pub fn can_defer_seed(&self, targets: &[String], limit: usize) -> bool {
+        self.indexed > 0
+            && self.indexed <= limit
+            && self.indexed == self.closure.values().map(BTreeSet::len).sum::<usize>()
+            && !targets.is_empty()
+            && targets.iter().all(|target| {
+                target.strip_prefix('+').is_some_and(|name| {
+                    !name.contains([':', '+', '/', '\\'])
+                        && self.closure.values().any(|modules| modules.contains(name))
+                })
+            })
+    }
 }
 
 /// The inputs to place before a targeted build, by package: each module of
@@ -901,7 +919,11 @@ pub(crate) fn prefetch(
         }
     }
     println!("Lake cache: prefetching {found} of the {total} workspace modules the targets import");
-    Ok(Prefetch { closure, inputs })
+    Ok(Prefetch {
+        closure,
+        inputs,
+        indexed: found,
+    })
 }
 
 /// The mapping a replay of Git dependency `package` would record, when the
@@ -989,6 +1011,26 @@ pub(crate) fn setting(section: &str, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferral_counts_imports_across_packages_and_requires_every_target() {
+        let mut plan = Prefetch {
+            closure: BTreeMap::from([
+                ("root".into(), BTreeSet::from(["A".into()])),
+                ("dep".into(), BTreeSet::from(["B".into()])),
+            ]),
+            indexed: 2,
+            ..Default::default()
+        };
+        let targets = ["+A".into()];
+        assert!(plan.can_defer_seed(&targets, 2));
+        assert!(!plan.can_defer_seed(&targets, 1));
+        for other in ["A", "+A:olean", "+Missing", "--wfail", "++A"] {
+            assert!(!plan.can_defer_seed(&["+A".into(), other.into()], 2));
+        }
+        plan.indexed = 1;
+        assert!(!plan.can_defer_seed(&targets, 2));
+    }
 
     #[test]
     fn prefetch_selection_matches_exact_and_facet_lookups() {
