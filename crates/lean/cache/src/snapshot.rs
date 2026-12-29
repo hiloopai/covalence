@@ -455,20 +455,38 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             .collect::<Vec<_>>();
         remaining.sort_unstable();
         remaining.dedup();
-        let mut placements = packs::restore(self, store.as_ref(), &artifacts, &remaining)?;
-        // Sparse selections, warm files, concurrent winners and failed packs
-        // all use the v1 path, including verification of existing files.
-        remaining.retain(|name| !placements.contains_key(name));
+        let missing = remaining
+            .iter()
+            .filter(|name| !artifacts.join(name).exists())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut placements = packs::restore(self, store.as_ref(), &artifacts, &missing)?;
         let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
-        let fetched = storage::parallel_with(workers, &remaining, |_, &name| {
+        // A warm batch can otherwise put 128 network workers on tiny
+        // local reads in one directory. Check these in name order instead.
+        // Presence is only a scheduling hint: materialize still verifies
+        // every hit and handles a file that appeared or disappeared.
+        let mut pending = Vec::new();
+        for name in remaining {
+            if placements.contains_key(name) {
+                continue;
+            }
             let artifact = self
                 .artifacts
                 .get(name)
                 .ok_or_else(|| invalid("unknown snapshot artifact"))?;
+            if artifact.bytes <= 64 * 1024 && !missing.contains(name) {
+                placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
+            } else {
+                pending.push((name, artifact));
+            }
+        }
+        drop(missing);
+        let fetched = storage::parallel_with(workers, &pending, |_, &(name, artifact)| {
             materialize(&staging, &artifacts, name, artifact)
         })?;
-        placements.extend(remaining.into_iter().zip(fetched));
+        placements.extend(pending.into_iter().map(|(name, _)| name).zip(fetched));
         let downloaded = placements
             .values()
             .filter(|p| **p == Placement::Downloaded)

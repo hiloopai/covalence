@@ -429,10 +429,13 @@ its artifact table, without another index or pointer:
    `put` re-reads and checks the local bytes for missing packs and never
    replaces an existing pack. Pack publication failures warn but do not
    prevent publishing the snapshot.
-3. `get` tries a pack only for at least two missing selected files covering
-   at least half its uncompressed bytes. It checks the frame, length and
-   every member's SHA-256 CID and Lake hash before placing any of them.
-   Only selected files are installed. Up to 16 packs are read at once.
+3. `get` tries a pack only for at least two missing selected files. The
+   uncompressed pack may be up to twice their total size plus 1 KiB per
+   individual request saved, but never more than three times their size.
+   This favors one read over hundreds of small reads on a partially warm
+   host. `get` checks the frame, length and every member's SHA-256 CID and
+   Lake hash before placing any of them. Up to 16 packs are read at once;
+   one pack at a time installs its missing selected files in the directory.
 
 New roots and packs use Zstandard level 6 to trade some publication CPU for
 smaller objects. The level does not affect the keys. Existing objects stay

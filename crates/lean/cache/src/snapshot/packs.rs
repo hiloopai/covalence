@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::Read,
     path::Path,
+    sync::Mutex,
 };
 
 use covalence_cas_fs::materialize::Folder;
@@ -55,7 +56,13 @@ impl Size {
     }
 
     pub(super) fn worthwhile(&self, total: u64) -> bool {
-        self.files >= 2 && self.bytes * 2 >= total
+        // A byte-only threshold sends hundreds of individual GETs when
+        // small files fall just short of half a pack. Add 1 KiB per GET
+        // saved to the usual 2x byte budget, capped at 3x total.
+        // Keep this monotone in both file count and needed bytes: the
+        // streaming reader first tests a superset of the missing files.
+        let saved = self.files.saturating_sub(1) as u64;
+        saved > 0 && total <= 2 * self.bytes + self.bytes.min(saved * 1024)
     }
 }
 
@@ -176,13 +183,8 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
     snapshot: &'a Selection<S>,
     kv: &dyn Kv,
     dir: &Path,
-    selected: &[&str],
+    missing: &BTreeSet<&str>,
 ) -> Result<BTreeMap<&'a str, Placement>> {
-    let missing = selected
-        .iter()
-        .filter(|name| !dir.join(name).exists())
-        .copied()
-        .collect::<BTreeSet<_>>();
     if missing.len() < 2 {
         return Ok(BTreeMap::new());
     }
@@ -191,11 +193,15 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
         .iter()
         .flat_map(|range| plan(&snapshot.artifacts.entries()[range.clone()]))
         .collect::<Vec<_>>();
-    packs.retain(|pack| pack.worthwhile(&missing));
+    packs.retain(|pack| pack.worthwhile(missing));
     if packs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let folder = Folder::open(dir).operation("open snapshot artifacts")?;
+    // Keep reads, decoding and verification parallel. Commit one verified
+    // pack at a time: racing thousands of tiny creates in the same flat
+    // directory contends on its metadata. Each worker holds at most one
+    // decoded pack while waiting, with no additional queue.
+    let folder = Mutex::new(Folder::open(dir).operation("open snapshot artifacts")?);
     let placed = storage::parallel(&packs, |_, pack| {
         let key = pack.key(&snapshot.scope)?;
         let mut placed = Vec::new();
@@ -204,6 +210,7 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
             let Some(raw) = pack.fetch(kv, &key) else {
                 return Ok(None);
             };
+            let folder = folder.lock().map_err(|_| Error::Worker)?;
             for (name, _, bytes) in pack.slices(&raw) {
                 if !missing.contains(name) {
                     continue;
@@ -268,6 +275,79 @@ mod tests {
         assert!(!packs[1].worthwhile(&names[..2].iter().copied().collect()));
         assert!(packs[1].worthwhile(&names[..MAX_FILES / 2].iter().copied().collect()));
         assert!(!packs[0].worthwhile(&BTreeSet::from([packs[0].files[0].0])));
+    }
+
+    #[test]
+    fn small_file_savings_are_bounded_by_both_bytes_and_requests() {
+        let mut needed = Size::default();
+        assert!(!needed.worthwhile(0));
+        needed.push(0);
+        assert!(!needed.worthwhile(0));
+        needed.push(0);
+        assert!(needed.worthwhile(0));
+        assert!(!needed.worthwhile(1));
+
+        // Even a full pack of tiny members cannot justify more than 3x.
+        let tiny = Size {
+            files: 200,
+            bytes: 400,
+        };
+        assert!(tiny.worthwhile(1200));
+        assert!(!tiny.worthwhile(1201));
+
+        // With fewer requests to save, the per-request budget binds first.
+        let mut larger = Size {
+            files: 2,
+            bytes: 4096,
+        };
+        assert!(larger.worthwhile(8192 + 1024));
+        assert!(!larger.worthwhile(8192 + 1025));
+        larger.push(0);
+        assert!(larger.worthwhile(8192 + 1025));
+    }
+
+    #[test]
+    fn partial_pack_checks_unrequested_members_and_leaves_race_winners_for_verification() {
+        let kv = MemoryKv::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = (0..5u8).map(|i| (artifact(&[i]), i)).collect::<Vec<_>>();
+        files.sort_by(|((a, _), _), ((b, _), _)| a.cmp(b));
+        let (entries, mut raw): (Vec<_>, Vec<_>) = files.into_iter().unzip();
+        let snapshot = Selection {
+            scope: "a/b".into(),
+            records: BTreeMap::new(),
+            pack_ranges: std::iter::once(0..entries.len()).collect(),
+            artifacts: crate::snapshot::flat::FlatMap(entries.into()),
+        };
+        let packs = plan(snapshot.artifacts.entries());
+        let pack = &packs[0];
+        let key = pack.key(&snapshot.scope).unwrap();
+        let first = pack.files[0].0;
+        let second = pack.files[1].0;
+        let missing = BTreeSet::from([first, second]);
+        let place = || restore(&snapshot, &kv, dir.path(), &missing).unwrap();
+        let store = |bytes: &[u8]| {
+            kv.put(
+                key.as_bytes(),
+                zstd::bulk::compress(bytes, 1).unwrap().into(),
+            )
+            .unwrap();
+        };
+        // Two of five bytes qualify. A bad *unrequested* byte must still
+        // force both missing members through individual verification.
+        raw[4] ^= 1;
+        store(&raw);
+        assert!(place().is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        raw[4] ^= 1;
+        store(&raw);
+        fs::write(dir.path().join(second), b"raced").unwrap();
+        let placed = place();
+        assert_eq!(placed.len(), 1);
+        assert!(placed[first] == Placement::Downloaded);
+        assert_eq!(fs::read(dir.path().join(first)).unwrap(), [raw[0]]);
+        assert_eq!(fs::read(dir.path().join(second)).unwrap(), b"raced");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
