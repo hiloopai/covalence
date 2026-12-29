@@ -14,10 +14,93 @@ use covalence_cas_fs::{
     host::{Limits, export_snapshot, import_snapshot},
 };
 use covalence_cas_memory::MemoryCas;
-use covalence_cas_trait::{Cas, Get, Put};
+use covalence_cas_trait::{Cas, Error as CasError, Get, Put};
 use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, HashFn};
 use covalence_lib_dasl::Value;
 use covalence_lib_data::Bytes;
+
+#[test]
+fn import_checks_batch_receipts_before_the_root_and_reads_back_after_it() {
+    struct Store {
+        cas: MemoryCas,
+        change: fn(&mut Vec<Cid>),
+        files: Cell<usize>,
+        root_written: Cell<bool>,
+    }
+
+    impl Put for Store {
+        fn put(&self, bytes: Bytes) -> Result<Cid, CasError> {
+            assert_eq!(self.files.get(), 66);
+            self.root_written.set(true);
+            self.cas.put(bytes)
+        }
+
+        fn put_many(&self, blocks: Vec<Bytes>) -> Result<Vec<Cid>, CasError> {
+            assert!(!self.root_written.get());
+            assert!((2..=32).contains(&blocks.len()));
+            self.files.set(self.files.get() + blocks.len());
+            let mut keys = self.cas.put_many(blocks)?;
+            if self.files.get() == 66 {
+                (self.change)(&mut keys);
+            }
+            Ok(keys)
+        }
+    }
+
+    impl Get for Store {
+        fn get_unchecked(&self, key: &Cid) -> Result<Option<Bytes>, CasError> {
+            assert!(self.root_written.get());
+            // Corrupt an early file on readback, after all batches succeeded.
+            if *key == Blake3::of(&[0]).into() {
+                return Ok(Some(vec![1].into()));
+            }
+            self.cas.get_unchecked(key)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().canonicalize().unwrap();
+    for i in 0..66_u8 {
+        fs::write(source.join(format!("{i:02}")), [i]).unwrap();
+    }
+    fs::write(source.join("repeat"), [0]).unwrap();
+    let reject = |change, root_written| {
+        let store = Store {
+            cas: MemoryCas::default(),
+            change,
+            files: Cell::new(0),
+            root_written: Cell::new(false),
+        };
+        let err = import_snapshot(&store, &source, &[], Limits::default()).unwrap_err();
+        assert_eq!(store.root_written.get(), root_written);
+        err
+    };
+    for err in [
+        reject(|keys| keys.truncate(1), false),
+        reject(|keys| keys.push(keys[0]), false),
+    ] {
+        assert!(matches!(
+            err,
+            Error::Cas {
+                source: CasError::Mismatch
+            }
+        ));
+    }
+    assert!(matches!(
+        reject(|keys| keys.swap(0, 1), false),
+        Error::Rekeyed { .. }
+    ));
+    assert!(matches!(
+        reject(|keys| keys[1] = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, &[65]).into(), false),
+        Error::Rekeyed { cid, .. } if cid == Blake3::of(&[65]).into()
+    ));
+    assert!(matches!(
+        reject(|_| {}, true),
+        Error::Cas {
+            source: CasError::Check { .. }
+        }
+    ));
+}
 
 #[test]
 fn export_shares_verified_bytes_but_not_limits_or_later_reads() {

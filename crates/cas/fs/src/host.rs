@@ -26,6 +26,10 @@ use crate::{
 const MAX_DEPTH: usize = 64;
 const MAX_NAME: usize = 255;
 
+// Bound pending file data to 2 MiB. Larger files keep the prehashed put_fact path.
+const BATCH_FILES: usize = 32;
+const BATCH_FILE_BYTES: usize = 64 << 10;
+
 /// Inclusive bounds on the expanded snapshot, counting repeated content per path.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -134,6 +138,7 @@ fn open_dir(path: &Path) -> Result<File, Error> {
 /// a directory skips its subtree. Only regular, singly linked files and
 /// directories are accepted. Keep the source unchanged throughout the scan.
 ///
+/// Small files may be written together with [`Put::put_many`].
 /// Checks every write receipt and reads back all distinct blocks after the
 /// last write. Failure can leave blocks in the store.
 pub fn import_snapshot(
@@ -157,10 +162,11 @@ pub fn import_snapshot(
         cas,
         exclude: exclude.iter().map(|s| s.as_bytes()).collect(),
         remaining: limits,
-        written: BTreeSet::new(),
+        seen: BTreeSet::new(),
+        pending: Vec::new(),
     };
     let root = scan.directory(&open_dir(source)?, Path::new(""), 0)?;
-    for cid in scan.written {
+    for cid in scan.seen {
         ensure!(
             cas.get_fact(&cid.into())?.is_some(),
             MissingAfterWriteSnafu { cid }
@@ -173,20 +179,53 @@ struct Scan<'a, C: ?Sized> {
     cas: &'a C,
     exclude: HashSet<&'a [u8]>,
     remaining: Limits,
-    written: BTreeSet<Cid<Bdasl>>,
+    seen: BTreeSet<Cid<Bdasl>>,
+    pending: Vec<Fact<Cid<Bdasl>>>,
 }
 
 impl<C: Put + ?Sized> Scan<'_, C> {
     fn store(&mut self, fact: Fact<Cid<Bdasl>>) -> Result<Cid<Bdasl>, Error> {
         let cid = *fact.claim();
         let raw = cid.with_codec(Codec::Raw);
-        if self.written.insert(raw) {
-            let key = self
-                .cas
-                .put_fact(fact.with_codec(Codec::Raw.code())?.widen())?;
-            ensure!(key == raw.into(), RekeyedSnafu { cid: raw, key });
+        if !self.seen.insert(raw) {
+            return Ok(cid);
+        }
+        if cid.codec() == Codec::Raw.code() && fact.bytes().len() <= BATCH_FILE_BYTES {
+            self.pending.push(fact);
+            if self.pending.len() == BATCH_FILES {
+                self.flush()?;
+            }
+        } else {
+            self.flush()?;
+            self.put_one(fact.with_codec(Codec::Raw.code())?)?;
         }
         Ok(cid)
+    }
+
+    fn put_one(&self, fact: Fact<Cid<Bdasl>>) -> Result<(), Error> {
+        let cid = *fact.claim();
+        let key = self.cas.put_fact(fact.widen())?;
+        ensure!(key == cid.into(), RekeyedSnafu { cid, key });
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        if self.pending.len() < 2 {
+            if let Some(fact) = self.pending.pop() {
+                self.put_one(fact)?;
+            }
+            return Ok(());
+        }
+        let blocks = self.pending.iter().map(|f| f.bytes().clone()).collect();
+        let keys = self.cas.put_many(blocks)?;
+        if keys.len() != self.pending.len() {
+            return Err(covalence_cas_trait::Error::Mismatch.into());
+        }
+        for (fact, key) in self.pending.drain(..).zip(keys) {
+            let cid = *fact.claim();
+            ensure!(key == cid.into(), RekeyedSnafu { cid, key });
+        }
+        Ok(())
     }
 
     fn directory(&mut self, dir: &File, path: &Path, depth: usize) -> Result<Cid<Bdasl>, Error> {
@@ -225,11 +264,16 @@ impl<C: Put + ?Sized> Scan<'_, C> {
                 return Err(invalid(&relative, "source changed during import"));
             }
             let cid = match kind {
-                EntryKind::Directory => self.directory(&file, &relative, depth + 1)?,
+                EntryKind::Directory => {
+                    self.flush()?;
+                    self.directory(&file, &relative, depth + 1)?
+                }
                 EntryKind::Leaf => self.file(&file, &relative)?,
             };
             entries.push(Entry { name, kind, cid });
         }
+        // Finish and check every child write before checking and storing its parent.
+        self.flush()?;
         check_unchanged(dir, &before, path)?;
         self.store(Directory::new(LeafMode::Bytes, entries)?.block()?)
     }
