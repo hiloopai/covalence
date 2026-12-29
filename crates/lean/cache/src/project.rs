@@ -417,25 +417,28 @@ impl Project {
         let (version, leantar) = match self.lean.predicted()? {
             Some(predicted) => predicted,
             None => {
-                // Elan selects the toolchain from the project's cwd. An empty
-                // Lake directory avoids loading the entire workspace just to
-                // read its version.
-                let empty = tempfile::tempdir().operation("create toolchain query directory")?;
-                let version = output(
-                    "Lean",
-                    self.lake()?
-                        .arg("--dir")
-                        .arg(empty.path())
-                        .args(["env", "lean", "--version"]),
-                )?;
-                let sysroot = output(
-                    "Lean",
-                    self.lake()?.arg("--dir").arg(empty.path()).args([
-                        "env",
-                        "lean",
-                        "--print-prefix",
-                    ]),
-                )?;
+                // Elan selects the toolchain from the project's cwd. Give each
+                // probe its own empty Lake directory, not the workspace.
+                let query = |flag: &str| {
+                    let empty =
+                        tempfile::tempdir().operation("create toolchain query directory")?;
+                    output(
+                        "Lean",
+                        self.lake()?
+                            .arg("--dir")
+                            .arg(empty.path())
+                            .args(["env", "lean", flag]),
+                    )
+                };
+                // Neither probe needs the other's output. Join both even on
+                // failure and keep reporting a version error first.
+                let (version, sysroot) = std::thread::scope(|threads| {
+                    let prefix = threads.spawn(|| query("--print-prefix"));
+                    let version = query("--version");
+                    (version, prefix.join().unwrap_or(Err(Error::Worker)))
+                });
+                let version = version?;
+                let sysroot = sysroot?;
                 let leantar = Path::new(&sysroot)
                     .join("bin/leantar")
                     .with_extension(env::consts::EXE_EXTENSION);
