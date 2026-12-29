@@ -14,7 +14,8 @@
 //! entry, so Lake fetches or builds it as before.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -166,6 +167,11 @@ fn uncommented<'a>(line: &'a str, depth: &mut usize, scratch: &'a mut String) ->
 /// The modules a Lean file imports, from its header.
 pub(crate) fn imports(source: &str) -> Vec<String> {
     let mut modules = Vec::new();
+    for_each_import(source, |name| modules.push(name.into_owned()));
+    modules
+}
+
+fn for_each_import(source: &str, mut visit: impl FnMut(Cow<'_, str>)) {
     let mut depth = 0;
     let mut scratch = String::new();
     for line in source.lines() {
@@ -181,13 +187,31 @@ pub(crate) fn imports(source: &str) -> Vec<String> {
         if words.next() != Some("import") {
             break;
         }
-        modules.extend(
-            words
-                .filter(|word| *word != "all")
-                .map(|word| word.replace(['«', '»'], "")),
-        );
+        for word in words.filter(|word| *word != "all") {
+            if word.contains(['«', '»']) {
+                visit(Cow::Owned(word.replace(['«', '»'], "")));
+            } else {
+                visit(Cow::Borrowed(word));
+            }
+        }
     }
-    modules
+}
+
+// Mark a name on enqueue, not on dequeue. The first occurrence still sets
+// the search order, but a shared import needs no further queue entries.
+#[derive(Default)]
+struct Pending {
+    seen: HashSet<String>,
+    queue: VecDeque<String>,
+}
+
+impl Pending {
+    fn add(&mut self, name: Cow<'_, str>) {
+        if !self.seen.contains(name.as_ref()) {
+            self.seen.insert(name.to_string());
+            self.queue.push_back(name.into_owned());
+        }
+    }
 }
 
 /// The result of looking for a module in source folder order.
@@ -327,7 +351,7 @@ impl Sources {
             }
         };
         let mut search = self.search();
-        let mut queue = VecDeque::new();
+        let mut pending = Pending::default();
         for target in targets.iter().filter(|target| !target.starts_with('-')) {
             let target = target
                 .trim_start_matches('+')
@@ -335,29 +359,30 @@ impl Sources {
                 .next()
                 .unwrap_or_default();
             if search.find(target).is_some() {
-                queue.push_back(target.to_owned());
+                pending.add(Cow::Borrowed(target));
             } else {
-                queue.extend(self.target_modules(&config, root, target));
+                for name in self.target_modules(&config, root, target) {
+                    pending.add(Cow::Owned(name));
+                }
             }
         }
-        let mut seen = BTreeSet::new();
-        let mut closure: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        while let Some(module) = queue.pop_front() {
-            if !seen.insert(module.clone()) {
-                continue;
-            }
+        let mut closure: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        while let Some(module) = pending.queue.pop_front() {
             // Lean's own modules come with the toolchain.
             let Some((package, path)) = search.find(&module) else {
                 continue;
             };
-            let source = fs::read_to_string(&path).operation(format!("read {}", path.display()))?;
-            closure
-                .entry(package.to_owned())
-                .or_default()
-                .insert(module);
-            queue.extend(imports(&source));
+            let source = fs::read_to_string(&path).map_err(|source| Error::Io {
+                operation: format!("read {}", path.display()),
+                source,
+            })?;
+            closure.entry(package).or_default().insert(module);
+            for_each_import(&source, |name| pending.add(name));
         }
-        Ok(closure)
+        Ok(closure
+            .into_iter()
+            .map(|(name, modules)| (name.to_owned(), modules))
+            .collect())
     }
 
     /// The modules of library or executable `name` in a `lakefile.toml`:
@@ -1009,6 +1034,34 @@ globs = ["A.*"]
             assert!(matches!(search.lookup(module), Lookup::Uncertain));
         }
         assert_eq!(search.find("Loop.C").unwrap().0, "last");
+    }
+
+    #[test]
+    fn shared_imports_keep_the_first_breadth_first_read_error() {
+        let dir = workspace(&[
+            ("Root.lean", "import B A B\n"),
+            ("B.lean", "import Root «Shared» Shared\n"),
+            ("A.lean", "import Earlier Shared\n"),
+            ("Shared.lean", "import B\n"),
+            ("Earlier.lean", ""),
+        ]);
+        let root = dir.path();
+        let sources = Sources {
+            roots: vec![("demo".to_owned(), root.to_owned())],
+        };
+        let walk = || sources.closure(root, &["+Root".into(), "Root:olean".into()]);
+        assert_eq!(walk().unwrap()["demo"].len(), 5);
+        // Even a byte after the header must abort the walk. A follows B
+        // but precedes either of their imports, regardless of sort order.
+        for name in ["Earlier", "Shared", "A"] {
+            let path = root.join(format!("{name}.lean"));
+            fs::write(&path, b"def x := 1\n\xff").unwrap();
+            let Error::Io { operation, source } = walk().unwrap_err() else {
+                panic!("expected source read error");
+            };
+            assert_eq!(operation, format!("read {}", path.display()));
+            assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
