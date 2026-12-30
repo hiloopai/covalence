@@ -1160,14 +1160,36 @@ fn serve(
     Ok(placed)
 }
 
+// Snapshot restores usually create both directories before the first output.
+// Try the actual create first, saving a mkdir and a stat per existing parent.
+// Retry only the open, never a write or a no-clobber commit.
+fn create_in<T>(
+    parent: &Path,
+    mkdir: &str,
+    operation: &str,
+    create: impl Fn() -> std::io::Result<T>,
+) -> Result<T> {
+    match create() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).operation(mkdir)?;
+            create().operation(operation)
+        }
+        result => result.operation(operation),
+    }
+}
+
 /// Publish a complete JSON record atomically. Speculative readers never replace
 /// a record written by Lake or a concurrent restore.
 pub(crate) fn install_record(path: &Path, bytes: &[u8], speculative: bool) -> Result<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("outputs file has no folder"))?;
-    fs::create_dir_all(parent).operation("create Lake outputs folder")?;
-    let mut pending = tempfile::NamedTempFile::new_in(parent).operation("stage Lake outputs")?;
+    let mut pending = create_in(
+        parent,
+        "create Lake outputs folder",
+        "stage Lake outputs",
+        || tempfile::NamedTempFile::new_in(parent),
+    )?;
     pending.write_all(bytes).operation("write Lake outputs")?;
     installed(pending.as_file())?;
     if speculative {
@@ -1541,14 +1563,20 @@ fn lookup(
 }
 
 pub(crate) fn note(served: &Path, package: &str, input: &str) -> Result<()> {
-    if let Some(folder) = served.parent() {
-        fs::create_dir_all(folder).operation("create build record folder")?;
-    }
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(served)
-        .and_then(|mut list| list.write_all(format!("{package}\t{input}\n").as_bytes()))
+    // Reopen on each append: a concurrent put can remove the previous log.
+    let mut list = create_in(
+        served.parent().unwrap_or(Path::new("")),
+        "create build record folder",
+        "note a served output",
+        || {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(served)
+        },
+    )?;
+    let line = [package, "\t", input, "\n"].concat();
+    list.write_all(line.as_bytes())
         .operation("note a served output")
 }
 
@@ -3002,6 +3030,44 @@ mod atomic_tests {
     use covalence_kv_memory::MemoryKv;
     use covalence_kv_trait::{KvFuture, ready};
     use std::sync::Barrier;
+
+    #[test]
+    fn missing_output_folders_still_support_both_placement_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("outputs/demo");
+        let path = folder.join("0123456789abcdef.json");
+        assert!(install_record(&path, b"first", true).unwrap());
+        assert!(!install_record(&path, b"second", true).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert!(install_record(&path, b"third", false).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_eq!(
+            path.metadata().unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn served_notes_follow_the_current_log_after_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("build/lake-cache");
+        let path = folder.join("served");
+        note(&path, "demo", "0123456789abcdef").unwrap();
+        note(&path, "aux", "0123456789abcdef").unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"demo\t0123456789abcdef\naux\t0123456789abcdef\n"
+        );
+        fs::remove_file(&path).unwrap();
+        note(&path, "demo", "fedcba9876543210").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"demo\tfedcba9876543210\n");
+        fs::remove_dir_all(&folder).unwrap();
+        fs::write(&folder, b"blocked").unwrap();
+        assert!(note(&path, "demo", "0123456789abcdef").is_err());
+        assert!(install_record(&path, b"record", true).is_err());
+        assert_eq!(fs::read(&folder).unwrap(), b"blocked");
+    }
 
     fn artifact_entry(byte: u8) -> (Entry, BTreeMap<String, Vec<u8>>) {
         let name = format!("{byte:016x}.o");
