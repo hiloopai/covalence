@@ -3,9 +3,9 @@
 
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Write},
+    ops::Range,
     path::Path,
     sync::{
         Mutex,
@@ -19,7 +19,7 @@ use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
 use covalence_lib_serde::Serialize;
 
-use super::{Artifact, BuildSnapshot, Placement, Selection, ZSTD_LEVEL};
+use super::{Artifact, BuildSnapshot, Hint, Placement, Selection, ZSTD_LEVEL};
 use crate::{
     demand,
     error::{Error, IoResult, Result, encode, invalid},
@@ -221,16 +221,25 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
         self.verify(raw).ok()?;
         Some(raw)
     }
+}
 
-    fn worthwhile(&self, missing: &BTreeSet<&str>) -> bool {
-        let mut size = Size::default();
-        for &(name, artifact) in &self.files {
-            if missing.contains(name) {
-                size.push(artifact.bytes);
-            }
+// Each retained range describes one complete original pack, possibly
+// interspersed with oversized individual files. Budget only eligible rows.
+fn wanted<S>(entries: &[(S, Artifact<S>)], hints: &[Hint]) -> Option<u64> {
+    let mut total = Size::default();
+    let mut missing = Size::default();
+    for ((_, artifact), hint) in entries.iter().zip(hints) {
+        if !Size::eligible(artifact.bytes) {
+            continue;
         }
-        size.worthwhile(self.bytes)
+        if total.push(artifact.bytes) {
+            return None;
+        }
+        if *hint == Hint::Missing {
+            missing.push(artifact.bytes);
+        }
     }
+    missing.worthwhile(total.bytes).then_some(total.bytes)
 }
 
 pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Result<()> {
@@ -241,32 +250,55 @@ pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Resu
     Ok(())
 }
 
-pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
-    snapshot: &'a Selection<S>,
+pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
+    snapshot: &Selection<S>,
     kv: &dyn Kv,
     dir: &Path,
-    missing: &BTreeSet<&str>,
-) -> Result<BTreeMap<&'a str, Placement>> {
-    if missing.len() < 2 {
-        return Ok(BTreeMap::new());
+    hints: &[Hint],
+    placements: &mut [Placement],
+) -> Result<()> {
+    if hints
+        .iter()
+        .filter(|&&h| h == Hint::Missing)
+        .nth(1)
+        .is_none()
+    {
+        return Ok(());
     }
-    let mut packs = snapshot
+    let entries = snapshot.artifacts.entries();
+    let packs = snapshot
         .pack_ranges
         .iter()
-        .flat_map(|range| plan(&snapshot.artifacts.entries()[range.clone()]))
+        .filter_map(|range| {
+            let bytes = wanted(&entries[range.clone()], &hints[range.clone()])?;
+            Some((range.clone(), bytes))
+        })
         .collect::<Vec<_>>();
-    packs.retain(|pack| pack.worthwhile(missing));
     if packs.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
     // Stripe the jobs over four reusable 1 MiB buffers only after each
     // GET. Always lock the destination last: concurrent creates in one flat
     // directory contend on its metadata. No lock spans a store read.
     let scratch = [const { Mutex::new(Vec::new()) }; 4];
-    let folder = Mutex::new(Folder::open(dir).operation("open snapshot artifacts")?);
-    let install = |i: usize, pack: &Pack<'a, S>, sample: Option<&AtomicUsize>| {
+    let folder = Mutex::new((
+        Folder::open(dir).operation("open snapshot artifacts")?,
+        placements,
+    ));
+    let install = |i: usize, (range, bytes): &(Range<usize>, u64), sample: Option<&AtomicUsize>| {
+        // Expand only active jobs. Use the same rows to form the canonical
+        // key, verify every slice and record successful atomic creates.
+        let rows = range
+            .clone()
+            .filter(|&j| Size::eligible(entries[j].1.bytes));
+        let pack = Pack {
+            files: rows
+                .clone()
+                .map(|j| (entries[j].0.borrow(), &entries[j].1))
+                .collect(),
+            bytes: *bytes,
+        };
         let key = pack.key(&snapshot.scope)?;
-        let mut placed = Vec::new();
         demand::body(|| -> Result<_> {
             // Only a pack failure is a miss. Local errors must propagate.
             let timer = sample.map(|count| (count, Instant::now()));
@@ -286,9 +318,10 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
                 return Ok(None);
             };
             drop(frame);
-            let folder = folder.lock().map_err(|_| Error::Worker)?;
-            for (name, _, bytes) in pack.slices(raw) {
-                if !missing.contains(name) {
+            let mut guard = folder.lock().map_err(|_| Error::Worker)?;
+            let (folder, placed) = &mut *guard;
+            for (j, (name, _, bytes)) in rows.zip(pack.slices(raw)) {
+                if hints[j] != Hint::Missing {
                     continue;
                 }
                 // Already missing in the batch scan. Only count a successful
@@ -298,12 +331,12 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
                     .write_all(bytes)
                     .operation("write snapshot pack member")?;
                 if file.commit().operation("place snapshot pack member")? {
-                    placed.push((name, Placement::Downloaded));
+                    placed[j] = Placement::Downloaded;
                 }
             }
             Ok(Some(pack.bytes))
         })?;
-        Ok(placed)
+        Ok(())
     };
     // Only sample large bucket batches. Use the first wave of real reads,
     // including misses, without counting time waiting to decode or commit.
@@ -317,23 +350,24 @@ pub(super) fn restore<'a, S: Borrow<str> + Serialize + Default + Sync>(
     };
     let (first, rest) = packs.split_at(probe);
     let slow = AtomicUsize::new(0);
-    let mut placed = storage::parallel(first, |i, pack| install(i, pack, Some(&slow)))?;
+    storage::parallel(first, |i, pack| install(i, pack, Some(&slow)))?;
     let width = if slow.into_inner() >= storage::WORKERS * 3 / 4 {
         2 * storage::WORKERS
     } else {
         storage::WORKERS
     };
-    placed.extend(storage::parallel_with(width, rest, |i, pack| {
-        install(i, pack, None)
-    })?);
-    Ok(placed.into_iter().flatten().collect())
+    storage::parallel_with(width, rest, |i, pack| install(i, pack, None))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use covalence_kv_memory::MemoryKv;
-    use std::fs;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+    };
 
     fn artifact(bytes: &[u8]) -> (String, Artifact) {
         let name = format!("{:016x}.art", lake_hash::of(bytes));
@@ -365,10 +399,16 @@ mod tests {
         assert_eq!(packs.len(), 2);
         assert_eq!((packs[0].files.len(), packs[0].bytes), (2, MAX_BYTES));
         assert_eq!(packs[1].files.len(), MAX_FILES);
-        let names = packs[1].files.iter().map(|pair| pair.0).collect::<Vec<_>>();
-        assert!(!packs[1].worthwhile(&names[..2].iter().copied().collect()));
-        assert!(packs[1].worthwhile(&names[..MAX_FILES / 2].iter().copied().collect()));
-        assert!(!packs[0].worthwhile(&BTreeSet::from([packs[0].files[0].0])));
+        let mut hints = vec![Hint::Unused; MAX_FILES];
+        let entries = &artifacts[4..4 + MAX_FILES];
+        hints[..2].fill(Hint::Missing);
+        assert_eq!(wanted(entries, &hints), None);
+        hints[..MAX_FILES / 2].fill(Hint::Missing);
+        assert_eq!(wanted(entries, &hints), Some(MAX_FILES as u64));
+        assert_eq!(
+            wanted(&artifacts[2..4], &[Hint::Missing, Hint::Present]),
+            None
+        );
     }
 
     #[test]
@@ -418,8 +458,13 @@ mod tests {
         let key = pack.key(&snapshot.scope).unwrap();
         let first = pack.files[0].0;
         let second = pack.files[1].0;
-        let missing = BTreeSet::from([first, second]);
-        let place = || restore(&snapshot, &kv, dir.path(), &missing).unwrap();
+        let mut hints = vec![Hint::Unused; raw.len()];
+        hints[..2].fill(Hint::Missing);
+        let place = || {
+            let mut placed = vec![Placement::Missing; hints.len()];
+            restore(&snapshot, &kv, dir.path(), &hints, &mut placed).unwrap();
+            placed
+        };
         let store = |bytes: &[u8]| {
             kv.put(
                 key.as_bytes(),
@@ -431,17 +476,56 @@ mod tests {
         // force both missing members through individual verification.
         raw[4] ^= 1;
         store(&raw);
-        assert!(place().is_empty());
+        assert!(place().iter().all(|&p| p == Placement::Missing));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         raw[4] ^= 1;
         store(&raw);
         fs::write(dir.path().join(second), b"raced").unwrap();
         let placed = place();
-        assert_eq!(placed.len(), 1);
-        assert!(placed[first] == Placement::Downloaded);
+        assert!(placed[0] == Placement::Downloaded);
+        assert!(placed[1..].iter().all(|&p| p == Placement::Missing));
         assert_eq!(fs::read(dir.path().join(first)).unwrap(), [raw[0]]);
         assert_eq!(fs::read(dir.path().join(second)).unwrap(), b"raced");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn pack_positions_skip_oversized_rows_without_shifting_placements() {
+        let kv = MemoryKv::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = (0..6u8).map(|i| (artifact(&[i]), i)).collect::<Vec<_>>();
+        files.sort_by(|((a, _), _), ((b, _), _)| a.cmp(b));
+        let (mut entries, bytes): (Vec<_>, Vec<_>) = files.into_iter().unzip();
+        entries[2].1.bytes = MAX_BYTES + 1;
+        let snapshot = Selection {
+            scope: "a/b".into(),
+            records: BTreeMap::new(),
+            pack_ranges: std::iter::once(1..6).collect(),
+            artifacts: crate::snapshot::flat::FlatMap(entries.into()),
+        };
+        let entries = snapshot.artifacts.entries();
+        let packs = plan(&entries[1..]);
+        let raw = [bytes[1], bytes[3], bytes[4], bytes[5]];
+        kv.put(
+            packs[0].key(&snapshot.scope).unwrap().as_bytes(),
+            zstd::bulk::compress(&raw, 1).unwrap().into(),
+        )
+        .unwrap();
+        let mut hints = [Hint::Missing; 6];
+        hints[3] = Hint::Unused;
+        hints[4] = Hint::Present;
+        let mut placed = [Placement::Missing; 6];
+        restore(&snapshot, &kv, dir.path(), &hints, &mut placed).unwrap();
+        for (i, (name, file)) in entries.iter().enumerate() {
+            let path = dir.path().join(name);
+            if i == 1 || i == 5 {
+                assert!(placed[i] == Placement::Downloaded);
+                assert_eq!(Sha256::of(&fs::read(path).unwrap()), file.id().unwrap());
+            } else {
+                assert!(placed[i] == Placement::Missing);
+                assert!(!path.exists());
+            }
+        }
     }
 
     #[test]
@@ -503,9 +587,12 @@ mod tests {
             )
             .unwrap();
         }
-        let missing = files.keys().map(String::as_str).collect();
-        let placed = restore(&snapshot, &kv, dir.path(), &missing).unwrap();
-        assert_eq!(placed.keys().copied().collect::<BTreeSet<_>>(), expected);
+        let hints = vec![Hint::Missing; files.len()];
+        let mut placed = vec![Placement::Missing; files.len()];
+        restore(&snapshot, &kv, dir.path(), &hints, &mut placed).unwrap();
+        for (name, p) in files.keys().zip(placed) {
+            assert_eq!(p == Placement::Downloaded, expected.contains(name.as_str()));
+        }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), expected.len());
         for name in expected {
             assert_eq!(fs::read(dir.path().join(name)).unwrap(), files[name]);

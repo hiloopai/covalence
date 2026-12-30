@@ -360,45 +360,52 @@ fn artifact_table(mut items: Vec<(String, Artifact)>) -> Result<FlatMap<String, 
     Ok(FlatMap(items.into_boxed_slice()))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
     Downloaded,
     Local,
     Missing,
 }
 
-// For a broad restore, read directory entries in batches instead of issuing
-// a stat per artifact. `names` is sorted and unique. Keep one byte per name,
-// not a second copy of the directory, and bound work on unrelated builds.
-// These hints only schedule reads: materialize still checks every local file.
-fn missing_files<'a>(dir: &Path, names: &[&'a str]) -> BTreeSet<&'a str> {
-    let mut seen = vec![false; names.len()];
-    let mut complete = false;
-    if names.len() >= 512
-        && let Ok(mut entries) = fs::read_dir(dir)
+// Indexed by the validated artifact table, not by the order of references.
+// A retained pack may include rows no outstanding record needs. Never
+// promote those rows on the strength of a listing or a successful decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    Unused,
+    Missing,
+    Present,
+}
+
+fn row<S: Borrow<str>>(entries: &[(S, Artifact<S>)], name: &str) -> Option<usize> {
+    entries
+        .binary_search_by_key(&name, |(key, _)| key.borrow())
+        .ok()
+}
+
+// Bound the directory scan by the number of requested files. Fall back to
+// individual probes on an incomplete scan. Only materialize verifies hits.
+fn probe_files<S: Borrow<str>>(dir: &Path, entries: &[(S, Artifact<S>)], hints: &mut [Hint]) {
+    let needed = hints.iter().filter(|&&h| h == Hint::Missing).count();
+    if needed >= 512
+        && let Ok(mut listing) = fs::read_dir(dir)
     {
-        for _ in 0..=names.len() {
-            let Some(entry) = entries.next() else {
-                complete = true;
-                break;
-            };
+        for _ in 0..=needed {
+            let Some(entry) = listing.next() else { return };
             let Ok(entry) = entry else { break };
             if let Some(name) = entry.file_name().to_str()
-                && let Ok(i) = names.binary_search(&name)
+                && let Some(i) = row(entries, name)
+                && hints[i] == Hint::Missing
             {
-                seen[i] = true;
+                hints[i] = Hint::Present;
             }
         }
     }
-    // A partial or failed listing says nothing about the remaining names.
-    names
-        .iter()
-        .copied()
-        .zip(seen)
-        .filter_map(|(name, present)| {
-            (!present && (complete || !dir.join(name).exists())).then_some(name)
-        })
-        .collect()
+    for ((name, _), hint) in entries.iter().zip(hints) {
+        if *hint == Hint::Missing && dir.join(name.borrow()).exists() {
+            *hint = Hint::Present;
+        }
+    }
 }
 
 // After pack placement, most remaining downloads can be files too large
@@ -407,16 +414,15 @@ fn missing_files<'a>(dir: &Path, names: &[&'a str]) -> BTreeSet<&'a str> {
 // for small GETs and local checks. The listing only affects scheduling.
 const LARGE_READERS: usize = 48;
 
-fn bucket_readers<S>(pending: &[(&str, &Artifact<S>)], missing: &BTreeSet<&str>) -> usize {
-    let half = pending.len() / 2;
-    if pending.len() <= LARGE_READERS || missing.len() <= half {
+fn bucket_readers<S>(pending: &[usize], entries: &[(S, Artifact<S>)], hints: &[Hint]) -> usize {
+    if pending.len() <= LARGE_READERS {
         return prefetch::WORKERS;
     }
     let large = pending
         .iter()
-        .filter(|(name, artifact)| !packs::Size::eligible(artifact.bytes) && missing.contains(name))
+        .filter(|&&i| hints[i] == Hint::Missing && !packs::Size::eligible(entries[i].1.bytes))
         .count();
-    if large > half {
+    if large > pending.len() / 2 {
         LARGE_READERS
     } else {
         prefetch::WORKERS
@@ -487,15 +493,14 @@ fn materialize<S: Borrow<str>>(
 const HIT_BATCH: usize = 4096;
 const MIN_PARALLEL_HITS: usize = 512;
 
-fn check_hits<'a, S: Borrow<str> + Sync>(
-    staging: &outputs::Staging,
-    dir: &Path,
-    hits: &[(&'a str, &Artifact<S>)],
-    placements: &mut BTreeMap<&'a str, Placement>,
+fn check_hits(
+    hits: &[usize],
+    placements: &mut [Placement],
+    check: impl Fn(usize) -> Result<Placement> + Sync,
 ) -> Result<()> {
     if hits.len() < MIN_PARALLEL_HITS {
-        for &(name, artifact) in hits {
-            placements.insert(name, materialize(staging, dir, name, artifact)?);
+        for &i in hits {
+            placements[i] = check(i)?;
         }
         return Ok(());
     }
@@ -506,13 +511,12 @@ fn check_hits<'a, S: Borrow<str> + Sync>(
         .chunks(hits.len().div_ceil(READERS))
         .collect::<Vec<_>>();
     let checked = storage::parallel_with(READERS, &runs, |_, run| {
-        Ok(run
-            .iter()
-            .map(|&(name, artifact)| Ok((name, materialize(staging, dir, name, artifact)?)))
-            .collect::<Result<Vec<_>>>())
+        Ok(run.iter().copied().map(&check).collect::<Result<Vec<_>>>())
     })?;
-    for run in checked {
-        placements.extend(run?);
+    for (rows, results) in runs.into_iter().zip(checked) {
+        for (&i, placement) in rows.iter().zip(results?) {
+            placements[i] = placement;
+        }
     }
     Ok(())
 }
@@ -532,7 +536,7 @@ struct Selection<'a, S> {
     pack_ranges: Vec<std::ops::Range<usize>>,
 }
 
-impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
+impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
     // One host can start many checkouts of the same snapshot together.
     // Stripe by root and selected inputs so unrelated work can progress,
     // without leaving an inode for every root or target combination. A
@@ -580,6 +584,8 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         cache: &Path,
     ) -> Result<(usize, usize)> {
         let mut records = Vec::new();
+        let entries = self.artifacts.entries();
+        let mut hints = vec![Hint::Unused; entries.len()];
         let mut files = Vec::new();
         let mut lock = None;
         for package in packages {
@@ -607,10 +613,15 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
                     hit = path.exists();
                 }
                 if !hit {
-                    // Keep each record's names in one shared buffer. Borrow
-                    // ordinary names from the record until installation ends.
+                    // Resolve each reference once. Shared files keep one job
+                    // and placement but still count for every installed record.
                     let start = files.len();
-                    files.extend(record.names()?);
+                    for name in record.names()? {
+                        let i = row(entries, &name)
+                            .ok_or_else(|| invalid("unknown snapshot artifact"))?;
+                        hints[i] = Hint::Missing;
+                        files.push(i);
+                    }
                     records.push((
                         &package.name,
                         input,
@@ -634,49 +645,45 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             prefetch::bucket()?
         };
         let artifacts = cache.join("artifacts");
-        // Borrow the selected names once. Reuse the same sorted work list
-        // for the individual reads that pack placement leaves outstanding.
-        let mut remaining = files.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-        remaining.sort_unstable();
-        remaining.dedup();
-        let missing = missing_files(&artifacts, &remaining);
-        let mut placements = packs::restore(self, store.as_ref(), &artifacts, &missing)?;
+        probe_files(&artifacts, entries, &mut hints);
+        let mut placements = vec![Placement::Missing; entries.len()];
+        packs::restore(self, store.as_ref(), &artifacts, &hints, &mut placements)?;
         let blobs = pool::blobs(store, &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
+        let check = |i: usize| {
+            let (name, artifact) = &entries[i];
+            materialize(&staging, &artifacts, name.borrow(), artifact)
+        };
         // Don't put 128 network workers on tiny local reads. Broad tmpfs
         // scans can overlap hashing before the first individual download;
         // on disk parallel opens in the same directory contend instead.
-        let batch_hits =
-            remaining.len() - missing.len() >= MIN_PARALLEL_HITS && storage::on_tmpfs(&artifacts);
+        let batch_hits = hints.iter().filter(|&&h| h == Hint::Present).count() >= MIN_PARALLEL_HITS
+            && storage::on_tmpfs(&artifacts);
         let mut hits = Vec::new();
         let mut pending = Vec::new();
         let mut small_downloads = 0;
-        for name in remaining {
-            if placements.contains_key(name) {
+        for (i, &hint) in hints.iter().enumerate() {
+            if hint == Hint::Unused || placements[i] == Placement::Downloaded {
                 continue;
             }
-            let artifact = self
-                .artifacts
-                .get(name)
-                .ok_or_else(|| invalid("unknown snapshot artifact"))?;
-            let small = artifact.bytes <= 64 * 1024;
-            if !small || missing.contains(name) {
+            let small = entries[i].1.bytes <= 64 * 1024;
+            if !small || hint == Hint::Missing {
                 small_downloads += usize::from(small);
-                pending.push((name, artifact));
+                pending.push(i);
             } else if batch_hits {
-                hits.push((name, artifact));
+                hits.push(i);
                 if hits.len() == HIT_BATCH {
-                    check_hits(&staging, &artifacts, &hits, &mut placements)?;
+                    check_hits(&hits, &mut placements, check)?;
                     hits.clear();
                 }
             } else {
-                placements.insert(name, materialize(&staging, &artifacts, name, artifact)?);
+                placements[i] = check(i)?;
             }
         }
         // Many small creates in one tmpfs directory contend on metadata.
         const TMPFS_WRITERS: usize = 10;
         let workers = if !local {
-            bucket_readers(&pending, &missing)
+            bucket_readers(&pending, entries, &hints)
         } else if pending.len() > TMPFS_WRITERS
             && small_downloads > pending.len() / 2
             && storage::on_tmpfs(&artifacts)
@@ -685,24 +692,22 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
         } else {
             storage::WORKERS
         };
-        drop(missing);
-        check_hits(&staging, &artifacts, &hits, &mut placements)?;
-        let fetched = storage::parallel_with(workers, &pending, |_, &(name, artifact)| {
-            materialize(&staging, &artifacts, name, artifact)
-        })?;
-        placements.extend(pending.into_iter().map(|(name, _)| name).zip(fetched));
+        drop(hints);
+        check_hits(&hits, &mut placements, check)?;
+        let fetched = storage::parallel_with(workers, &pending, |_, &i| check(i))?;
+        for (i, placement) in pending.into_iter().zip(fetched) {
+            placements[i] = placement;
+        }
         let downloaded = placements
-            .values()
+            .iter()
             .filter(|p| **p == Placement::Downloaded)
             .count();
         let served = outputs::served_list(project);
         let mut installed = 0;
         for (package, input, path, record, range) in &records {
-            let names = &files[range.clone()];
+            let rows = &files[range.clone()];
             // An expired artifact is a miss for its records alone.
-            if names
-                .iter()
-                .any(|n| placements[n.as_ref()] == Placement::Missing)
+            if rows.iter().any(|&i| placements[i] == Placement::Missing)
                 || !outputs::install_record(path, &record.encoded()?, true)?
             {
                 continue;
@@ -710,10 +715,9 @@ impl<S: Borrow<str> + Serialize + Default + Sync> Selection<'_, S> {
             outputs::note(&served, package, input)?;
             installed += 1;
             demand::installed(
-                names.len(),
-                names
-                    .iter()
-                    .filter(|n| placements[n.as_ref()] == Placement::Local)
+                rows.len(),
+                rows.iter()
+                    .filter(|&&i| placements[i] == Placement::Local)
                     .count(),
             );
         }
@@ -1406,57 +1410,74 @@ mod tests {
     fn broad_scan_and_bounded_fallback_find_the_same_missing_members() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let keys = (0..600)
-            .map(|i| format!("{i:016x}.art"))
+        let entries = (0..600)
+            .map(|i| {
+                (
+                    format!("{i:016x}.art"),
+                    Artifact {
+                        cid: String::new(),
+                        bytes: 0,
+                    },
+                )
+            })
             .collect::<Vec<_>>();
-        let names = keys.iter().map(String::as_str).collect::<Vec<_>>();
-        assert_eq!(missing_files(dir, &names).len(), names.len());
-        for name in names.iter().step_by(2) {
+        let check = |len, present: bool| {
+            let mut hints = vec![Hint::Missing; len];
+            // Pack-only rows must stay unused, whether listed or absent.
+            if len > 3 {
+                hints[2..4].fill(Hint::Unused);
+            }
+            probe_files(dir, &entries[..len], &mut hints);
+            for (i, hint) in hints.into_iter().enumerate() {
+                let expected = match i {
+                    2 | 3 => Hint::Unused,
+                    _ if present && i % 2 == 0 => Hint::Present,
+                    _ => Hint::Missing,
+                };
+                assert!(hint == expected, "row {i}");
+            }
+        };
+        check(entries.len(), false);
+        for (name, _) in entries.iter().step_by(2) {
             fs::write(dir.join(name), b"").unwrap();
         }
-        let expected = names
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(missing_files(dir, &names), expected);
+        check(entries.len(), true);
         // More unrelated entries than the scan budget. No dependence on
         // native directory order, including when no selected entry is seen.
-        for name in &names {
+        for (name, _) in &entries {
             fs::write(dir.join(format!("other-{name}")), b"").unwrap();
         }
-        assert_eq!(missing_files(dir, &names), expected);
-        assert_eq!(missing_files(dir, &names[..2]), BTreeSet::from([names[1]]));
+        check(entries.len(), true);
+        check(2, true);
     }
 
     #[test]
     fn bucket_fanout_only_narrows_for_a_majority_of_large_misses() {
-        let names = (0..128)
-            .map(|i| format!("{i:016x}.art"))
+        let mut entries = (0..128)
+            .map(|i| {
+                (
+                    format!("{i:016x}.art"),
+                    Artifact {
+                        cid: String::new(),
+                        bytes: 1024 * 1024 + 1,
+                    },
+                )
+            })
             .collect::<Vec<_>>();
-        let large = Artifact {
-            cid: "",
-            bytes: 1024 * 1024 + 1,
-        };
-        let packable = Artifact {
-            cid: "",
-            bytes: 1024 * 1024,
-        };
-        let mut pending = names
-            .iter()
-            .map(|n| (n.as_str(), &large))
-            .collect::<Vec<_>>();
-        let mut missing = names
-            .iter()
-            .take(64)
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(bucket_readers(&pending, &missing), prefetch::WORKERS);
-        missing.insert(&names[64]);
-        assert_eq!(bucket_readers(&pending, &missing), LARGE_READERS);
-        pending[64].1 = &packable;
-        assert_eq!(bucket_readers(&pending, &missing), prefetch::WORKERS);
+        let pending = (0..128).collect::<Vec<_>>();
+        let mut hints = vec![Hint::Present; 128];
+        hints[..64].fill(Hint::Missing);
+        assert_eq!(
+            bucket_readers(&pending, &entries, &hints),
+            prefetch::WORKERS
+        );
+        hints[64] = Hint::Missing;
+        assert_eq!(bucket_readers(&pending, &entries, &hints), LARGE_READERS);
+        entries[64].1.bytes -= 1;
+        assert_eq!(
+            bucket_readers(&pending, &entries, &hints),
+            prefetch::WORKERS
+        );
     }
 
     #[test]
@@ -1597,15 +1618,16 @@ mod tests {
         fs::remove_file(dir.join(first)).unwrap();
         fs::remove_file(dir.join(last)).unwrap();
         let staging = outputs::Staging::plain(dir.to_owned(), blobs);
-        let mut placed = BTreeMap::new();
-        check_hits(&staging, dir, &hits, &mut placed).unwrap();
-        assert_eq!(placed.len(), hits.len());
-        assert!(placed[first] == Placement::Downloaded);
-        assert!(placed[last] == Placement::Missing);
+        let rows = (0..hits.len()).collect::<Vec<_>>();
+        let check = |i: usize| materialize(&staging, dir, hits[i].0, hits[i].1);
+        let mut placed = vec![Placement::Missing; hits.len()];
+        check_hits(&rows, &mut placed, check).unwrap();
+        assert!(placed[0] == Placement::Downloaded);
+        assert!(placed[hits.len() - 1] == Placement::Missing);
         assert!(
-            hits[1..hits.len() - 1]
+            placed[1..hits.len() - 1]
                 .iter()
-                .all(|&(name, _)| placed[name] == Placement::Local)
+                .all(|&p| p == Placement::Local)
         );
 
         // A failure early in another run must not mask an earlier name.
@@ -1614,7 +1636,7 @@ mod tests {
         for name in [earlier, later] {
             fs::write(dir.join(name), [0xff; size_of::<usize>()]).unwrap();
         }
-        let error = check_hits(&staging, dir, &hits, &mut BTreeMap::new()).unwrap_err();
+        let error = check_hits(&rows, &mut placed, check).unwrap_err();
         assert!(error.to_string().contains(earlier));
     }
 
