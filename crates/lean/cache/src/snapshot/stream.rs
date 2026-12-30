@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
-    io::{Read, Seek},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     range::Range,
 };
@@ -29,6 +29,7 @@ struct Window {
     file: Option<File>,
     buf: Vec<u8>,
     start: usize,
+    offset: u64, // position of buf[0] in the verified root
 }
 
 fn canonical<'a, T: Deserialize<'a> + Serialize>(bytes: &'a [u8]) -> Result<(T, usize)> {
@@ -49,6 +50,28 @@ fn canonical<'a, T: Deserialize<'a> + Serialize>(bytes: &'a [u8]) -> Result<(T, 
 const CID_LEN: usize = 59;
 
 impl Window {
+    fn position(&self) -> u64 {
+        self.offset + self.start as u64
+    }
+
+    // Unindexed misses replay in wire order. Reuse the current window for
+    // adjacent rows, including the entire root when it never spilled.
+    fn seek(&mut self, pos: u64) -> Result<()> {
+        if (self.offset..=self.offset + self.buf.len() as u64).contains(&pos) {
+            self.start = (pos - self.offset) as usize;
+        } else {
+            self.file
+                .as_mut()
+                .ok_or_else(|| invalid("invalid snapshot offset"))?
+                .seek(SeekFrom::Start(pos))
+                .operation("seek spilled snapshot")?;
+            self.buf.clear();
+            self.offset = pos;
+            self.start = 0;
+        }
+        Ok(())
+    }
+
     fn fill(&mut self, min: usize) -> Result<()> {
         let remain = self.buf.len() - self.start;
         if remain >= min {
@@ -57,6 +80,7 @@ impl Window {
         let Some(file) = &mut self.file else {
             return Err(invalid("truncated build snapshot"));
         };
+        self.offset += self.start as u64;
         self.buf.copy_within(self.start.., 0);
         self.buf.truncate(remain);
         self.start = 0;
@@ -187,6 +211,7 @@ pub(super) fn read<'a>(
         file,
         buf,
         start: 0,
+        offset: 0,
     };
     let mut hints = cache;
     loop {
@@ -220,6 +245,7 @@ fn scan(
     cache: Option<&Path>,
 ) -> Result<(BTreeMap<String, Batch<'static>>, Table)> {
     input.start = 0;
+    input.offset = 0;
     if let Some(file) = &mut input.file {
         file.rewind().operation("rewind snapshot")?;
         input.buf.clear();
@@ -439,36 +465,13 @@ impl Bucket {
 // references at a time, still comparing the entire name (including suffix).
 struct Names(Vec<Bucket>);
 
-// Unindexed records have no up-front listing budget. Group their checked
-// names by record until we know the row count. No per-record name lists.
-#[derive(Default)]
+// The listing budget is unknown until the end of the package. Remember
+// where to find each checked body, not a copy of it and all its names.
 struct Unindexed {
-    rows: Vec<(usize, usize)>, // batch index and end of names in files
-    files: Keys,
-}
-
-impl Unindexed {
-    fn classify(self, entries: Listing, records: &mut Batch, names: &mut Names) {
-        // Both lists are in validated input order. Keep all lock keys and
-        // confirm every discarded body after validating the artifact table.
-        if self.rows.len() >= LIST_THRESHOLD {
-            listed(entries, self.rows.len(), |key| {
-                if let Ok(i) = self
-                    .rows
-                    .binary_search_by(|&(row, _)| records[row].0.as_str().cmp(key))
-                {
-                    records[self.rows[i].0].1 = None;
-                }
-            });
-        }
-        let mut start = 0;
-        for (row, end) in self.rows {
-            for file in self.files.names[start..end].split_terminator('\0') {
-                names.push(file, records[row].1.is_some());
-            }
-            start = end;
-        }
-    }
+    row: usize,
+    pos: u64,
+    len: usize,
+    listed: bool,
 }
 
 impl Names {
@@ -550,7 +553,7 @@ impl Names {
             });
         }
         let mut records = Vec::new();
-        let mut unindexed = Unindexed::default();
+        let mut unindexed = Vec::new();
         let mut entries = None;
         let mut lookup = cache.filter(|_| keep && closure.is_none());
         let mut pattern = RecordPattern::default();
@@ -567,19 +570,19 @@ impl Names {
             let defer = indexed.is_none() && entries.is_some();
             let entry = indexed.unwrap_or_default();
             let selected = keep && (closure.is_none() || entry.selected);
-            let retain = selected && !entry.listed;
+            let retain = selected && !entry.listed && !defer;
+            let pos = input.position();
             input.value(|bytes| {
-                let len = pattern.validate(bytes, |file| {
-                    if defer {
-                        unindexed.files.push(file);
-                    } else {
-                        self.push(file, retain);
-                    }
-                })?;
+                // Even deferred rows must contribute to exact coverage. A
+                // later miss promotes its names via the usual bucket union.
+                let len = pattern.validate(bytes, |file| self.push(file, retain))?;
                 if defer {
-                    unindexed
-                        .rows
-                        .push((records.len(), unindexed.files.names.len()));
+                    unindexed.push(Unindexed {
+                        row: records.len(),
+                        pos,
+                        len,
+                        listed: false,
+                    });
                 }
                 if selected {
                     records.push((
@@ -595,9 +598,39 @@ impl Names {
             return Err(invalid("invalid snapshot module index"));
         }
         if let Some(entries) = entries {
-            unindexed.classify(entries, &mut records, self);
+            self.resolve(input, entries, unindexed, &mut records)?;
         }
         Ok(records)
+    }
+
+    fn resolve(
+        &mut self,
+        input: &mut Window,
+        entries: Listing,
+        mut unindexed: Vec<Unindexed>,
+        records: &mut Batch<'static>,
+    ) -> Result<()> {
+        if unindexed.len() >= LIST_THRESHOLD {
+            listed(entries, unindexed.len(), |key| {
+                if let Ok(i) = unindexed.binary_search_by(|r| records[r.row].0.as_str().cmp(key)) {
+                    unindexed[i].listed = true;
+                }
+            });
+        }
+        // Only misses need another look at the verified spool. Leave the
+        // cursor at the next package (or artifact table) even for sparse hits.
+        let end = input.position();
+        let mut pattern = RecordPattern::default();
+        for row in unindexed.into_iter().filter(|r| !r.listed) {
+            input.seek(row.pos)?;
+            input.fill(row.len)?;
+            let bytes = &input.buf[input.start..input.start + row.len];
+            if pattern.validate(bytes, |file| self.push(file, true))? != row.len {
+                return Err(invalid("invalid snapshot record length"));
+            }
+            records[row.row].1 = Some(Record::retained(bytes));
+        }
+        input.seek(end)
     }
 
     fn artifacts(self, input: &mut Window) -> Result<Table> {
@@ -763,12 +796,13 @@ mod tests {
 
     fn window(row: &[u8], split: usize) -> Window {
         let mut file = tempfile::tempfile().unwrap();
-        file.write_all(&row[split..]).unwrap();
-        file.rewind().unwrap();
+        file.write_all(row).unwrap();
+        file.seek(SeekFrom::Start(split as u64)).unwrap();
         Window {
             file: Some(file),
             buf: row[..split].to_vec(),
             start: 0,
+            offset: 0,
         }
     }
 
@@ -996,6 +1030,62 @@ mod tests {
         root.artifacts.0[2].1.cid = "bad".into();
         assert!(read(&root, None, &cache, &mut storage).is_err());
         assert!(read(&root, Some(&closure), &cache, &mut storage).is_err());
+    }
+
+    #[test]
+    fn deferred_misses_recover_exact_bodies_across_windows_and_resume_at_next_package() {
+        use serde_json::json;
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path().canonicalize().unwrap();
+        let dir = cache.join("outputs/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let mut records = BTreeMap::new();
+        for i in 0..=LIST_THRESHOLD {
+            let key = format!("{i:016x}");
+            let record = match i {
+                0 => json!({"data":[1,"0000000000000001.alias"],"message":"x".repeat(1 << 20)}),
+                2 => json!({"data": "0000000000000002.olean"}),
+                _ => {
+                    fs::write(dir.join(format!("{key}.json")), b"local").unwrap();
+                    if i == LIST_THRESHOLD {
+                        json!({"data":[1,3],"message":"y".repeat(1 << 21)})
+                    } else {
+                        json!({"data":null})
+                    }
+                }
+            };
+            records.insert(key, record);
+        }
+        let mut bytes = encode(&json!({"index":{"modules":{}},"records":records})).unwrap();
+        bytes.extend_from_slice(br#","next":"#);
+        for split in [0, bytes.len()] {
+            let mut input = window(&bytes, split);
+            let mut names = Names::new();
+            let batch = names
+                .package("demo", &mut input, true, None, Some(&cache))
+                .unwrap();
+            assert_eq!(batch.len(), records.len());
+            for (i, (key, body)) in batch.iter().enumerate() {
+                assert_eq!(key, &format!("{i:016x}"));
+                if matches!(i, 0 | 2) {
+                    assert_eq!(
+                        &*body.as_ref().unwrap().encoded().unwrap(),
+                        encode(&records[key]).unwrap()
+                    );
+                } else {
+                    assert!(body.is_none());
+                }
+            }
+            assert_eq!(
+                names.0.iter().flat_map(Bucket::entries).collect::<Vec<_>>(),
+                [
+                    ("0000000000000001.art", true),
+                    ("0000000000000002.olean", true),
+                    ("0000000000000003.art", false),
+                ]
+            );
+            input.eat(br#","next":"#).unwrap();
+        }
     }
 
     #[test]
