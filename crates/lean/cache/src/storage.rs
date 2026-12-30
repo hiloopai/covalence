@@ -673,9 +673,7 @@ fn pinned_entries(
         Ok(())
     };
     for path in snapshots {
-        if path.is_file() {
-            apply(Mapping::upstream(&path, directory)?)?;
-        }
+        apply(Mapping::upstream(&path, directory)?)?;
     }
     apply(Mapping::recorded(recording, directory)?)?;
     drop(known);
@@ -685,6 +683,56 @@ fn pinned_entries(
     }
     parent.extend(changes);
     Ok((parent, changed))
+}
+
+// A small recording with no upstream overlays needs only the parent keys
+// for module publication, the rows it might replace and the last CID of
+// each name it requests. Still check every parent row, in input order.
+fn sparse_pin(
+    parent: &LexiconTree,
+    recording: Result<Mapping<'_>>,
+) -> Result<(BTreeMap<String, ()>, Option<LexiconTree>)> {
+    let recording = match recording {
+        Ok(recording) => recording,
+        Err(error) => {
+            // Parent errors take precedence over recording errors.
+            pool::scan_rows(parent.scan(), |_| {}, |_, _| {})?;
+            return Err(error);
+        }
+    };
+    let wanted: HashSet<_> = recording
+        .rows
+        .values()
+        .flat_map(mapping::Row::files)
+        .collect();
+    let mut known = HashMap::new();
+    let mut inputs = BTreeMap::new();
+    let mut previous = BTreeMap::new();
+    for row in pool::read_entries(parent.scan())? {
+        let (input, entry) = row?;
+        for (name, cid) in &entry.artifacts {
+            if wanted.contains(name.as_str()) {
+                known.insert(name.clone(), *cid);
+            }
+        }
+        if recording.rows.contains_key(&input) {
+            previous.insert(input.clone(), entry);
+        }
+        inputs.insert(input, ());
+    }
+    drop(wanted);
+    let mut changes = BTreeMap::new();
+    for (input, row) in recording.resolved(&known)? {
+        let entry = row.into_entry();
+        if previous.get(&input) != Some(&entry) {
+            inputs.insert(input.clone(), ());
+            changes.insert(input, entry);
+        }
+    }
+    let map = (!changes.is_empty())
+        .then(|| pool::update_pin(parent, changes))
+        .transpose()?;
+    Ok((inputs, map))
 }
 
 // A repository replaces all rows. Keep their original name lists and look
@@ -1027,29 +1075,42 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             (map, entries.rows.len())
         }
         Source::Git { .. } => {
-            // Don't cache decoded leaves alongside the full parent. A diff
-            // can reload changed leaves from the local node store.
-            let parent = match &parent_map {
-                Some(map) => pool::pin_entries(map)?,
-                None => BTreeMap::new(),
-            };
             // Upstream services name snapshots by a pinned commit, not
             // always the package's own. The recording takes precedence.
             let revisions = local.directory().join("revisions").join(&package.name);
-            let snapshots = pins
+            let mut snapshots = pins
                 .iter()
-                .map(|pin| revisions.join(format!("{pin}.jsonl")));
-            let (entries, changed) = pinned_entries(parent, snapshots, &path, artifacts)?;
-            if entries.is_empty() {
-                return Ok(None);
-            }
-            // The full parent scan checked every leaf. Identical rows
-            // would rebuild the same canonical tree and send every node
-            // back to SQLite. The module index can still have new names.
-            let map = changed
-                .then(|| pool::build_pin(local.nodes(), &entries))
-                .transpose()?;
-            modules::publish(project, kv, scope, package, &commit, &entries)?;
+                .map(|pin| revisions.join(format!("{pin}.jsonl")))
+                .filter(|path| path.is_file())
+                .peekable();
+            // Prolly collects edits before applying them. Use recording size
+            // only as a hint: keep bulk imports on the streaming builder.
+            // Both paths check every row and publish even a module-only change.
+            let (map, count) = if let Some(parent) = &parent_map
+                && snapshots.peek().is_none()
+                && path.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024)
+            {
+                let (inputs, map) = sparse_pin(parent, Mapping::recorded(&path, artifacts))?;
+                if inputs.is_empty() {
+                    return Ok(None);
+                }
+                modules::publish(project, kv, scope, package, &commit, &inputs)?;
+                (map, inputs.len())
+            } else {
+                let parent = match &parent_map {
+                    Some(map) => pool::pin_entries(map)?,
+                    None => BTreeMap::new(),
+                };
+                let (entries, changed) = pinned_entries(parent, snapshots, &path, artifacts)?;
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                let map = changed
+                    .then(|| pool::build_pin(local.nodes(), &entries))
+                    .transpose()?;
+                modules::publish(project, kv, scope, package, &commit, &entries)?;
+                (map, entries.len())
+            };
             let Some(map) = map else {
                 return Ok(None);
             };
@@ -1059,7 +1120,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             {
                 return Ok(None);
             }
-            (map, entries.len())
+            (map, count)
         }
     };
     let pool::UploadPlan {
@@ -1530,6 +1591,65 @@ mod tests {
     }
 
     #[test]
+    fn sparse_edits_match_a_full_rebuild_including_the_last_parent_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("record");
+        let name = "0000000000000001.art";
+        fs::write(dir.path().join(name), "already held").unwrap();
+        let key = |i: usize| format!("{i:016x}");
+        let link = |cid| Entry {
+            output: format!("\"{name}\""),
+            artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+        };
+        let last = Sha256::of(b"last");
+        let mut rows: BTreeMap<_, _> = (0..4096)
+            .map(|i| {
+                (
+                    key(i),
+                    Entry {
+                        output: "null".into(),
+                        artifacts: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
+        rows.insert(key(0), link(Sha256::of(b"first")));
+        rows.insert(key(4095), link(last));
+        let cas = covalence_cas_memory::MemoryCas::default().into_dyn();
+        let parent = pool::build(cas.clone(), &rows).unwrap();
+        let mut data = format!("\"{}\"\n", mapping::SCHEMA);
+        for i in [4096, 0, 2050] {
+            data.push_str(&format!("[\"{}\",\"{name}\"]\n", key(i)));
+            rows.insert(key(i), link(last));
+        }
+        fs::write(&file, data).unwrap();
+        let edit = |tree: &LexiconTree| sparse_pin(tree, Mapping::recorded(&file, dir.path()));
+        let (inputs, updated) = edit(&parent).unwrap();
+        let tree = updated.unwrap();
+        assert!(inputs.keys().eq(rows.keys()));
+        assert_eq!(tree.root(), pool::build(cas.clone(), &rows).unwrap().root());
+        assert!(edit(&tree).unwrap().1.is_none());
+
+        // A malformed unrequested link must fail even if the recording is bad too.
+        rows.get_mut(&key(4000))
+            .unwrap()
+            .artifacts
+            .insert("bad".into(), last);
+        let bad = pool::build(cas, &rows).unwrap();
+        let rejected = || {
+            assert!(
+                edit(&bad)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("malformed revision map entry")
+            )
+        };
+        rejected();
+        fs::write(&file, "not JSON").unwrap();
+        rejected();
+    }
+
+    #[test]
     fn an_unchanged_pin_still_publishes_modules_and_checks_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1656,6 +1776,7 @@ mod tests {
                     fs::write(&artifact, "evil").unwrap();
                 }
             });
+        let snapshots = snapshots.filter(|path| path.is_file());
         let error = pinned_entries(BTreeMap::new(), snapshots, &record, root).unwrap_err();
         assert!(
             error

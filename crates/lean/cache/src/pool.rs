@@ -199,14 +199,13 @@ impl PinEntry {
         self.row.files().zip(&self.cids)
     }
 
-    #[cfg(test)]
     pub(crate) fn into_entry(self) -> Entry {
         let artifacts = self
             .links()
             .map(|(name, cid)| (name.to_owned(), *cid))
             .collect();
         Entry {
-            output: self.row.into_output(),
+            output: self.row.output().to_owned(),
             artifacts,
         }
     }
@@ -250,6 +249,20 @@ pub(crate) fn build_pin(
             entry.links().map(|(name, cid)| (name, *cid)),
         )
     })
+}
+
+/// Rewrite only paths affected by this checked, sorted pin contribution.
+pub(crate) fn update_pin(
+    parent: &LexiconTree,
+    changes: BTreeMap<String, Entry>,
+) -> Result<LexiconTree> {
+    let edits = changes.into_iter().map(|(input, entry)| {
+        covalence_cas_prolly::Edit::Insert(
+            Bytes::copy_from_slice(input.as_bytes()),
+            entry.to_value(),
+        )
+    });
+    parent.apply(edits).map_err(map_error("build revision map"))
 }
 
 /// Build directly from checked recording rows and their resolved links.
