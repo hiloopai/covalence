@@ -447,11 +447,14 @@ impl<'a> Recording<'a> {
                 // continue the same decoder. A narrow build can be covered by
                 // a much larger publication; check it without retaining it.
                 let bytes = self.raw[..matched].chain(&buffer[..n]).chain(decoder);
-                let build =
-                    match Build::<CheckedFiles>::batches::<CheckedString>(bytes, |_, _, _| {})? {
-                        Some(build) => build,
-                        None => Build::<CheckedFiles>::decode(&frame)?,
-                    };
+                let build = match Build::<CheckedFiles>::batches::<CheckedString>(
+                    bytes,
+                    ReadMode::Coverage,
+                    |_, _, _| {},
+                )? {
+                    Some(build) => build,
+                    None => Build::<CheckedFiles>::decode(&frame)?,
+                };
                 return Ok(build.covers(&self.manifest.targets));
             }
             matched += n;
@@ -544,59 +547,182 @@ fn split_files(raw: &mut Vec<u8>, first: bool) -> Option<Vec<u8>> {
     Some(rest)
 }
 
+// Leave room for several ordinary inline files (up to TEXT_LIMIT each
+// before JSON escaping). Never use the batch size as an EOF.
+const RESTORE_BATCH: usize = 4 * 1024 * 1024;
+
+// Escape-heavy traces and setup files cost more to parse than to inflate.
+// Sample only the first batch. Keep borrowing paths on the calling thread
+// for dense link tables and cheap, mostly unescaped strings. With fewer
+// than four rows the proposed worker chunks may not even hold one row.
+fn manifest_workers(raw: &[u8], files: usize) -> usize {
+    const SAMPLE: usize = 256 * 1024;
+    if !(4..RESTORE_BATCH / 512).contains(&files)
+        || raw.iter().take(SAMPLE).filter(|&&b| b == b'\\').count() < SAMPLE / 512
+    {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(3)
+}
+
+// Return the start of the following file map, empty at EOF. A failed
+// split asks the caller to retry the original frame with the full parser.
+fn file_batch(
+    decoder: &mut impl io::Read,
+    raw: &mut Vec<u8>,
+    first: bool,
+    size: usize,
+) -> Result<Option<Vec<u8>>> {
+    use io::Read;
+    let mut limit = size.max(raw.len());
+    // An escaped row may outgrow a worker chunk. Allow the same
+    // maximum range as the serial reader before falling back.
+    loop {
+        let space = limit - raw.len();
+        let n = decoder
+            .by_ref()
+            .take(space as u64)
+            .read_to_end(raw)
+            .operation("decode build manifest")?;
+        if n < space {
+            // Only the enclosing build's brace is outside the final map.
+            if !first && raw.pop() != Some(b'}') {
+                return Ok(None);
+            }
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(rest) = split_files(raw, first) {
+            return Ok(Some(rest));
+        }
+        if limit == RESTORE_BATCH {
+            return Ok(None);
+        }
+        limit = RESTORE_BATCH;
+    }
+}
+
+type OwnedRows<T> = Vec<(Box<str>, Content<Box<str>, T>)>;
+
+fn parse_range<T: de::DeserializeOwned>(raw: &[u8]) -> Option<OwnedRows<T>> {
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let rows = read_files(&mut de).ok()?;
+    de.end().ok()?;
+    Some(rows)
+}
+
+// One outstanding map per reader. Reclaim the oldest buffer before
+// dispatching another, so path checks and inline sharing stay in order.
+fn parallel_files<T: de::DeserializeOwned + Send>(
+    decoder: &mut impl io::Read,
+    mut rest: Vec<u8>,
+    workers: usize,
+    mut last: String,
+    mut add: impl FnMut(Recorded<'_>, Content<Box<str>, T>),
+) -> Result<bool> {
+    use std::{collections::VecDeque, sync::mpsc, thread};
+    const CHUNK: usize = RESTORE_BATCH / 4;
+    thread::scope(|scope| {
+        let mut slots = VecDeque::new();
+        for _ in 0..workers {
+            let (send, jobs) = mpsc::sync_channel::<Vec<u8>>(1);
+            let (done, receive) = mpsc::sync_channel(1);
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for raw in jobs {
+                        let rows = parse_range::<T>(&raw);
+                        if done.send((raw, rows)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .operation("start build manifest reader")?;
+            slots.push_back((send, receive));
+        }
+        let mut pending = 0;
+        let mut raw = Vec::with_capacity(CHUNK + 2);
+        loop {
+            if !rest.is_empty() {
+                raw.clear();
+                raw.append(&mut rest);
+                let Some(next) = file_batch(decoder, &mut raw, false, CHUNK)? else {
+                    return Ok(false);
+                };
+                rest = next;
+                slots[pending].0.send(raw).map_err(|_| Error::Worker)?;
+                pending += 1;
+                if pending < workers && !rest.is_empty() {
+                    raw = Vec::with_capacity(CHUNK + 2);
+                    continue;
+                }
+            }
+            let (buffer, rows) = slots[0].1.recv().map_err(|_| Error::Worker)?;
+            raw = buffer;
+            let Some(rows) = rows else { return Ok(false) };
+            let Some((tail, _)) = rows.last() else {
+                return Ok(false);
+            };
+            if *rows[0].0 <= *last {
+                return Ok(false);
+            }
+            last.clear();
+            last.push_str(tail);
+            for (path, value) in rows {
+                add(Recorded(path.into_string().into()), value);
+            }
+            slots.rotate_left(1);
+            pending -= 1;
+            if pending == 0 {
+                return Ok(true);
+            }
+        }
+    })
+}
+
+// Publication checks discard all rows. Keep those serial so worker
+// allocations don't compete with the replacement encoder.
+enum ReadMode {
+    Coverage,
+    Restore,
+}
+
 impl<F: Default> Build<F>
 where
     Self: de::DeserializeOwned,
 {
-    fn restore<T: de::DeserializeOwned>(
+    fn read_frame<T: de::DeserializeOwned + Send>(
         frame: &[u8],
+        mode: ReadMode,
         add: impl FnMut(&mut F, Recorded<'_>, Content<Box<str>, T>),
     ) -> Result<Self> {
         // Unusual layout, oversized entry, overlapping keys or a bad cut:
         // retry the original frame for last-key-wins and exact diagnostics.
         let decoder = zstd::Decoder::with_buffer(frame).operation("decode build manifest")?;
-        match Self::batches(decoder, add)? {
+        match Self::batches(decoder, mode, add)? {
             Some(build) => Ok(build),
             None => Self::decode(frame),
         }
     }
 
-    fn batches<T: de::DeserializeOwned>(
+    fn batches<T: de::DeserializeOwned + Send>(
         mut decoder: impl io::Read,
+        mode: ReadMode,
         mut add: impl FnMut(&mut F, Recorded<'_>, Content<Box<str>, T>),
     ) -> Result<Option<Self>> {
-        use io::Read;
-        // Leave room for several ordinary inline files (up to TEXT_LIMIT
-        // each before JSON escaping). Never use the batch size as an EOF.
-        const BATCH: usize = 4 * 1024 * 1024;
         let mut raw = Vec::new();
         let mut result: Option<Self> = None;
         let mut last = String::new();
         loop {
-            let space = BATCH - raw.len();
-            let n = decoder
-                .by_ref()
-                .take(space as u64)
-                .read_to_end(&mut raw)
-                .operation("decode build manifest")?;
-            let end = n < space;
-            let rest = if end {
-                if result.is_none() {
-                    // Free the Zstandard window before allocating the file table.
-                    drop(decoder);
-                    return json(&raw).map(Some);
-                }
-                // Only the enclosing build's brace is outside the last map.
-                if raw.pop() != Some(b'}') {
-                    break;
-                }
-                Vec::new()
-            } else if let Some(rest) = split_files(&mut raw, result.is_none()) {
-                rest
-            } else {
+            let first = result.is_none();
+            let Some(rest) = file_batch(&mut decoder, &mut raw, first, RESTORE_BATCH)? else {
                 break;
             };
-
+            if first && rest.is_empty() {
+                // Free the Zstandard window before allocating the file table.
+                drop(decoder);
+                return json(&raw).map(Some);
+            }
             let (build, rows) = if let Some(build) = &mut result {
                 let mut de = serde_json::Deserializer::from_slice(&raw);
                 let Ok(rows) = read_files::<_, Rows<'_, T>>(&mut de) else {
@@ -626,10 +752,22 @@ where
             };
             last.clear();
             last.push_str(&path.0);
+            let readers = if first && matches!(mode, ReadMode::Restore) {
+                manifest_workers(&raw, rows.len())
+            } else {
+                1
+            };
             for (path, value) in rows {
                 add(&mut build.files, path, value);
             }
-            if end {
+            if readers > 1 {
+                drop(raw);
+                let valid = parallel_files(&mut decoder, rest, readers, last, |path, value| {
+                    add(&mut build.files, path, value);
+                })?;
+                return Ok(if valid { result } else { None });
+            }
+            if rest.is_empty() {
                 return Ok(result);
             }
             raw.clear();
@@ -641,7 +779,7 @@ where
 
 impl Links {
     fn for_reuse(frame: &[u8]) -> Result<Self> {
-        Self::restore::<CheckedString>(frame, |links, _, content| {
+        Self::read_frame::<CheckedString>(frame, ReadMode::Restore, |links, _, content| {
             if let Content::Link(name) = content {
                 links.push(name);
             }
@@ -652,7 +790,7 @@ impl Links {
 impl Placement {
     fn for_placement(frame: &[u8]) -> Result<Self> {
         let mut previous: Option<usize> = None;
-        Self::restore(frame, |files, path, mut content| {
+        Self::read_frame(frame, ReadMode::Restore, |files, path, mut content| {
             // Only compare with the previous large file, even across batches.
             if let Content::Text(Inline::Plain(text)) = &content
                 && Inline::shareable(text)
@@ -910,7 +1048,11 @@ impl CheckedRecording {
         if hash.finalize() == self.digest {
             return Ok(true);
         }
-        let published = Build::<CheckedFiles>::restore::<CheckedString>(frame, |_, _, _| {})?;
+        let published = Build::<CheckedFiles>::read_frame::<CheckedString>(
+            frame,
+            ReadMode::Coverage,
+            |_, _, _| {},
+        )?;
         Ok(published.covers(&self.targets))
     }
 
@@ -2127,21 +2269,57 @@ mod tests {
     }
 
     #[test]
+    fn parallel_file_ranges_check_order_even_for_discarded_text() {
+        // Force multiple readers even on single-core test hosts. Each
+        // map except the last contains just one large inline file.
+        let text = "x".repeat(600_000);
+        let prefix = ["B", "C", "D", "E"]
+            .map(|key| format!(r#""{key}":{{"text":"{text}"}}"#))
+            .join(",");
+        let read = |tail: &str| {
+            let mut paths = Vec::new();
+            let input = format!("{prefix},{tail}}}}}");
+            let valid = parallel_files::<CheckedString>(
+                &mut input.as_bytes(),
+                vec![b'{'],
+                3,
+                "A".into(),
+                |path, _| paths.push(path.0.into_owned()),
+            )
+            .unwrap();
+            valid.then_some(paths)
+        };
+        assert_eq!(
+            read(r#""F":{"link":"file"}"#).unwrap(),
+            ["B", "C", "D", "E", "F"]
+        );
+        assert!(read(r#""\u0042":{"link":"file"}"#).is_none());
+        assert!(read(r#""F":{"text":0}"#).is_none());
+    }
+
+    #[test]
     fn batched_restores_match_whole_manifests_across_file_and_frame_boundaries() {
         let mut prefix =
             String::from(r#"{"lake":"l","tree":"t","targets":[],"files":{"A":{"link":"first"}"#);
         // Span several batches with escaped inline files and a link between them.
-        let text = format!("λ\\n{}", "x".repeat(512 * 1024));
+        let text = format!("{}{}", r"λ\n".repeat(4096), "x".repeat(496 * 1024));
         for i in 0..18 {
             prefix.push_str(&format!(
                 r#", "B{i:02}":{{"text":"{text}"}},"B{i:02}.o":{{"link":"{i}"}}"#
             ));
         }
         let compress = |s: &str| zstd::encode_all(s.as_bytes(), 1).unwrap();
+        // The escaped row outgrows a worker chunk. Split the frame
+        // inside its value, not at a JSON boundary.
+        prefix.push_str(r#", "B99":{"text":""#);
+        prefix.push_str(&r"\u03bb".repeat(180_000));
+        let split = compress(&prefix);
+        let ordered = [&split[..], &compress(r#""}}}"#)].concat();
+        prefix.push_str(r#""}"#);
         let first = compress(&prefix);
-        let ordered = [&first[..], &compress("}}")].concat();
         let decoder = zstd::Decoder::with_buffer(&ordered[..]).unwrap();
-        let reused = Links::batches::<CheckedString>(decoder, |_, _, _| {}).unwrap();
+        let reused =
+            Links::batches::<CheckedString>(decoder, ReadMode::Restore, |_, _, _| {}).unwrap();
         assert!(reused.is_some());
         for suffix in [
             r#","C":{"text":"end"}}}"#,
