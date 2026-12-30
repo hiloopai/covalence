@@ -681,6 +681,71 @@ struct Revisions {
     files: BTreeMap<String, String>,
 }
 
+// Write the same compact JSON as Revisions, but keep only the compressed
+// object and a block of the current file. A list can span millions of links.
+fn compress_revisions(cache: &Path, commit: &str, upstream: &[Snapshot]) -> Result<Bytes> {
+    let mut paths = BTreeMap::new();
+    for snapshot in upstream {
+        let path = snapshot.revisions(cache);
+        let relative = path
+            .strip_prefix(cache.join("revisions"))
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| invalid("upstream mapping list outside the cache"))?;
+        paths.insert(relative.to_owned(), path);
+    }
+    let compress = "compress upstream mapping lists";
+    let mut frame = zstd::Encoder::new(Vec::new(), REVISIONS_LEVEL).operation(compress)?;
+    frame.write_all(b"{\"commit\":").operation(compress)?;
+    frame.write_all(&encode(&commit)?).operation(compress)?;
+    frame.write_all(b",\"files\":{").operation(compress)?;
+    for (i, (name, path)) in paths.into_iter().enumerate() {
+        if i != 0 {
+            frame.write_all(b",").operation(compress)?;
+        }
+        frame.write_all(&encode(&name)?).operation(compress)?;
+        frame.write_all(b":\"").operation(compress)?;
+        let read = || format!("read {}", path.display());
+        let file = File::open(&path).operation(read())?;
+        write_list(file, &mut frame).operation(read())?;
+        frame.write_all(b"\"").operation(compress)?;
+    }
+    frame.write_all(b"}}").operation(compress)?;
+    Ok(Bytes::from(frame.finish().operation(compress)?))
+}
+
+// JSON escaping is independent for each complete UTF-8 fragment. Leave
+// the surrounding quotes to the caller and carry a split scalar forward.
+fn write_list(mut file: impl Read, frame: &mut impl Write) -> io::Result<()> {
+    let mut block = Vec::with_capacity(BLOCK_BYTES + 4);
+    let mut escaped = Vec::new();
+    loop {
+        let read = file
+            .by_ref()
+            .take(BLOCK_BYTES as u64)
+            .read_to_end(&mut block)?;
+        if block.is_empty() {
+            return Ok(());
+        }
+        let text = match str::from_utf8(&block) {
+            Ok(text) => text,
+            Err(error) if read != 0 && error.error_len().is_none() => {
+                str::from_utf8(&block[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                ));
+            }
+        };
+        escaped.clear();
+        serde_json::to_writer(&mut escaped, text)?;
+        frame.write_all(&escaped[1..escaped.len() - 1])?;
+        block.drain(..text.len());
+    }
+}
+
 /// Publish `members` of `cache` as the seed of `identity`, holding every
 /// mapping of the `upstream` snapshots.
 fn put(
@@ -728,30 +793,9 @@ fn put(
     })?;
     drop(bins);
     drop(members);
-    let files = upstream
-        .iter()
-        .map(|snapshot| {
-            let path = snapshot.revisions(cache);
-            let relative = path
-                .strip_prefix(cache.join("revisions"))
-                .ok()
-                .and_then(Path::to_str)
-                .ok_or_else(|| invalid("upstream mapping list outside the cache"))?
-                .to_owned();
-            let text = fs::read_to_string(&path).operation(format!("read {}", path.display()))?;
-            Ok((relative, text))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let revisions = Revisions {
-        commit: commit.to_owned(),
-        files,
-    };
     kv.put(
         format!("{prefix}/revisions.json.zst").as_bytes(),
-        Bytes::from(
-            zstd::encode_all(&encode(&revisions)?[..], REVISIONS_LEVEL)
-                .operation("compress upstream mapping lists")?,
-        ),
+        compress_revisions(cache, commit, upstream)?,
     )
     .map_err(store_error("publish seed upstream mapping lists"))?;
     let record = Upstream {
@@ -1712,6 +1756,79 @@ mod tests {
         let names: BTreeSet<_> = members.iter().map(|member| member.name()).collect();
         assert!(names.contains(format!("artifacts/{recorded}").as_str()));
         assert!(!names.contains(format!("artifacts/{other}").as_str()));
+    }
+
+    #[test]
+    fn streamed_revisions_match_the_original_json_across_utf8_boundaries() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut files = BTreeMap::new();
+        let mut snapshots = Vec::new();
+        for (i, package) in ["z", "mathlib", "batteries", "Cli"].into_iter().enumerate() {
+            let snapshot = Snapshot {
+                package: package.into(),
+                revision: commit(1),
+                scope: "t/upstream".into(),
+            };
+            let path = snapshot.revisions(cache.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut text = String::new();
+            if i != 0 {
+                text.push_str(&"a".repeat(BLOCK_BYTES - i));
+                text.push_str("🦀\"\\\r\n\t\0λ");
+                text.push_str(&"\n".repeat(BLOCK_BYTES));
+            }
+            fs::write(path, &text).unwrap();
+            files.insert(format!("{package}/{}.jsonl", snapshot.revision), text);
+            snapshots.push(snapshot);
+        }
+        snapshots.push(snapshots[0].clone());
+        let expected = Revisions {
+            commit: commit(2),
+            files,
+        };
+        let compressed = compress_revisions(cache.path(), &expected.commit, &snapshots).unwrap();
+        let raw = zstd::decode_all(&compressed[..]).unwrap();
+        assert_eq!(raw, encode(&expected).unwrap());
+    }
+
+    #[test]
+    fn a_bad_final_revision_block_does_not_publish_the_seed() {
+        let (dir, _, receipt) = publisher();
+        let cache = dir.path().join("cache");
+        let snapshot = Snapshot {
+            package: "mathlib".into(),
+            revision: commit(1),
+            scope: "t/upstream".into(),
+        };
+        let path = snapshot.revisions(&cache);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let kv = MemoryKv::default();
+        let prefix = prefix(SCOPE, REPOSITORY, "a").unwrap();
+        for tail in [0xff, 0xf0] {
+            let mut bytes = vec![b' '; BLOCK_BYTES];
+            bytes.push(tail);
+            fs::write(&path, bytes).unwrap();
+            let err = put(
+                &kv,
+                &receipt.identity,
+                REPOSITORY,
+                vec![],
+                std::slice::from_ref(&snapshot),
+                &cache,
+                3,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData)
+            );
+            for file in ["revisions.json.zst", "upstream.json", "manifest.json"] {
+                assert!(
+                    kv.get(format!("{prefix}/{file}").as_bytes())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[test]
