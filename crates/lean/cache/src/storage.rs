@@ -798,66 +798,144 @@ fn repository_entries(
     rows.repository(known)
 }
 
-// Check a short recording first so we only index names it can reuse.
-fn narrow_entries(
-    path: &Path,
-    directory: &Path,
-    parent: &LexiconTree,
-) -> Result<RepositoryEntries> {
-    let mut known = ArtifactLinks::default();
-    let rows = Mapping::recorded(path, directory);
-    let wanted: HashSet<_> = rows
-        .iter()
-        .flat_map(|mapping| mapping.rows.values())
-        .flat_map(mapping::Row::files)
-        .collect();
-    // Still check every parent row, even on a local error. A later
-    // input may replace the CID for a name we have already seen.
-    pool::scan_rows(
-        parent.scan(),
-        |_| {},
-        |name, cid| {
-            if wanted.contains(name) {
-                known.insert(name, cid);
-            }
-        },
-    )?;
-    rows?.repository(known)
+// Keep only parent rows that could be unchanged, plus a bounded filter
+// for CIDs in the rows known to be replaced. A hit is never evidence that
+// we can skip an upload: it requires an exact check against the parent.
+#[derive(Debug)]
+struct NarrowParent<'a> {
+    parent: &'a LexiconTree,
+    candidates: BTreeMap<String, pool::Entry>,
+    supplied: HashSet<Sha256>,
+    filter: Vec<u64>,
 }
 
-// When nearly the entire parent disappears, a diff would cache its leaves
-// and collect every removed CID. Instead keep the small target and cross
-// off CIDs supplied by changed or removed rows during a streaming walk.
-fn narrow_upload(parent: &LexiconTree, target: &LexiconTree) -> Result<pool::UploadPlan> {
-    let mut changed = pool::entries(target)?;
-    let mut needed: HashSet<_> = changed
-        .values()
-        .flat_map(|entry| entry.artifacts.values().copied())
-        .collect();
-    for row in pool::read_entries(parent.scan())? {
-        let (key, old) = row?;
-        if changed.get(&key) == Some(&old) {
-            changed.remove(&key);
-        } else {
-            for cid in old.artifacts.values() {
-                needed.remove(cid);
+impl<'a> NarrowParent<'a> {
+    // Use disjoint triples of digest bytes as 24-bit positions in a 2 MiB
+    // Bloom filter. Even a saturated filter only costs a second scan.
+    fn positions(cid: &Sha256) -> impl Iterator<Item = (usize, u64)> + '_ {
+        cid.digest().as_chunks::<3>().0.iter().map(|&[a, b, c]| {
+            let bit = usize::from(u16::from_be_bytes([a, b])) << 8 | usize::from(c);
+            (bit / 64, 1 << (bit % 64))
+        })
+    }
+
+    fn scan(
+        parent: &'a LexiconTree,
+        rows: &BTreeMap<String, mapping::Row>,
+    ) -> Result<(ArtifactLinks, Self)> {
+        let mut wanted: HashMap<_, _> = rows
+            .values()
+            .flat_map(mapping::Row::files)
+            .map(|name| (name, None))
+            .collect();
+        let mut candidates = BTreeMap::new();
+        let mut filter = vec![0; (1 << 24) / 64];
+        for row in pool::read_entries(parent.scan())? {
+            let (input, old) = row?;
+            // Even a matching descriptor and file list can have different
+            // CIDs once the last binding for each name has been resolved.
+            let candidate = rows.get(&input).is_some_and(|row| {
+                row.output() == old.output
+                    && row.files().eq(old.artifacts.keys().map(String::as_str))
+            });
+            for (name, cid) in &old.artifacts {
+                if let Some(binding) = wanted.get_mut(name.as_str()) {
+                    *binding = Some((*cid, candidate));
+                }
+                if !candidate {
+                    for (word, mask) in Self::positions(cid) {
+                        filter[word] |= mask;
+                    }
+                }
+            }
+            if candidate {
+                candidates.insert(input, old);
             }
         }
-    }
-    // As in transfer, the last eligible input for each full name wins.
-    let count = changed.len();
-    let mut artifacts = BTreeMap::new();
-    for entry in changed.into_values() {
-        for (name, cid) in entry.artifacts {
-            if needed.contains(&cid) {
-                artifacts.insert(name, cid);
+        let mut known = ArtifactLinks::default();
+        let mut supplied = HashSet::new();
+        for (name, binding) in wanted {
+            if let Some((cid, candidate)) = binding {
+                known.insert(name, cid);
+                if !candidate {
+                    supplied.insert(cid);
+                }
             }
         }
+        Ok((
+            known,
+            Self {
+                parent,
+                candidates,
+                supplied,
+                filter,
+            },
+        ))
     }
-    Ok(pool::UploadPlan {
-        changed: count,
-        artifacts: artifacts.into_iter().collect(),
-    })
+
+    fn upload(mut self, target: &LexiconTree) -> Result<pool::UploadPlan> {
+        let mut changed = pool::entries(target)?;
+        for (key, old) in &self.candidates {
+            if changed.get(key) == Some(old) {
+                changed.remove(key);
+            } else {
+                self.supplied.extend(old.artifacts.values().copied());
+            }
+        }
+        // A different name may have supplied the same bytes. Only scan
+        // again for unresolved CIDs that could occur in a removed row.
+        let mut uncertain: HashSet<_> = changed
+            .values()
+            .flat_map(|entry| entry.artifacts.values())
+            .filter(|cid| {
+                !self.supplied.contains(*cid)
+                    && Self::positions(cid).all(|(word, mask)| self.filter[word] & mask != 0)
+            })
+            .copied()
+            .collect();
+        if !uncertain.is_empty() {
+            for row in pool::read_entries(self.parent.scan())? {
+                let (key, old) = row?;
+                if !self.candidates.contains_key(&key) {
+                    for cid in old.artifacts.into_values() {
+                        if uncertain.remove(&cid) {
+                            self.supplied.insert(cid);
+                        }
+                    }
+                }
+                if uncertain.is_empty() {
+                    break;
+                }
+            }
+        }
+        // As in transfer, the last eligible input for each full name wins.
+        let count = changed.len();
+        let mut artifacts = BTreeMap::new();
+        for entry in changed.into_values() {
+            for (name, cid) in entry.artifacts {
+                if !self.supplied.contains(&cid) {
+                    artifacts.insert(name, cid);
+                }
+            }
+        }
+        Ok(pool::UploadPlan {
+            changed: count,
+            artifacts: artifacts.into_iter().collect(),
+        })
+    }
+}
+
+// Check a short recording first so we only index names it can reuse.
+fn narrow_entries<'a>(
+    path: &Path,
+    directory: &Path,
+    parent: &'a LexiconTree,
+) -> Result<(RepositoryEntries, NarrowParent<'a>)> {
+    let rows = Mapping::recorded(path, directory);
+    // Still check every parent row on a local error, preserving error priority.
+    let (known, summary) =
+        NarrowParent::scan(parent, rows.as_ref().map_or(&BTreeMap::new(), |m| &m.rows))?;
+    Ok((rows?.repository(known)?, summary))
 }
 
 #[derive(Serialize)]
@@ -1151,10 +1229,17 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     // Publish the module index before the revision pointer. A reader that
     // finds the new index first can only prefetch less. Release the source
     // rows before planning uploads from the stored map.
+    let mut summary = None;
     let (map, entry_count) = match &package.source {
         Source::Repository => {
             let entries = match narrow {
-                Some(parent) => narrow_entries(&path, artifacts, parent)?,
+                Some(parent) => {
+                    let (entries, scanned) = narrow_entries(&path, artifacts, parent)?;
+                    if entries.rows.len() <= 512 {
+                        summary = Some(scanned);
+                    }
+                    entries
+                }
                 None => repository_entries(&path, artifacts, parent_map.as_ref())?,
             };
             if entries.rows.is_empty() {
@@ -1217,9 +1302,9 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     let pool::UploadPlan {
         changed,
         artifacts: wanted,
-    } = match narrow {
-        Some(parent) if entry_count <= 512 => narrow_upload(parent, &map)?,
-        _ => pool::upload_plan(parent_map.as_ref(), &map)?,
+    } = match summary {
+        Some(scanned) => scanned.upload(&map)?,
+        None => pool::upload_plan(parent_map.as_ref(), &map)?,
     };
     let artifact_count = wanted.len();
     let (mut missing, slow_bucket) = plan_uploads(
@@ -1910,6 +1995,23 @@ mod tests {
         check().unwrap();
     }
 
+    fn narrow_summary<'a>(
+        parent: &'a LexiconTree,
+        target: &LexiconTree,
+    ) -> Result<NarrowParent<'a>> {
+        let rows = pool::entries(target)?
+            .into_iter()
+            .map(|(input, entry)| {
+                (
+                    input,
+                    mapping::Row::with_files(entry.output, entry.artifacts.into_keys().collect()),
+                )
+            })
+            .collect();
+        let (_, summary) = NarrowParent::scan(parent, &rows)?;
+        Ok(summary)
+    }
+
     #[test]
     fn narrow_upload_matches_the_diff_even_when_the_last_removal_supplies_a_cid() {
         use covalence_cas_memory::MemoryCas;
@@ -1944,15 +2046,23 @@ mod tests {
         .unwrap();
         let parent = pool::build(cas.clone(), &old).unwrap();
         let expected = pool::upload_plan(Some(&parent), &target).unwrap();
-        let plan = narrow_upload(&parent, &target).unwrap();
-        assert_eq!(plan.changed, expected.changed);
-        assert_eq!(plan.artifacts, expected.artifacts);
-        assert_eq!(plan.artifacts.len(), 2);
+        assert_eq!(expected.artifacts.len(), 2);
+        for saturated in [false, true] {
+            let mut summary = narrow_summary(&parent, &target).unwrap();
+            if saturated {
+                // A filter hit must not hide a new CID or count a link
+                // supplied only by the unchanged input as replaced.
+                summary.filter.fill(u64::MAX);
+            }
+            let plan = summary.upload(&target).unwrap();
+            assert_eq!(plan.changed, expected.changed);
+            assert_eq!(plan.artifacts, expected.artifacts);
+        }
 
         old.insert("ffffffffffffffff".into(), row(0, "../bad", b"late").1);
         let bad = pool::build(cas, &old).unwrap();
-        assert!(narrow_upload(&bad, &target).is_err());
-        assert!(narrow_upload(&parent, &bad).is_err());
+        assert!(narrow_summary(&bad, &target).is_err());
+        assert!(narrow_summary(&parent, &bad).is_err());
     }
 
     #[test]
@@ -1980,9 +2090,17 @@ mod tests {
         let cas = MemoryCas::default().into_dyn();
         let parent = pool::build(cas.clone(), &entries).unwrap();
         let rows = repository_entries(&path, dir.path(), Some(&parent)).unwrap();
-        let narrow = narrow_entries(&path, dir.path(), &parent).unwrap();
+        let (narrow, summary) = narrow_entries(&path, dir.path(), &parent).unwrap();
         let built = rows.build(cas.clone()).unwrap();
         assert_eq!(narrow.build(cas.clone()).unwrap().root(), built.root());
+        // Only the last binding is unchanged. Its CID is not supplied by
+        // any of the 1023 rows which the new recording replaces.
+        let plan = summary.upload(&built).unwrap();
+        assert_eq!(plan.changed, 1023);
+        assert_eq!(
+            plan.artifacts,
+            vec![(name.to_owned(), Sha256::of(&1023_u64.to_le_bytes()))]
+        );
         let rows = pool::entries(&built).unwrap();
         assert_eq!(rows.len(), 1024);
         let last = Sha256::of(&1023_u64.to_le_bytes());
