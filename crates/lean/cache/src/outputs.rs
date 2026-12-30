@@ -392,8 +392,8 @@ struct Transfers {
 }
 
 // Batch reads on every pass without bounding them by a stale length.
-// Keep the wider bucket pool's scratch small: at most 15 active readers
-// (480 KiB) under the transfer slots, versus four (512 KiB) locally.
+// Each bucket publisher can hold one reader while probing or waiting
+// to upload (48 × 32 KiB), versus four × 128 KiB locally.
 fn artifact_reader(file: fs::File, len: u64, bucket: bool) -> BufReader<fs::File> {
     let limit = if bucket { 32 * 1024 } else { 128 * 1024 };
     BufReader::with_capacity(len.clamp(8 * 1024, limit) as usize, file)
@@ -432,16 +432,19 @@ impl Transfers {
                 // reaching this position without a hit may be cold.
                 let hint = probes.get(index).filter(|_| !saw_hit);
                 let probe = saw_hit || hint.map_or(index < 2, |p| p.load(Ordering::Relaxed));
-                let (cid, hit) =
-                    blobs.publish_artifact(&name, std::io::Cursor::new(&bytes), len, probe)?;
+                let reader = std::io::Cursor::new(&bytes);
+                let (cid, hit) = blobs.publish_artifact(&name, reader, len, probe, || ())?;
                 if let Some(next) = hint {
                     next.store(hit, Ordering::Relaxed);
                 }
                 (cid, hit, Some(bytes))
             } else {
-                let _slot = large.map(LargeTransfers::acquire);
+                // A HEAD carries no upload payload. Let other publishers
+                // use the transfer slots while we hash and probe this file.
                 let reader = artifact_reader(file, len, large.is_some());
-                let (cid, hit) = blobs.publish_artifact(&name, reader, len, true)?;
+                let (cid, hit) = blobs.publish_artifact(&name, reader, len, true, || {
+                    large.map(LargeTransfers::acquire)
+                })?;
                 (cid, hit, None)
             };
             saw_hit |= hit;

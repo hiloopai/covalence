@@ -288,18 +288,21 @@ impl Blobs {
     /// Check the Lake name and address the bytes, then reuse the same source
     /// on a miss. Return the CID and whether the key was already taken.
     /// Without a probe, the store still checks the CID and only creates
-    /// absent blocks.
-    pub fn publish_artifact(
+    /// absent blocks. Hold the upload reservation from just before the
+    /// rewind through the conditional write, never during a probe.
+    pub fn publish_artifact<G>(
         &self,
         name: &str,
         mut input: impl io::Read + Seek,
         len: u64,
         probe: bool,
+        reserve_upload: impl FnOnce() -> G,
     ) -> Result<(Sha256, bool)> {
         let cid = check_artifact(name, &mut input, len)?;
         if probe && self.has(&cid)? {
             return Ok((cid, true));
         }
+        let _slot = reserve_upload();
         input.rewind().operation("rewind Lake artifact")?;
         let created = self
             .store
@@ -537,6 +540,32 @@ mod tests {
     }
 
     #[test]
+    fn upload_reservation_skips_hits_and_still_rechecks_the_source_on_a_miss() {
+        let blobs = Blobs::new(MemoryKv::default().into_dyn(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        let bytes = vec![42; 65_537];
+        let len = bytes.len() as u64;
+        let cid = Sha256::of(&bytes);
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let open = || io::BufReader::new(File::open(&path).unwrap());
+
+        // A file can change while waiting for an upload slot after HEAD.
+        std::fs::write(&path, &bytes).unwrap();
+        let changed = blobs.publish_artifact(&name, open(), len, true, || {
+            std::fs::write(&path, vec![43; bytes.len()]).unwrap();
+        });
+        assert!(changed.is_err());
+        assert!(!blobs.has(&cid).unwrap());
+
+        std::fs::write(&path, &bytes).unwrap();
+        let created = blobs.publish_artifact(&name, open(), len, true, || ());
+        assert_eq!(created.unwrap(), (cid, false));
+        let held = blobs.publish_artifact(&name, open(), len, true, || panic!("reserved on hit"));
+        assert_eq!(held.unwrap(), (cid, true));
+    }
+
+    #[test]
     fn skipping_a_probe_still_checks_the_source_and_preserves_the_winner() {
         let kv = MemoryKv::default().into_dyn();
         let blobs = Blobs::new(kv.clone(), "test");
@@ -548,7 +577,8 @@ mod tests {
         let frame = zstd::bulk::compress(bytes, 1).unwrap();
         kv.put(key.as_bytes(), frame.clone().into()).unwrap();
         let publish = |data: &[u8]| {
-            blobs.publish_artifact(&name, io::Cursor::new(data), bytes.len() as u64, false)
+            let len = bytes.len() as u64;
+            blobs.publish_artifact(&name, io::Cursor::new(data), len, false, || ())
         };
         assert!(publish(&bytes[1..]).is_err());
         assert!(publish(b"already storeD").is_err());
