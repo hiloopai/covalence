@@ -739,6 +739,8 @@ fn default_endpoint(region: &str, accelerate: bool) -> (String, UrlStyle) {
 ///
 /// - Values are read with ranged GETs of the part size. The first gives the
 ///   value's size and ETag; a value larger than one part must have an ETag.
+/// - Blocking [`Kv::get_to`] calls can reuse up to 2 MiB of idle response
+///   buffers per store across single-range reads.
 /// - Every later range must report the same size and ETag, or the read fails
 ///   with [`Error::Changed`], so the bytes all come from one value.
 /// - A server may ignore `Range` and send the whole value. That works for a
@@ -803,6 +805,7 @@ pub struct S3Kv {
     part: u64,
     concurrency: usize,
     upload_budget: Option<UploadBudget>,
+    read_buffers: read::Buffers,
 }
 
 /// Aggregate payload reservations for calls sharing one store.
@@ -898,6 +901,7 @@ impl S3Kv {
             part: PART,
             concurrency: CONCURRENCY,
             upload_budget: None,
+            read_buffers: read::Buffers::default(),
         })
     }
 
@@ -906,6 +910,7 @@ impl S3Kv {
     /// 5 MiB, except the last.
     pub fn part_size(mut self, bytes: u64) -> Self {
         self.part = bytes.max(1);
+        self.read_buffers = read::Buffers::default();
         self
     }
 
@@ -1281,7 +1286,15 @@ fn exact_etag(value: &str) -> bool {
 fn body(
     response: &mut ureq::http::Response<ureq::Body>,
     limit: u64,
-    mut body: Vec<u8>,
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), ureq::Error> {
+    body_with(response, limit, |_| body)
+}
+
+fn body_with(
+    response: &mut ureq::http::Response<ureq::Body>,
+    limit: u64,
+    buffer: impl FnOnce(usize) -> Vec<u8>,
 ) -> Result<(u16, Vec<u8>), ureq::Error> {
     let status = response.status().as_u16();
     let limit = if matches!(status, 200 | 206) {
@@ -1297,8 +1310,10 @@ fn body(
         .and_then(|len| len.to_str().ok()?.parse::<u64>().ok())
         .unwrap_or(0)
         .min(limit);
+    let announced = usize::try_from(announced).unwrap_or(0);
+    let mut body = buffer(announced);
     body.clear();
-    body.reserve(usize::try_from(announced).unwrap_or(0));
+    body.reserve(announced);
     // ureq fails once it has read `limit` bytes, even at the end of the body.
     let config = response.body_mut().with_config();
     let mut reader = config.limit(limit.saturating_add(1)).reader();

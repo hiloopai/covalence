@@ -3,6 +3,7 @@
 use std::{
     cell::Cell,
     io::{Read, Write},
+    sync::Mutex,
 };
 
 use covalence_lib_data::Bytes;
@@ -11,8 +12,46 @@ use rusty_s3::S3Action;
 
 use crate::{
     ChangedSnafu, EXPIRY, Error, IoSnafu, MAX_ERROR, MissingFieldSnafu, MissingLengthSnafu,
-    RangeResponseSnafu, S3Kv, body, error::object_failure, exact_etag, timeout,
+    RangeResponseSnafu, S3Kv, body_with, error::object_failure, exact_etag, timeout,
 };
+
+// Many streamed objects fit in a single range. Reuse their buffers across
+// keys on the same store, but never wait for one or lock across I/O. Skip
+// tiny responses and retain at most 2 MiB of idle payload per store.
+const MIN_BUFFER: usize = 16 * 1024;
+const MAX_BUFFER: usize = 512 * 1024;
+const SLOTS: usize = 4;
+
+#[derive(Default)]
+pub(super) struct Buffers(Mutex<Vec<Vec<u8>>>);
+
+impl Buffers {
+    fn take(&self, announced: usize) -> Vec<u8> {
+        if !(MIN_BUFFER..=MAX_BUFFER).contains(&announced) {
+            return Vec::new();
+        }
+        let mut buffer = self
+            .0
+            .try_lock()
+            .ok()
+            .and_then(|mut idle| idle.pop())
+            .unwrap_or_default();
+        // Don't double a smaller spare beyond the part or retention limit.
+        buffer.reserve_exact(announced);
+        buffer
+    }
+
+    fn offer(&self, mut buffer: Vec<u8>) {
+        if buffer.len() >= MIN_BUFFER
+            && buffer.capacity() <= MAX_BUFFER
+            && let Ok(mut idle) = self.0.try_lock()
+            && idle.len() < SLOTS
+        {
+            buffer.clear();
+            idle.push(buffer);
+        }
+    }
+}
 
 /// The reply to a ranged GET.
 enum Reply {
@@ -79,6 +118,7 @@ impl S3Kv {
         let mut value = Vec::new();
         let size = self.read_parts(
             key,
+            None,
             || false,
             |body| {
                 if value.is_empty() {
@@ -110,7 +150,9 @@ impl S3Kv {
         writer: &mut dyn Write,
         serial: impl Fn() -> bool,
     ) -> Result<Option<u64>, Error> {
-        self.read_parts(key, serial, |body| writer.write_all(body).context(IoSnafu))
+        self.read_parts(key, Some(&self.read_buffers), serial, |body| {
+            writer.write_all(body).context(IoSnafu)
+        })
     }
 
     // The sink can take the allocation. Otherwise lend it to the next GET
@@ -119,35 +161,39 @@ impl S3Kv {
     fn read_parts(
         &self,
         key: &[u8],
+        idle: Option<&Buffers>,
         serial: impl Fn() -> bool,
         mut sink: impl FnMut(&mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<Option<u64>, Error> {
-        let spare = Cell::new(Vec::new());
-        let mut deliver = |mut body: Vec<u8>| {
-            sink(&mut body)?;
-            spare.set(body);
-            Ok(())
-        };
         let object = self.object(key)?;
         let part = self.part;
-        let (size, etag) = match self.fetch(&object, (0, part - 1), part, Vec::new())? {
+        let first = self.fetch(&object, (0, part - 1), part, &|len| {
+            idle.map_or_else(Vec::new, |pool| pool.take(len))
+        })?;
+        let (mut body, size, etag) = match first {
             Reply::Missing => return Ok(None),
             Reply::Unsatisfiable => return Ok(Some(0)),
             Reply::Whole(body) => {
                 let size = body.len() as u64;
-                deliver(body)?;
-                return Ok(Some(size));
+                (body, size, None)
             }
-            Reply::Partial { body, size, .. } if body.len() as u64 == size => {
-                deliver(body)?;
-                return Ok(Some(size));
+            Reply::Partial { body, size, etag } => (body, size, etag),
+        };
+        if body.len() as u64 == size {
+            sink(&mut body)?;
+            if let Some(pool) = idle {
+                pool.offer(body);
             }
-            Reply::Partial { body, size, etag } => {
-                // Without an ETag, two values of one size look alike.
-                let etag = etag.context(MissingFieldSnafu { field: "ETag" })?;
-                deliver(body)?;
-                (size, etag)
-            }
+            return Ok(Some(size));
+        }
+        // Without an ETag, two values of one size look alike.
+        let etag = etag.context(MissingFieldSnafu { field: "ETag" })?;
+        sink(&mut body)?;
+        let spare = Cell::new(body);
+        let mut deliver = |mut body: Vec<u8>| {
+            sink(&mut body)?;
+            spare.set(body);
+            Ok(())
         };
         // The first range was a whole part, so there are fewer ranges left
         // than bytes in the value.
@@ -162,7 +208,8 @@ impl S3Kv {
         });
         let range = |(start, buffer): (u64, Vec<u8>)| {
             let end = start.saturating_add(part - 1);
-            match self.fetch(&object, (start, end), part, buffer)? {
+            let buffer = Cell::new(buffer);
+            match self.fetch(&object, (start, end), part, &|_| buffer.take())? {
                 Reply::Partial {
                     body,
                     size: other,
@@ -224,7 +271,8 @@ impl S3Kv {
             return Ok(self.read_size(key)?.map(|_| Bytes::new()));
         }
         let end = start.saturating_add(len - 1).min(MAX);
-        Ok(match self.fetch(&object, (start, end), len, Vec::new())? {
+        let reply = self.fetch(&object, (start, end), len, &|_| Vec::new())?;
+        Ok(match reply {
             Reply::Partial { body, .. } => Some(body.into()),
             Reply::Whole(body) => {
                 let first = start.min(body.len() as u64) as usize;
@@ -236,16 +284,14 @@ impl S3Kv {
     }
 
     /// GET bytes `start..=end` of `object`, reading at most `limit` bytes
-    /// into `buffer`.
+    /// into a buffer checked out after the response headers on each attempt.
     fn fetch(
         &self,
         object: &str,
         (start, end): (u64, u64),
         limit: u64,
-        buffer: Vec<u8>,
+        buffer: &dyn Fn(usize) -> Vec<u8>,
     ) -> Result<Reply, Error> {
-        // A retry reads into a new buffer, as the old one went with the failure.
-        let buffer = Cell::new(buffer);
         let range = format!("bytes={start}-{end}");
         let credentials = self.credentials()?;
         let (status, (body, headers)) = self.send(|| {
@@ -255,7 +301,7 @@ impl S3Kv {
             let request = self.agent.get(url.as_str()).config();
             let request = request.timeout_global(Some(timeout(limit))).build();
             let mut response = request.header("Range", &range).call()?;
-            let (status, bytes) = body(&mut response, limit, buffer.take())?;
+            let (status, bytes) = body_with(&mut response, limit, buffer)?;
             Ok((status, (bytes, response.into_parts().0.headers)))
         })?;
         match status {
@@ -293,4 +339,52 @@ fn matches_range(header: Option<&str>, start: u64, end: u64, len: u64) -> Option
         && last == end.min(size - 1)
         && len == last - first + 1)
         .then_some(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shorter_response_reuses_storage_not_contents_or_limits() {
+        let pool = Buffers::default();
+        let first = vec![1; 2 * MIN_BUFFER];
+        let address = first.as_ptr();
+        pool.offer(first);
+        let read = |len| {
+            let mut response = ureq::http::Response::builder()
+                .status(206)
+                .header("content-length", len)
+                .body(ureq::Body::builder().data(vec![2; len]))
+                .unwrap();
+            body_with(&mut response, MIN_BUFFER as u64, |size| pool.take(size))
+        };
+        let (_, second) = read(MIN_BUFFER).unwrap();
+        assert_eq!(address, second.as_ptr());
+        assert_eq!(second, vec![2; MIN_BUFFER]);
+        pool.offer(second);
+        assert!(read(MIN_BUFFER + 1).is_err());
+        assert!(pool.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_buffers_are_bounded_by_capacity_and_never_required() {
+        let pool = Buffers::default();
+        let mut oversized = Vec::with_capacity(MAX_BUFFER + 1);
+        oversized.resize(MIN_BUFFER, 0);
+        pool.offer(oversized);
+        pool.offer(vec![0; MIN_BUFFER - 1]);
+        assert!(pool.0.lock().unwrap().is_empty());
+        for _ in 0..=SLOTS {
+            pool.offer(vec![0; MIN_BUFFER]);
+        }
+        assert_eq!(pool.take(MIN_BUFFER - 1).capacity(), 0);
+        assert_eq!(pool.take(MAX_BUFFER + 1).capacity(), 0);
+        let busy = pool.0.lock().unwrap();
+        assert_eq!(busy.len(), SLOTS);
+        let mut independent = pool.take(MIN_BUFFER);
+        independent.resize(MIN_BUFFER, 1);
+        pool.offer(independent);
+        assert_eq!(busy.len(), SLOTS);
+    }
 }
