@@ -410,60 +410,62 @@ impl RecordPattern {
     }
 }
 
-// Count references as we append them so sorting a bucket needs only
-// one scratch allocation per list, even for a very skewed prefix.
-#[derive(Default)]
-struct Keys {
-    names: String,
-    count: usize,
-}
-
-impl Keys {
-    fn push(&mut self, file: &str) {
-        self.names.reserve(file.len() + 1);
-        self.names.push_str(file);
-        self.names.push('\0');
-        self.count += 1;
-    }
-
-    fn sorted(&self) -> Vec<&str> {
-        let mut keys = Vec::with_capacity(self.count);
-        keys.extend(self.names.split_terminator('\0'));
-        keys.sort_unstable();
-        keys.dedup();
-        keys
-    }
-}
+// Lake typically uses the same few extensions across the whole build.
+// Bound the dictionary even when every file has a different suffix. An
+// uncached suffix follows its bucket's other literals in insertion order.
+const LITERAL: u8 = 16;
 
 #[derive(Default)]
 struct Bucket {
-    selected: Keys,
-    skipped: Keys,
+    keys: Vec<u64>,
+    literals: String,
 }
 
 impl Bucket {
-    // Merge the two sorted sets in wire order. A shared name consumes one
-    // artifact row, and is needed if any selected record references it.
-    fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
-        let mut selected = self.selected.sorted().into_iter().peekable();
-        let mut skipped = self.skipped.sorted().into_iter().peekable();
-        std::iter::from_fn(move || {
-            let Some(&next) = selected.peek() else {
-                return skipped.next().map(|key| (key, false));
+    // The bucket number supplies the high byte of the hash. Use the free
+    // byte for a suffix index and a selection bit, not a lossy fingerprint.
+    fn push(&mut self, hash: u64, tag: u8, suffix: &str, retain: bool) {
+        if tag == LITERAL {
+            self.literals.push_str(suffix);
+            self.literals.push('\0');
+        }
+        self.keys
+            .push((hash << 8) | (u64::from(tag) << 1) | u64::from(!retain));
+    }
+
+    fn entries<'a>(
+        &'a self,
+        prefix: u8,
+        suffixes: &'a [Box<str>],
+    ) -> impl Iterator<Item = (u64, &'a str, bool)> {
+        let mut literals = self.literals.split_terminator('\0');
+        let mut keys = Vec::with_capacity(self.keys.len());
+        for &key in &self.keys {
+            let tag = (key as u8) >> 1;
+            let suffix = if tag == LITERAL {
+                literals.next().expect("stored suffix")
+            } else {
+                &suffixes[usize::from(tag)]
             };
-            if let Some(key) = skipped.next_if(|&key| key < next) {
-                return Some((key, false));
-            }
-            skipped.next_if_eq(&next);
-            selected.next().map(|key| (key, true))
+            keys.push((key, suffix));
+        }
+        // Compare full suffixes, not their encounter order. Selected sorts
+        // first, so deduplication preserves the union across all references.
+        keys.sort_unstable_by_key(|&(key, suffix)| (key >> 8, suffix, key & 1));
+        keys.dedup_by_key(|(key, suffix)| (*key >> 8, *suffix));
+        keys.into_iter().map(move |(key, suffix)| {
+            ((u64::from(prefix) << 56) | (key >> 8), suffix, key & 1 == 0)
         })
     }
 }
 
-// All validated file names start with sixteen lowercase hex digits. Partition
-// by the first two so bucket order is wire order. Sort only one bucket's
-// references at a time, still comparing the entire name (including suffix).
-struct Names(Vec<Bucket>);
+// Partition by the first byte so bucket order is wire order. Sort only one
+// bucket's references at a time, comparing the entire name including suffix.
+struct Names {
+    buckets: Vec<Bucket>,
+    suffixes: Vec<Box<str>>,
+    selected: bool,
+}
 
 // The listing budget is unknown until the end of the package. Remember
 // where to find each checked body, not a copy of it and all its names.
@@ -476,18 +478,43 @@ struct Unindexed {
 
 impl Names {
     fn new() -> Self {
-        Self((0..=u8::MAX).map(|_| Bucket::default()).collect())
+        Self {
+            buckets: (0..=u8::MAX).map(|_| Bucket::default()).collect(),
+            suffixes: Vec::new(),
+            selected: false,
+        }
     }
 
     fn push(&mut self, file: &str, retain: bool) {
-        let prefix = u8::from_str_radix(&file[..2], 16).expect("validated Lake hash");
-        let bucket = &mut self.0[usize::from(prefix)];
-        let names = if retain {
-            &mut bucket.selected
-        } else {
-            &mut bucket.skipped
-        };
-        names.push(file);
+        let (hash, suffix) = file.split_at(16);
+        let hash = u64::from_str_radix(hash, 16).expect("validated Lake hash");
+        let tag = self.suffix(suffix);
+        self.buckets[(hash >> 56) as usize].push(hash, tag, suffix, retain);
+        self.selected |= retain;
+    }
+
+    fn suffix(&mut self, suffix: &str) -> u8 {
+        if let Some(tag) = self.suffixes.iter().position(|s| s.as_ref() == suffix) {
+            return tag as u8;
+        }
+        let tag = self.suffixes.len() as u8;
+        if tag < LITERAL {
+            self.suffixes.push(suffix.into());
+        }
+        tag
+    }
+
+    fn visit(self, mut visit: impl FnMut(&str, bool) -> Result<()>) -> Result<()> {
+        use std::fmt::Write;
+        let mut name = String::new();
+        for (prefix, bucket) in (0..=u8::MAX).zip(self.buckets) {
+            for (hash, suffix, keep) in bucket.entries(prefix, &self.suffixes) {
+                name.clear();
+                write!(name, "{hash:016x}{suffix}").expect("write to string");
+                visit(&name, keep)?;
+            }
+        }
+        Ok(())
     }
 
     fn package(
@@ -640,26 +667,25 @@ impl Names {
         input.eat(br#","artifacts":{"#)?;
         // With no selected names (including a fully warm listing), no
         // pack can be useful. Still match every key and validate every row.
-        let plan_packs = self.0.iter().any(|bucket| bucket.selected.count != 0);
+        let plan_packs = self.selected;
         let mut table = Table::default();
         // Release each bucket as we go. Pack boundaries are independent
         // of the hash prefix, so the table carries a group across buckets.
         let mut separator = b"\"".as_slice();
-        for bucket in self.0 {
-            for (key, keep) in bucket.entries() {
-                if key.ends_with(".ltar") {
-                    return Err(invalid("unexpected archive in snapshot"));
-                }
-                input.eat(separator)?;
-                separator = b",\"";
-                input.eat(key.as_bytes())?;
-                input.eat(b"\":")?;
-                let artifact = input.artifact()?;
-                if plan_packs {
-                    table.push(key, artifact, keep);
-                }
+        self.visit(|key, keep| {
+            if key.ends_with(".ltar") {
+                return Err(invalid("unexpected archive in snapshot"));
             }
-        }
+            input.eat(separator)?;
+            separator = b",\"";
+            input.eat(key.as_bytes())?;
+            input.eat(b"\":")?;
+            let artifact = input.artifact()?;
+            if plan_packs {
+                table.push(key, artifact, keep);
+            }
+            Ok(())
+        })?;
         table.finish(table.size.bytes);
         input.eat(b"}")?;
         Ok(table)
@@ -1032,6 +1058,17 @@ mod tests {
         assert!(read(&root, Some(&closure), &cache, &mut storage).is_err());
     }
 
+    fn collected(names: Names) -> Vec<(String, bool)> {
+        let mut result = Vec::new();
+        names
+            .visit(|name, keep| {
+                result.push((name.to_owned(), keep));
+                Ok(())
+            })
+            .unwrap();
+        result
+    }
+
     #[test]
     fn deferred_misses_recover_exact_bodies_across_windows_and_resume_at_next_package() {
         use serde_json::json;
@@ -1077,11 +1114,11 @@ mod tests {
                 }
             }
             assert_eq!(
-                names.0.iter().flat_map(Bucket::entries).collect::<Vec<_>>(),
+                collected(names),
                 [
-                    ("0000000000000001.art", true),
-                    ("0000000000000002.olean", true),
-                    ("0000000000000003.art", false),
+                    ("0000000000000001.art".into(), true),
+                    ("0000000000000002.olean".into(), true),
+                    ("0000000000000003.art".into(), false),
                 ]
             );
             input.eat(br#","next":"#).unwrap();
@@ -1099,13 +1136,33 @@ mod tests {
                 *expected.entry(key).or_default() |= keep;
             }
         }
-        assert!(
-            names
-                .0
-                .iter()
-                .flat_map(Bucket::entries)
-                .eq(expected.iter().map(|(k, &v)| (k.as_str(), v)))
-        );
+        assert_eq!(collected(names), expected.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn literal_suffixes_interleave_with_interned_names_and_keep_exact_coverage() {
+        let mut names = Names::new();
+        let mut expected = BTreeMap::new();
+        // Fill the dictionary in reverse order, then mix in literal suffixes
+        // including the empty suffix and extensions of earlier ones.
+        let suffixes = (0..LITERAL).rev().map(|i| format!(".x{i}")).chain([
+            ".x1.more".into(),
+            ".x".into(),
+            "".into(),
+            ".x1".into(),
+            "".into(),
+        ]);
+        for suffix in suffixes {
+            for hash in [u64::MAX, 1 << 56, (1 << 56) - 1, 0, 1] {
+                let key = format!("{hash:016x}{suffix}");
+                let keep = hash != 0 && suffix != ".x";
+                names.push(&key, false);
+                names.push(&key, keep);
+                names.push(&key, false);
+                expected.insert(key, keep);
+            }
+        }
+        assert_eq!(collected(names), expected.into_iter().collect::<Vec<_>>());
     }
 
     #[test]
