@@ -311,9 +311,11 @@ impl<'de> FileTable<'de> for Vec<Box<str>> {
     }
 }
 
+#[derive(Default)]
 struct CheckedFiles {
     // A strictly increasing run has no duplicate paths. Otherwise the
     // caller needs the full decoder to report the distinct file count.
+    // Leave it unset when checking only the published targets in batches.
     ordered_count: Option<usize>,
 }
 
@@ -334,35 +336,6 @@ impl<'de> FileTable<'de> for CheckedFiles {
         Ok(Self {
             ordered_count: ordered.then_some(count),
         })
-    }
-}
-
-// Compare the entire decoded publication against the immutable recording
-// we just validated. On the first difference, recover the equal prefix
-// from the recording and collect the rest without rereading the store.
-struct Comparison<'a> {
-    recording: &'a [u8],
-    matched: usize,
-    different: Option<Vec<u8>>,
-}
-
-impl io::Write for Comparison<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.different.is_none() && self.recording[self.matched..].starts_with(bytes) {
-            self.matched += bytes.len();
-        } else {
-            let raw = self.different.get_or_insert_with(|| {
-                let mut raw = Vec::with_capacity(self.recording.len());
-                raw.extend_from_slice(&self.recording[..self.matched]);
-                raw
-            });
-            raw.extend_from_slice(bytes);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -428,23 +401,39 @@ impl<'a> Recording<'a> {
     }
 
     fn covered(&self, kv: &dyn Kv, key: &str) -> Result<bool> {
-        let mut comparison = Comparison {
-            recording: self.raw,
-            matched: 0,
-            different: None,
-        };
+        use io::Read;
         let Some(frame) = published(kv, key)? else {
             return Ok(false);
         };
-        decompress(&frame, &mut comparison)?;
-        // Only exact equality through EOF proves both validity and coverage.
-        // A shorter publication can be a valid manifest or truncated JSON.
-        let raw = match &comparison.different {
-            Some(bytes) => bytes.as_slice(),
-            None if comparison.matched == self.raw.len() => return Ok(true),
-            None => &self.raw[..comparison.matched],
-        };
-        Ok(json::<Build<CheckedFiles>>(raw)?.covers(&self.manifest.targets))
+        let mut decoder =
+            zstd::Decoder::with_buffer(&frame[..]).operation("decode build manifest")?;
+        let mut buffer = vec![0; 128 * 1024];
+        let mut matched = 0;
+        loop {
+            let n = decoder
+                .read(&mut buffer)
+                .operation("decode build manifest")?;
+            if n == 0 {
+                // Only equality through EOF proves coverage. A shorter prefix
+                // might be a complete manifest or truncated JSON.
+                return Ok(matched == self.raw.len()
+                    || json::<Build<CheckedFiles>>(&self.raw[..matched])?
+                        .covers(&self.manifest.targets));
+            }
+            if !self.raw[matched..].starts_with(&buffer[..n]) {
+                // Replay the equal prefix from the validated recording, then
+                // continue the same decoder. A narrow build can be covered by
+                // a much larger publication; check it without retaining it.
+                let bytes = self.raw[..matched].chain(&buffer[..n]).chain(decoder);
+                let build =
+                    match Build::<CheckedFiles>::batches::<CheckedString>(bytes, |_, _, _| {})? {
+                        Some(build) => build,
+                        None => Build::<CheckedFiles>::decode(&frame)?,
+                    };
+                return Ok(build.covers(&self.manifest.targets));
+            }
+            matched += n;
+        }
     }
 
     fn publish(self, kv: &dyn Kv, key: &str) -> Result<usize> {
@@ -547,21 +536,21 @@ where
     ) -> Result<Self> {
         // Unusual layout, oversized entry, overlapping keys or a bad cut:
         // retry the original frame for last-key-wins and exact diagnostics.
-        match Self::batches(frame, add)? {
+        let decoder = zstd::Decoder::with_buffer(frame).operation("decode build manifest")?;
+        match Self::batches(decoder, add)? {
             Some(build) => Ok(build),
             None => Self::decode(frame),
         }
     }
 
     fn batches<T: de::DeserializeOwned>(
-        frame: &[u8],
+        mut decoder: impl io::Read,
         mut add: impl FnMut(&mut F, Recorded<'_>, Content<Box<str>, T>),
     ) -> Result<Option<Self>> {
         use io::Read;
         // Leave room for several ordinary inline files (up to TEXT_LIMIT
         // each before JSON escaping). Never use the batch size as an EOF.
         const BATCH: usize = 4 * 1024 * 1024;
-        let mut decoder = zstd::Decoder::with_buffer(frame).operation("decode build manifest")?;
         let mut raw = Vec::new();
         let mut result: Option<Self> = None;
         let mut last = String::new();
@@ -1660,6 +1649,57 @@ mod tests {
     }
 
     #[test]
+    fn coverage_checks_differing_batches_before_replacing_a_publication() {
+        let kv = covalence_kv_memory::MemoryKv::default();
+        let mut published = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec!["A".into(), "B".into()],
+            files: BTreeMap::new(),
+        };
+        for i in 0..10 {
+            published
+                .files
+                .insert(format!("file{i}"), Content::Text("λ\n".repeat(128 * 1024)));
+        }
+        let raw = crate::error::encode(&published).unwrap();
+        let frame = |bytes: &[u8]| zstd::encode_all(bytes, 1).unwrap();
+        // The mismatch can come before the first file or after a whole
+        // batch of equal bytes. Both publications cover the requested build.
+        let narrow = br#"{"lake":"l","tree":"t","targets":["B"],"files":{}}"#;
+        published.files.remove("file9");
+        let shorter = crate::error::encode(&published).unwrap();
+        let stored = Bytes::from(frame(&raw));
+        kv.put(b"build", stored.clone()).unwrap();
+        for (local, count) in [(narrow.as_slice(), 0), (shorter.as_slice(), 9)] {
+            let recording = Recording::parse(local).unwrap();
+            assert_eq!(recording.publish(&kv, "build").unwrap(), count);
+            assert_eq!(kv.get(b"build").unwrap().unwrap(), stored);
+        }
+
+        // Even when replacement is needed, validate the last file and EOF.
+        let other = br#"{"lake":"l","tree":"t","targets":["C"],"files":{}}"#;
+        let publish = || Recording::parse(other).unwrap().publish(&kv, "build");
+        let prefix = frame(&raw[..raw.len() - 2]);
+        for tail in [
+            frame(br#", "last":{"link":false}}}"#),
+            frame(b"}}null"),
+            frame(b"}}")[..4].to_vec(),
+        ] {
+            let bad = Bytes::from([&prefix[..], &tail].concat());
+            kv.put(b"build", bad.clone()).unwrap();
+            assert!(publish().is_err());
+            assert_eq!(kv.get(b"build").unwrap().unwrap(), bad);
+        }
+        kv.put(b"build", stored).unwrap();
+        assert_eq!(publish().unwrap(), 0);
+        assert_eq!(
+            &kv.get(b"build").unwrap().unwrap()[..],
+            zstd::encode_all(&other[..], 9).unwrap()
+        );
+    }
+
+    #[test]
     fn manifest_writing_reports_errors_including_the_last_buffer() {
         let mut manifest = Manifest {
             lake: "l".into(),
@@ -1758,7 +1798,8 @@ mod tests {
         let compress = |s: &str| zstd::encode_all(s.as_bytes(), 1).unwrap();
         let first = compress(&prefix);
         let ordered = [&first[..], &compress("}}")].concat();
-        let reused = Links::batches::<CheckedString>(&ordered, |_, _, _| {}).unwrap();
+        let decoder = zstd::Decoder::with_buffer(&ordered[..]).unwrap();
+        let reused = Links::batches::<CheckedString>(decoder, |_, _, _| {}).unwrap();
         assert!(reused.is_some());
         for suffix in [
             r#","C":{"text":"end"}}}"#,
