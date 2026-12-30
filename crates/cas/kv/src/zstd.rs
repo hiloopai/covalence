@@ -21,18 +21,17 @@ use covalence_cas_trait::Error;
 
 use super::io_error;
 
-// Keep scratch space only for runs of small objects. Holding it across
-// larger writes increased allocator overhead on parallel uploads.
+// Larger writes can increase allocator overhead if we retain their
+// workspaces. Make an exception for Lake's level-1 streams, but only
+// when the actual allocation still fits a small shared slot.
 const SMALL_BLOCK_LIMIT: u64 = 16 * 1024;
 
-// Split the 64 MiB idle budget between 16 thread-local slots (60 MiB)
-// and two smaller shared slots (4 MiB). A busy encoder loop stays local,
-// but workers outnumbering the slots can reuse level-1 scratch while
-// other workers are waiting on uploads.
+// Leave four shared slots for publishers that outnumber the local slots.
+// Split the rest of the 64 MiB idle budget evenly (3.5 MiB per worker).
 const LOCAL_SLOTS: usize = 16;
-const MAX_IDLE_BYTES: usize = 60 * 1024 * 1024 / LOCAL_SLOTS;
+const SHARED_SLOTS: usize = 4;
 const MAX_SHARED_BYTES: usize = 2 * 1024 * 1024;
-const SHARED_SLOTS: usize = 2;
+const MAX_IDLE_BYTES: usize = (64 * 1024 * 1024 - SHARED_SLOTS * MAX_SHARED_BYTES) / LOCAL_SLOTS;
 static AVAILABLE: AtomicUsize = AtomicUsize::new(LOCAL_SLOTS);
 static SHARED: SharedEncoders = SharedEncoders(Mutex::new(Vec::new()));
 
@@ -85,20 +84,8 @@ pub(super) fn encode(
     // Take ownership before calling user I/O: a nested put gets its own
     // context. During thread-local teardown the slot may be unavailable.
     let (context, permit) = IDLE.try_with(Cell::take).ok().flatten().unzip();
-    let mut context = context.or_else(|| SHARED.take()).unwrap_or_default();
-    let mut encoder = Encoder::with_context(writer, &mut context);
-    encoder
-        .set_parameter(CParameter::CompressionLevel(level))
-        .map_err(io_error)?;
-    let bytes = io::copy(reader, &mut encoder).map_err(io_error)?;
-    encoder.finish().map_err(io_error)?;
-
-    // Failed streams drop their context. Reuse only the allocation, never
-    // the frame history or parameters (including the compression level).
-    if bytes < SMALL_BLOCK_LIMIT
-        && context.sizeof() <= MAX_IDLE_BYTES
-        && context.reset(ResetDirective::SessionAndParameters).is_ok()
-    {
+    let context = context.or_else(|| SHARED.take()).unwrap_or_default();
+    if let Some(context) = encode_frame(context, reader, writer, level)? {
         if let Some(permit) = permit.or_else(Permit::acquire) {
             let _ = IDLE.try_with(|slot| slot.set(Some((context, permit))));
         } else {
@@ -106,6 +93,35 @@ pub(super) fn encode(
         }
     }
     Ok(())
+}
+
+// Return only reusable scratch. Failed streams drop their context.
+fn encode_frame(
+    mut context: CCtx<'static>,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    level: i32,
+) -> Result<Option<CCtx<'static>>, Error> {
+    let mut encoder = Encoder::with_context(writer, &mut context);
+    encoder
+        .set_parameter(CParameter::CompressionLevel(level))
+        .map_err(io_error)?;
+    let bytes = io::copy(reader, &mut encoder).map_err(io_error)?;
+    encoder.finish().map_err(io_error)?;
+
+    let limit = if bytes < SMALL_BLOCK_LIMIT {
+        MAX_IDLE_BYTES
+    } else if level == 1 {
+        MAX_SHARED_BYTES
+    } else {
+        return Ok(None);
+    };
+    // Reuse only the allocation, never frame history or parameters.
+    if context.sizeof() <= limit && context.reset(ResetDirective::SessionAndParameters).is_ok() {
+        Ok(Some(context))
+    } else {
+        Ok(None)
+    }
 }
 
 // A small level-1 frame without a declared size can still need almost
@@ -447,11 +463,43 @@ mod tests {
     }
 
     #[test]
-    fn a_large_block_releases_the_idle_workspace() {
+    fn a_large_level_three_block_releases_the_idle_workspace() {
         check_frame(b"small", 3);
         check_frame(&[42; 16 * 1024], 3);
         assert!(IDLE.take().is_none());
         check_frame(b"small again", 1);
+    }
+
+    #[test]
+    fn large_level_one_streams_return_independent_bounded_scratch() {
+        // Exercise the retention boundary without competing for global permits.
+        let payload = b"large streamed artifact".repeat(32_000);
+        let mut context = CCtx::default();
+        for mut bytes in [&payload[..16_384], &payload, b"", &payload] {
+            let mut stored = Vec::new();
+            let expected = ::zstd::encode_all(bytes, 1).unwrap();
+            context = encode_frame(context, &mut bytes, &mut stored, 1)
+                .unwrap()
+                .unwrap();
+            assert!(context.sizeof() <= MAX_SHARED_BYTES);
+            assert_eq!(stored, expected);
+        }
+        // A level change must still encode a fresh frame, and other levels
+        // must discard even compact workspaces at the large-block boundary.
+        let mut stored = Vec::new();
+        let bytes = &payload[..16_384];
+        let idle = encode_frame(context, &mut &payload[..16_384], &mut stored, -1).unwrap();
+        assert!(idle.is_none());
+        assert_eq!(stored, ::zstd::encode_all(bytes, -1).unwrap());
+    }
+
+    #[test]
+    fn failing_to_finish_a_large_frame_is_not_a_successful_put() {
+        let payload = [42; 16_384];
+        let error = encode(&mut &payload[..], &mut &mut [0; 2][..], 1).unwrap_err();
+        assert!(matches!(error, Error::Io { source } if source.kind() == io::ErrorKind::WriteZero));
+        assert!(IDLE.take().is_none());
+        check_frame(b"after", 1);
     }
 
     #[test]
