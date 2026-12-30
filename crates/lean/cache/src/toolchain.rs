@@ -634,11 +634,60 @@ fn from_release(url: &str, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Batch writes for new regular files larger than tar's 8 KiB copy buffer.
+/// Return false without consuming any data for tar to handle the entry,
+/// including replacements and old-style directories with a trailing slash.
+#[cfg(unix)]
+fn try_unpack_file(
+    entry: &mut tar::Entry<'_, impl Read>,
+    destination: &Path,
+    buffer: &mut [u8],
+) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    if !entry.header().entry_type().is_file()
+        || entry.size() <= 8 * 1024
+        || entry.path_bytes().ends_with(b"/")
+    {
+        return Ok(false);
+    }
+    let (Ok(mode), Ok(mtime)) = (entry.header().mode(), entry.header().mtime()) else {
+        return Ok(false);
+    };
+    // Match tar's defaults: zero timestamps become one second past the
+    // epoch, both file times are set, and special mode bits are stripped.
+    let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(mtime.max(1))) else {
+        return Ok(false);
+    };
+    let mut file = match File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut remaining = entry.size();
+    while remaining > 0 {
+        let len = remaining.min(buffer.len() as u64) as usize;
+        entry.read_exact(&mut buffer[..len])?;
+        file.write_all(&buffer[..len])?;
+        remaining -= len as u64;
+    }
+    file.set_times(fs::FileTimes::new().set_accessed(time).set_modified(time))?;
+    file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    Ok(true)
+}
+
 /// Write a Lean release's tar stream under `directory` without its top
 /// folder, as elan does. Only files, folders and symbolic links to paths
 /// within the folder they sit in or below are allowed.
 fn unpack(reader: impl Read, directory: &Path) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
+    #[cfg(unix)]
+    let mut buffer = vec![0; BLOCK_BYTES];
     let inside = |path: &Path| path.components().all(|c| matches!(c, Component::Normal(_)));
     for entry in archive.entries().operation("read Lean archive")? {
         let mut entry = entry.operation("read Lean archive entry")?;
@@ -671,9 +720,12 @@ fn unpack(reader: impl Read, directory: &Path) -> Result<()> {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).operation(format!("create {}", parent.display()))?;
         }
-        entry
-            .unpack(&destination)
-            .operation(format!("write {}", destination.display()))?;
+        let operation = format!("write {}", destination.display());
+        #[cfg(unix)]
+        if try_unpack_file(&mut entry, &destination, &mut buffer).operation(&operation)? {
+            continue;
+        }
+        entry.unpack(&destination).operation(operation)?;
     }
     // Drain padding too, so the producer can finish checking the stream.
     io::copy(&mut archive.into_inner(), &mut io::sink()).operation("read Lean archive")?;
@@ -794,6 +846,57 @@ mod tests {
         .unwrap();
         assert_eq!(len, tar.len() as u64);
         assert_eq!(fs::read(directory.path().join("bin/lean")).unwrap(), file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_release_files_match_tar_metadata_and_never_write_through_links() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![37; BLOCK_BYTES + 1];
+        let mut tar = release_archive(&[("lean/bin/lean", tar::EntryType::Regular, &bytes, None)]);
+        let mut header = tar::Header::from_byte_slice(&tar[..512]).clone();
+        header.set_mode(0o6751);
+        header.set_cksum();
+        tar[..512].copy_from_slice(header.as_bytes());
+
+        let path = directory.path().join("bin/lean");
+        unpack(&tar[..], directory.path()).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o751);
+        assert_eq!(metadata.mtime(), 1);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        // A duplicate name must replace a link rather than follow it.
+        fs::remove_file(&path).unwrap();
+        let other = path.with_file_name("other");
+        fs::write(&other, b"untouched").unwrap();
+        symlink("other", &path).unwrap();
+        unpack(&tar[..], directory.path()).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"untouched");
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_short_final_block_never_publishes_the_toolchain() {
+        let work = tempfile::tempdir().unwrap();
+        let release = Release::parse(
+            "leanprover/lean4:nightly-2026-11-05",
+            &work.path().join("toolchains"),
+        )
+        .unwrap();
+        let bytes = vec![42; BLOCK_BYTES + 13];
+        let tar = release_archive(&[("lean/bin/lean", tar::EntryType::Regular, &bytes, None)]);
+        let short = &tar[..512 + bytes.len() - 1];
+        assert!(install(&release, |directory| unpack(short, directory)).is_err());
+        assert!(!release.home.exists());
+        assert_eq!(
+            fs::read_dir(release.home.parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
