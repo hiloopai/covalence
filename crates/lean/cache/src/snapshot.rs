@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::{self, BufWriter, Read, Write},
+    ops::Range,
     path::Path,
     sync::Arc,
 };
@@ -527,13 +528,65 @@ type Closure = BTreeMap<String, BTreeSet<String>>;
 // confirmed output hit, which needs no record body or artifact bindings.
 type Batch = Vec<(stream::Input, Option<stream::Span>)>;
 
+// One index per reference stays live across all transfers. Size it for the
+// projected artifact table, not the (potentially much larger) reference count.
+// Keep offsets into this list full width even when the indices are small.
+enum FileRows {
+    Small(Vec<u16>),
+    Medium(Vec<u32>),
+    Large(Vec<usize>),
+}
+
+impl FileRows {
+    fn new(entries: usize) -> Self {
+        let last = entries.saturating_sub(1);
+        if u16::try_from(last).is_ok() {
+            Self::Small(Vec::new())
+        } else if u32::try_from(last).is_ok() {
+            Self::Medium(Vec::new())
+        } else {
+            Self::Large(Vec::new())
+        }
+    }
+
+    fn push(&mut self, row: usize) {
+        match self {
+            Self::Small(v) => v.push(u16::try_from(row).expect("row in small table")),
+            Self::Medium(v) => v.push(u32::try_from(row).expect("row in medium table")),
+            Self::Large(v) => v.push(row),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(v) => v.len(),
+            Self::Medium(v) => v.len(),
+            Self::Large(v) => v.len(),
+        }
+    }
+
+    // An expired artifact is a miss for its records alone.
+    fn local(&self, range: Range<usize>, placements: &[Placement]) -> Option<usize> {
+        let count = |n, i: usize| match placements[i] {
+            Placement::Missing => None,
+            Placement::Local => Some(n + 1),
+            Placement::Downloaded => Some(n),
+        };
+        match self {
+            Self::Small(v) => v[range].iter().map(|&i| usize::from(i)).try_fold(0, count),
+            Self::Medium(v) => v[range].iter().map(|&i| i as usize).try_fold(0, count),
+            Self::Large(v) => v[range].iter().copied().try_fold(0, count),
+        }
+    }
+}
+
 // A validated projection is not a publishable BuildSnapshot. Never form
 // packs across gaps left by discarded rows of the original artifact table.
 struct Selection<S> {
     scope: String,
     records: BTreeMap<String, Batch>,
     artifacts: FlatMap<S, Artifact<S>>,
-    pack_ranges: Vec<std::ops::Range<usize>>,
+    pack_ranges: Vec<Range<usize>>,
 }
 
 impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
@@ -587,7 +640,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
         let mut batches = Vec::new();
         let entries = self.artifacts.entries();
         let mut hints = vec![Hint::Unused; entries.len()];
-        let mut files = Vec::new();
+        let mut files = FileRows::new(entries.len());
         let mut lock = None;
         for package in packages {
             let Some(batch) = self.records.get(&package.name).filter(|r| !r.is_empty()) else {
@@ -602,7 +655,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
             // path per missing output. Reuse the probe path for placement.
             let mut records = Vec::new();
             let mut path = dir;
-            for (input, record) in batch {
+            for entry @ (input, record) in batch {
                 let Some(record) = record else { continue };
                 input.push_json(&mut path);
                 let mut hit = path.exists();
@@ -617,14 +670,14 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
                 if !hit {
                     // Resolve each reference once. Shared files keep one job
                     // and placement but still count for every installed record.
-                    let start = files.len();
                     for name in flat::encoded_names(window.bytes(*record)?)? {
                         let i = row(entries, &name)
                             .ok_or_else(|| invalid("unknown snapshot artifact"))?;
                         hints[i] = Hint::Missing;
                         files.push(i);
                     }
-                    records.push((input, record, start..files.len()));
+                    // Borrow the pair as a unit and keep only the end offset.
+                    records.push((entry, files.len()));
                 }
                 path.pop();
             }
@@ -720,27 +773,26 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
             .count();
         let served = outputs::served_list(project);
         let mut installed = 0;
+        // One continuous list across packages. Advance even for expired
+        // records and lost install races; empty records repeat the offset.
+        let mut start = 0;
         for (package, mut path, records) in batches {
-            for (input, record, range) in records {
-                let rows = &files[range];
-                // An expired artifact is a miss for its records alone.
-                if rows.iter().any(|&i| placements[i] == Placement::Missing) {
+            for ((input, record), end) in records {
+                let range = start..end;
+                start = end;
+                let Some(local) = files.local(range.clone(), &placements) else {
                     continue;
-                }
+                };
+                let record = record.expect("planned output has a record");
                 input.push_json(&mut path);
-                let placed = outputs::install_record(&path, window.bytes(*record)?, true)?;
+                let placed = outputs::install_record(&path, window.bytes(record)?, true)?;
                 path.pop();
                 if !placed {
                     continue;
                 }
                 outputs::note(&served, package, input.as_str())?;
                 installed += 1;
-                demand::installed(
-                    rows.len(),
-                    rows.iter()
-                        .filter(|&&i| placements[i] == Placement::Local)
-                        .count(),
-                );
+                demand::installed(range.len(), local);
             }
         }
         Ok((installed, downloaded))
@@ -936,6 +988,40 @@ mod tests {
         let mut corrupt = bytes.into_bytes();
         corrupt[MEMORY_ROOT / 2] = 0xff;
         assert!(read(&corrupt).is_err());
+    }
+
+    #[test]
+    fn install_rows_count_shared_files_and_isolate_misses_at_the_width_boundary() {
+        for last in [65535, 65536] {
+            let mut files = FileRows::new(last + 1);
+            let mut placements = vec![Placement::Missing; last + 1];
+            placements[1] = Placement::Downloaded;
+            placements[last] = Placement::Local;
+            // Reference offsets can outgrow the row type. The boundary
+            // index must not wrap to zero (the missing file).
+            for _ in 0..65536 {
+                files.push(last);
+            }
+            for i in [1, 0, last, last, 1] {
+                files.push(i);
+            }
+            assert_eq!(files.local(0..65536, &placements), Some(65536));
+            assert_eq!(files.local(65536..65539, &placements), None);
+            assert_eq!(files.local(65539..65539, &placements), Some(0));
+            assert_eq!(files.local(65539..files.len(), &placements), Some(1));
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn install_rows_preserve_full_width_indices_for_oversize_tables() {
+        let last = u32::MAX as usize;
+        let mut files = FileRows::new(last + 1);
+        files.push(last);
+        assert!(matches!(files, FileRows::Medium(v) if v == [u32::MAX]));
+        let mut files = FileRows::new(last + 2);
+        files.push(last + 1);
+        assert!(matches!(files, FileRows::Large(v) if v == [last + 1]));
     }
 
     #[test]
