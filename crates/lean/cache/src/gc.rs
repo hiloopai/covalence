@@ -170,7 +170,14 @@ struct Snapshot {
 const LOCAL_LIMIT: usize = 4096;
 const PROBE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-fn local_hashes(directory: &Path) -> Option<HashSet<u64>> {
+// Once we know how many distinct paths would need a lookup, a longer
+// listing can pay for itself. Spend at most one extra entry per four
+// candidates, still bounding the temporary index for very large caches.
+fn listing_limit(candidates: usize) -> usize {
+    (candidates / 4).clamp(LOCAL_LIMIT, 256 * 1024)
+}
+
+fn local_hashes(directory: &Path, limit: usize) -> Option<HashSet<u64>> {
     // Listing does not imply search permission. Only skip lookups through
     // this length, and fall back on any ambiguity or listing failure.
     if !matches!(directory.join(PROBE).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
@@ -184,7 +191,7 @@ fn local_hashes(directory: &Path) -> Option<HashSet<u64>> {
     };
     let mut hashes = HashSet::new();
     for (i, entry) in entries.enumerate() {
-        if i == LOCAL_LIMIT {
+        if i == limit {
             return None;
         }
         let name = entry.ok()?.file_name();
@@ -250,12 +257,31 @@ impl ArtifactNames {
         self.other.is_empty() && self.groups.values().all(HashSet::is_empty)
     }
 
+    fn len(&self) -> usize {
+        self.groups.values().map(HashSet::len).sum::<usize>() + self.other.len()
+    }
+
     // Fixed-width lowercase hex sorts in numeric order. Break ties by the
     // complete suffix, including names beyond the group limit. Release each
     // hash table as we copy its keys into the sort buffer.
     fn remove_files(mut self, mut path: PathBuf) -> Result<(usize, u64)> {
-        let count = self.groups.values().map(HashSet::len).sum::<usize>() + self.other.len();
-        let mut names = Vec::with_capacity(count);
+        // The initial listing may have hit its cap. Retry only for a large
+        // set of unprotected names, after excluding surviving records and
+        // before allocating the sort buffer. Never filter a path longer
+        // than the search probe: its lookup may fail even if absent.
+        let limit = listing_limit(self.len());
+        if limit > LOCAL_LIMIT
+            && let Some(local) = local_hashes(&path, limit)
+        {
+            for (suffix, group) in &mut self.groups {
+                if 16 + suffix.len() <= PROBE.len() {
+                    group.retain(|hash| local.contains(hash));
+                }
+            }
+            self.other
+                .retain(|name| name.len() > PROBE.len() || local.contains(&Self::key(name).0));
+        }
+        let mut names = Vec::with_capacity(self.len());
         for (suffix, group) in &mut self.groups {
             names.extend(
                 std::mem::take(group)
@@ -663,7 +689,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     let artifacts = directory.join("artifacts");
     let evict = !deleted.is_empty() || !dead_snapshots.is_empty();
     let hashes = if evict {
-        local_hashes(&artifacts)
+        local_hashes(&artifacts, LOCAL_LIMIT)
     } else {
         None
     };
@@ -701,7 +727,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
         let mut path = outputs.join(package);
         let mut expired: Vec<_> = inputs.difference(kept).copied().collect();
         if expired.len() > LOCAL_LIMIT
-            && let Some(local) = local_hashes(&path)
+            && let Some(local) = local_hashes(&path, listing_limit(expired.len()))
         {
             expired.retain(|hash| local.contains(hash));
         }
@@ -1077,11 +1103,70 @@ mod tests {
         let files = cache.path.join("artifacts");
         fs::create_dir_all(&files).unwrap();
         fs::write(files.join("FFFFFFFFFFFFFFFF.ir"), []).unwrap();
-        assert_eq!(local_hashes(&files).unwrap(), HashSet::from([u64::MAX]));
+        assert_eq!(
+            local_hashes(&files, LOCAL_LIMIT).unwrap(),
+            HashSet::from([u64::MAX])
+        );
         for i in 0..LOCAL_LIMIT {
             fs::write(files.join(format!("{i:016x}")), []).unwrap();
         }
-        assert!(local_hashes(&files).is_none());
+        assert!(local_hashes(&files, LOCAL_LIMIT).is_none());
+    }
+
+    #[test]
+    fn wider_listing_keeps_grouped_and_overflow_candidates_in_order() {
+        let cache = Cache::new();
+        let dir = cache.path.join("artifacts");
+        fs::create_dir_all(&dir).unwrap();
+        let mut names = ArtifactNames::default();
+        for i in 0..5 * LOCAL_LIMIT {
+            names.insert(&format!("{i:016x}.ir"));
+        }
+        for i in 0..LOCAL_LIMIT {
+            fs::write(dir.join(format!("{i:016x}.other")), []).unwrap();
+        }
+        // The initial listing would overflow, but the candidate budget
+        // covers this directory. Exercise both sides of the suffix cap.
+        for i in 0..40 {
+            names.insert(&format!("0000000000000001.ext{i}"));
+        }
+        let first = dir.join("0000000000000000.ir");
+        let overflow = dir.join("0000000000000001.ext39");
+        let bad = dir.join("0000000000000002.ir");
+        let last = dir.join("0000000000000003.ir");
+        for path in [&first, &overflow, &last] {
+            fs::write(path, []).unwrap();
+        }
+        fs::create_dir(&bad).unwrap();
+        let error = names.remove_files(dir.clone()).unwrap_err();
+        assert!(
+            matches!(error, Error::Io { operation, .. } if operation == format!("delete {}", bad.display()))
+        );
+        assert!(!first.exists());
+        assert!(!overflow.exists());
+        assert!(last.is_file());
+        assert!(dir.join("0000000000000001.other").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wider_listing_preserves_long_name_errors_in_both_indexes() {
+        for extensions in [0, 32] {
+            let cache = Cache::new();
+            let mut names = ArtifactNames::default();
+            for i in 0..5 * LOCAL_LIMIT {
+                names.insert(&format!("{i:016x}.ir"));
+            }
+            for i in 0..extensions {
+                names.insert(&format!("0000000000000000.ext{i}"));
+            }
+            let long = format!("ffffffffffffffff.{}", "x".repeat(256));
+            names.insert(&long);
+            let dir = cache.path.join("artifacts");
+            fs::create_dir_all(&dir).unwrap();
+            let error = names.remove_files(dir).unwrap_err();
+            assert!(matches!(error, Error::Io { operation, .. } if operation.ends_with(&long)));
+        }
     }
 
     #[cfg(target_os = "linux")]
