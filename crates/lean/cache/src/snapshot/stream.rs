@@ -469,16 +469,48 @@ impl Bucket {
         if tag == LITERAL {
             self.literals.push_str(suffix);
             self.literals.push('\0');
+        } else if self.literals.is_empty()
+            && self.keys.len() >= 128
+            && self.keys.len() == self.keys.capacity()
+        {
+            // Shared references need not survive until the artifact table.
+            // Leave room for at least as many new keys as we kept, so a
+            // nearly distinct batch cannot force a sort on every insertion.
+            self.compact();
+            self.keys.reserve(self.keys.len());
         }
         self.keys
             .push((hash << 8) | (u64::from(tag) << 1) | u64::from(!retain));
     }
 
-    fn entries<'a>(
-        &'a self,
-        prefix: u8,
-        suffixes: &'a [Box<str>],
-    ) -> impl Iterator<Item = (u64, &'a str, bool)> {
+    // Without literals, the suffix tag is an exact identity. The low bit
+    // sorts selected before skipped, preserving the union on every pass.
+    fn compact(&mut self) {
+        self.keys.sort_unstable();
+        self.keys.dedup_by_key(|key| *key >> 1);
+    }
+
+    fn visit(
+        mut self,
+        suffixes: &[Box<str>],
+        mut visit: impl FnMut(u64, &str) -> Result<()>,
+    ) -> Result<()> {
+        if self.literals.is_empty() {
+            self.compact();
+            let suffix = |key: u64| suffixes[usize::from((key as u8) >> 1)].as_ref();
+            // Packed order is wire order except when different extensions
+            // share a hash. Only those ties need a string comparison.
+            for group in self.keys.chunk_by_mut(|a, b| *a >> 8 == *b >> 8) {
+                group.sort_unstable_by_key(|&key| suffix(key));
+                for &key in group.iter() {
+                    visit(key, suffix(key))?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Literal suffixes follow insertion order; resolve them before
+        // sorting. Earlier compacted keys have only interned suffixes.
         let mut literals = self.literals.split_terminator('\0');
         let mut keys = Vec::with_capacity(self.keys.len());
         for &key in &self.keys {
@@ -494,9 +526,10 @@ impl Bucket {
         // first, so deduplication preserves the union across all references.
         keys.sort_unstable_by_key(|&(key, suffix)| (key >> 8, suffix, key & 1));
         keys.dedup_by_key(|(key, suffix)| (*key >> 8, *suffix));
-        keys.into_iter().map(move |(key, suffix)| {
-            ((u64::from(prefix) << 56) | (key >> 8), suffix, key & 1 == 0)
-        })
+        for (key, suffix) in keys {
+            visit(key, suffix)?;
+        }
+        Ok(())
     }
 }
 
@@ -540,11 +573,12 @@ impl Names {
         use std::fmt::Write;
         let mut name = String::new();
         for (prefix, bucket) in (0..=u8::MAX).zip(self.buckets) {
-            for (hash, suffix, keep) in bucket.entries(prefix, &self.suffixes) {
+            bucket.visit(&self.suffixes, |key, suffix| {
+                let hash = (u64::from(prefix) << 56) | (key >> 8);
                 name.clear();
                 write!(name, "{hash:016x}{suffix}").expect("write to string");
-                visit(&name, keep)?;
-            }
+                visit(&name, key & 1 == 0)
+            })?;
         }
         Ok(())
     }
@@ -1197,6 +1231,34 @@ mod tests {
             }
         }
         assert_eq!(collected(names), expected.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn repeated_compaction_preserves_selection_even_before_late_literals() {
+        for literals in [false, true] {
+            let mut names = Names::new();
+            let mut expected = BTreeMap::<_, bool>::new();
+            // One bucket, many repeats, reverse suffix order, and a mix
+            // of early, late and never selected names for the same hash.
+            for i in 0..4096 {
+                let hash = u64::MAX - (i % 7);
+                for (suffix, keep) in [(".z", i < 7), (".a", i >= 4089), ("", false)] {
+                    let key = format!("{hash:016x}{suffix}");
+                    names.push(&key, keep);
+                    *expected.entry(key).or_default() |= keep;
+                }
+            }
+            assert!(names.buckets[255].keys.len() <= 128);
+            if literals {
+                for i in (0..32).rev() {
+                    let key = format!("ffffffffffffffff.a{i}");
+                    names.push(&key, false);
+                    names.push(&key, true);
+                    expected.insert(key, true);
+                }
+            }
+            assert_eq!(collected(names), expected.into_iter().collect::<Vec<_>>());
+        }
     }
 
     #[test]
