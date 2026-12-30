@@ -438,6 +438,35 @@ pub(crate) fn install_plan(
     Ok((changes.entries, count))
 }
 
+// A seed can cover a million links. Keep just the eight bytes of each
+// validated hash per suffix, rather than a hash table of hex strings.
+// Only equality matters here, not the order of the decoded numbers.
+#[derive(Default)]
+struct NameHashes(Vec<u64>);
+
+impl NameHashes {
+    fn insert(&mut self, hash: &str) {
+        // Bound scratch for repeated links. After compaction leave room
+        // for at least as many new hashes as survived, so a nearly full
+        // buffer won't need sorting again on the next insertion.
+        if self.0.len() == self.0.capacity() && self.0.len() >= 1024 {
+            let distinct = self.compact();
+            self.0.reserve(distinct);
+        }
+        let mut bytes = [0; 8];
+        data_encoding::HEXLOWER
+            .decode_mut(hash.as_bytes(), &mut bytes)
+            .expect("validated Lake hash");
+        self.0.push(u64::from_ne_bytes(bytes));
+    }
+
+    fn compact(&mut self) -> usize {
+        self.0.sort_unstable();
+        self.0.dedup();
+        self.0.len()
+    }
+}
+
 /// Plan a full install when the seed already placed some outputs. Visit
 /// every link in input and name order, including those in covered rows.
 /// Discard the caller's partial index if the walk fails.
@@ -450,11 +479,17 @@ pub(crate) fn seeded_plan(
     let mut changed = 0;
     // Count distinct full names, not just the hashes used for downloads.
     // Group by suffix so we don't keep one String allocation per artifact.
-    let mut names = BTreeMap::<String, HashSet<[u8; 16]>>::new();
+    let mut names = BTreeMap::<String, NameHashes>::new();
+    let mut seeds = seeded.range::<String, _>(..).peekable();
     for row in read_rows(to.scan())? {
         let (input, value) = row?;
         let (output, links) = Entry::decode(value)?;
-        let covered = seeded.contains(&input);
+        // Both scans are in key order. Walk matching runs together, but
+        // seek past extra seed keys rather than scanning a large gap.
+        if seeds.peek().is_some_and(|&key| key < &input) {
+            seeds = seeded.range::<String, _>(&input..).peekable();
+        }
+        let covered = seeds.next_if(|&key| key == &input).is_some();
         let mut artifacts = BTreeMap::new();
         for link in links {
             let (name, cid) = link?;
@@ -464,7 +499,7 @@ pub(crate) fn seeded_plan(
                 Some(hashes) => hashes,
                 None => names.entry(suffix.to_owned()).or_default(),
             };
-            hashes.insert(hash.as_bytes().try_into().expect("validated Lake hash"));
+            hashes.insert(hash);
             if !covered {
                 artifacts.insert(name, cid);
             }
@@ -474,7 +509,11 @@ pub(crate) fn seeded_plan(
         }
         changed += 1;
     }
-    Ok((entries, changed, names.values().map(HashSet::len).sum()))
+    Ok((
+        entries,
+        changed,
+        names.values_mut().map(NameHashes::compact).sum(),
+    ))
 }
 
 /// The part of a transfer needed to publish a revision.
@@ -807,6 +846,44 @@ mod tests {
                     .eq(all.values().flat_map(|row| &row.artifacts))
             );
         }
+    }
+
+    #[test]
+    fn seeded_counts_preserve_full_names_across_compactions_and_seed_gaps() {
+        let mut rows = BTreeMap::new();
+        let mut seeded = BTreeSet::new();
+        let mut expected = BTreeSet::new();
+        for i in 0..5000u64 {
+            let key = format!("{:016x}", 2 * i);
+            if i % 3 != 0 {
+                seeded.insert(key.clone());
+            }
+            seeded.insert(format!("{:016x}", 2 * i + 1));
+            let mut row = entry("ffffffffffffffff", b"shared");
+            // Two aliases, long shared prefixes, and a repeat of every
+            // name after the first buffer has grown several times.
+            let hash = u64::MAX - i % 2500;
+            for suffix in [".o", ".o.export"] {
+                row.artifacts
+                    .insert(format!("{hash:016x}{suffix}"), Sha256::of(key.as_bytes()));
+            }
+            expected.extend(row.artifacts.keys().cloned());
+            rows.insert(key, row);
+        }
+        let map = build(MemoryCas::default().into_dyn(), &rows).unwrap();
+        let mut links = rows.values().flat_map(|row| &row.artifacts);
+        let (pending, changed, names) = seeded_plan(&map, &seeded, |name, cid| {
+            let (key, expected) = links.next().unwrap();
+            assert_eq!((name, cid), (key.as_str(), *expected));
+        })
+        .unwrap();
+        assert!(links.next().is_none());
+        assert_eq!((changed, names), (rows.len(), expected.len()));
+        assert!(
+            pending
+                .iter()
+                .eq(rows.iter().filter(|(key, _)| !seeded.contains(*key)))
+        );
     }
 
     #[test]
