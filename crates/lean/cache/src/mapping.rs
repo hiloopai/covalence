@@ -60,10 +60,10 @@ pub(crate) fn segment_path(value: &str) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct Names<'a> {
     // A typical module has seven borrowed names. Keep that short sorted
-    // list inline. Numeric or larger descriptors use the tree exclusively.
+    // list inline. Numeric or larger descriptors spill into one vector.
     files: [&'a str; 8],
     len: usize,
-    tree: BTreeMap<[u8; 16], Cow<'a, str>>,
+    wide: Vec<Cow<'a, str>>,
 }
 
 fn hash(name: &str) -> &[u8; 16] {
@@ -76,7 +76,7 @@ impl<'a> Names<'a> {
         let hash = n
             .as_u64()
             .ok_or_else(|| invalid("artifact hash is not a UInt64"))?;
-        self.insert_tree(Cow::Owned(format!("{hash:016x}.art")));
+        self.spill(Cow::Owned(format!("{hash:016x}.art")));
         Ok(())
     }
 
@@ -85,7 +85,7 @@ impl<'a> Names<'a> {
         if !artifact_name(name) {
             return Err(invalid("invalid artifact filename"));
         }
-        if self.tree.is_empty() && self.len < self.files.len() {
+        if self.wide.is_empty() && self.len < self.files.len() {
             let key = hash(name);
             if let Err(pos) = self.files[..self.len].binary_search_by_key(&key, |file| hash(file)) {
                 self.files.copy_within(pos..self.len, pos + 1);
@@ -93,28 +93,43 @@ impl<'a> Names<'a> {
                 self.len += 1;
             }
         } else {
-            self.insert_tree(Cow::Borrowed(name));
+            self.spill(Cow::Borrowed(name));
         }
         Ok(())
     }
 
-    // Move earlier bindings first so an alias that triggers the switch
-    // cannot replace the original name.
-    fn insert_tree(&mut self, name: Cow<'a, str>) {
-        for &file in &self.files[..self.len] {
-            self.tree.insert(*hash(file), Cow::Borrowed(file));
+    fn spill(&mut self, name: Cow<'a, str>) {
+        if self.len != 0 {
+            self.wide.reserve(self.len * 2);
+            self.wide
+                .extend(self.files[..self.len].iter().copied().map(Cow::Borrowed));
+            self.len = 0;
+        } else if self.wide.len() >= 64 && self.wide.len() == self.wide.capacity() {
+            // Bound storage by distinct hashes, not repeated aliases. Leave
+            // room for at least as many new names as survived this pass.
+            self.compact();
+            self.wide.reserve(self.wide.len());
         }
-        self.len = 0;
-        self.tree.entry(*hash(&name)).or_insert(name);
+        self.wide.push(name);
+    }
+
+    // Stable order keeps the first alias even across compactions: earlier
+    // bindings always precede newly appended names with the same hash.
+    fn compact(&mut self) {
+        self.wide.sort_by(|a, b| hash(a).cmp(hash(b)));
+        self.wide.dedup_by(|a, b| hash(a) == hash(b));
     }
 
     /// Yield each retained name in hash order.
-    pub(crate) fn into_files(self) -> impl Iterator<Item = Cow<'a, str>> {
+    pub(crate) fn into_files(mut self) -> impl Iterator<Item = Cow<'a, str>> {
+        if !self.wide.is_empty() {
+            self.compact();
+        }
         self.files
             .into_iter()
             .take(self.len)
             .map(Cow::Borrowed)
-            .chain(self.tree.into_values())
+            .chain(self.wide)
     }
 
     fn from_output(value: &'a Value) -> Result<Self> {
@@ -232,7 +247,7 @@ impl Files {
         // Only compact outputs retain the exact bytes we checked. Parsed
         // names may be unescaped strings or generated from numbers.
         let mut spans = std::array::from_fn(|_| 0..0);
-        if !names.tree.is_empty() || names.len > spans.len() || text.len() > usize::from(u16::MAX) {
+        if !names.wide.is_empty() || names.len > spans.len() || text.len() > usize::from(u16::MAX) {
             return None;
         }
         for (span, name) in spans.iter_mut().zip(&names.files[..names.len]) {
@@ -677,6 +692,52 @@ mod tests {
             expected.extend_from_slice(&files[..count]);
             assert_eq!(names.into_owned(), expected);
         }
+    }
+
+    #[test]
+    fn repeated_compaction_preserves_borrowed_winners_and_checks_late_aliases() {
+        let files: Vec<_> = (1..=129).map(|i| format!("{i:016x}.ir")).collect();
+        let mut names = Names::default();
+        for file in files.iter().rev() {
+            names.file(file).unwrap();
+        }
+        for _ in 0..4096 {
+            names.file("0000000000000001.alias").unwrap();
+        }
+        assert!(names.wide.len() < 4 * files.len());
+        assert!(names.file("0000000000000001.bad/name").is_err());
+        names.file("0000000000000000").unwrap();
+        let mut actual = names.into_files();
+        assert_eq!(actual.next().as_deref(), Some("0000000000000000"));
+        for file in &files {
+            assert!(matches!(actual.next(), Some(Cow::Borrowed(s)) if s == file));
+        }
+        assert!(actual.next().is_none());
+    }
+
+    #[test]
+    fn wide_mapping_checks_even_shadowed_names_and_preserves_numeric_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map");
+        let files: Vec<_> = (1..=128).map(|i| format!("{i:016x}.ir")).collect();
+        let write = |alias: &str| {
+            let data = serde_json::json!([files, [1, 0, alias]]);
+            fs::write(
+                &path,
+                format!("\"{SCHEMA}\"\n[\"0000000000000000\",{data}]\n"),
+            )
+            .unwrap();
+        };
+        write("0000000000000000.alias");
+        let mut expected = vec!["0000000000000000.art".to_owned()];
+        expected.extend_from_slice(&files);
+        let rows = rows(&path).unwrap();
+        assert_eq!(
+            rows["0000000000000000"].files().collect::<Vec<_>>(),
+            expected
+        );
+        write("0000000000000000.bad/name");
+        assert!(inputs(&path).is_err());
     }
 
     #[test]
