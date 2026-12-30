@@ -172,6 +172,36 @@ fn write_mappings(
     }
 }
 
+type Install = (Package, bool, Cid<Bdasl>);
+
+// A deferred seed can leave many dependency artifacts to fetch before
+// reaching the workspace. Overlap only its verified map transfer. Keep
+// planning, placement and index updates in the original package order.
+fn stage_maps<'a>(
+    installs: &'a [Install],
+    overlap: bool,
+    download: impl Fn(Cid<Bdasl>) -> Result<usize> + Sync,
+    mut stage: impl FnMut(&'a Install, usize) -> Result<()>,
+) -> Result<()> {
+    thread::scope(|scope| {
+        let download = &download;
+        let mut pending = installs
+            .iter()
+            .position(|(_, workspace, _)| *workspace)
+            .filter(|&i| overlap && i != 0)
+            .map(|i| scope.spawn(move || download(installs[i].2)));
+        for install @ (_, workspace, root) in installs {
+            let nodes = if *workspace && let Some(handle) = pending.take() {
+                handle.join().map_err(|_| crate::error::Error::Worker)??
+            } else {
+                download(*root)?
+            };
+            stage(install, nodes)?;
+        }
+        Ok(())
+    })
+}
+
 /// One run of Lake against the pool: its configuration, and the artifacts
 /// this tool may serve to it.
 pub(crate) struct Session {
@@ -275,7 +305,7 @@ impl Session {
     pub fn install(
         &mut self,
         project: &Project,
-        installs: &[(Package, bool, Cid<Bdasl>)],
+        installs: &[Install],
         lazy: bool,
         seeded: &Seeded,
         prefetch: &BTreeMap<String, BTreeSet<String>>,
@@ -286,9 +316,12 @@ impl Session {
             Installed::Artifacts
         };
         let mut files = Vec::new();
-        for (package, root_package, root) in installs {
-            let local = &self.local;
-            let nodes = pool::download_nodes(&self.remote, &*local.nodes(), *root)?;
+        let local = &self.local;
+        let overlap =
+            self.deferred_seed && env::var_os(storage::POOL_DIR).is_none_or(|dir| dir.is_empty());
+        let download = |root| pool::download_nodes(&self.remote, &*local.nodes(), root);
+        stage_maps(installs, overlap, download, |install, nodes| {
+            let (package, root_package, root) = install;
             let target = LexiconTree::open(local.nodes(), *root);
             let mut base = local
                 .installed(level, &self.scope, &package.name)?
@@ -398,7 +431,8 @@ impl Session {
                     files.push((package, *root_package, part));
                 }
             }
-        }
+            Ok(())
+        })?;
         self.save_index(lazy)?;
         if files.len() > 1 {
             self.configure(project)?;
@@ -1613,6 +1647,71 @@ mod tests {
                     .ends_with(&format!(",{bad}]\n"))
             );
         }
+    }
+
+    #[test]
+    fn overlap_downloads_only_the_workspace_and_stages_every_map_in_order() {
+        use covalence_lib_cid::Format;
+        let map = |name: &str, workspace, byte| {
+            let package = Package {
+                name: name.into(),
+                dir: PathBuf::new(),
+                source: Source::Repository,
+            };
+            (
+                package,
+                workspace,
+                Cid::new(Format::DRISL_BLAKE3, &[byte; 32]).unwrap(),
+            )
+        };
+        let maps = [
+            map("dep", false, 1),
+            map("root", true, 2),
+            map("path", false, 3),
+        ];
+        let caller = thread::current().id();
+        for (batch, overlap, ahead) in [
+            (&maps[..], true, true),
+            (&maps[..], false, false),
+            (&maps[1..], true, false),
+            (&maps[..1], true, false),
+        ] {
+            let mut staged = Vec::new();
+            stage_maps(
+                batch,
+                overlap,
+                |root| {
+                    assert_eq!(thread::current().id() != caller, ahead && root == maps[1].2);
+                    Ok(root.digest()[0] as usize)
+                },
+                |(_, _, root), count| {
+                    assert_eq!(thread::current().id(), caller);
+                    assert_eq!(count, root.digest()[0] as usize);
+                    staged.push(*root);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(staged, batch.iter().map(|m| m.2).collect::<Vec<_>>());
+        }
+        let mut staged = Vec::new();
+        let error = stage_maps(
+            &maps,
+            true,
+            |root| {
+                if root == maps[1].2 {
+                    return Err(invalid("bad root map"));
+                }
+                Ok(1)
+            },
+            |(package, _, _), _| {
+                staged.push(package.name.as_str());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "bad root map");
+        assert_eq!(staged, ["dep"]);
     }
 
     #[test]
