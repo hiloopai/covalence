@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     range::Range,
 };
@@ -25,7 +26,7 @@ use crate::{
 // Match fixed v1 punctuation exactly. Let serde_json consume arbitrary
 // values (including nested records), comparing their canonical bytes
 // before advancing. A field straddling a window grows it geometrically.
-struct Window {
+pub(super) struct Window {
     file: Option<File>,
     buf: Vec<u8>,
     start: usize,
@@ -49,13 +50,43 @@ fn canonical<'a, T: Deserialize<'a> + Serialize>(bytes: &'a [u8]) -> Result<(T, 
 // Multibase prefix and 36 bytes (four header bytes + digest) in base32.
 const CID_LEN: usize = 59;
 
+// A complete canonical record in the verified root. Keep its location, not
+// a second copy of every selected body, while transferring the artifacts.
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pos: u64,
+    len: NonZeroUsize,
+}
+
 impl Window {
+    pub(super) fn new(data: SpooledData) -> Self {
+        // The in-memory spool already holds the whole verified root. Use it
+        // as a single window; only a spill can refill from a backing file.
+        let (file, buf) = match data {
+            SpooledData::InMemory(bytes) => (None, bytes.into_inner()),
+            SpooledData::OnDisk(file) => (Some(file), Vec::new()),
+        };
+        Self {
+            file,
+            buf,
+            start: 0,
+            offset: 0,
+        }
+    }
+
+    // Planning and placement each walk records in wire order within a
+    // package. Reuse the same private spool and read ahead across rows.
+    pub(super) fn bytes(&mut self, span: Span) -> Result<&[u8]> {
+        self.seek(span.pos)?;
+        self.fill(span.len.get())?;
+        Ok(&self.buf[self.start..self.start + span.len.get()])
+    }
+
     fn position(&self) -> u64 {
         self.offset + self.start as u64
     }
 
-    // Unindexed misses replay in wire order. Reuse the current window for
-    // adjacent rows, including the entire root when it never spilled.
+    // Adjacent rows can share the current window, even across a rewind.
     fn seek(&mut self, pos: u64) -> Result<()> {
         if (self.offset..=self.offset + self.buf.len() as u64).contains(&pos) {
             self.start = (pos - self.offset) as usize;
@@ -193,29 +224,17 @@ impl Window {
 }
 
 pub(super) fn read<'a>(
-    data: SpooledData,
+    input: &mut Window,
     scope: &str,
     workspace: &str,
     wanted: &[Package],
     closure: Option<&Closure>,
     cache: Option<&Path>,
     storage: &'a mut Vec<String>,
-) -> Result<Selection<'static, &'a str>> {
-    // The in-memory spool already holds the whole verified root. Use it
-    // as a single window; only a spill can refill from a backing file.
-    let (file, buf) = match data {
-        SpooledData::InMemory(bytes) => (None, bytes.into_inner()),
-        SpooledData::OnDisk(file) => (Some(file), Vec::new()),
-    };
-    let mut input = Window {
-        file,
-        buf,
-        start: 0,
-        offset: 0,
-    };
+) -> Result<Selection<&'a str>> {
     let mut hints = cache;
     loop {
-        let (packages, table) = scan(&mut input, scope, workspace, wanted, closure, hints)?;
+        let (packages, table) = scan(input, scope, workspace, wanted, closure, hints)?;
         // Confirm listing hits after full validation. If a file vanished,
         // replay the same verified root once without hints before planning
         // transfers or mutating the cache.
@@ -243,7 +262,7 @@ fn scan(
     wanted: &[Package],
     closure: Option<&Closure>,
     cache: Option<&Path>,
-) -> Result<(BTreeMap<String, Batch<'static>>, Table)> {
+) -> Result<(BTreeMap<String, Batch>, Table)> {
     input.start = 0;
     input.offset = 0;
     if let Some(file) = &mut input.file {
@@ -489,15 +508,6 @@ struct Names {
     selected: bool,
 }
 
-// The listing budget is unknown until the end of the package. Remember
-// where to find each checked body, not a copy of it and all its names.
-struct Unindexed {
-    row: usize,
-    pos: u64,
-    len: usize,
-    listed: bool,
-}
-
 impl Names {
     fn new() -> Self {
         Self {
@@ -546,7 +556,7 @@ impl Names {
         keep: bool,
         closure: Option<&Closure>,
         cache: Option<&Path>,
-    ) -> Result<Batch<'static>> {
+    ) -> Result<Batch> {
         mapping::segment_path(name)?;
         if name.contains('/') {
             return Err(invalid("invalid snapshot package"));
@@ -623,16 +633,15 @@ impl Names {
                 // Even deferred rows must contribute to exact coverage. A
                 // later miss promotes its names via the usual bucket union.
                 let len = pattern.validate(bytes, |file| self.push(file, retain))?;
-                if defer {
-                    unindexed.push(Unindexed {
-                        row: records.len(),
-                        pos,
-                        len,
-                        listed: false,
-                    });
-                }
                 if selected {
-                    records.push((key, retain.then(|| Record::retained(&bytes[..len]))));
+                    // Defer only the listing decision. The batch already
+                    // holds the span needed to promote a miss later.
+                    if defer {
+                        unindexed.push(records.len());
+                    }
+                    let len =
+                        NonZeroUsize::new(len).ok_or_else(|| invalid("empty snapshot record"))?;
+                    records.push((key, (!entry.listed).then_some(Span { pos, len })));
                 }
                 Ok(((), len))
             })
@@ -651,13 +660,13 @@ impl Names {
         &mut self,
         input: &mut Window,
         entries: Listing,
-        mut unindexed: Vec<Unindexed>,
-        records: &mut Batch<'static>,
+        unindexed: Vec<usize>,
+        records: &mut Batch,
     ) -> Result<()> {
         if unindexed.len() >= LIST_THRESHOLD {
             listed(entries, unindexed.len(), |key| {
-                if let Ok(i) = unindexed.binary_search_by(|r| records[r.row].0.as_str().cmp(key)) {
-                    unindexed[i].listed = true;
+                if let Ok(i) = unindexed.binary_search_by(|r| records[*r].0.as_str().cmp(key)) {
+                    records[unindexed[i]].1 = None;
                 }
             });
         }
@@ -665,14 +674,12 @@ impl Names {
         // cursor at the next package (or artifact table) even for sparse hits.
         let end = input.position();
         let mut pattern = RecordPattern::default();
-        for row in unindexed.into_iter().filter(|r| !r.listed) {
-            input.seek(row.pos)?;
-            input.fill(row.len)?;
-            let bytes = &input.buf[input.start..input.start + row.len];
-            if pattern.validate(bytes, |file| self.push(file, true))? != row.len {
+        for row in unindexed {
+            let Some(span) = records[row].1 else { continue };
+            let bytes = input.bytes(span)?;
+            if pattern.validate(bytes, |file| self.push(file, true))? != bytes.len() {
                 return Err(invalid("invalid snapshot record length"));
             }
-            records[row.row].1 = Some(Record::retained(bytes));
         }
         input.seek(end)
     }
@@ -1029,7 +1036,7 @@ mod tests {
             targets: Option<&Closure>,
             cache: &Path,
             storage: &'a mut Vec<String>,
-        ) -> Result<Selection<'static, &'a str>> {
+        ) -> Result<Selection<&'a str>> {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(&encode(root).unwrap()).unwrap();
             let package = Package {
@@ -1038,7 +1045,7 @@ mod tests {
                 source: crate::project::Source::Repository,
             };
             super::read(
-                SpooledData::OnDisk(file),
+                &mut Window::new(SpooledData::OnDisk(file)),
                 "a/b",
                 "o/r",
                 &[package],
@@ -1118,12 +1125,13 @@ mod tests {
             let batch = names
                 .package("demo", &mut input, true, None, Some(&cache))
                 .unwrap();
+            input.eat(br#","next":"#).unwrap();
             assert_eq!(batch.len(), records.len());
             for (i, (key, body)) in batch.iter().enumerate() {
                 assert_eq!(key.as_str(), format!("{i:016x}"));
                 if matches!(i, 0 | 2) {
                     assert_eq!(
-                        &*body.as_ref().unwrap().encoded().unwrap(),
+                        input.bytes(body.unwrap()).unwrap(),
                         encode(&records[key.as_str()]).unwrap()
                     );
                 } else {
@@ -1138,8 +1146,43 @@ mod tests {
                     ("0000000000000003.art".into(), false),
                 ]
             );
-            input.eat(br#","next":"#).unwrap();
         }
+    }
+
+    #[test]
+    fn replay_spans_survive_refills_and_fail_on_a_short_spool() {
+        use serde_json::json;
+        let rows = BTreeMap::from([
+            ("0000000000000001", json!({"data": 1, "log": "λ\n"})),
+            (
+                "0000000000000002",
+                json!({"data": null, "log": "x".repeat(2 << 20)}),
+            ),
+            (
+                "0000000000000003",
+                json!({"data": "0000000000000003.olean"}),
+            ),
+        ]);
+        let wire = encode(&json!({"index":{"modules":{}},"records":rows})).unwrap();
+        let mut input = window(&wire, 0);
+        let batch = Names::new()
+            .package("demo", &mut input, true, None, None)
+            .unwrap();
+        assert_eq!(batch.len(), rows.len());
+        // Planning and installation may skip different records.
+        for i in [0, 1, 2, 0, 2, 1, 2] {
+            let (key, span) = batch[i];
+            let bytes = input.bytes(span.unwrap()).unwrap();
+            assert_eq!(bytes, encode(&rows[key.as_str()]).unwrap());
+        }
+        let first = batch[0].1.unwrap();
+        input
+            .file
+            .as_ref()
+            .unwrap()
+            .set_len(first.pos + first.len.get() as u64 - 1)
+            .unwrap();
+        assert!(input.bytes(first).is_err());
     }
 
     #[test]

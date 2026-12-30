@@ -80,27 +80,9 @@ impl Borrow<str> for Key<'_> {
 
 type Object<'a> = FlatMap<Key<'a>, Field<'a>>;
 
-// A selected record outlives its input window. Keep its checked wire bytes
-// instead of rebuilding an owned tree that a local record hit never uses.
-pub(super) struct Record<'a>(Contents<'a>);
-
-enum Contents<'a> {
-    Parsed(Object<'a>),
-    Encoded(Box<[u8]>),
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for Record<'a> {
-    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        Object::deserialize(reader).map(|fields| Self(Contents::Parsed(fields)))
-    }
-}
-
-impl Serialize for Record<'_> {
-    fn serialize<S: Serializer>(&self, writer: S) -> Result<S::Ok, S::Error> {
-        self.with_fields(|fields| fields.serialize(writer))
-            .map_err(ser::Error::custom)?
-    }
-}
+#[derive(Deserialize, Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", transparent)]
+pub(super) struct Record<'a>(#[serde(borrow)] Object<'a>);
 
 // Let serde_json parse the tokens and enforce its normal nesting limit.
 // Unlike Value, keep strings borrowed at every depth. Splitting borrowed
@@ -276,25 +258,9 @@ impl Record<'_> {
                 Field::Number(_) | Field::Owned(_) => false,
             }
         }
-        let Contents::Parsed(fields) = &self.0 else {
-            return false;
-        };
-        fields
+        self.0
             .get("data")
             .is_some_and(|data| visit(data, bytes, slots))
-    }
-
-    // Copy one complete canonical record only after the stream reader has
-    // checked service, nesting, and every name, just as for skipped records.
-    pub(super) fn retained(bytes: &[u8]) -> Record<'static> {
-        Record(Contents::Encoded(bytes.into()))
-    }
-
-    fn with_fields<T>(&self, visit: impl FnOnce(&Object) -> T) -> Result<T, serde_json::Error> {
-        match &self.0 {
-            Contents::Parsed(fields) => Ok(visit(fields)),
-            Contents::Encoded(bytes) => Ok(visit(&serde_json::from_slice(bytes)?)),
-        }
     }
 
     pub(super) fn from_output(mut record: Value) -> CacheResult<Self> {
@@ -315,48 +281,36 @@ impl Record<'_> {
                 _ => true,
             }
         }
-        self.with_fields(|fields| fields.entries().iter().all(|(_, v)| check(v, 5)))
-            .unwrap_or(false)
+        self.0.entries().iter().all(|(_, v)| check(v, 5))
     }
 
     pub(super) fn local(&self) -> bool {
-        self.with_fields(|fields| matches!(fields.get("service"), None | Some(Field::Null)))
-            .unwrap_or(false)
+        matches!(self.0.get("service"), None | Some(Field::Null))
     }
 
     pub(super) fn names(&self) -> CacheResult<impl Iterator<Item = Cow<'_, str>>> {
-        let names = match &self.0 {
-            Contents::Parsed(fields) => {
-                let data = fields
-                    .get("data")
-                    .ok_or_else(|| invalid("snapshot record lacks data"))?;
-                let mut names = mapping::Names::default();
-                data.collect(&mut names)?;
-                names
-            }
-            Contents::Encoded(bytes) => {
-                #[derive(Deserialize)]
-                #[serde(crate = "covalence_lib_serde::serde")]
-                struct Descriptor<'a> {
-                    #[serde(borrow, deserialize_with = "read_files")]
-                    data: mapping::Names<'a>,
-                }
-                serde_json::from_slice::<Descriptor>(bytes)
-                    .map_err(record_error)?
-                    .data
-            }
-        };
+        let data = self
+            .0
+            .get("data")
+            .ok_or_else(|| invalid("snapshot record lacks data"))?;
+        let mut names = mapping::Names::default();
+        data.collect(&mut names)?;
         Ok(names.into_files())
     }
+}
 
-    // Install the exact canonical bytes retained by the row reader.
-    // Publisher records still have their fields.
-    pub(super) fn encoded(&self) -> CacheResult<Cow<'_, [u8]>> {
-        match &self.0 {
-            Contents::Parsed(fields) => crate::error::encode(fields).map(Cow::Owned),
-            Contents::Encoded(bytes) => Ok(Cow::Borrowed(bytes)),
-        }
+// Only the data field is needed when replaying a validated record.
+pub(super) fn encoded_names(bytes: &[u8]) -> CacheResult<impl Iterator<Item = Cow<'_, str>>> {
+    #[derive(Deserialize)]
+    #[serde(crate = "covalence_lib_serde::serde")]
+    struct Descriptor<'a> {
+        #[serde(borrow, deserialize_with = "read_files")]
+        data: mapping::Names<'a>,
     }
+    Ok(serde_json::from_slice::<Descriptor>(bytes)
+        .map_err(record_error)?
+        .data
+        .into_files())
 }
 
 #[cfg(test)]
@@ -369,9 +323,7 @@ mod tests {
     fn record_borrows_keys_and_nested_names_but_decodes_escapes() {
         let bytes = br#"{"data":{"a\nb":["0123456789abcdef.olean",1]},"extra":["a\tb",-2,1.25]}"#;
         let record: Record = serde_json::from_slice(bytes).unwrap();
-        let Contents::Parsed(fields) = &record.0 else {
-            panic!("expected parsed record")
-        };
+        let fields = &record.0;
         let (Key(Cow::Borrowed(key)), _) = &fields.entries()[0] else {
             panic!("copied unescaped record key");
         };
@@ -384,7 +336,7 @@ mod tests {
         for text in [*key, *name] {
             assert!(bytes.as_ptr_range().contains(&text.as_ptr()));
         }
-        let encoded = record.encoded().unwrap();
+        let encoded = encode(&record).unwrap();
         assert_eq!(&*encoded, bytes);
         let output: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(output["data"]["a\nb"][1], 1);
@@ -397,26 +349,20 @@ mod tests {
     }
 
     #[test]
-    fn spilled_record_survives_window_reuse_with_the_same_names_and_fields() {
-        let mut window = encode(&json!({
+    fn replay_borrows_names_from_the_checked_record() {
+        let bytes = encode(&json!({
             "data": {"a\nb": ["0000000000000001.first", 1, u64::MAX], "extra": null},
             "meta": ["λ\t", {"n": -1.25}], "service": null
         }))
         .unwrap();
-        let expected = window.clone();
-        let stored = Record::retained(&window);
-        window.fill(0);
+        let stored: Record = serde_json::from_slice(&bytes).unwrap();
         assert!(stored.local() && stored.within_depth());
+        assert_eq!(encode(&stored).unwrap(), bytes);
         assert_eq!(
-            stored.names().unwrap().collect::<Vec<_>>(),
+            encoded_names(&bytes).unwrap().collect::<Vec<_>>(),
             ["0000000000000001.first", "ffffffffffffffff.art"]
         );
-        assert_eq!(encode(&stored).unwrap(), expected);
-        let Cow::Borrowed(bytes) = stored.encoded().unwrap() else {
-            panic!("copied a spilled record");
-        };
-        assert_eq!(bytes, expected);
-        let mut files = stored.names().unwrap();
+        let mut files = encoded_names(&bytes).unwrap();
         let Some(Cow::Borrowed(name)) = files.next() else {
             panic!("copied a name from a spilled record");
         };
@@ -435,13 +381,8 @@ mod tests {
             .unwrap()
         };
         let bytes = wire("0000000000000001.alias");
-        let stored = Record::retained(&bytes);
-        assert_eq!(stored.names().unwrap().collect::<Vec<_>>(), first);
-        assert!(
-            Record::retained(&wire("0000000000000001.bad/name"))
-                .names()
-                .is_err()
-        );
+        assert_eq!(encoded_names(&bytes).unwrap().collect::<Vec<_>>(), first);
+        assert!(encoded_names(&wire("0000000000000001.bad/name")).is_err());
     }
 
     #[test]
@@ -452,7 +393,7 @@ mod tests {
             let bytes = encode(&json!({"data": data})).unwrap();
             let record: Record = serde_json::from_slice(&bytes).unwrap();
             assert!(record.names().is_err());
-            assert!(Record::retained(&bytes).names().is_err());
+            assert!(encoded_names(&bytes).is_err());
         }
     }
 
@@ -475,12 +416,9 @@ mod tests {
                 reader.names().unwrap().collect::<Vec<_>>(),
                 mapping::names(&original["data"]).unwrap()
             );
-            assert_eq!(reader.encoded().unwrap(), bytes);
+            assert_eq!(encode(&reader).unwrap(), bytes);
             assert_eq!(
-                Record::retained(&bytes)
-                    .names()
-                    .unwrap()
-                    .collect::<Vec<_>>(),
+                encoded_names(&bytes).unwrap().collect::<Vec<_>>(),
                 reader.names().unwrap().collect::<Vec<_>>()
             );
         }

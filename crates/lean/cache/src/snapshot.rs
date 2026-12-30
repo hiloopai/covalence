@@ -525,18 +525,18 @@ type Closure = BTreeMap<String, BTreeSet<String>>;
 
 // Keep all selected input keys in wire order for the install lock. None denotes a
 // confirmed output hit, which needs no record body or artifact bindings.
-type Batch<'a> = Vec<(stream::Input, Option<Record<'a>>)>;
+type Batch = Vec<(stream::Input, Option<stream::Span>)>;
 
 // A validated projection is not a publishable BuildSnapshot. Never form
 // packs across gaps left by discarded rows of the original artifact table.
-struct Selection<'a, S> {
+struct Selection<S> {
     scope: String,
-    records: BTreeMap<String, Batch<'a>>,
+    records: BTreeMap<String, Batch>,
     artifacts: FlatMap<S, Artifact<S>>,
     pack_ranges: Vec<std::ops::Range<usize>>,
 }
 
-impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
+impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
     // One host can start many checkouts of the same snapshot together.
     // Stripe by root and selected inputs so unrelated work can progress,
     // without leaving an inode for every root or target combination. A
@@ -577,6 +577,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
 
     fn install(
         &self,
+        window: &mut stream::Window,
         root: &Blake3,
         project: &Project,
         packages: &[Package],
@@ -617,7 +618,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
                     // Resolve each reference once. Shared files keep one job
                     // and placement but still count for every installed record.
                     let start = files.len();
-                    for name in record.names()? {
+                    for name in flat::encoded_names(window.bytes(*record)?)? {
                         let i = row(entries, &name)
                             .ok_or_else(|| invalid("unknown snapshot artifact"))?;
                         hints[i] = Hint::Missing;
@@ -727,7 +728,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
                     continue;
                 }
                 input.push_json(&mut path);
-                let placed = outputs::install_record(&path, &record.encoded()?, true)?;
+                let placed = outputs::install_record(&path, window.bytes(*record)?, true)?;
                 path.pop();
                 if !placed {
                     continue;
@@ -767,8 +768,9 @@ pub(crate) fn restore(
         Err(error) => return fallback(error),
     };
     let mut storage = Vec::new();
+    let mut window = stream::Window::new(bytes);
     let selection = match stream::read(
-        bytes,
+        &mut window,
         scope,
         &workspace,
         packages,
@@ -779,7 +781,8 @@ pub(crate) fn restore(
         Ok(snapshot) => snapshot,
         Err(error) => return fallback(error),
     };
-    let (installed, downloaded) = selection.install(&root, project, packages, kv, cache)?;
+    let (installed, downloaded) =
+        selection.install(&mut window, &root, project, packages, kv, cache)?;
     Ok(Report::Restored {
         root: root.to_string(),
         installed,
@@ -817,7 +820,7 @@ mod tests {
         text: &[u8],
         closure: Option<&Closure>,
         storage: &'a mut Vec<String>,
-    ) -> Result<Selection<'static, &'a str>> {
+    ) -> Result<Selection<&'a str>> {
         spill_with_cache(text, closure, None, storage)
     }
 
@@ -826,34 +829,38 @@ mod tests {
         closure: Option<&Closure>,
         cache: Option<&Path>,
         storage: &'a mut Vec<String>,
-    ) -> Result<Selection<'static, &'a str>> {
+    ) -> Result<Selection<&'a str>> {
+        read_demo(&mut disk(text), closure, cache, storage)
+    }
+
+    fn disk(bytes: &[u8]) -> stream::Window {
         let mut file = tempfile::tempfile().unwrap();
-        file.write_all(text).unwrap();
-        read_demo(SpooledData::OnDisk(file), closure, cache, storage)
+        file.write_all(bytes).unwrap();
+        stream::Window::new(SpooledData::OnDisk(file))
     }
 
     fn in_memory<'a>(
         bytes: &[u8],
         cache: Option<&Path>,
         storage: &'a mut Vec<String>,
-    ) -> Result<Selection<'static, &'a str>> {
-        read_demo(resident(bytes), None, cache, storage)
+    ) -> Result<Selection<&'a str>> {
+        read_demo(&mut resident(bytes), None, cache, storage)
     }
 
-    fn resident(bytes: &[u8]) -> SpooledData {
+    fn resident(bytes: &[u8]) -> stream::Window {
         let mut spool = spooled_tempfile(MEMORY_ROOT);
         spool.write_all(bytes).unwrap();
         let data = spool.into_inner();
         assert!(matches!(data, SpooledData::InMemory(_)));
-        data
+        stream::Window::new(data)
     }
 
     fn read_demo<'a>(
-        data: SpooledData,
+        data: &mut stream::Window,
         closure: Option<&Closure>,
         cache: Option<&Path>,
         storage: &'a mut Vec<String>,
-    ) -> Result<Selection<'static, &'a str>> {
+    ) -> Result<Selection<&'a str>> {
         let demo = Package {
             name: "demo".into(),
             dir: Default::default(),
@@ -916,8 +923,13 @@ mod tests {
         assert_eq!(bytes.len(), MEMORY_ROOT);
         let read = |raw: &[u8]| {
             let mut storage = Vec::new();
-            read_demo(resident(raw), Some(&Closure::new()), None, &mut storage)
-                .map(|selection| selection.records["demo"].is_empty())
+            read_demo(
+                &mut resident(raw),
+                Some(&Closure::new()),
+                None,
+                &mut storage,
+            )
+            .map(|selection| selection.records["demo"].is_empty())
         };
         assert!(read(bytes.as_bytes()).unwrap());
         assert!(read(&bytes.as_bytes()[..MEMORY_ROOT - 1]).is_err());
@@ -947,18 +959,18 @@ mod tests {
         let bytes = encode(&snapshot).unwrap();
         let small = BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
         let mut storage = Vec::new();
-        let large = spilled(&bytes, None, &mut storage).unwrap();
-        let mut chunks = Vec::new();
-        let resident = in_memory(&bytes, None, &mut chunks).unwrap();
-        for record in [
-            resident.records["demo"][0].1.as_ref().unwrap(),
-            &small.packages["demo"].records[input],
-            large.records["demo"][0].1.as_ref().unwrap(),
-        ] {
-            assert!(record.names().unwrap().next().is_none());
+        let parsed = &small.packages["demo"].records[input];
+        assert!(parsed.names().unwrap().next().is_none());
+        assert_eq!(encode(parsed).unwrap(), expected);
+        for mut window in [resident(&bytes), disk(&bytes)] {
+            let selection = read_demo(&mut window, None, None, &mut storage).unwrap();
+            let body = window
+                .bytes(selection.records["demo"][0].1.unwrap())
+                .unwrap();
+            assert!(flat::encoded_names(body).unwrap().next().is_none());
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("record.json");
-            assert!(outputs::install_record(&path, &record.encoded().unwrap(), true).unwrap());
+            assert!(outputs::install_record(&path, body, true).unwrap());
             assert_eq!(
                 fs::metadata(&path).unwrap().modified().unwrap(),
                 std::time::UNIX_EPOCH
@@ -1019,12 +1031,13 @@ mod tests {
         let bytes = encode(&snapshot).unwrap();
         BuildSnapshot::decode(&bytes, "a/b", "o/r").unwrap();
         let mut storage = Vec::new();
-        let selected = spilled(&bytes, Some(&closure), &mut storage).unwrap();
+        let mut window = disk(&bytes);
+        let selected = read_demo(&mut window, Some(&closure), None, &mut storage).unwrap();
         assert_eq!(selected.records["demo"].len(), 1);
         let (key, body) = &selected.records["demo"][0];
         assert_eq!(key.as_str(), input);
         assert_eq!(
-            body.as_ref().unwrap().encoded().unwrap(),
+            window.bytes(body.unwrap()).unwrap(),
             encode(&record).unwrap()
         );
         let files = selected
@@ -1205,7 +1218,8 @@ mod tests {
         let (_, data) = fetch(&kv, "a/b", "o/r").unwrap().unwrap();
         assert!(matches!(data, SpooledData::OnDisk(_)));
         let mut storage = Vec::new();
-        let empty = stream::read(data, "a/b", "o/r", &[], None, None, &mut storage).unwrap();
+        let mut window = stream::Window::new(data);
+        let empty = stream::read(&mut window, "a/b", "o/r", &[], None, None, &mut storage).unwrap();
         assert!(empty.records.is_empty());
         kv.put(
             cas.key(&root).as_bytes(),
