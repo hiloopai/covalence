@@ -11,6 +11,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::Path,
+    sync::Mutex,
 };
 
 use crate::error::{IoResult, Result, invalid};
@@ -152,15 +153,39 @@ pub(crate) fn hash_file(
     writer: &mut impl io::Write,
 ) -> io::Result<Option<u64>> {
     let mut reader = Checking::new(file, len);
-    // Batch large reads without allocating for small artifacts.
-    const BLOCK_BYTES: usize = 64 * 1024;
     if len > BLOCK_BYTES as u64 {
-        let mut buffered = io::BufReader::with_capacity(BLOCK_BYTES, &mut reader);
-        io::copy(&mut buffered, writer)?;
+        copy_large(&mut reader, writer)?;
     } else {
         io::copy(&mut reader, writer)?;
     }
     Ok(reader.finish())
+}
+
+const BLOCK_BYTES: usize = 64 * 1024;
+
+// Batch large reads without allocating a new buffer per warm hit or spill.
+// Keep at most 512 KiB idle across all workers, even after a wide restore.
+fn copy_large(reader: &mut impl Read, writer: &mut impl io::Write) -> io::Result<()> {
+    static IDLE: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+    let mut block = IDLE
+        .try_lock()
+        .ok()
+        .and_then(|mut idle| idle.pop())
+        .unwrap_or_else(|| vec![0; BLOCK_BYTES].into_boxed_slice());
+    loop {
+        match reader.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => writer.write_all(&block[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if let Ok(mut idle) = IDLE.try_lock()
+        && idle.len() < 8
+    {
+        idle.push(block);
+    }
+    Ok(())
 }
 
 /// A reader that hashes what passes through it, as Lake names it.
@@ -278,6 +303,38 @@ mod tests {
                 assert_eq!(copied, bytes);
             }
         }
+    }
+
+    #[test]
+    fn large_hash_reads_retry_interrupts_and_copy_only_the_bytes_read() {
+        struct ShortReads<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+        }
+
+        impl Read for ShortReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let limit = buf.len().min(101);
+                self.bytes.read(&mut buf[..limit])
+            }
+        }
+
+        let bytes: Vec<_> = (0..=255u8).cycle().take(BLOCK_BYTES + 7).collect();
+        let input = || ShortReads {
+            bytes: &bytes,
+            interrupt: true,
+        };
+        let len = bytes.len() as u64;
+        let mut copied = Vec::new();
+        let hash = hash_file(input(), len, &mut copied).unwrap();
+        assert_eq!(hash, Some(of(&bytes)));
+        assert_eq!(copied, bytes);
+
+        let err = hash_file(input(), len, &mut &mut copied[..100]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]
