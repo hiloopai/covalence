@@ -64,8 +64,12 @@ const DIRECTORY_WORKERS: usize = 32;
 /// renames without serializing the writes of inline files.
 const PLACEMENT_WORKERS: usize = 6;
 
-/// Recording needs random access to look up companion hash files.
+/// The fully expanded build manifest.
 pub(crate) type Manifest = Build<BTreeMap<String, Content>>;
+
+/// Recording needs random access to look up companion hash files.
+#[cfg(unix)]
+type Capture = Build<BTreeMap<String, Content<String, Inline>>>;
 
 /// Placement only scans the paths and hands them to the workers.
 /// Neither the paths nor the contents need room to grow.
@@ -73,7 +77,7 @@ type Placement = Build<Vec<(Box<str>, Content<Box<str>, Inline>)>>;
 
 // Setup files and traces of modules with the same imports often differ
 // only near their ends. Share equal blocks across large inline files while
-// the seed and maps are installed. Keep small sidecars in one allocation.
+// recording or waiting for the seed and maps. Keep small sidecars plain.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(crate = "covalence_lib_serde::serde", from = "Box<str>")]
 pub(crate) enum Inline {
@@ -87,7 +91,28 @@ impl From<Box<str>> for Inline {
     }
 }
 
+impl Serialize for Inline {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.text())
+    }
+}
+
 impl Inline {
+    fn shareable(text: &str) -> bool {
+        (32 * 1024..=TEXT_LIMIT as usize).contains(&text.len())
+    }
+
+    // Blocks can split a code point. Reassemble one validated file at a time,
+    // for the JSON writer or when a large .hash file supplies a copy hint.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Plain(text) => text.as_ref().into(),
+            Self::Blocks(blocks) => String::from_utf8(blocks.concat())
+                .expect("blocks preserve the original UTF-8 bytes")
+                .into(),
+        }
+    }
+
     fn share(&mut self, text: &str) -> Option<Self> {
         // Work on validated bytes: UTF-8 characters may cross boundaries.
         // Don't fragment unrelated files to save a handful of blocks.
@@ -623,7 +648,7 @@ impl Placement {
         Self::restore(frame, |files, path, mut content| {
             // Only compare with the previous large file, even across batches.
             if let Content::Text(Inline::Plain(text)) = &content
-                && (32 * 1024..=TEXT_LIMIT as usize).contains(&text.len())
+                && Inline::shareable(text)
             {
                 if let Some(i) = previous
                     && let Content::Text(last) = &mut files[i].1
@@ -1061,7 +1086,7 @@ impl Manifest {
         lake: String,
         tree: String,
         targets: &[String],
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Capture>> {
         use std::{
             cell::OnceCell,
             hash::{BuildHasher, RandomState},
@@ -1096,7 +1121,8 @@ impl Manifest {
             }
             Ok(None)
         };
-        let mut files = BTreeMap::<String, Content>::new();
+        let mut files = BTreeMap::<String, Content<String, Inline>>::new();
+        let mut previous = None;
         let mut executables = 0;
         let mut reader = InlineReader::default();
         for folder in packages.iter().filter_map(folder) {
@@ -1144,7 +1170,7 @@ impl Manifest {
                     Some(name.to_owned())
                 } else {
                     match files.get(&format!("{relative}.hash")) {
-                        Some(Content::Text(hash)) => same_artifact(&path, len, hash)?,
+                        Some(Content::Text(hash)) => same_artifact(&path, len, &hash.text())?,
                         // Linked sidecars have no inline bytes. In bin a
                         // sidecar can itself be an omitted executable.
                         None if !path.starts_with(&bin) => None,
@@ -1166,15 +1192,22 @@ impl Manifest {
                             );
                             return Ok(None);
                         }
-                        match String::from_utf8(bytes) {
-                            Ok(text) => Content::Text(text),
-                            Err(_) => {
-                                println!(
-                                    "Lake cache: no build manifest: {relative} is neither a cached artifact nor text"
-                                );
-                                return Ok(None);
-                            }
+                        let Ok(text) = String::from_utf8(bytes) else {
+                            println!(
+                                "Lake cache: no build manifest: {relative} is neither a cached artifact nor text"
+                            );
+                            return Ok(None);
+                        };
+                        // Remember only the last large file, skipping small
+                        // sidecars just as the placement reader does.
+                        let mut shared = None;
+                        if Inline::shareable(&text)
+                            && let Some(path) = previous.replace(relative.clone())
+                            && let Some(Content::Text(last)) = files.get_mut(&path)
+                        {
+                            shared = last.share(&text);
                         }
+                        Content::Text(shared.unwrap_or_else(|| Inline::Plain(text.into())))
                     }
                     None => {
                         println!(
@@ -1191,7 +1224,7 @@ impl Manifest {
                 "Lake cache: the build manifest leaves out {executables} executables, which Lake links when a target needs them"
             );
         }
-        Ok(Some(Self {
+        Ok(Some(Capture {
             lake,
             tree,
             targets: targets.to_vec(),
@@ -1994,6 +2027,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        let path = temporary.path().join("manifest.json");
+        manifest.save(&path).unwrap();
+        let manifest: Manifest = json(&fs::read(&path).unwrap()).unwrap();
         let prefix = ".lake/packages/dep/.lake/build/lib/lean";
         let ir = ".lake/packages/dep/.lake/build/ir";
         assert_eq!(
@@ -2023,12 +2059,6 @@ mod tests {
         );
         assert!(manifest.covers(&[]) && manifest.covers(&["A".into()]));
         assert!(!manifest.covers(&["B".into()]));
-        let path = temporary.path().join("manifest.json");
-        manifest.save(&path).unwrap();
-        assert_eq!(
-            json::<Manifest>(&fs::read(&path).unwrap()).unwrap(),
-            manifest
-        );
 
         let manifest: Placement = json(&fs::read(&path).unwrap()).unwrap();
         let two = temporary.path().join("two");
@@ -2106,6 +2136,81 @@ mod tests {
         assert_eq!(matches(""), [".hidden"]);
         assert!(matches("α.z").is_empty());
         assert!(matches("no-dot").is_empty());
+    }
+
+    #[test]
+    fn recording_shares_large_text_without_changing_json_or_copy_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("artifacts");
+        let build = dir.path().join(".lake/build");
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        // Walk order is descending. Split a code point across two blocks,
+        // and give the two setup files different final blocks.
+        let prefix = format!("{}λ{}", "a".repeat(4095), "b".repeat(32 * 1024));
+        let padding = " ".repeat(32 * 1024);
+        let texts = [
+            ("Z.setup.json", format!("{prefix}\"\\\n")),
+            ("Y.trace", "small".into()),
+            ("X.setup.json", format!("{prefix}other")),
+            ("B.hash", format!("{padding}missing")),
+            ("A.hash", format!("{padding}right\n")),
+        ];
+        for (name, text) in &texts {
+            fs::write(build.join(name), text).unwrap();
+        }
+        fs::write(artifacts.join("right.olean"), [0xff]).unwrap();
+        fs::write(build.join("A"), [0xff]).unwrap();
+        let packages = [Package {
+            name: "root".into(),
+            source: Source::Repository,
+            dir: "".into(),
+        }];
+        let record = || {
+            Manifest::record(
+                &project(dir.path()),
+                &packages,
+                &artifacts,
+                "l".into(),
+                "t".into(),
+                &[],
+            )
+            .unwrap()
+        };
+        let capture = record().unwrap();
+        let blocks = |name: &str| {
+            let Content::Text(Inline::Blocks(blocks)) =
+                &capture.files[&format!(".lake/build/{name}")]
+            else {
+                panic!("expected shared text for {name}");
+            };
+            blocks
+        };
+        assert!(Arc::ptr_eq(
+            &blocks("Z.setup.json")[0],
+            &blocks("X.setup.json")[0]
+        ));
+        assert!(Arc::ptr_eq(&blocks("B.hash")[0], &blocks("A.hash")[0]));
+        let mut files =
+            BTreeMap::from([(".lake/build/A".into(), Content::Link("right.olean".into()))]);
+        for (name, text) in texts {
+            files.insert(format!(".lake/build/{name}"), Content::Text(text));
+        }
+        let expected = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec![],
+            files,
+        };
+        let path = dir.path().join("manifest");
+        capture.save(&path).unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+
+        fs::write(build.join("A"), [0xfe]).unwrap();
+        assert!(record().is_none());
     }
 
     #[test]
@@ -2226,7 +2331,10 @@ mod tests {
             );
         }
         assert_eq!(files[".lake/build/D.hash"], Content::Link(sidecar.into()));
-        assert_eq!(files[".lake/build/E"], Content::Text("wrong".into()));
+        assert_eq!(
+            files[".lake/build/E"],
+            Content::Text(Inline::Plain("wrong".into()))
+        );
         assert!(!files.contains_key(".lake/build/bin/C.hash"));
         fs::write(build.join("E"), [0xff; 5]).unwrap();
         assert!(record().is_none());
