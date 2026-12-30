@@ -410,16 +410,16 @@ pub(crate) fn nearest(
         .find_map(|(commit, root)| root.map(|root| (commit, root))))
 }
 
-// Group common extensions without retaining one owned name per parent link.
+// Group common extensions without retaining one owned name per link.
 // Both sources validate 16 lowercase hex digits, so the number and the full
 // suffix (including dots, or empty) identify the original name exactly.
 #[derive(Debug, Default)]
-struct RepositoryLinks {
+struct ArtifactLinks {
     groups: BTreeMap<String, HashMap<u64, Sha256>>,
     other: HashMap<String, Sha256>,
 }
 
-impl RepositoryLinks {
+impl ArtifactLinks {
     fn insert(&mut self, name: &str, cid: Sha256) {
         // Bound the number of tables even for one-off custom extensions.
         // Groups are never evicted: one suffix always takes the same path.
@@ -447,19 +447,23 @@ impl RepositoryLinks {
         }
         .copied()
     }
-}
 
-/// Queue each new file once in name order, building paths only as needed.
-fn hash_files<'a>(
-    directory: &Path,
-    mut names: Vec<&'a str>,
-) -> Result<impl Iterator<Item = (&'a str, Sha256)> + use<'a>> {
-    names.sort_unstable();
-    names.dedup();
-    let hashes = parallel(&names, |_, name| {
-        blobs::hash_artifact(name, &directory.join(name)).map(|(cid, _)| cid)
-    })?;
-    Ok(names.into_iter().zip(hashes))
+    // Queue each new file once in full name order. Drain the worker
+    // results a window at a time (about 1 MiB of digests) rather than
+    // holding all CIDs twice. Discard the index if any window fails.
+    fn hash_files(&mut self, directory: &Path, mut names: Vec<&str>) -> Result<()> {
+        names.sort_unstable();
+        names.dedup();
+        for batch in names.chunks(32 * 1024) {
+            let hashes = parallel(batch, |_, name| {
+                blobs::hash_artifact(name, &directory.join(name)).map(|(cid, _)| cid)
+            })?;
+            for (name, cid) in batch.iter().zip(hashes) {
+                self.insert(name, cid);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A mapping and the directory that supplies its artifacts. A recording
@@ -514,7 +518,7 @@ impl<'a> Mapping<'a> {
     }
 
     // Fill the parent table with all missing CIDs before writing any nodes.
-    fn repository(self, mut links: RepositoryLinks) -> Result<RepositoryEntries> {
+    fn repository(self, mut links: ArtifactLinks) -> Result<RepositoryEntries> {
         self.check_directory()?;
         let files = self
             .rows
@@ -522,9 +526,7 @@ impl<'a> Mapping<'a> {
             .flat_map(mapping::Row::files)
             .filter(|name| links.get(name).is_none())
             .collect();
-        for (name, cid) in hash_files(self.directory, files)? {
-            links.insert(name, cid);
-        }
+        links.hash_files(self.directory, files)?;
         Ok(RepositoryEntries {
             rows: self.rows,
             links,
@@ -613,17 +615,17 @@ impl<'a> Mapping<'a> {
             }
         }
         drop(hits);
-        let hashes: HashMap<_, _> = hash_files(directory, files)?
-            .map(|(name, cid)| (name.to_owned(), cid))
-            .collect();
+        // Keep freshly checked files local to this mapping. They do not
+        // supply known CIDs to another snapshot or to the recording.
+        let mut hashes = ArtifactLinks::default();
+        hashes.hash_files(directory, files)?;
         Ok(rows.into_iter().filter_map(move |(input, row)| {
             let entry = PinEntry::resolve(row, |name| {
                 known
                     .get_key_value(name)
                     .filter(|(key, _)| complete || present.contains(*key))
-                    .map(|(_, cid)| cid.borrow())
+                    .map(|(_, cid)| *cid.borrow())
                     .or_else(|| hashes.get(name))
-                    .copied()
             })?;
             Some((input, entry))
         }))
@@ -673,7 +675,7 @@ fn pinned_entries(
 #[derive(Debug)]
 struct RepositoryEntries {
     rows: BTreeMap<String, mapping::Row>,
-    links: RepositoryLinks,
+    links: ArtifactLinks,
 }
 
 impl RepositoryEntries {
@@ -691,7 +693,7 @@ fn repository_entries(
     directory: &Path,
     parent: Option<&LexiconTree>,
 ) -> Result<RepositoryEntries> {
-    let mut known = RepositoryLinks::default();
+    let mut known = ArtifactLinks::default();
     let Some(parent) = parent else {
         return Mapping::recorded(path, directory)?.repository(known);
     };
@@ -1354,6 +1356,50 @@ mod tests {
     }
 
     #[test]
+    fn fresh_pin_links_require_each_full_name_even_past_the_suffix_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("record");
+        let bytes = b"shared contents";
+        let hash = format!("{:016x}", crate::lake_hash::of(bytes));
+        let mut names = vec![hash.clone(), format!("{hash}.olean.private")];
+        names.extend((0..40).map(|i| format!("{hash}.part{i:02}")));
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        for (i, name) in names.iter().enumerate() {
+            fs::write(root.join(name), bytes).unwrap();
+            text.push_str(&format!("[\"{i:016x}\",\"{name}\"]\n"));
+        }
+        fs::write(&path, text).unwrap();
+        let read = || {
+            Mapping::upstream(&path, root)
+                .unwrap()
+                .entries(&HashMap::new())
+        };
+        let rows = read().unwrap();
+        assert_eq!(rows.len(), names.len());
+        for (row, name) in rows.values().zip(&names) {
+            assert_eq!(
+                row.artifacts,
+                BTreeMap::from([(name.clone(), Sha256::of(bytes))])
+            );
+        }
+        // A sibling with the same hash must not fill an absent link or
+        // prevent a present one from being checked against its bytes.
+        let last = root.join(names.last().unwrap());
+        fs::remove_file(&last).unwrap();
+        let rows = read().unwrap();
+        assert_eq!(rows.len(), names.len() - 1);
+        assert!(!rows.contains_key(&format!("{:016x}", names.len() - 1)));
+        fs::write(&last, b"corrupt").unwrap();
+        assert!(
+            read()
+                .unwrap_err()
+                .to_string()
+                .contains("holds other bytes")
+        );
+    }
+
+    #[test]
     fn an_earlier_snapshot_cannot_supply_a_known_cid_to_the_recording() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1542,7 +1588,7 @@ mod tests {
         assert!(rows.entries(&known).is_err());
         assert!(
             recording
-                .repository(RepositoryLinks::default())
+                .repository(ArtifactLinks::default())
                 .unwrap_err()
                 .to_string()
                 .contains("directory changed")
