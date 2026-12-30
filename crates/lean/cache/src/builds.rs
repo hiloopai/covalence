@@ -1401,14 +1401,24 @@ struct ArtifactNames {
 
 #[cfg(unix)]
 impl ArtifactNames {
-    fn read(artifacts: &Path) -> Result<Self> {
+    fn read(entries: fs::ReadDir, sizes: Option<HashSet<u64>>) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
         let mut names = String::new();
         let mut inodes = Vec::new();
-        for entry in fs::read_dir(artifacts).operation("read Lake artifact cache")? {
+        for entry in entries {
             let entry = entry.operation("read Lake artifact cache")?;
             let metadata = entry.metadata().operation("read Lake artifact metadata")?;
+            // A hard link has the same length as its build file and a
+            // copy must pass the length check below. Keep symlinks: the
+            // copy check follows them, but DirEntry::metadata does not.
+            if metadata.is_file()
+                && sizes
+                    .as_ref()
+                    .is_some_and(|sizes| !sizes.contains(&metadata.len()))
+            {
+                continue;
+            }
             if let Ok(name) = entry.file_name().into_string() {
                 inodes.push(((metadata.dev(), metadata.ino()), names.len()));
                 names.push_str(&name);
@@ -1488,7 +1498,32 @@ impl Manifest {
             );
             return Ok(None);
         }
-        let cached = ArtifactNames::read(artifacts)?;
+        let entries = fs::read_dir(artifacts).operation("read Lake artifact cache")?;
+        // A shared host cache can dwarf the build. Use the existing walk
+        // to rule out impossible lengths before indexing artifact names.
+        // Limit lookahead to one walk plus a bounded prefix; for larger
+        // workspaces keep indexing the full cache and walk the rest lazily.
+        const LOOKAHEAD: usize = 32 * 1024;
+        let mut walks = packages.iter().filter_map(folder).map(|folder| {
+            let files = walk(&project.root.join(&folder));
+            (folder, files)
+        });
+        let mut pending = Vec::new();
+        let mut count = 0;
+        let mut sizes = HashSet::new();
+        for batch in walks.by_ref() {
+            pending.push(batch);
+            let Some((_, Ok(Some(files)))) = pending.last() else {
+                // Report the error or unsupported folder in package order.
+                break;
+            };
+            count += files.len().max(1);
+            if count > LOOKAHEAD {
+                break;
+            }
+            sizes.extend(files.iter().map(|file| file.len));
+        }
+        let cached = ArtifactNames::read(entries, (count <= LOOKAHEAD).then_some(sizes))?;
         // Lake can leave a copy when an artifact already existed. Only
         // index names by hash if a copy needs looking up.
         let by_hash = OnceCell::new();
@@ -1515,8 +1550,8 @@ impl Manifest {
         let mut previous = None;
         let mut executables = 0;
         let mut reader = InlineReader::default();
-        for folder in packages.iter().filter_map(folder) {
-            let Some(found) = walk(&project.root.join(&folder))? else {
+        for (folder, found) in pending.into_iter().chain(walks) {
+            let Some(found) = found? else {
                 println!(
                     "Lake cache: no build manifest: {} holds more than files",
                     folder.display()
@@ -2697,6 +2732,29 @@ mod tests {
         assert_eq!(matches(""), [".hidden"]);
         assert!(matches("α.z").is_empty());
         assert!(matches("no-dot").is_empty());
+    }
+
+    #[test]
+    fn artifact_length_filter_keeps_copy_symlinks_and_falls_back_to_all_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("unused.ir"), b"other size").unwrap();
+        fs::write(cache.join("kept.c"), [0xff]).unwrap();
+        std::os::unix::fs::symlink("kept.c", cache.join("copy.c")).unwrap();
+        let read = |sizes| ArtifactNames::read(fs::read_dir(&cache).unwrap(), sizes).unwrap();
+        assert_eq!(read(None).inodes.len(), 3);
+        let filtered = read(Some(HashSet::from([1])));
+        assert_eq!(filtered.inodes.len(), 2);
+        let index = filtered.copies(|_| 0);
+        assert_eq!(
+            filtered.candidates(&index, 0, "kept").next(),
+            Some("kept.c")
+        );
+        assert_eq!(
+            filtered.candidates(&index, 0, "copy").next(),
+            Some("copy.c")
+        );
     }
 
     #[test]
