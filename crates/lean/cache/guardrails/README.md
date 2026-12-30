@@ -22,10 +22,9 @@ The longest function is 241 lines by Clippy's count. Lower the limit toward
 100 as functions split. [Per-file budgets](baseline.csv) start at zero for
 new files. Lower them when removing sites; do not transfer them between files.
 
-- 10 unwraps, 59 stdout and 20 stderr diagnostics.
-- 9 disallowed type diagnostics for `Condvar` (including imports) and 48
-  disallowed method diagnostics: 9 `available_parallelism`, 6
-  `persist_noclobber` and 33 `env::var_os`.
+- 4 unwraps, 58 stdout and 18 stderr diagnostics.
+- No disallowed type diagnostics and 26 disallowed method diagnostics:
+  2 `available_parallelism` and 24 `env::var_os`.
 
 The [traffic test](../tests/support/workloads.rs) runs the real CLI on a
 three-module project against a loopback S3 server. It fixes Git commit times
@@ -44,14 +43,14 @@ The two columns give **GET / HEAD / PUT · download / upload** in bytes.
 | Command | 2026-10-30 | 2026-11-05 |
 |---|---|---|
 | Build | 4/0/0 · 0/0 | 4/0/0 · 0/0 |
-| Cold put with seed | 6/36/59 · 0/36918 | 6/36/59 · 0/36987 |
+| Cold put with seed | 6/36/59 · 0/36776 | 6/36/59 · 0/36837 |
 | Warm put with seed | 7/1/1 · 2351/60 | 7/1/1 · 2349/60 |
-| Cold get | 25/0/0 · 12513/0 | 25/0/0 · 12534/0 |
+| Cold get | 25/0/0 · 12374/0 | 25/0/0 · 12393/0 |
 | Warm get | 3/0/0 · 120/0 | 3/0/0 · 120/0 |
-| Targeted seed | 25/0/0 · 16963/0 | 25/0/0 · 16989/0 |
+| Targeted seed | 25/0/0 · 16958/0 | 25/0/0 · 16978/0 |
 | No-op build | 2/0/0 · 60/0 | 2/0/0 · 60/0 |
 | Edit build | 3/0/0 · 0/0 | 3/0/0 · 0/0 |
-| Edit put with seed | 10/22/38 · 2317/26293 | 10/23/37 · 2317/26209 |
+| Edit put with seed | 10/22/38 · 2317/26241 | 10/23/37 · 2317/26156 |
 | Edit get | 4/0/0 · 180/0 | 4/0/0 · 180/0 |
 
 ## CLI study (not a timing check)

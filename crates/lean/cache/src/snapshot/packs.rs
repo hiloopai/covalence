@@ -7,22 +7,19 @@ use std::{
     io::{self, Read, Write},
     ops::Range,
     path::Path,
-    sync::{
-        Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Mutex, atomic::Ordering},
 };
 
 use covalence_cas_fs::materialize::Folder;
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Blake3, Sha256};
+use covalence_lib_data::Semaphore;
 use covalence_lib_serde::Serialize;
 
 use super::{Artifact, BuildSnapshot, Hint, Placement, Selection, ZSTD_LEVEL};
 use crate::{
     demand,
-    error::{Error, IoResult, Result, encode, invalid},
+    error::{Error, IoResult, Result, encode, invalid, store_error},
     lake_hash, storage,
 };
 
@@ -44,58 +41,22 @@ struct Workspace {
     frame: Vec<u8>,
 }
 
-struct Encoders {
-    idle: Mutex<Vec<Workspace>>,
-    ready: Condvar,
-}
-
-// Always return the slot, even if initialization or compression fails.
-struct Slot<'a> {
-    pool: &'a Encoders,
-    workspace: Workspace,
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        self.pool
-            .idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(std::mem::take(&mut self.workspace));
-        self.pool.ready.notify_one();
-    }
-}
+struct Encoders(Semaphore<Workspace>);
 
 impl Encoders {
     fn new(width: usize) -> Self {
-        assert!(width > 0);
-        Self {
-            idle: Mutex::new((0..width).map(|_| Workspace::default()).collect()),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn acquire(&self) -> Result<Slot<'_>> {
-        let idle = self.idle.lock().map_err(|_| Error::Worker)?;
-        let mut idle = self
-            .ready
-            .wait_while(idle, |slots| slots.is_empty())
-            .map_err(|_| Error::Worker)?;
-        Ok(Slot {
-            pool: self,
-            workspace: idle.pop().ok_or(Error::Worker)?,
-        })
+        Self(Semaphore::new(width))
     }
 
     // Never hold the pool mutex across I/O or compression. Only the current
     // pack's prefix is visible to the reader, verifier and compressor.
     fn compress(&self, size: usize, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Vec<u8>> {
-        let mut slot = self.acquire()?;
+        let mut slot = self.0.acquire();
         let Workspace {
             compressor,
             raw,
             frame,
-        } = &mut slot.workspace;
+        } = &mut slot.value;
         // Round up within the 1 MiB pack limit so successively larger packs
         // do not reallocate both buffers for each new high-water mark.
         let capacity = size.next_power_of_two();
@@ -220,13 +181,6 @@ fn plan<S: Borrow<str> + Default>(artifacts: &[(S, Artifact<S>)]) -> Vec<Pack<'_
     packs
 }
 
-fn store_error(source: covalence_kv_trait::Error) -> Error {
-    Error::Store {
-        operation: "publish snapshot pack".into(),
-        source,
-    }
-}
-
 impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
     fn key(&self, scope: &str) -> Result<String> {
         let id = Blake3::of(&encode(&self.files)?);
@@ -259,7 +213,10 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
 
     fn publish(&self, kv: &dyn Kv, scope: &str, dir: &Path, encoders: &Encoders) -> Result<()> {
         let key = self.key(scope)?;
-        if kv.exists(key.as_bytes()).map_err(store_error)? {
+        if kv
+            .exists(key.as_bytes())
+            .map_err(store_error("publish snapshot pack"))?
+        {
             return Ok(());
         }
         let frame = encoders.compress(self.bytes as usize, |raw| {
@@ -275,7 +232,7 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
             self.verify(raw)
         })?;
         kv.put_new(key.as_bytes(), frame.into())
-            .map_err(store_error)?;
+            .map_err(store_error("publish snapshot pack"))?;
         Ok(())
     }
 
@@ -301,7 +258,7 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
             scratch.raw.resize(size, 0);
         }
         // Keep the context only after a successful decode. A bad frame
-        // cannot leave decoder state for the next pack on this stripe.
+        // cannot leave decoder state for the next pack on this slot.
         let mut decoder = scratch.context.take().unwrap_or_default();
         let len = decoder
             .decompress_to_buffer(frame, &mut scratch.raw[..size])
@@ -400,17 +357,13 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     if packs.is_empty() {
         return Ok(Vec::new());
     }
-    // Stripe the jobs over four reusable 1 MiB buffers only after each
-    // GET. Always lock the destination last: concurrent creates in one flat
-    // directory contend on its metadata. No lock spans a store read.
-    let scratch = std::array::from_fn::<_, 4, _>(|_| Mutex::new(Decoder::default()));
-    // Distribute completed frames, not outstanding reads, across stripes.
-    let next = AtomicUsize::new(0);
+    // Borrow only after the GET. Always lock the destination last.
+    let scratch = Semaphore::<Decoder>::new(4);
     let folder = Mutex::new((
         Folder::open(dir).operation("open snapshot artifacts")?,
         placements,
     ));
-    let install = |input: &mut Frame, (range, bytes): &Job, sample: Option<&AtomicUsize>| {
+    let install = |input: &mut Frame, (range, bytes): &Job, sample: Option<&storage::Lanes>| {
         // Expand only active jobs. Use the same rows to form the canonical
         // key, verify every slice and record successful atomic creates.
         let rows = range
@@ -426,21 +379,15 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
         let key = pack.key(&snapshot.scope)?;
         demand::body(|| -> Result<_> {
             // Only a pack failure is a miss. Local errors must propagate.
-            let timer = sample.map(|count| (count, Instant::now()));
-            let frame = pack.frame(kv, &key, input);
-            if let Some((slow, start)) = timer
-                && start.elapsed() >= Duration::from_millis(12)
-            {
-                slow.fetch_add(1, Ordering::Relaxed);
-            }
+            let frame = match sample {
+                Some(lanes) => lanes.measure(|| pack.frame(kv, &key, input)),
+                None => pack.frame(kv, &key, input),
+            };
             let Some(frame) = frame else {
                 return Ok(None);
             };
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let mut buffer = scratch[i % scratch.len()]
-                .lock()
-                .map_err(|_| Error::Worker)?;
-            let Some(raw) = pack.decode(frame, &mut buffer) else {
+            let mut buffer = scratch.acquire();
+            let Some(raw) = pack.decode(frame, &mut buffer.value) else {
                 return Ok(None);
             };
             let mut guard = folder.lock().map_err(|_| Error::Worker)?;
@@ -467,18 +414,18 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     // including misses, without counting time waiting to decode or commit.
     // Each pack fits one range; doubling the readers still stays below the
     // individual snapshot download budget and does not widen decoding.
-    let directory = std::env::var_os(storage::POOL_DIR).is_some_and(|dir| !dir.is_empty());
+    let directory = crate::storage::pool_directory().is_some();
     let probe = if !directory && packs.len() >= 8 * storage::WORKERS {
         storage::WORKERS
     } else {
         0
     };
     let (first, rest) = packs.split_at(probe);
-    let slow = AtomicUsize::new(0);
+    let lanes = storage::Lanes::default();
     storage::parallel_fold(storage::WORKERS, first, |input, pack| {
-        install(input, pack, Some(&slow))
+        install(input, pack, Some(&lanes))
     })?;
-    let width = if slow.into_inner() >= storage::WORKERS * 3 / 4 {
+    let width = if lanes.wide(probe) {
         2 * storage::WORKERS
     } else {
         storage::WORKERS
@@ -905,9 +852,9 @@ mod tests {
     }
 
     fn initialized(encoders: &Encoders) -> usize {
-        let idle = encoders.idle.lock().unwrap();
+        let idle: Vec<_> = std::iter::from_fn(|| encoders.0.try_acquire()).collect();
         assert_eq!(idle.len(), ENCODERS);
-        idle.iter().filter(|w| w.compressor.is_some()).count()
+        idle.iter().filter(|w| w.value.compressor.is_some()).count()
     }
 
     fn compress(encoders: &Encoders, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -920,8 +867,8 @@ mod tests {
     #[test]
     fn concurrent_compressions_share_slots_and_keep_independent_frames() {
         let encoders = Encoders::new(ENCODERS);
-        let mut slots: Vec<_> = (0..ENCODERS).map(|_| encoders.acquire().unwrap()).collect();
-        assert!(encoders.idle.lock().unwrap().is_empty());
+        let mut slots: Vec<_> = (0..ENCODERS).map(|_| encoders.0.acquire()).collect();
+        assert!(encoders.0.try_acquire().is_none());
         // Returning a slot without a usable context must let another job proceed.
         slots.pop();
         compress(&encoders, b"first").unwrap();
@@ -961,11 +908,8 @@ mod tests {
         let raw = vec![7; MAX_BYTES as usize];
         let first = compress(&encoders, &raw).unwrap();
         let buffers = || {
-            let slot = encoders.acquire().unwrap();
-            (
-                slot.workspace.raw.capacity(),
-                slot.workspace.frame.capacity(),
-            )
+            let slot = encoders.0.acquire();
+            (slot.value.raw.capacity(), slot.value.frame.capacity())
         };
         let capacity = buffers();
         assert!(capacity.0 >= raw.len() && capacity.1 >= raw.len());

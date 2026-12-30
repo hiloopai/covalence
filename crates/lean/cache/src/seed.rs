@@ -17,7 +17,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -36,7 +36,7 @@ use crate::{
     archives,
     blobs::Hashing,
     dependencies::{self, Snapshot},
-    error::{Error, IoResult, Result, encode, invalid, json},
+    error::{Error, IoResult, Result, encode, invalid, json, store_error},
     local::{Directory, Module},
     mapping,
     project::{Identity, Project, Receipt, package_name},
@@ -87,13 +87,6 @@ struct Chunk {
     sha256: String,
     bytes: u64,
     files: usize,
-}
-
-fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
-    move |source| Error::Store {
-        operation: operation.into(),
-        source,
-    }
 }
 
 fn prefix(scope: &str, repository: &str, slot: &str) -> Result<String> {
@@ -252,40 +245,19 @@ fn contents(
     Ok((seed.finish()?, covered))
 }
 
-// Both mapping readers validate the 16 lowercase hex digits and the suffix.
-// Keep one copy of the suffix per group, not a full path per artifact.
-#[derive(Default)]
-struct Artifacts {
-    by_suffix: BTreeMap<Box<str>, HashMap<u64, u64>>,
-}
+type Artifacts = crate::names::SuffixMap<u64>;
 
 impl Artifacts {
-    fn entry(&mut self, name: &str) -> Entry<'_, u64, u64> {
-        let (hash, suffix) = name.split_at(16);
-        let group = if self.by_suffix.contains_key(suffix) {
-            self.by_suffix.get_mut(suffix).expect("present group")
-        } else {
-            self.by_suffix.entry(suffix.into()).or_default()
-        };
-        group.entry(u64::from_str_radix(hash, 16).expect("validated Lake hash"))
-    }
-
-    fn merge(&mut self, other: Self) {
-        for (suffix, group) in other.by_suffix {
-            self.by_suffix.entry(suffix).or_default().extend(group);
-        }
-    }
-
     fn append_to(self, members: &mut Vec<Member>) {
-        members.reserve(self.by_suffix.values().map(HashMap::len).sum());
-        for (suffix, group) in self.by_suffix {
-            let suffix: Arc<str> = suffix.into();
-            members.extend(group.into_iter().map(|(hash, bytes)| Member::Artifact {
-                hash,
-                suffix: suffix.clone(),
-                bytes,
-            }));
-        }
+        members.reserve(self.len());
+        members.extend(
+            self.entries()
+                .map(|(hash, suffix, bytes)| Member::Artifact {
+                    hash,
+                    suffix,
+                    bytes,
+                }),
+        );
     }
 }
 
@@ -370,9 +342,7 @@ impl<'a> Contents<'a> {
             && storage::on_tmpfs(&self.cache.join(&prefix))
             && storage::on_tmpfs(&self.cache.join("artifacts"))
         {
-            thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4)
+            crate::mapping::scan_workers(4)
         } else {
             1
         };
@@ -382,7 +352,7 @@ impl<'a> Contents<'a> {
     fn add_package_with(
         &mut self,
         prefix: &str,
-        mut rows: impl ExactSizeIterator<Item = (String, Option<String>)>,
+        rows: impl ExactSizeIterator<Item = (String, Option<String>)>,
         workers: usize,
     ) -> Result<bool> {
         let outputs = Directory::new(self.cache.join(prefix), rows.len());
@@ -394,19 +364,15 @@ impl<'a> Contents<'a> {
             // Each mapping supplies unique inputs. Earlier packages and
             // snapshots still win; merge in input order for shared artifacts
             // and diagnostics. Bound the extra indexes to one window.
-            while rows.len() != 0 {
-                let count = rows.len().div_ceil(PLAN_BATCH).min(PLAN_BATCHES);
-                let batches: Vec<_> = (0..count)
-                    .map(|_| rows.by_ref().take(PLAN_BATCH).collect::<Vec<_>>())
-                    .collect();
-                let plans = storage::parallel_owned(workers, batches, |_, batch| {
+            for batches in storage::windows(storage::windows(rows, PLAN_BATCH), PLAN_BATCHES) {
+                let plans = storage::parallel_ordered(workers, batches, |batch| {
                     let mut part = Self::new(self.cache);
-                    let found = part.add_rows(prefix, &outputs, &artifacts, batch, &self.outputs);
-                    // Return read errors as data, not the fastest worker's error.
+                    let found =
+                        part.add_rows(prefix, &outputs, &artifacts, batch, &self.outputs)?;
                     Ok((part, found))
                 })?;
                 for (part, found) in plans {
-                    complete &= found?;
+                    complete &= found;
                     self.outputs.extend(part.outputs);
                     self.artifacts.merge(part.artifacts);
                     self.members.extend(part.members);
@@ -512,7 +478,7 @@ impl<'a> Contents<'a> {
         if let Some(files) = files {
             for (name, len) in files {
                 // Later rows replace the length just as in the batch merge.
-                self.artifacts.entry(name.as_ref()).insert_entry(len);
+                self.artifacts.insert(name.as_ref(), len);
             }
         } else if required {
             return Ok(false);
@@ -561,14 +527,14 @@ impl<'a> Contents<'a> {
                 .ok_or_else(|| invalid(format!("{name} names an archive that did not unpack")))?;
             output["data"] = json(descriptor.as_bytes())?;
             for artifact in mapping::names(&output["data"])? {
-                if let Entry::Vacant(entry) = self.artifacts.entry(&artifact) {
+                if self.artifacts.get(&artifact).is_none() {
                     let name = format!("artifacts/{artifact}");
                     let metadata = self
                         .cache
                         .join(&name)
                         .metadata()
                         .operation(format!("read {name}"))?;
-                    entry.insert(metadata.len());
+                    self.artifacts.insert(&artifact, metadata.len());
                 }
             }
             self.push(name, &output)?;
@@ -1701,7 +1667,7 @@ mod tests {
         fs::write(&record, &text).unwrap();
         let mut seed = Contents::new(&cache);
         assert!(!seed.add_package("p", rows()).unwrap());
-        assert_eq!(seed.artifacts.by_suffix[".ir"][&7], 8);
+        assert_eq!(seed.artifacts.get("0000000000000007.ir"), Some(8));
         assert_eq!(seed.members.len(), 1);
 
         let mut bad = text.into_bytes();
@@ -1754,15 +1720,8 @@ mod tests {
             assert_eq!(seed.outputs.len(), 4);
             assert_eq!(seed.archived.len(), 1);
             assert!(seed.archived.contains_key(&output(PLAN_BATCH - 1)));
-            assert_eq!(
-                seed.artifacts
-                    .by_suffix
-                    .values()
-                    .map(HashMap::len)
-                    .sum::<usize>(),
-                1
-            );
-            assert_eq!(seed.artifacts.by_suffix[".o"][&0xe6f0e8e9581aa794], 6);
+            assert_eq!(seed.artifacts.len(), 1);
+            assert_eq!(seed.artifacts.get("e6f0e8e9581aa794.o"), Some(6));
             assert_eq!(seed.replaced, 1);
             assert_eq!(seed.members.len(), 3);
             for (member, i) in seed.members.iter().zip([0, PLAN_BATCH, end]) {
@@ -1811,16 +1770,16 @@ mod tests {
         for hash in [0, 1, 0xf, 0x10, u64::MAX] {
             for suffix in ["", ".o", ".olean.private", ".O-1_..private"] {
                 let name = format!("{hash:016x}{suffix}");
-                first.entry(&name).insert_entry(7);
+                first.insert(&name, 7);
                 expected.insert(format!("artifacts/{name}"), 7);
             }
         }
         let changed = "0000000000000001.o";
-        later.entry(changed).insert_entry(10);
+        later.insert(changed, 10);
         expected.insert(format!("artifacts/{changed}"), 10);
         first.merge(later);
         // Expanding an archive fills only missing names.
-        first.entry(changed).or_insert(9);
+        assert_eq!(first.get(changed), Some(10));
         let output = "outputs/p/0000000000000000.json";
         expected.insert(output.to_owned(), 7);
         let mut members = vec![Member::Output {

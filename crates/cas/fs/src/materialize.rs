@@ -30,7 +30,7 @@ pub fn get_file(cas: &dyn Cas, key: &Cid, path: &Path) -> Result<Option<u64>, Er
 }
 
 /// How a completed file becomes visible.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Mode {
     /// Replace with an owner-private file.
     Private,
@@ -43,12 +43,14 @@ pub enum Mode {
 }
 
 /// A private file beside its destination. Dropping it abandons the write.
+#[derive(Debug)]
 pub struct Staged {
     path: PathBuf,
     file: File,
     target: Target,
 }
 
+#[derive(Debug)]
 enum Target {
     Named(tempfile::TempPath, Mode, Option<Permissions>),
     #[cfg(target_os = "linux")]
@@ -215,8 +217,24 @@ impl Staged {
         &mut self.file
     }
 
+    /// Access the staged descriptor for metadata or checks before committing.
+    /// Files staged through [`Folder`] may be write-only.
+    pub fn as_file(&self) -> &File {
+        &self.file
+    }
+
+    /// Publish without replacing an existing name, regardless of the staging mode.
+    /// Returns `false` if another file already occupies the name.
+    pub fn commit_new(self) -> io::Result<bool> {
+        self.place(true)
+    }
+
     /// Publish after the caller's checks pass. Returns false for a create-only race.
     pub fn commit(self) -> io::Result<bool> {
+        self.place(false)
+    }
+
+    fn place(self, create_only: bool) -> io::Result<bool> {
         let result = match self.target {
             Target::Named(temp, mode, permissions) => {
                 if let Some(permissions) = permissions {
@@ -229,7 +247,7 @@ impl Staged {
                     self.file.set_permissions(permissions)?;
                 }
                 drop(self.file);
-                if !matches!(mode, Mode::CreateReadOnly) {
+                if !create_only && !matches!(mode, Mode::CreateReadOnly) {
                     return temp.persist(self.path).map(|()| true).map_err(|e| e.error);
                 }
                 temp.persist_noclobber(self.path).map_err(|e| e.error)

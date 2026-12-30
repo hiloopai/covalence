@@ -5,7 +5,6 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Write},
     ops::Range,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::Value;
@@ -274,6 +273,7 @@ impl Row {
     /// Pair an opaque published descriptor with its checked links. Reuse
     /// matching bytes only as storage: never infer a link from the output,
     /// drop aliases or reorder the supplied names.
+    #[cfg(test)]
     pub(crate) fn with_files(output: String, names: Vec<String>) -> Self {
         let inline = || {
             let mut spans = std::array::from_fn(|_| 0..0);
@@ -309,7 +309,6 @@ impl Row {
         &self.output
     }
 
-    #[cfg(test)]
     pub(crate) fn into_output(self) -> String {
         self.output
     }
@@ -324,7 +323,7 @@ pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, Row>> {
 /// Even an incomplete row can name a file that publication must verify.
 pub(crate) fn snapshot_rows(
     mapping: &Path,
-    prefixes: &HashSet<[u8; 16]>,
+    prefixes: &HashSet<u64>,
 ) -> Result<BTreeMap<String, Row>> {
     let mut inputs = HashSet::new();
     let mut rows = BTreeMap::new();
@@ -333,7 +332,7 @@ pub(crate) fn snapshot_rows(
         |output, names| {
             // Test borrowed names before copying the descriptor or sorting
             // the spill buffer. Aliases all have the same prefix.
-            let absent = |name: &str| !prefixes.contains(hash(name));
+            let absent = |name: &str| !prefixes.contains(&crate::names::LakeName::split(name).hash);
             if (names.len != 0 || !names.wide.is_empty())
                 && names.files[..names.len].iter().all(|name| absent(name))
                 && names.wide.iter().all(|name| absent(name))
@@ -519,13 +518,18 @@ impl ArtifactFiles {
     }
 }
 
+/// Bound a local scan by the CPUs available to this process.
+pub(crate) fn scan_workers(limit: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(limit)
+}
+
 /// Concurrent metadata lookups contend on disk-backed overlays. Only
 /// split large scans on known tmpfs, and leave small hosts serial.
 pub(crate) fn check_workers(directory: &Path, rows: usize) -> usize {
     if rows >= 512 && storage::on_tmpfs(directory) {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4)
+        scan_workers(4)
     } else {
         1
     }
@@ -545,21 +549,9 @@ pub(crate) fn check_rows<T: Copy + Sync>(
         // Only batches *after* a known failure can skip their probes.
         rows.by_ref().take(32).try_for_each(&check)?;
         let rest: Vec<_> = rows.collect();
-        let batches: Vec<_> = rest.chunks(64).collect();
-        let failed = AtomicUsize::new(batches.len());
-        let errors = storage::parallel_with(workers, &batches, |i, batch| {
-            if i > failed.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let error = batch.iter().copied().try_for_each(&check).err();
-            if error.is_some() {
-                failed.fetch_min(i, Ordering::Relaxed);
-            }
-            Ok(error)
+        storage::parallel_ordered(workers, rest.chunks(64), |batch| {
+            batch.iter().copied().try_for_each(&check)
         })?;
-        if let Some(error) = errors.into_iter().flatten().next() {
-            return Err(error);
-        }
     }
     Ok(())
 }

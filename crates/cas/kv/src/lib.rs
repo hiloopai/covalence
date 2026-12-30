@@ -212,7 +212,7 @@ impl Compression {
             return Ok(bytes);
         }
         let mut encoded = Vec::new();
-        self.encode_stream(&mut bytes.as_ref(), &mut encoded)?;
+        self.encode_stream(&mut bytes.as_ref(), &mut encoded, bytes.len() as u64)?;
         Ok(encoded.into())
     }
 
@@ -226,7 +226,7 @@ impl Compression {
         self.require(Op::Put)?;
         let mut file = tempfile::spooled_tempfile(64 * 1024);
         let mut checked = VerifyingReader::new(reader, claim).require_eof();
-        let result = self.encode_stream(&mut checked, &mut file);
+        let result = self.encode_stream(&mut checked, &mut file, claim.size());
         if matches!(checked.error(), Some(VerifyError::Mismatch { .. })) {
             return Err(corrupt());
         }
@@ -237,18 +237,27 @@ impl Compression {
         Ok(file)
     }
 
-    fn encode_stream(&self, reader: &mut dyn Read, writer: &mut dyn Write) -> Result<(), Error> {
-        match (&self.codec, reader, writer) {
+    fn encode_stream(
+        &self,
+        reader: &mut dyn Read,
+        writer: &mut dyn Write,
+        size: u64,
+    ) -> Result<(), Error> {
+        match (&self.codec, reader, writer, size) {
             #[cfg(feature = "zstd")]
-            (Some(Codec::Zstd { level }), reader, writer) => zstd::encode(reader, writer, *level),
+            (Some(Codec::Zstd { level }), reader, writer, size) => {
+                zstd::encode(reader, writer, *level, size)
+            }
             #[cfg(feature = "deflate")]
-            (Some(Codec::Deflate { level }), reader, writer) => {
+            (Some(Codec::Deflate { level }), reader, writer, _) => {
                 deflate::encode(reader, writer, *level)
             }
             #[cfg(feature = "deflate")]
-            (Some(Codec::Gzip { level }), reader, writer) => gzip::encode(reader, writer, *level),
+            (Some(Codec::Gzip { level }), reader, writer, _) => {
+                gzip::encode(reader, writer, *level)
+            }
             #[cfg(feature = "brotli")]
-            (Some(Codec::Brotli { level }), reader, writer) => {
+            (Some(Codec::Brotli { level }), reader, writer, _) => {
                 brotli::encode(reader, writer, *level)
             }
             _ => Err(Op::Put.unsupported()),

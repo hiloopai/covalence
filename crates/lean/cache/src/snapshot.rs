@@ -26,10 +26,8 @@ use flat::{FlatMap, Record};
 
 use crate::{
     blobs, demand,
-    error::{Error, IoResult, Result, invalid},
-    lake_hash, mapping, modules, outputs,
-    outputs::prefetch,
-    pool,
+    error::{Error, IoResult, Result, cas_error, invalid, store_error},
+    lake_hash, mapping, modules, outputs, pool,
     project::{Package, Project},
     storage,
 };
@@ -38,6 +36,8 @@ use crate::{
 // small root directly as its window. Neither path parses a byte until
 // read_block has checked the entire block against the BLAKE3 address.
 const MEMORY_ROOT: usize = 8 * 1024 * 1024;
+
+const SNAPSHOT_READERS: usize = 128;
 
 const VERSION: &str = "cov-lake/build-snapshot/v1";
 
@@ -108,20 +108,6 @@ fn pointer(scope: &str, workspace: &str) -> Result<String> {
     mapping::segment_path(scope)?;
     mapping::segment_path(workspace)?;
     Ok(format!("lake/{scope}/snapshots/{workspace}/latest"))
-}
-
-fn store_error(source: covalence_kv_trait::Error) -> Error {
-    Error::Store {
-        operation: "access build snapshot pointer".into(),
-        source,
-    }
-}
-
-fn cas_error(source: covalence_cas_trait::Error) -> Error {
-    Error::Cas {
-        operation: "access build snapshot".into(),
-        source,
-    }
 }
 
 // Compare the serializer's output directly with the verified CAS bytes. A
@@ -229,7 +215,9 @@ impl BuildSnapshot<'_> {
             let encoding = std::thread::Builder::new()
                 .spawn_scoped(scope, move || self.write_root(writer))
                 .operation("start build snapshot encoder")?;
-            let stored = cas.put_stream(root, &mut reader, len).map_err(cas_error);
+            let stored = cas
+                .put_stream(root, &mut reader, len)
+                .map_err(cas_error("access build snapshot"));
             // Release a blocked writer even if the store stopped reading.
             drop(reader);
             let encoded = encoding.join().map_err(|_| Error::Worker)?;
@@ -258,13 +246,18 @@ impl BuildSnapshot<'_> {
             pool::store(kv.clone(), &self.scope)?.with_compression(Compression::zstd(ZSTD_LEVEL));
         // An identical retry needs no writes. Concurrent publishers can
         // replace the hint but cannot mix two snapshots or change a root.
-        if kv.get(key.as_bytes()).map_err(store_error)?.as_deref()
+        if kv
+            .get(key.as_bytes())
+            .map_err(store_error("access build snapshot pointer"))?
+            .as_deref()
             != Some(root.to_string().as_bytes())
-            || !cas.has(&root.into()).map_err(cas_error)?
+            || !cas
+                .has(&root.into())
+                .map_err(cas_error("access build snapshot"))?
         {
             self.upload(&cas, &root, hash.count())?;
             kv.put(key.as_bytes(), root.to_string().into())
-                .map_err(store_error)?;
+                .map_err(store_error("access build snapshot pointer"))?;
         }
         Ok(Report::Published {
             root: root.to_string(),
@@ -276,7 +269,10 @@ impl BuildSnapshot<'_> {
 
 fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake3, SpooledData)>> {
     let key = pointer(scope, workspace)?;
-    let Some(bytes) = kv.get(key.as_bytes()).map_err(store_error)? else {
+    let Some(bytes) = kv
+        .get(key.as_bytes())
+        .map_err(store_error("access build snapshot pointer"))?
+    else {
         return Ok(None);
     };
     let root: Blake3 = str::from_utf8(&bytes)
@@ -287,7 +283,7 @@ fn fetch(kv: &Arc<dyn Kv>, scope: &str, workspace: &str) -> Result<Option<(Blake
     let mut bytes = spooled_tempfile(MEMORY_ROOT);
     Ok(cas
         .read_block(&root, &mut bytes)
-        .map_err(cas_error)?
+        .map_err(cas_error("access build snapshot"))?
         .map(|_| (root, bytes.into_inner())))
 }
 
@@ -417,7 +413,7 @@ const LARGE_READERS: usize = 48;
 
 fn bucket_readers<S>(pending: &[usize], entries: &[(S, Artifact<S>)], hints: &[Hint]) -> usize {
     if pending.len() <= LARGE_READERS {
-        return prefetch::WORKERS;
+        return SNAPSHOT_READERS;
     }
     let large = pending
         .iter()
@@ -426,7 +422,7 @@ fn bucket_readers<S>(pending: &[usize], entries: &[(S, Artifact<S>)], hints: &[H
     if large > pending.len() / 2 {
         LARGE_READERS
     } else {
-        prefetch::WORKERS
+        SNAPSHOT_READERS
     }
 }
 
@@ -454,13 +450,10 @@ fn materialize<S: Borrow<str>>(
         {
             return Err(invalid("wrong-length snapshot artifact"));
         }
-        match staged.persist_noclobber(&path) {
-            Ok(_) => return Ok(Placement::Downloaded),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                file = fs::File::open(&path)
-            }
-            Err(e) => return Err(e.error).operation("place snapshot artifact"),
+        if staged.commit().operation("place snapshot artifact")? {
+            return Ok(Placement::Downloaded);
         }
+        file = fs::File::open(&path);
     }
     let file = file.map_err(|source| Error::Io {
         operation: format!("open {}", path.display()),
@@ -508,16 +501,12 @@ fn check_hits(
     // Keep each scan contiguous. Return each run's result in input order
     // so multiple corrupt hits still report the first failure by name.
     const READERS: usize = 4;
-    let runs = hits
-        .chunks(hits.len().div_ceil(READERS))
-        .collect::<Vec<_>>();
-    let checked = storage::parallel_with(READERS, &runs, |_, run| {
-        Ok(run.iter().copied().map(&check).collect::<Result<Vec<_>>>())
+    let runs = hits.chunks(hits.len().div_ceil(READERS));
+    let checked = storage::parallel_ordered(READERS, runs, |run| {
+        run.iter().copied().map(&check).collect::<Result<Vec<_>>>()
     })?;
-    for (rows, results) in runs.into_iter().zip(checked) {
-        for (&i, placement) in rows.iter().zip(results?) {
-            placements[i] = placement;
-        }
+    for (&i, placement) in hits.iter().zip(checked.into_iter().flatten()) {
+        placements[i] = placement;
     }
     Ok(())
 }
@@ -688,13 +677,17 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<S> {
         if batches.is_empty() {
             return Ok((0, 0));
         }
-        // Check the selected files before installing records. Use the same
-        // bounded, single-range readers as report prefetch for bucket I/O.
+        // One 2 MiB range per reader, without per-file helpers.
         let local = storage::local_pool()?.is_some();
-        let store = if local {
+        let store: Arc<dyn Kv> = if local {
             kv.clone()
         } else {
-            prefetch::bucket()?
+            Arc::new(
+                storage::s3()?
+                    .concurrency(1)
+                    .part_size(2 * 1024 * 1024)
+                    .max_idle_connections(SNAPSHOT_READERS),
+            )
         };
         let artifacts = cache.join("artifacts");
         probe_files(&artifacts, entries, &mut hints);
@@ -1604,17 +1597,11 @@ mod tests {
         let pending = (0..128).collect::<Vec<_>>();
         let mut hints = vec![Hint::Present; 128];
         hints[..64].fill(Hint::Missing);
-        assert_eq!(
-            bucket_readers(&pending, &entries, &hints),
-            prefetch::WORKERS
-        );
+        assert_eq!(bucket_readers(&pending, &entries, &hints), SNAPSHOT_READERS);
         hints[64] = Hint::Missing;
         assert_eq!(bucket_readers(&pending, &entries, &hints), LARGE_READERS);
         entries[64].1.bytes -= 1;
-        assert_eq!(
-            bucket_readers(&pending, &entries, &hints),
-            prefetch::WORKERS
-        );
+        assert_eq!(bucket_readers(&pending, &entries, &hints), SNAPSHOT_READERS);
     }
 
     #[test]

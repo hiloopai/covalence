@@ -1,13 +1,11 @@
 use std::{
-    borrow::Borrow,
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
-    hash::Hash,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -24,10 +22,10 @@ use covalence_lib_serde::Serialize;
 
 use crate::{
     blobs::{self, Blobs},
-    error::{Error, IoResult, Result, encode, invalid},
+    error::{Error, IoResult, Result, encode, invalid, store_error},
     local::Local,
     mapping, modules,
-    pool::{self, PinEntry},
+    pool::{self, InstallEntry},
     project::{Package, Project, Source},
     seed, sources, sources_tree,
 };
@@ -93,11 +91,16 @@ pub(crate) fn on_tmpfs(_: &Path) -> bool {
     false
 }
 
+/// A scheduling hint only. Opening the store still validates both settings.
+pub(crate) fn pool_directory() -> Option<std::ffi::OsString> {
+    env::var_os(POOL_DIR).filter(|dir| !dir.is_empty())
+}
+
 /// The directory of a local pool, which must exist, or `None` when the pool
 /// is a bucket. A local pool is offline: the commands reach it with no
 /// credentials, socket or network.
 pub(crate) fn local_pool() -> Result<Option<PathBuf>> {
-    let Some(directory) = env::var_os(POOL_DIR).filter(|directory| !directory.is_empty()) else {
+    let Some(directory) = pool_directory() else {
         return Ok(None);
     };
     if env::var_os("LAKE_CI_BUCKET").is_some() {
@@ -126,7 +129,7 @@ pub(crate) fn s3() -> Result<S3Kv> {
 /// path below it, so the directory holds the layout a bucket does.
 ///
 /// - A value appears whole or not at all: it is staged beside its file, as
-///   one whose name starts with `.tmp`, and renamed into place. A writer
+///   one whose name starts with `.covalence-`, and renamed into place. A writer
 ///   that is killed can leave its staged file behind.
 /// - A key is UTF-8 without an empty, `.` or `..` segment.
 struct Directory {
@@ -192,35 +195,16 @@ impl Directory {
     fn write(&self, path: &Path, reader: &mut dyn Read, len: u64, replace: bool) -> KvResult<bool> {
         let folder = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(folder).map_err(backend)?;
-        let mut pending = tempfile::NamedTempFile::new_in(folder).map_err(backend)?;
-        let read = self.copy_value(reader.take(len), &mut pending, len)?;
+        let mut pending = covalence_cas_fs::materialize::Mode::Private
+            .stage(path)
+            .map_err(backend)?;
+        let read = self.copy_value(reader.take(len), pending.writer(), len)?;
         if read != len {
             return Err(covalence_kv_trait::Error::Io {
                 source: io::ErrorKind::UnexpectedEof.into(),
             });
         }
-        // As `fs::write` leaves it, not the staged file's owner-only mode:
-        // another user's commands read a pool this one filled.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            pending
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o644))
-                .map_err(backend)?;
-        }
-        let placed = if replace {
-            pending.persist(path)
-        } else {
-            pending.persist_noclobber(path)
-        };
-        match placed {
-            Ok(_) => Ok(true),
-            Err(error) if !replace && error.error.kind() == io::ErrorKind::AlreadyExists => {
-                Ok(false)
-            }
-            Err(error) => Err(backend(error.error)),
-        }
+        crate::atomic::commit(pending, replace).map_err(backend)
     }
 }
 
@@ -246,7 +230,7 @@ impl Kv for Directory {
         // Output retries expect to lose. Skip staging a throwaway file for
         // each held key; the caller still reads and checks the incumbent.
         // Keep this probe off put_new_from: artifact uploads already check
-        // for presence. Only persist_noclobber can win a race on a miss.
+        // for presence. Only commit_new can win a race on a miss.
         let path = self.path(key)?;
         if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Ok(false);
@@ -276,6 +260,103 @@ impl Kv for Directory {
     fn aput<'a>(&'a self, key: &'a [u8], value: Bytes) -> KvFuture<'a, ()> {
         ready(self.put(key, value))
     }
+}
+
+/// Only widen a store lane when at least 90% of real requests are slow.
+/// Measure the store, not worker startup, decoding or local staging.
+#[derive(Default)]
+pub(crate) struct Lanes {
+    fast: AtomicUsize,
+}
+
+impl Lanes {
+    const SLOW: Duration = Duration::from_millis(4);
+
+    pub fn measure<T>(&self, request: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = request();
+        if start.elapsed() < Self::SLOW {
+            self.fast.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+    pub fn wide(&self, total: usize) -> bool {
+        total != 0 && self.fast.load(Ordering::Relaxed) <= total / 10
+    }
+    pub fn slow_wave(wave: Option<Duration>) -> bool {
+        wave.is_some_and(|elapsed| elapsed >= Self::SLOW)
+    }
+    // Extra loose-file waves must also recover the cost of starting a
+    // second worker pool. Short batches need the higher latency tier.
+    pub fn loose(sample: &[(Duration, u64)], high: bool) -> bool {
+        let threshold = Self::SLOW * if high { 8 } else { 2 };
+        let fast = sample
+            .iter()
+            .filter(|(elapsed, _)| *elapsed < threshold)
+            .count();
+        Self { fast: fast.into() }.wide(sample.len())
+    }
+}
+
+/// Separate an existing key from a lost race after an observed miss.
+#[derive(PartialEq, Eq)]
+pub(crate) enum Put {
+    Hit,
+    Lost,
+    Created,
+}
+
+/// A probe is only a hint; the actual create must still be conditional.
+pub(crate) fn put_absent(
+    probe: bool,
+    has: impl FnOnce() -> Result<bool>,
+    create: impl FnOnce() -> Result<bool>,
+) -> Result<Put> {
+    if probe && has()? {
+        Ok(Put::Hit)
+    } else if create()? {
+        Ok(Put::Created)
+    } else {
+        Ok(Put::Lost)
+    }
+}
+
+/// Release consumed items and bound read-ahead to one window.
+pub(crate) fn windows<T>(
+    items: impl IntoIterator<Item = T>,
+    size: usize,
+) -> impl Iterator<Item = Vec<T>> {
+    let mut items = items.into_iter();
+    std::iter::from_fn(move || {
+        let batch: Vec<_> = items.by_ref().take(size).collect();
+        (!batch.is_empty()).then_some(batch)
+    })
+}
+
+/// Run one window of batches, reporting the first failure in input order.
+/// Only batches after a known error can skip work.
+pub(crate) fn parallel_ordered<T: Send, R: Send>(
+    width: usize,
+    batches: impl IntoIterator<Item = T>,
+    work: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if width == 1 {
+        return batches.into_iter().map(work).collect();
+    }
+    let failed = AtomicUsize::new(usize::MAX);
+    parallel_owned(width, batches.into_iter().collect(), |i, batch| {
+        if i > failed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let result = work(batch);
+        if result.is_err() {
+            failed.fetch_min(i, Ordering::Relaxed);
+        }
+        Ok(Some(result))
+    })?
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// `work` on every item, sixteen at a time; results keep the items' order.
@@ -380,28 +461,13 @@ fn fold_workers<T, A: Default + Send>(
                     .operation("start cache transfer worker")?,
             );
         }
-        let mut results = Vec::new();
-        let mut failure = None;
-        for worker in workers {
-            match worker.join().unwrap_or(Err(Error::Worker)) {
-                Ok(done) => results.push(done),
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok(results)
+        // Join every worker even on failure, then report in launch order.
+        let joined: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or(Err(Error::Worker)))
+            .collect();
+        joined.into_iter().collect()
     })
-}
-
-fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
-    move |source| Error::Store {
-        operation: operation.into(),
-        source,
-    }
 }
 
 /// The root a revision pointer names, or `None` if it is unpublished.
@@ -438,44 +504,8 @@ pub(crate) fn nearest(
         .find_map(|(commit, root)| root.map(|root| (commit, root))))
 }
 
-// Group common extensions without retaining one owned name per link.
-// Both sources validate 16 lowercase hex digits, so the number and the full
-// suffix (including dots, or empty) identify the original name exactly.
-#[derive(Debug, Default)]
-struct ArtifactLinks {
-    groups: BTreeMap<String, HashMap<u64, Sha256>>,
-    other: HashMap<String, Sha256>,
-}
-
+type ArtifactLinks = crate::names::SuffixMap<Sha256>;
 impl ArtifactLinks {
-    fn insert(&mut self, name: &str, cid: Sha256) {
-        // Bound the number of tables even for one-off custom extensions.
-        // Groups are never evicted: one suffix always takes the same path.
-        let (hash, suffix) = name.split_at(16);
-        let full = self.groups.len() >= 32;
-        let links = match self.groups.get_mut(suffix) {
-            Some(links) => links,
-            None if full => {
-                self.other.insert(name.to_owned(), cid);
-                return;
-            }
-            None => self.groups.entry(suffix.to_owned()).or_default(),
-        };
-        links.insert(
-            u64::from_str_radix(hash, 16).expect("validated Lake hash"),
-            cid,
-        );
-    }
-
-    fn get(&self, name: &str) -> Option<Sha256> {
-        let (hash, suffix) = name.split_at(16);
-        match self.groups.get(suffix) {
-            Some(links) => links.get(&u64::from_str_radix(hash, 16).expect("validated Lake hash")),
-            None => self.other.get(name),
-        }
-        .copied()
-    }
-
     // Queue each new file once in full name order. Drain the worker
     // results a window at a time (about 1 MiB of digests) rather than
     // holding all CIDs twice. Discard the index if any window fails.
@@ -505,7 +535,7 @@ fn snapshot_budget(rows: usize) -> usize {
     }
 }
 
-fn snapshot_prefixes(directory: &Path, rows: usize) -> Option<HashSet<[u8; 16]>> {
+fn snapshot_prefixes(directory: &Path, rows: usize) -> Option<HashSet<u64>> {
     use std::os::unix::fs::MetadataExt;
 
     let limit = snapshot_budget(rows);
@@ -516,21 +546,7 @@ fn snapshot_prefixes(directory: &Path, rows: usize) -> Option<HashSet<[u8; 16]>>
     if before.len() > 64 * limit as u64 {
         return None;
     }
-    let mut prefixes = HashSet::new();
-    for (i, entry) in fs::read_dir(directory).ok()?.enumerate() {
-        if i == limit {
-            return None;
-        }
-        let name = entry.ok()?.file_name();
-        // Allow case-insensitive filesystems. Don't guess at Unicode aliases.
-        if !name.is_ascii() {
-            return None;
-        }
-        if let Some(mut prefix) = name.as_encoded_bytes().first_chunk::<16>().copied() {
-            prefix.make_ascii_lowercase();
-            prefixes.insert(prefix);
-        }
-    }
+    let prefixes = crate::names::local_hashes(directory, limit)?;
     // Unlike GC, publication doesn't exclude other cache writers. Discard
     // the listing on a visible change. As with individual probes, an artifact
     // arriving after its absence was observed can wait for the next put.
@@ -562,7 +578,7 @@ enum Scan {
     Recorded(crate::local::Directory),
     Snapshot {
         folder: crate::local::Directory,
-        prefixes: Option<HashSet<[u8; 16]>>,
+        prefixes: Option<HashSet<u64>>,
     },
 }
 
@@ -588,6 +604,19 @@ impl<'a> Mapping<'a> {
             rows,
             scan: Scan::Snapshot { folder, prefixes },
         })
+    }
+
+    // Budget the retained rows, not the entire upstream JSONL: a targeted
+    // restore can leave very few candidates in a large snapshot. Bound the
+    // number too, since even tiny edits can touch widely scattered leaves.
+    fn small_overlay(&self) -> bool {
+        self.rows.len() <= 128
+            && self
+                .rows
+                .values()
+                .map(|row| row.output().len())
+                .sum::<usize>()
+                <= 64 * 1024
     }
 
     /// Check every recorded file, even those with a published CID.
@@ -639,10 +668,21 @@ impl<'a> Mapping<'a> {
     }
 
     #[cfg(test)]
-    fn entries(self, known: &HashMap<String, Sha256>) -> Result<BTreeMap<String, pool::Entry>> {
+    fn entries(
+        self,
+        known: &std::collections::HashMap<String, Sha256>,
+    ) -> Result<BTreeMap<String, pool::Entry>> {
         Ok(self
-            .resolved(known)?
-            .map(|(input, row)| (input, row.into_entry()))
+            .resolved(|name| known.get(name).copied())?
+            .map(|(input, row)| {
+                (
+                    input,
+                    pool::Entry {
+                        output: row.output,
+                        artifacts: row.artifacts.into_vec().into_iter().collect(),
+                    },
+                )
+            })
             .collect())
     }
 
@@ -657,34 +697,22 @@ impl<'a> Mapping<'a> {
         // Only a miss can bypass the probe. A prefix says nothing about the
         // suffix, file type or symlink target, even for a known parent CID.
         let probe = |name: &str| {
-            prefixes.as_ref().is_none_or(|set| {
-                set.contains(
-                    name.as_bytes()
-                        .first_chunk::<16>()
-                        .expect("validated Lake hash"),
-                )
-            }) && folder.is_file(name)
+            prefixes
+                .as_ref()
+                .is_none_or(|set| set.contains(&crate::names::LakeName::split(name).hash))
+                && folder.is_file(name)
         };
-        let hits = if workers == 1 {
-            self.rows
-                .values()
-                .flat_map(mapping::Row::files)
+        let rows: Vec<_> = self.rows.values().collect();
+        let hits = parallel_ordered(workers, rows.chunks(64), |batch| {
+            Ok(batch
+                .iter()
+                .flat_map(|row| row.files())
                 .map(probe)
-                .collect()
-        } else {
-            let rows: Vec<_> = self.rows.values().collect();
-            let batches: Vec<_> = rows.chunks(64).collect();
-            parallel_with(workers, &batches, |_, batch| {
-                Ok(batch
-                    .iter()
-                    .flat_map(|row| row.files())
-                    .map(probe)
-                    .collect::<Vec<_>>())
-            })?
-            .into_iter()
-            .flatten()
-            .collect()
-        };
+                .collect::<Vec<_>>())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
         if !folder.current() {
             return Err(invalid(
                 "Lake artifact directory changed during publication",
@@ -693,15 +721,10 @@ impl<'a> Mapping<'a> {
         Ok(hits)
     }
 
-    // Git pins can borrow both names and CIDs from the retained parent.
-    fn resolved<K, V>(
+    fn resolved(
         self,
-        known: &HashMap<K, V>,
-    ) -> Result<impl Iterator<Item = (String, PinEntry)>>
-    where
-        K: Borrow<str> + Eq + Hash,
-        V: Borrow<Sha256>,
-    {
+        known: impl Fn(&str) -> Option<Sha256>,
+    ) -> Result<impl Iterator<Item = (String, InstallEntry)>> {
         self.check_directory()?;
         let hits = self.snapshot_presence()?;
         drop(self.scan);
@@ -713,16 +736,16 @@ impl<'a> Mapping<'a> {
         } = self;
         // A hit anywhere makes a shared name available. Hash unknown hits
         // even if every row naming them is missing another file.
-        let mut present = HashSet::new();
+        let mut present = ArtifactLinks::default();
         let mut files = Vec::new();
         for row in rows.values() {
             for name in row.files() {
                 if !complete && !hits.next().expect("one probe per snapshot link") {
                     continue;
                 }
-                if let Some((key, _)) = known.get_key_value(name) {
+                if let Some(cid) = known(name) {
                     if !complete {
-                        present.insert(key);
+                        present.insert(name, cid);
                     }
                 } else {
                     files.push(name);
@@ -732,52 +755,53 @@ impl<'a> Mapping<'a> {
         drop(hits);
         // Keep freshly checked files local to this mapping. They do not
         // supply known CIDs to another snapshot or to the recording.
-        let mut hashes = ArtifactLinks::default();
-        hashes.hash_files(directory, files)?;
+        present.hash_files(directory, files)?;
         Ok(rows.into_iter().filter_map(move |(input, row)| {
-            let entry = PinEntry::resolve(row, |name| {
-                known
-                    .get_key_value(name)
-                    .filter(|(key, _)| complete || present.contains(*key))
-                    .map(|(_, cid)| *cid.borrow())
-                    .or_else(|| hashes.get(name))
+            let entry = InstallEntry::resolve(row, |name| {
+                present
+                    .get(name)
+                    .or_else(|| if complete { known(name) } else { None })
             })?;
             Some((input, entry))
         }))
     }
 }
 
-// The last parent input naming an artifact supplies its CID to *every*
-// mapping. Earlier pins must not make new files look published to later ones.
-// Report whether the final overlay differs, not whether any snapshot
-// supplied a temporary change that a later mapping undid.
-fn pinned_entries(
-    mut parent: BTreeMap<String, PinEntry>,
-    snapshots: impl Iterator<Item = PathBuf>,
-    recording: &Path,
-    directory: &Path,
-) -> Result<(BTreeMap<String, PinEntry>, bool)> {
-    // Most names occur once. Reserve the link count so rehashing doesn't
-    // keep two large tables live alongside the checked parent.
-    let mut known = HashMap::with_capacity(parent.values().map(PinEntry::link_count).sum());
-    known.extend(parent.values().flat_map(PinEntry::links));
+fn overlay<'a>(
+    parent: &BTreeMap<String, InstallEntry>,
+    known: &ArtifactLinks,
+    mappings: impl Iterator<Item = Result<Mapping<'a>>>,
+) -> Result<BTreeMap<String, InstallEntry>> {
     let mut changes = BTreeMap::new();
-    let mut apply = |mapping: Mapping<'_>| -> Result<()> {
-        for (input, entry) in mapping.resolved(&known)? {
+    for mapping in mappings {
+        for (input, entry) in mapping?.resolved(|name| known.get(name))? {
             if parent.get(&input) == Some(&entry) {
-                // A later snapshot or the recording can undo a prior change.
+                // A recording can undo a snapshot change.
                 changes.remove(&input);
             } else {
                 changes.insert(input, entry);
             }
         }
-        Ok(())
-    };
-    for path in snapshots {
-        apply(Mapping::upstream(&path, directory)?)?;
     }
-    apply(Mapping::recorded(recording, directory)?)?;
-    drop(known);
+    Ok(changes)
+}
+
+// The last parent input naming an artifact supplies its CID to *every*
+// mapping. Earlier pins must not make new files look published to later ones.
+// Report whether the final overlay differs, not whether any snapshot
+// supplied a temporary change that a later mapping undid.
+fn pinned_entries<'a>(
+    mut parent: BTreeMap<String, InstallEntry>,
+    snapshots: impl Iterator<Item = Result<Mapping<'a>>>,
+    recording: &Path,
+    directory: &'a Path,
+) -> Result<(BTreeMap<String, InstallEntry>, bool)> {
+    let mut known = ArtifactLinks::default();
+    for (name, cid) in parent.values().flat_map(|row| &row.artifacts) {
+        known.insert(name, *cid);
+    }
+    let recording = std::iter::once_with(|| Mapping::recorded(recording, directory));
+    let changes = overlay(&parent, &known, snapshots.chain(recording))?;
     let changed = !changes.is_empty();
     if parent.is_empty() {
         return Ok((changes, changed));
@@ -786,55 +810,7 @@ fn pinned_entries(
     Ok((parent, changed))
 }
 
-// A small recording with no upstream overlays needs only the parent keys
-// for module publication, the rows it might replace and the last CID of
-// each name it requests. Still check every parent row, in input order.
-fn sparse_pin(
-    parent: &LexiconTree,
-    recording: Result<Mapping<'_>>,
-) -> Result<(BTreeMap<String, ()>, Option<LexiconTree>)> {
-    let recording = match recording {
-        Ok(recording) => recording,
-        Err(error) => {
-            // Parent errors take precedence over recording errors.
-            pool::scan_rows(parent.scan(), |_| {}, |_, _| {})?;
-            return Err(error);
-        }
-    };
-    let wanted: HashSet<_> = recording
-        .rows
-        .values()
-        .flat_map(mapping::Row::files)
-        .collect();
-    let mut known = HashMap::new();
-    let mut inputs = BTreeMap::new();
-    let mut previous = BTreeMap::new();
-    for row in pool::read_entries(parent.scan())? {
-        let (input, entry) = row?;
-        for (name, cid) in &entry.artifacts {
-            if wanted.contains(name.as_str()) {
-                known.insert(name.clone(), *cid);
-            }
-        }
-        if recording.rows.contains_key(&input) {
-            previous.insert(input.clone(), entry);
-        }
-        inputs.insert(input, ());
-    }
-    drop(wanted);
-    let mut changes = BTreeMap::new();
-    for (input, row) in recording.resolved(&known)? {
-        let entry = row.into_entry();
-        if previous.get(&input) != Some(&entry) {
-            inputs.insert(input.clone(), ());
-            changes.insert(input, entry);
-        }
-    }
-    let map = (!changes.is_empty())
-        .then(|| pool::update_pin(parent, changes))
-        .transpose()?;
-    Ok((inputs, map))
-}
+mod narrow;
 
 // A repository replaces all rows. Keep their original name lists and look
 // up the checked CIDs as Prolly pulls each row, not in a second full map.
@@ -885,203 +861,6 @@ fn repository_entries(
     rows.repository(known)
 }
 
-// Keep only parent rows that could be unchanged, plus a bounded filter
-// for CIDs in the rows known to be replaced. A hit is never evidence that
-// we can skip an upload: it requires an exact check against the parent.
-#[derive(Debug)]
-struct NarrowParent<'a> {
-    parent: &'a LexiconTree,
-    candidates: BTreeMap<String, pool::Entry>,
-    supplied: HashSet<Sha256>,
-    ranges: Vec<AliasRange>,
-}
-
-// Keep one Bloom filter per consecutive group of parent inputs. A possible
-// alias then needs an exact check only in the ranges that could contain it.
-#[derive(Debug)]
-struct AliasRange {
-    first: String,
-    bits: Box<[u64; 1024]>,
-}
-
-impl AliasRange {
-    // Each pair of digest bytes selects one of 65,536 bits.
-    fn positions(cid: &Sha256) -> impl Iterator<Item = (usize, u64)> + '_ {
-        cid.digest().as_chunks::<2>().0.iter().map(|&pair| {
-            let bit = usize::from(u16::from_be_bytes(pair));
-            (bit / 64, 1 << (bit % 64))
-        })
-    }
-
-    fn insert(&mut self, cid: &Sha256) {
-        for (word, mask) in Self::positions(cid) {
-            self.bits[word] |= mask;
-        }
-    }
-
-    fn may_contain(&self, cid: &Sha256) -> bool {
-        Self::positions(cid).all(|(word, mask)| self.bits[word] & mask != 0)
-    }
-}
-
-impl<'a> NarrowParent<'a> {
-    fn scan(
-        parent: &'a LexiconTree,
-        rows: &BTreeMap<String, mapping::Row>,
-    ) -> Result<(ArtifactLinks, Self)> {
-        let mut wanted: HashMap<_, _> = rows
-            .values()
-            .flat_map(mapping::Row::files)
-            .map(|name| (name, None))
-            .collect();
-        let mut candidates = BTreeMap::new();
-        // A typical range covers at least 256 modules. Bound filter storage
-        // at 512 × 8 KiB even for much larger maps.
-        const MAX_RANGES: usize = 512;
-        let width = pool::output_count(parent)?
-            .div_ceil(MAX_RANGES as u64)
-            .max(256);
-        let mut ranges = Vec::new();
-        for (i, row) in pool::read_entries(parent.scan())?.enumerate() {
-            let (input, old) = row?;
-            if (i as u64).is_multiple_of(width) && ranges.len() < MAX_RANGES {
-                ranges.push(AliasRange {
-                    first: input.clone(),
-                    bits: Box::new([0; 1024]),
-                });
-            }
-            let range = ranges.last_mut().expect("range starts at the first input");
-            // Even a matching descriptor and file list can have different
-            // CIDs once the last binding for each name has been resolved.
-            let candidate = rows.get(&input).is_some_and(|row| {
-                row.output() == old.output
-                    && row.files().eq(old.artifacts.keys().map(String::as_str))
-            });
-            for (name, cid) in &old.artifacts {
-                if let Some(binding) = wanted.get_mut(name.as_str()) {
-                    *binding = Some((*cid, candidate));
-                }
-                if !candidate {
-                    range.insert(cid);
-                }
-            }
-            if candidate {
-                candidates.insert(input, old);
-            }
-        }
-        let mut known = ArtifactLinks::default();
-        let mut supplied = HashSet::new();
-        for (name, binding) in wanted {
-            if let Some((cid, candidate)) = binding {
-                known.insert(name, cid);
-                if !candidate {
-                    supplied.insert(cid);
-                }
-            }
-        }
-        Ok((
-            known,
-            Self {
-                parent,
-                candidates,
-                supplied,
-                ranges,
-            },
-        ))
-    }
-
-    fn upload(mut self, target: &LexiconTree) -> Result<pool::UploadPlan> {
-        let mut changed = pool::entries(target)?;
-        for (key, old) in &self.candidates {
-            if changed.get(key) == Some(old) {
-                changed.remove(key);
-            } else {
-                self.supplied.extend(old.artifacts.values().copied());
-            }
-        }
-        let needed: HashSet<_> = changed
-            .values()
-            .flat_map(|entry| entry.artifacts.values().copied())
-            .filter(|cid| !self.supplied.contains(cid))
-            .collect();
-        // Keep every possible range for each CID: an early hit may be
-        // false even when a later range really supplies the bytes.
-        let mut uncertain = HashSet::new();
-        let mut hits = Vec::new();
-        for (i, range) in self.ranges.iter().enumerate() {
-            let mut hit = false;
-            for cid in &needed {
-                if range.may_contain(cid) {
-                    hit = true;
-                    uncertain.insert(*cid);
-                }
-            }
-            if hit {
-                hits.push(i);
-            }
-        }
-        let mut check = |rows| -> Result<bool> {
-            for row in pool::read_entries(rows)? {
-                let (key, old) = row?;
-                if !self.candidates.contains_key(&key) {
-                    for cid in old.artifacts.into_values() {
-                        if uncertain.remove(&cid) {
-                            self.supplied.insert(cid);
-                        }
-                    }
-                }
-                if uncertain.is_empty() {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        // Range reads cache decoded leaves. For many hits, use the original
-        // streaming walk instead of caching much of the parent.
-        if hits.len() > 8 {
-            check(self.parent.scan())?;
-        } else {
-            use std::ops::Bound;
-            for i in hits {
-                let start = Bound::Included(self.ranges[i].first.as_bytes());
-                let end = self.ranges.get(i + 1).map_or(Bound::Unbounded, |next| {
-                    Bound::Excluded(next.first.as_bytes())
-                });
-                if check(self.parent.range((start, end)))? {
-                    break;
-                }
-            }
-        }
-        // As in transfer, the last eligible input for each full name wins.
-        let count = changed.len();
-        let mut artifacts = BTreeMap::new();
-        for entry in changed.into_values() {
-            for (name, cid) in entry.artifacts {
-                if !self.supplied.contains(&cid) {
-                    artifacts.insert(name, cid);
-                }
-            }
-        }
-        Ok(pool::UploadPlan {
-            changed: count,
-            artifacts: artifacts.into_iter().collect(),
-        })
-    }
-}
-
-// Check a short recording first so we only index names it can reuse.
-fn narrow_entries<'a>(
-    path: &Path,
-    directory: &Path,
-    parent: &'a LexiconTree,
-) -> Result<(RepositoryEntries, NarrowParent<'a>)> {
-    let rows = Mapping::recorded(path, directory);
-    // Still check every parent row on a local error, preserving error priority.
-    let (known, summary) =
-        NarrowParent::scan(parent, rows.as_ref().map_or(&BTreeMap::new(), |m| &m.rows))?;
-    Ok((rows?.repository(known)?, summary))
-}
-
 // A typical seven-file recording uses about 240 bytes per input. Scale
 // the serial check with the parent, up to a 1 MiB recording. File size
 // is only a hint, not a validation limit.
@@ -1089,7 +868,7 @@ fn repository_plan<'a>(
     path: &Path,
     directory: &Path,
     parent: Option<&'a LexiconTree>,
-) -> Result<(RepositoryEntries, Option<NarrowParent<'a>>)> {
+) -> Result<(RepositoryEntries, Option<narrow::Parent<'a>>)> {
     const MAX_ROWS: u64 = 4096;
     const BYTES_PER_ROW: u64 = 256;
     if let Some(parent) = parent
@@ -1099,10 +878,10 @@ fn repository_plan<'a>(
         let parent_rows = pool::output_count(parent)?;
         let budget = (parent_rows / 8).min(MAX_ROWS);
         if parent_rows >= 4096 && meta.len() <= budget * BYTES_PER_ROW {
-            let (entries, scanned) = narrow_entries(path, directory, parent)?;
+            let (entries, scanned) = narrow::repository(path, directory, parent)?;
             // Compact descriptors can fit more inputs or links than the
             // size suggests. Use the ordinary diff above one eighth of the
-            // parent or beyond 32K links × at most 512 range filters.
+            // parent or beyond 32K links.
             let sparse = entries.rows.len() as u64 <= budget
                 && entries
                     .rows
@@ -1152,15 +931,8 @@ const LARGE_UPLOADS: usize = WORKERS - 1;
 const BUCKET_UPLOADS: usize = 48;
 const SMALL_BYTES: u64 = 256 * 1024;
 
-// Compact the original name/CID list in place. Only the much smaller
-// scheduling records move when we order uploads by length.
-struct Uploads {
-    artifacts: Vec<(String, Sha256)>,
-    order: Vec<Upload>,
-}
-
 struct Upload {
-    index: usize,
+    artifact: (String, Sha256),
     bytes: u64,
     probed: bool,
 }
@@ -1184,20 +956,16 @@ fn shared_blocks(wanted: &[(String, Sha256)]) -> HashSet<&Sha256> {
 fn plan_uploads(
     has: impl Fn(&Sha256) -> Result<bool> + Sync,
     directory: &Path,
-    mut wanted: Vec<(String, Sha256)>,
+    wanted: Vec<(String, Sha256)>,
     workers: usize,
     bucket: bool,
-) -> Result<(Uploads, bool)> {
+) -> Result<(Vec<Upload>, bool)> {
     if workers == 0 {
         return Err(invalid("artifact publication needs at least one worker"));
     }
-    let fast = AtomicUsize::new(0);
+    let lanes = Lanes::default();
     let probe = |name: &str, cid: &Sha256| {
-        let start = bucket.then(Instant::now);
-        let found = has(cid)?;
-        if start.is_some_and(|t| t.elapsed() < Duration::from_millis(4)) {
-            fast.fetch_add(1, Ordering::Relaxed);
-        }
+        let found = lanes.measure(|| has(cid))?;
         // Keep lookup failures in name order. A failed store probe must
         // still abort the plan before any local length error is reported.
         Ok(if found {
@@ -1217,104 +985,66 @@ fn plan_uploads(
     }
     let cold = !checks.is_empty()
         && checks.iter().all(|p| matches!(p, Probe::Miss(_)))
-        && fast.load(Ordering::Relaxed) <= SAMPLE / 10;
+        && lanes.wide(SAMPLE);
     let shared = cold.then(|| shared_blocks(&wanted));
-    // Write each outcome to its own slot. Keep the dynamic, one-at-a-time
-    // scheduling of HEADs without collecting and sorting worker-sized lists.
-    let next = AtomicUsize::new(checks.len());
-    let mut slots = Vec::with_capacity(wanted.len());
-    slots.extend(checks.into_iter().map(OnceLock::from));
-    let width = workers.min(wanted.len() - slots.len());
-    slots.resize_with(wanted.len(), OnceLock::new);
-    let take = |_| {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        wanted.get(i).map(|item| (i, item))
-    };
-    fold_workers(width, take, |_: &mut (), i, (name, cid)| {
-        let outcome = if let Some(shared) = &shared
-            && !shared.contains(cid)
-            && let Ok(file) = directory.join(name).metadata()
-            && file.is_file()
-            && file.len() <= SMALL_BYTES
-        {
-            Probe::Direct(file.len())
-        } else {
-            probe(name, cid)?
-        };
-        slots[i]
-            .set(outcome)
-            .map_err(|_| invalid("duplicate artifact probe"))
-    })?;
-    drop(shared);
-    let mut probes = wanted.len();
-    // Skip hits and move each missing pair into the next free slot. The
-    // destination never passes the source, so unread pairs stay intact.
-    let mut order = slots
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, slot)| match slot.into_inner() {
-            Some(Probe::Hit) => None,
-            Some(Probe::Direct(len)) => {
-                probes -= 1;
-                Some(Ok((i, len, false)))
+    checks.extend(parallel_with(
+        workers,
+        &wanted[checks.len()..],
+        |_, (name, cid)| {
+            if let Some(shared) = &shared
+                && !shared.contains(cid)
+                && let Ok(file) = directory.join(name).metadata()
+                && file.is_file()
+                && file.len() <= SMALL_BYTES
+            {
+                Ok(Probe::Direct(file.len()))
+            } else {
+                probe(name, cid)
             }
-            Some(Probe::Miss(len)) => Some(
-                len.operation("read artifact length")
-                    .map(|len| (i, len, true)),
-            ),
-            None => Some(Err(invalid("missing artifact probe"))),
-        })
-        .enumerate()
-        .map(|(index, result)| {
-            let (i, bytes, probed) = result?;
-            wanted.swap(index, i);
-            Ok(Upload {
-                index,
-                bytes,
-                probed,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    wanted.truncate(order.len());
-    wanted.shrink_to_fit();
-    order.shrink_to_fit();
-    // Count only actual probes when choosing the upload width.
-    Ok((
-        Uploads {
-            artifacts: wanted,
-            order,
         },
-        bucket && fast.into_inner() <= probes / 10,
-    ))
+    )?);
+    let mut probes = wanted.len();
+    let mut missing = Vec::new();
+    for (artifact, check) in wanted.into_iter().zip(checks) {
+        let (bytes, probed) = match check {
+            Probe::Hit => continue,
+            Probe::Miss(len) => (len.operation("read artifact length")?, true),
+            Probe::Direct(len) => {
+                probes -= 1;
+                (len, false)
+            }
+        };
+        missing.push(Upload {
+            artifact,
+            bytes,
+            probed,
+        });
+    }
+    Ok((missing, bucket && lanes.wide(probes)))
 }
 
 fn upload_artifacts(
     blobs: &Blobs,
     directory: &Path,
-    uploads: &mut Uploads,
+    missing: &mut [Upload],
     slow_bucket: bool,
     saw_hit: bool,
 ) -> Result<(usize, u64)> {
-    let missing = &mut uploads.order;
     // Start large bodies before small files can leave them at the tail.
     missing.sort_unstable_by_key(|file| Reverse(file.bytes));
     let probe = AtomicBool::new(saw_hit);
     let put = |totals: &mut (usize, u64), _: usize, file: &Upload| {
-        let (name, cid) = &uploads.artifacts[file.index];
-        // A losing create switches later workers back to HEAD. This is
-        // only a hint: all writes are conditional, including after HEAD.
-        let mut probed = file.probed;
-        if !probed && probe.load(Ordering::Relaxed) {
-            if blobs.has(cid)? {
-                return Ok(());
-            }
-            probed = true;
-        }
-        let created = blobs.put_file_of_len(cid, &directory.join(name), file.bytes)?;
-        if !created {
+        let (name, cid) = &file.artifact;
+        let head = !file.probed && probe.load(Ordering::Relaxed);
+        let result = put_absent(
+            head,
+            || blobs.has(cid),
+            || blobs.put_file_of_len(cid, &directory.join(name), file.bytes),
+        )?;
+        if result != Put::Created {
             probe.store(true, Ordering::Relaxed);
-            // Count a previously observed miss as before, even on a race.
-            if !probed {
+            // A previously observed miss counts even on a race.
+            if result == Put::Hit || !(file.probed || head) {
                 return Ok(());
             }
         }
@@ -1328,30 +1058,26 @@ fn upload_artifacts(
     let wide = slow_bucket && small_count > WORKERS && small_count >= split;
     // Overlap small PUTs without waiting for the last multipart upload.
     // Large workers join the small queue once their own queue runs dry.
-    let large = AtomicUsize::new(0);
-    let small = AtomicUsize::new(0);
+    let (heavy, light) = if wide {
+        missing.split_at_mut(split)
+    } else {
+        missing.split_at_mut(missing.len())
+    };
+    light.reverse();
+    let heavy = indexed(heavy);
+    let light = indexed(light);
     let next = |worker| {
-        if !wide {
-            let i = large.fetch_add(1, Ordering::Relaxed);
-            return missing.get(i).map(|file| (i, file));
+        if (!wide || worker < LARGE_UPLOADS)
+            && let Some(job) = heavy(worker)
+        {
+            return Some(job);
         }
-        if worker < LARGE_UPLOADS {
-            let i = large.fetch_add(1, Ordering::Relaxed);
-            if i < split {
-                return Some((i, &missing[i]));
-            }
-        }
-        // Start at the light end while the largest uploads are in flight.
-        let n = small.fetch_add(1, Ordering::Relaxed);
-        (n < small_count).then(|| {
-            let i = missing.len() - 1 - n;
-            (i, &missing[i])
-        })
+        light(worker)
     };
     let width = if wide {
         BUCKET_UPLOADS.min(split.min(LARGE_UPLOADS) + small_count)
     } else {
-        WORKERS.min(missing.len())
+        WORKERS.min(split + small_count)
     };
     Ok(fold_workers(width, next, put)?
         .into_iter()
@@ -1412,19 +1138,30 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             // Upstream services name snapshots by a pinned commit, not
             // always the package's own. The recording takes precedence.
             let revisions = local.directory().join("revisions").join(&package.name);
-            let mut snapshots = pins
+            let paths: Vec<_> = pins
                 .iter()
                 .map(|pin| revisions.join(format!("{pin}.jsonl")))
                 .filter(|path| path.is_file())
+                .collect();
+            let mut snapshots = paths
+                .iter()
+                .map(|path| Mapping::upstream(path, artifacts))
                 .peekable();
-            // Prolly collects edits before applying them. Use recording size
-            // only as a hint: keep bulk imports on the streaming builder.
-            // Both paths check every row and publish even a module-only change.
+            // Prolly buffers edits. Only look ahead for a single overlay;
+            // reuse a large mapping (or its error) on the bulk path, after
+            // validating the parent. Never hold several snapshots at once.
             let (map, count) = if let Some(parent) = &parent_map
-                && snapshots.peek().is_none()
                 && path.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024)
+                && paths.len() <= 1
+                && snapshots
+                    .peek()
+                    .is_none_or(|s| s.as_ref().is_ok_and(Mapping::small_overlay))
             {
-                let (inputs, map) = sparse_pin(parent, Mapping::recorded(&path, artifacts))?;
+                let (inputs, map) = narrow::pin(
+                    parent,
+                    snapshots.next().transpose()?,
+                    Mapping::recorded(&path, artifacts),
+                )?;
                 if inputs.is_empty() {
                     return Ok(None);
                 }
@@ -1472,7 +1209,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         probe_workers,
         bucket,
     )?;
-    let saw_hit = missing.order.len() != artifact_count;
+    let saw_hit = missing.len() != artifact_count;
     let (uploaded, artifact_bytes) =
         upload_artifacts(blobs, artifacts, &mut missing, slow_bucket, saw_hit)?;
     drop(missing);
@@ -1499,17 +1236,10 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     }))
 }
 
-pub(crate) struct PublishOptions {
-    /// Zstandard level for the seed chunks, or `None` to omit the seed.
-    pub seed_level: Option<i32>,
-    /// S3 existence checks wait for a HEAD response without buffering a body.
-    pub head_workers: usize,
-}
-
 /// Publish the recorded build of this clean commit: its revision maps,
 /// module indexes, Git packs, build manifest and source tree, and with
 /// `seed_level`, a seed for hosts that never restored this repository.
-pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, options: PublishOptions) -> Result<()> {
+pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, seed_level: Option<i32>) -> Result<()> {
     let started = Instant::now();
     if let Ok(published) = fs::read_to_string(project.published())
         && published == project.commit()?
@@ -1535,11 +1265,7 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, options: PublishOptio
         kv: &**kv,
         remote: &remote,
         blobs: &pool::blobs(kv.clone(), scope)?,
-        probe_workers: if bucket {
-            options.head_workers
-        } else {
-            WORKERS
-        },
+        probe_workers: if bucket { 64 } else { WORKERS },
         bucket,
         local: &local,
         scope,
@@ -1557,8 +1283,7 @@ pub(crate) fn publish(project: &Project, kv: &Arc<dyn Kv>, options: PublishOptio
     }
     let git_packs = sources::publish_packs(project, &**kv)?;
     // A seed only shortcuts the maps just published.
-    let seed = options
-        .seed_level
+    let seed = seed_level
         .map(|level| seed::publish(project, &**kv, &receipt, local.directory(), level))
         .transpose()?;
     let build = crate::builds::publish(project, &**kv, scope)?;
@@ -1615,6 +1340,7 @@ pub(crate) fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 mod tests {
     use super::*;
     use crate::pool::Entry;
+    use std::collections::HashMap;
 
     #[test]
     fn small_uploads_fit_alongside_the_multipart_slots() {
@@ -1647,17 +1373,17 @@ mod tests {
         }
         let (mut plan, _) =
             plan_uploads(|_| Ok(false), dir.path(), wanted, WORKERS, false).unwrap();
-        assert_eq!(plan.order.len(), 2 * BUCKET_UPLOADS);
+        assert_eq!(plan.len(), 2 * BUCKET_UPLOADS);
         let narrow = MemoryKv::default().into_dyn();
         let wide = MemoryKv::default().into_dyn();
         for (kv, slow) in [(&narrow, false), (&wide, true)] {
             let blobs = pool::blobs(kv.clone(), "test").unwrap();
             assert_eq!(
                 upload_artifacts(&blobs, dir.path(), &mut plan, slow, false).unwrap(),
-                (plan.order.len(), total)
+                (plan.len(), total)
             );
-            for file in &plan.order {
-                let (name, cid) = &plan.artifacts[file.index];
+            for file in &plan {
+                let (name, cid) = &file.artifact;
                 let mut restored = Vec::new();
                 assert_eq!(blobs.get_to(cid, &mut restored).unwrap(), Some(file.bytes));
                 assert_eq!(restored, fs::read(dir.path().join(name)).unwrap());
@@ -1700,7 +1426,7 @@ mod tests {
         assert!(plan(0).is_err());
         let (mut files, slow) = plan(3).unwrap();
         assert_eq!(
-            files.artifacts,
+            files.iter().map(|u| u.artifact.clone()).collect::<Vec<_>>(),
             [wanted[1].clone(), wanted[3].clone(), wanted[4].clone()]
         );
         assert_eq!(
@@ -1708,7 +1434,7 @@ mod tests {
             (3, 5)
         );
         let (retry, _) = plan(1).unwrap();
-        assert!(retry.artifacts.is_empty() && retry.order.is_empty());
+        assert!(retry.is_empty());
     }
 
     #[test]
@@ -1726,10 +1452,9 @@ mod tests {
         }
         let (files, slow) = plan_uploads(has, dir.path(), wanted.clone(), 4, false).unwrap();
         assert!(!slow);
-        assert_eq!(files.artifacts.len(), misses.len());
-        assert_eq!(files.order.len(), misses.len());
-        for (file, i) in files.order.iter().zip(misses) {
-            assert_eq!(files.artifacts[file.index], wanted[i]);
+        assert_eq!(files.len(), misses.len());
+        for (file, i) in files.iter().zip(misses) {
+            assert_eq!(file.artifact, wanted[i]);
             assert_eq!(file.bytes, i as u64);
             assert!(file.probed);
         }
@@ -1775,14 +1500,14 @@ mod tests {
             plan_uploads(check, dir.path(), wanted.clone(), BUCKET_UPLOADS, true).unwrap();
         assert!(slow);
         assert_eq!(calls.swap(0, Ordering::Relaxed), 66);
-        assert_eq!(files.order.len(), wanted.len());
-        for (i, file) in files.order.iter().enumerate() {
+        assert_eq!(files.len(), wanted.len());
+        for (i, file) in files.iter().enumerate() {
             assert_eq!(file.probed, i <= 64 || i == 66);
         }
         // A fallback probe per uploader would exceed this limit.
         let (files, _) = plan_uploads(check, dir.path(), wanted, BUCKET_UPLOADS - 1, true).unwrap();
         assert_eq!(calls.into_inner(), 260);
-        assert!(files.order.iter().all(|f| f.probed));
+        assert!(files.iter().all(|f| f.probed));
     }
 
     #[test]
@@ -1795,14 +1520,11 @@ mod tests {
             let path = dir.path().join("artifact");
             fs::write(&path, bytes).unwrap();
             let len = bytes.len() as u64;
-            let mut files = Uploads {
-                artifacts: vec![("artifact".into(), Sha256::of(bytes))],
-                order: vec![Upload {
-                    index: 0,
-                    bytes: len,
-                    probed: false,
-                }],
-            };
+            let mut files = [Upload {
+                artifact: ("artifact".into(), Sha256::of(bytes)),
+                bytes: len,
+                probed: false,
+            }];
             assert_eq!(
                 upload_artifacts(&blobs, dir.path(), &mut files, true, false).unwrap(),
                 (1, len)
@@ -1812,13 +1534,13 @@ mod tests {
                 (0, 0)
             );
             // A prior HEAD miss racing a writer still counts as an upload.
-            files.order[0].probed = true;
+            files[0].probed = true;
             assert_eq!(
                 upload_artifacts(&blobs, dir.path(), &mut files, true, false).unwrap(),
                 (1, len)
             );
             // Once a hit is known, check first and don't open a held file.
-            files.order[0].probed = false;
+            files[0].probed = false;
             fs::remove_file(path).unwrap();
             assert_eq!(
                 upload_artifacts(&blobs, dir.path(), &mut files, true, true).unwrap(),
@@ -1905,11 +1627,43 @@ mod tests {
         let base = pool::build(cas.clone(), &parent).unwrap();
         let temporary = write("temporary", &[(3, "1")]);
         let undo = write("undo", &[(3, "null")]);
+        let sparse = |overlay: &Path, recording: &Path| {
+            narrow::pin(
+                &base,
+                Some(Mapping::upstream(overlay, root).unwrap()),
+                Mapping::recorded(recording, root),
+            )
+            .unwrap()
+        };
+        assert!(sparse(&temporary, &undo).1.is_none());
         let parent = pool::pin_entries(&base).unwrap();
+        let read = |p: &Path| Mapping::upstream(p, root);
         let (parent, changed) =
-            pinned_entries(parent, [temporary].into_iter(), &undo, root).unwrap();
+            pinned_entries(parent, [read(&temporary)].into_iter(), &undo, root).unwrap();
         assert!(!changed);
-        let (rows, changed) = pinned_entries(parent, [a, b].into_iter(), &record, root).unwrap();
+
+        // A partial overlay can add an input, change a link, or be undone
+        // by the recording. The sparse update must have the same root.
+        let partial = write(
+            "partial",
+            &[(2, "null"), (3, "[1,2]"), (4, "1"), (5, "1"), (6, "1")],
+        );
+        let (inputs, map) = sparse(&partial, &record);
+        let (expected, _) = pinned_entries(
+            pool::pin_entries(&base).unwrap(),
+            [read(&partial)].into_iter(),
+            &record,
+            root,
+        )
+        .unwrap();
+        assert!(inputs.keys().eq(expected.keys()));
+        assert_eq!(
+            map.unwrap().root(),
+            pool::build_pin(cas.clone(), &expected).unwrap().root()
+        );
+
+        let (rows, changed) =
+            pinned_entries(parent, [read(&a), read(&b)].into_iter(), &record, root).unwrap();
         assert!(changed);
         let rows = pool::entries(&pool::build_pin(cas, &rows).unwrap()).unwrap();
         assert_eq!(
@@ -1960,7 +1714,8 @@ mod tests {
             rows.insert(key(i), link(last));
         }
         fs::write(&file, data).unwrap();
-        let edit = |tree: &LexiconTree| sparse_pin(tree, Mapping::recorded(&file, dir.path()));
+        let edit =
+            |tree: &LexiconTree| narrow::pin(tree, None, Mapping::recorded(&file, dir.path()));
         let (inputs, updated) = edit(&parent).unwrap();
         let tree = updated.unwrap();
         assert!(inputs.keys().eq(rows.keys()));
@@ -1984,6 +1739,37 @@ mod tests {
         rejected();
         fs::write(&file, "not JSON").unwrap();
         rejected();
+    }
+
+    #[test]
+    fn sparse_overlay_checks_hits_in_incomplete_rows_before_recording_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let overlay = root.join("overlay");
+        let name = format!("{:016x}.ir", crate::lake_hash::of(b"good"));
+        fs::write(root.join(&name), "bad").unwrap();
+        fs::write(
+            &overlay,
+            format!(
+                "\"{}\"\n[\"0000000000000001\",[\"{name}\",\"0000000000000002.ir\"]]\n",
+                mapping::SCHEMA
+            ),
+        )
+        .unwrap();
+        let cas = covalence_cas_memory::MemoryCas::default().into_dyn();
+        let parent = pool::build(cas, &BTreeMap::new()).unwrap();
+        let check = || {
+            narrow::pin(
+                &parent,
+                Some(Mapping::upstream(&overlay, root).unwrap()),
+                Mapping::recorded(&overlay, root),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(check().contains(&format!("{name} holds other bytes")));
+        fs::write(root.join(name), "good").unwrap();
+        assert!(check().contains("0000000000000002.ir is missing"));
     }
 
     #[test]
@@ -2113,7 +1899,9 @@ mod tests {
                     fs::write(&artifact, "evil").unwrap();
                 }
             });
-        let snapshots = snapshots.filter(|path| path.is_file());
+        let snapshots = snapshots
+            .filter(|path| path.is_file())
+            .map(|p| Mapping::upstream(&p, root));
         let error = pinned_entries(BTreeMap::new(), snapshots, &record, root).unwrap_err();
         assert!(
             error
@@ -2156,7 +1944,7 @@ mod tests {
     fn narrow_summary<'a>(
         parent: &'a LexiconTree,
         target: &LexiconTree,
-    ) -> Result<NarrowParent<'a>> {
+    ) -> Result<narrow::Parent<'a>> {
         let rows = pool::entries(target)?
             .into_iter()
             .map(|(input, entry)| {
@@ -2166,8 +1954,7 @@ mod tests {
                 )
             })
             .collect();
-        let (_, summary) = NarrowParent::scan(parent, &rows)?;
-        Ok(summary)
+        narrow::Parent::scan(parent, [&rows], |_| {})
     }
 
     #[test]
@@ -2205,19 +1992,12 @@ mod tests {
         let parent = pool::build(cas.clone(), &old).unwrap();
         let expected = pool::upload_plan(Some(&parent), &target).unwrap();
         assert_eq!(expected.artifacts.len(), 2);
-        for saturated in [false, true] {
-            let mut summary = narrow_summary(&parent, &target).unwrap();
-            if saturated {
-                // A filter hit must not hide a new CID or count a link
-                // supplied only by the unchanged input as replaced.
-                for range in &mut summary.ranges {
-                    range.bits.fill(u64::MAX);
-                }
-            }
-            let plan = summary.upload(&target).unwrap();
-            assert_eq!(plan.changed, expected.changed);
-            assert_eq!(plan.artifacts, expected.artifacts);
-        }
+        let plan = narrow_summary(&parent, &target)
+            .unwrap()
+            .upload(&target)
+            .unwrap();
+        assert_eq!(plan.changed, expected.changed);
+        assert_eq!(plan.artifacts, expected.artifacts);
 
         old.insert("ffffffffffffffff".into(), row(0, "../bad", b"late").1);
         let bad = pool::build(cas, &old).unwrap();
@@ -2248,18 +2028,12 @@ mod tests {
         let target = pool::build(cas, &BTreeMap::from(new)).unwrap();
         let expected = pool::upload_plan(Some(&parent), &target).unwrap();
         assert_eq!(expected.artifacts.len(), 1);
-        for false_hits in [0, 1, 17] {
-            let mut summary = narrow_summary(&parent, &target).unwrap();
-            assert_eq!(summary.ranges.len(), 17);
-            // Force an unrelated hit before the last real alias, then
-            // force enough hits to fall back to the streaming walk.
-            for range in summary.ranges.iter_mut().take(false_hits) {
-                range.bits.fill(u64::MAX);
-            }
-            let plan = summary.upload(&target).unwrap();
-            assert_eq!(plan.changed, expected.changed);
-            assert_eq!(plan.artifacts, expected.artifacts);
-        }
+        let plan = narrow_summary(&parent, &target)
+            .unwrap()
+            .upload(&target)
+            .unwrap();
+        assert_eq!(plan.changed, expected.changed);
+        assert_eq!(plan.artifacts, expected.artifacts);
     }
 
     #[test]
@@ -2337,7 +2111,7 @@ mod tests {
         let cas = MemoryCas::default().into_dyn();
         let parent = pool::build(cas.clone(), &entries).unwrap();
         let rows = repository_entries(&path, dir.path(), Some(&parent)).unwrap();
-        let (narrow, summary) = narrow_entries(&path, dir.path(), &parent).unwrap();
+        let (narrow, summary) = narrow::repository(&path, dir.path(), &parent).unwrap();
         let built = rows.build(cas.clone()).unwrap();
         assert_eq!(narrow.build(cas.clone()).unwrap().root(), built.root());
         // Only the last binding is unchanged. Its CID is not supplied by
@@ -2370,7 +2144,7 @@ mod tests {
         let bad = pool::build(cas, &entries).unwrap();
         assert!(publish(&bad).contains("malformed revision map entry"));
         assert_eq!(
-            narrow_entries(&path, dir.path(), &bad)
+            narrow::repository(&path, dir.path(), &bad)
                 .unwrap_err()
                 .to_string(),
             publish(&bad)
@@ -2574,7 +2348,7 @@ mod tests {
         assert!(
             snapshot_prefixes(root, 1024)
                 .unwrap()
-                .contains(b"abcdef0123456789")
+                .contains(&0xabcdef0123456789)
         );
         let other = root.join("é");
         fs::write(&other, []).unwrap();

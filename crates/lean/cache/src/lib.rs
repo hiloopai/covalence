@@ -13,6 +13,7 @@ mod lake_hash;
 mod local;
 mod mapping;
 mod modules;
+mod names;
 mod outputs;
 mod overlay;
 pub mod pool;
@@ -80,10 +81,6 @@ struct Cli {
         value_parser = clap::value_parser!(i32).range(seed_levels())
     )]
     seed_level: Option<i32>,
-    /// With `put`, limit concurrent S3 HEAD checks for revision-map
-    /// artifacts (1–256, default: 64). Does not change uploads.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
-    head_workers: Option<u16>,
     /// With `put`, publish only outputs by input hash: nothing keyed by
     /// the commit, even with a recorded build of it.
     #[arg(long)]
@@ -108,25 +105,17 @@ fn seed_levels() -> std::ops::RangeInclusive<i64> {
 }
 
 impl Cli {
-    fn publish_options(&self) -> Result<storage::PublishOptions> {
+    fn publication_level(&self) -> Result<Option<i32>> {
         let put = matches!(self.action, Action::Put);
         if self.seed_level.is_some() && (!put || !self.seed) {
             return Err(invalid("--seed-level applies to put --seed"));
         }
-        if self.head_workers.is_some() && (!put || self.outputs_only) {
-            return Err(invalid(
-                "--head-workers applies to put without --outputs-only",
-            ));
-        }
-        Ok(storage::PublishOptions {
-            seed_level: self.seed.then_some(self.seed_level.unwrap_or(6)),
-            head_workers: usize::from(self.head_workers.unwrap_or(64)),
-        })
+        Ok(self.seed.then_some(self.seed_level.unwrap_or(6)))
     }
 }
 
 fn execute(cli: Cli) -> Result<()> {
-    let publish_options = cli.publish_options()?;
+    let publication_level = cli.publication_level()?;
     if cli.json.is_some() && !matches!(cli.action, Action::Put | Action::Get) {
         return Err(invalid("--json applies to put and get"));
     }
@@ -245,7 +234,7 @@ fn execute(cli: Cli) -> Result<()> {
                     outputs::report(&project, &scope, &published)?;
                     outputs::published(&project, read)?;
                     if recorded {
-                        storage::publish(&project, &kv, publish_options)?;
+                        storage::publish(&project, &kv, publication_level)?;
                         project.lean.publish(&kv)
                     } else if cli.outputs_only {
                         println!("Lake cache: published outputs only, as --outputs-only asks");
@@ -325,16 +314,12 @@ mod tests {
         let options = |args: &[&str]| {
             Cli::try_parse_from(["cov-lake-cache", "put"].iter().chain(args))
                 .unwrap()
-                .publish_options()
+                .publication_level()
                 .unwrap()
         };
-        assert_eq!(options(&[]).seed_level, None);
-        let defaults = options(&["--seed"]);
-        assert_eq!(defaults.seed_level, Some(6));
-        assert_eq!(defaults.head_workers, 64);
-        let custom = options(&["--seed", "--seed-level", "-1", "--head-workers", "1"]);
-        assert_eq!(custom.seed_level, Some(-1));
-        assert_eq!(custom.head_workers, 1);
+        assert_eq!(options(&[]), None);
+        assert_eq!(options(&["--seed"]), Some(6));
+        assert_eq!(options(&["--seed", "--seed-level", "-1"]), Some(-1));
     }
 
     #[test]
@@ -349,10 +334,7 @@ mod tests {
         for level in [min - 1, max + 1] {
             assert!(parse("--seed-level", &level.to_string()).is_err());
         }
-        assert!(parse("--head-workers", "256").is_ok());
-        for count in ["0", "-1", "257"] {
-            assert!(parse("--head-workers", count).is_err());
-        }
+        assert!(parse("--head-workers", "64").is_err());
     }
 
     #[test]

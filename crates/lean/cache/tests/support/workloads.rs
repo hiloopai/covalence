@@ -146,10 +146,10 @@ impl Traffic {
 fn exact_object_traffic() {
     let (cold, warm, restore, seed, edit) = match toolchain().as_str() {
         "leanprover/lean4:nightly-2026-10-30" => {
-            (36918, 2351, 12513, 16963, [10, 22, 38, 2317, 26293])
+            (36776, 2351, 12374, 16958, [10, 22, 38, 2317, 26241])
         }
         "leanprover/lean4:nightly-2026-11-05" => {
-            (36987, 2349, 12534, 16989, [10, 23, 37, 2317, 26209])
+            (36837, 2349, 12393, 16978, [10, 23, 37, 2317, 26156])
         }
         other => panic!("record object budgets for {other}"),
     };

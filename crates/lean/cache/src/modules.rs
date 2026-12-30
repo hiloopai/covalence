@@ -29,7 +29,7 @@ use covalence_lib_serde::{
 };
 
 use crate::{
-    error::{Error, IoResult, Result, encode, json},
+    error::{Error, IoResult, Result, encode, json, store_error},
     mapping,
     project::{Package, Project, Source},
 };
@@ -41,19 +41,6 @@ pub(crate) mod trace;
 #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
 pub(crate) struct Index {
     pub modules: BTreeMap<String, String>,
-}
-
-fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
-    move |source| Error::Store {
-        operation: operation.into(),
-        source,
-    }
-}
-
-fn trace_workers() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4)
 }
 
 impl Index {
@@ -99,17 +86,10 @@ impl Index {
             }
             // Bound both concurrent trace reads and the rows waiting for
             // insertion. Consume paths as we go, releasing their storage.
-            let workers = trace_workers();
-            let mut paths = paths.into_iter();
-            while !paths.as_slice().is_empty() {
-                let window: Vec<_> = paths.by_ref().take(8192).collect();
-                let batches: Vec<_> = window.chunks(128).collect();
-                // Keep errors and duplicate names in traversal order, not
-                // worker completion order.
-                for rows in
-                    crate::storage::parallel_with(workers, &batches, |_, batch| Ok(scan(batch)))?
-                {
-                    modules.extend(rows?);
+            let workers = crate::mapping::scan_workers(4);
+            for window in crate::storage::windows(paths, 8192) {
+                for rows in crate::storage::parallel_ordered(workers, window.chunks(128), scan)? {
+                    modules.extend(rows);
                 }
             }
         }
@@ -1120,7 +1100,7 @@ fn covered_outputs(
     // Don't start workers for a small dependency or a pin missing even
     // the first few inputs. Release processed paths as the mapping grows.
     let workers = if regular && paths.len() >= PARALLEL_TRACES {
-        trace_workers()
+        crate::mapping::scan_workers(4)
     } else {
         1
     };
@@ -1134,13 +1114,9 @@ fn covered_outputs(
             return Ok(None);
         }
     }
-    while !paths.as_slice().is_empty() {
-        // Bound speculative reads on a partially covered pin. Keep errors
-        // as ordered results: an earlier gap must still trigger a replay
-        // even if another worker encounters a later unreadable file.
-        let window: Vec<_> = paths.by_ref().take(1024).collect();
-        let batches: Vec<_> = window.chunks(32).collect();
-        let reads = crate::storage::parallel_with(workers, &batches, |_, batch| {
+    // Keep errors inside the ordered results: an earlier gap wins.
+    for window in crate::storage::windows(paths, 1024) {
+        let reads = crate::storage::parallel_ordered(workers, window.chunks(32), |batch| {
             Ok(batch
                 .iter()
                 .map(|path| trace::input(path))

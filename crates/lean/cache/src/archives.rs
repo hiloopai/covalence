@@ -15,7 +15,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -50,13 +50,6 @@ const LARGE_BATCH: usize = 16 * SAMPLE;
 
 fn file_workers(sample: &[(Duration, u64)], jobs: usize) -> usize {
     const MAX_MEAN: u64 = 256 * 1024;
-    let slow = |ms| {
-        let count = sample
-            .iter()
-            .filter(|(elapsed, _)| *elapsed >= Duration::from_millis(ms))
-            .count();
-        count * 10 >= SAMPLE * 9
-    };
     let bytes = sample
         .iter()
         .map(|(_, bytes)| *bytes)
@@ -64,10 +57,10 @@ fn file_workers(sample: &[(Duration, u64)], jobs: usize) -> usize {
     // Shorter batches have fewer waves to recover the startup cost. Only
     // widen on high latency, and stop at 128 readers even for tiny files.
     let large = jobs >= LARGE_BATCH;
-    if bytes > SAMPLE as u64 * MAX_MEAN || !slow(if large { 8 } else { 32 }) {
+    if bytes > SAMPLE as u64 * MAX_MEAN || !storage::Lanes::loose(sample, !large) {
         return storage::ARCHIVE_WORKERS;
     }
-    if !large || !slow(32) {
+    if !large || !storage::Lanes::loose(sample, true) {
         return FILE_WORKERS;
     }
     // At high latency, spend the same estimated decoded bytes per wave
@@ -241,7 +234,7 @@ pub(crate) fn install(
     }
     // The store is already open. Use the setting only as a scheduling hint,
     // without resolving the pool path again for each package.
-    let workers = if std::env::var_os(storage::POOL_DIR).is_some_and(|dir| !dir.is_empty()) {
+    let workers = if crate::storage::pool_directory().is_some() {
         DIRECTORY_WORKERS
     } else {
         storage::ARCHIVE_WORKERS
@@ -328,11 +321,7 @@ fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<(D
         Ok(len)
     })?
     .ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
-    if let Err(error) = staged.persist_noclobber(artifacts.join(name))
-        && error.error.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(error.error).operation("save Lake artifact");
-    }
+    staged.commit().operation("save Lake artifact")?;
     Ok(sample)
 }
 

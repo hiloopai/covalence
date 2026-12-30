@@ -19,7 +19,7 @@ use std::{
 use covalence_kv_trait::Kv;
 
 use crate::{
-    error::{IoResult, Result, invalid, json},
+    error::{IoResult, Result, invalid, json, store_error},
     mapping,
     project::{Project, host_cache_dir, output, package_name, repository_of, run},
     storage,
@@ -125,15 +125,6 @@ fn index(pack: &Path) -> Result<Vec<u8>> {
             .arg(pack),
     )?;
     fs::read(&index).operation("read Git pack index")
-}
-
-fn store_error(
-    operation: &'static str,
-) -> impl FnOnce(covalence_kv_trait::Error) -> crate::error::Error {
-    move |source| crate::error::Error::Store {
-        operation: operation.into(),
-        source,
-    }
 }
 
 /// Publish each pinned commit the pool lacks as one pack, from its checkout.

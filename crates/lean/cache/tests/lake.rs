@@ -1197,11 +1197,7 @@ fn a_deferred_seed_never_masks_a_corrupt_artifact() {
 fn a_seeded_fresh_host_fetches_no_artifacts_and_unpacks_nothing() {
     let fixture = Fixture::new();
     fixture.build();
-    checked(
-        fixture
-            .cli("put")
-            .args(["--seed", "--seed-level", "-1", "--head-workers", "1"]),
-    );
+    checked(fixture.cli("put").args(["--seed", "--seed-level", "-1"]));
     let report: Value =
         serde_json::from_slice(&fs::read(fixture.record("publication.json")).unwrap()).unwrap();
     assert!(report["seed"]["files"].as_u64().unwrap() > 0, "{report}");

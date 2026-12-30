@@ -101,3 +101,21 @@ pub(crate) fn encode(value: &impl covalence_lib_serde::Serialize) -> Result<Vec<
         source,
     })
 }
+
+pub(crate) fn store_error(
+    operation: &'static str,
+) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
+    move |source| Error::Store {
+        operation: operation.into(),
+        source,
+    }
+}
+
+pub(crate) fn cas_error(
+    operation: &'static str,
+) -> impl FnOnce(covalence_cas_trait::Error) -> Error {
+    move |source| Error::Cas {
+        operation: operation.into(),
+        source,
+    }
+}

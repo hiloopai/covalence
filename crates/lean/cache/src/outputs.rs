@@ -15,7 +15,6 @@
 //! - `cas/sha2-256/…`: the artifacts, in the pool's one store.
 
 use std::{
-    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -23,29 +22,30 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, LazyLock, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Instant,
 };
 
+use covalence_cas_fs::materialize::{Mode, Staged};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::Sha256;
-use covalence_lib_data::Bytes;
+use covalence_lib_data::{Bytes, Permit, Semaphore};
 use covalence_lib_serde::{Deserialize, Serialize};
 
 use crate::{
-    error::{Error, IoResult, Result, encode, invalid, json},
+    blobs::{LARGE_TRANSFERS, TransferBudget},
+    error::{Error, IoResult, Result, encode, invalid, json, store_error},
     local::Directory,
     mapping,
     project::Project,
-    restore::{IndexCache, Request},
+    restore::{PublishedIndex, Request, SessionIndex},
     storage,
 };
 
 mod normalized;
-pub(crate) mod prefetch;
 mod workers;
 
 pub(crate) fn key(scope: &str, package: &str, input: &str) -> Result<String> {
@@ -152,9 +152,7 @@ fn traced(
         // its handle must still match the path after reading the last trace.
         let groups: Vec<_> = traces.chunk_by(|a, b| a.parent() == b.parent()).collect();
         let mut workers = if traces.len() >= 256 && groups.len() > 1 {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4)
+            crate::mapping::scan_workers(4)
         } else {
             1
         };
@@ -171,19 +169,11 @@ fn traced(
             hashes.extend(sample);
             remaining = rest;
         }
-        if workers == 1 {
-            hashes.extend(trace_inputs(remaining, since)?);
-        } else {
-            let batches: Vec<_> = remaining
-                .chunks(remaining.len().div_ceil(workers))
-                .collect();
-            // Keep read errors as ordered results: report the same first
-            // failing trace even when another batch finishes earlier.
-            for batch in storage::parallel_with(workers, &batches, |_, batch| {
-                Ok(trace_inputs(batch, since))
-            })? {
-                hashes.extend(batch?);
-            }
+        let size = remaining.len().div_ceil(workers).max(1);
+        for batch in storage::parallel_ordered(workers, remaining.chunks(size), |batch| {
+            trace_inputs(batch, since)
+        })? {
+            hashes.extend(batch);
         }
     }
     Ok(inputs)
@@ -347,43 +337,6 @@ const BUCKET_PUBLISHERS: usize = 3 * storage::WORKERS;
 const DIRECTORY_PUBLISHERS: usize = 4;
 const BUFFER_BYTES: u64 = 64 * 1024;
 
-// The per-output buffer limits what we keep for normalization, not what
-// can share an upload slot. Even if all 48 publishers upload 256 KiB at
-// once, their 12 MiB leaves 4 MiB for Zstandard framing in one 16 MiB
-// share. Larger streams and output commits each need a share of their own.
-const SHARED_UPLOAD_BYTES: u64 = 256 * 1024;
-const LARGE_TRANSFERS: usize = storage::WORKERS - 1;
-
-#[derive(Default)]
-struct LargeTransfers {
-    busy: Mutex<usize>,
-    ready: Condvar,
-}
-
-struct TransferSlot<'a>(&'a LargeTransfers);
-
-impl LargeTransfers {
-    fn for_stream(&self, len: u64) -> Option<TransferSlot<'_>> {
-        (len > SHARED_UPLOAD_BYTES).then(|| self.acquire())
-    }
-
-    fn acquire(&self) -> TransferSlot<'_> {
-        let mut busy = self
-            .ready
-            .wait_while(self.busy.lock().unwrap(), |n| *n >= LARGE_TRANSFERS)
-            .unwrap();
-        *busy += 1;
-        TransferSlot(self)
-    }
-}
-
-impl Drop for TransferSlot<'_> {
-    fn drop(&mut self) {
-        *self.0.busy.lock().unwrap() -= 1;
-        self.0.ready.notify_one();
-    }
-}
-
 // Sample the first two files as before, then learn from each buffered
 // file's position in Lake hash order across this bucket batch. Cover a
 // module's usual fanout without growing with arbitrary output descriptors.
@@ -453,7 +406,7 @@ impl Transfers {
         cache: &Path,
         blobs: &crate::blobs::Blobs,
         names: Vec<String>,
-        large: Option<&LargeTransfers>,
+        large: Option<&TransferBudget>,
         probes: &[AtomicBool],
     ) -> Result<bool> {
         let mut remaining = BUFFER_BYTES;
@@ -531,7 +484,7 @@ pub(crate) fn publish(
     let started = Instant::now();
     let bucket = storage::local_pool()?.is_none();
     let blobs = crate::pool::blobs(kv.clone(), scope)?;
-    let large = bucket.then(LargeTransfers::default);
+    let large = bucket.then(TransferBudget::uploads);
     let probes = bucket.then(bucket_probes);
     let losses = bucket.then(AtomicUsize::default);
     // Move each record into its pool entry. Only names and outcomes are
@@ -554,7 +507,7 @@ pub(crate) fn publish(
             artifacts: std::mem::take(&mut files.artifacts),
         };
         // Include unbounded incumbent reads in the same limit as streams.
-        let _slot = large.as_ref().map(LargeTransfers::acquire);
+        let _slot = large.as_ref().map(TransferBudget::acquire);
         let (outcome, entry) = publish_entry(
             kv.as_ref(),
             &blobs,
@@ -615,14 +568,13 @@ pub(crate) fn publish(
 }
 
 /// What `put` did with one output, in its [`report`].
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(crate = "covalence_lib_serde::serde")]
 struct Reported<'a> {
     package: &'a str,
     input: &'a str,
     /// The pool key of the output's entry.
-    #[serde(borrow)]
-    key: Cow<'a, str>,
+    key: &'a str,
     outcome: &'a str,
 }
 
@@ -667,7 +619,7 @@ pub(crate) fn report(project: &Project, scope: &str, published: &[Outcome]) -> R
             let row = Reported {
                 package,
                 input,
-                key: Cow::Borrowed(&key),
+                key: &key,
                 outcome: match published {
                     Published::Created => "created",
                     Published::Held => "held",
@@ -778,102 +730,62 @@ fn publish_entry(
     Ok((Published::Held, Some(if exact { entry } else { incumbent })))
 }
 
-fn store_error(
-    operation: &'static str,
-) -> impl FnOnce(covalence_kv_trait::Error) -> crate::error::Error {
-    move |source| crate::error::Error::Store {
-        operation: operation.into(),
-        source,
-    }
-}
-
 // Eight 2 MiB buffers for the whole process, not one per transfer.
 // Borrow only when decoded bytes overflow the small writer, never while
 // waiting for the first response. A busy pool just means spilling as usual.
 const SCRATCH_BYTES: usize = 2 * 1024 * 1024;
 const SCRATCH_SLOTS: usize = 8;
-type Buffers = Mutex<Vec<Vec<u8>>>;
-static SCRATCH: LazyLock<Buffers> = LazyLock::new(buffers);
-
-fn buffers() -> Buffers {
-    Mutex::new(vec![Vec::new(); SCRATCH_SLOTS])
-}
-
-struct Scratch<'a> {
-    bytes: Vec<u8>,
-    pool: &'a Buffers,
-}
-
-impl<'a> Scratch<'a> {
-    fn take(pool: &'a Buffers) -> Option<Self> {
-        let mut bytes = pool.lock().ok()?.pop()?;
-        bytes.reserve_exact(SCRATCH_BYTES);
-        Some(Self { bytes, pool })
-    }
-}
-
-impl Drop for Scratch<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut idle) = self.pool.lock() {
-            self.bytes.clear();
-            idle.push(std::mem::take(&mut self.bytes));
-        }
-    }
-}
+type Buffers = Semaphore<Vec<u8>>;
+static SCRATCH: LazyLock<Buffers> = LazyLock::new(|| Buffers::new(SCRATCH_SLOTS));
 
 // A snapshot can outlive thousands of individual blobs. Don't create and
 // unlink a temporary file in the same directory for every empty-handed GET.
 struct ArtifactFile<'a> {
-    dir: &'a Path,
+    path: PathBuf,
     pool: Option<&'a Buffers>,
-    scratch: Option<Scratch<'a>>,
-    file: Option<tempfile::NamedTempFile>,
+    scratch: Option<Permit<'a, Vec<u8>>>,
+    file: Option<Staged>,
 }
 
 impl<'a> ArtifactFile<'a> {
-    fn new(dir: &'a Path, pool: Option<&'a Buffers>) -> Self {
+    fn new(path: PathBuf, pool: Option<&'a Buffers>) -> Self {
         Self {
-            dir,
+            path,
             pool,
             scratch: None,
             file: None,
         }
     }
 
-    fn create(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-        // Only the creating descriptor can write. No stat/chmod pair.
-        tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
-            .tempfile_in(dir)
-    }
-
-    fn file(&mut self) -> std::io::Result<&mut tempfile::NamedTempFile> {
+    fn file(&mut self) -> std::io::Result<&mut Staged> {
         Ok(match self.file {
             Some(ref mut file) => file,
-            None => self.file.insert(Self::create(self.dir)?),
+            None => self.file.insert(Mode::CreateReadOnly.stage(&self.path)?),
         })
     }
 
     fn drain(&mut self) -> std::io::Result<()> {
         if let Some(mut scratch) = self.scratch.take() {
-            self.file()?.write_all(&scratch.bytes)?;
-            scratch.bytes.clear();
+            self.file()?.writer().write_all(&scratch.value)?;
+            scratch.value.clear();
             self.scratch = Some(scratch);
         }
         Ok(())
     }
 
-    fn finish(mut self, name: &str, len: u64, tail: &[u8]) -> Result<tempfile::NamedTempFile> {
+    fn finish(mut self, name: &str, len: u64, tail: &[u8]) -> Result<Staged> {
         // Lake seeds its hash with the decoded length, known only after
         // the CAS reader has finished checking the digest. Read only the
         // spilled part back, then include both unflushed buffers in order.
         let buffered = self
             .scratch
             .as_ref()
-            .map_or(&[][..], |s| s.bytes.as_slice());
-        let mut file = if let Some(mut file) = self.file.take() {
-            file.rewind().operation("rewind staged artifact")?;
-            let bytes = file.as_file_mut().chain(buffered).chain(tail);
+            .map_or(&[][..], |s| s.value.as_slice());
+        let mut file = if let Some(file) = self.file.take() {
+            file.as_file()
+                .rewind()
+                .operation("rewind staged artifact")?;
+            let bytes = file.as_file().chain(buffered).chain(tail);
             let hash = crate::lake_hash::hash_file(bytes, len, &mut std::io::sink())
                 .operation("read staged artifact")?;
             crate::lake_hash::expect(name, hash)?;
@@ -883,11 +795,16 @@ impl<'a> ArtifactFile<'a> {
             hash.update(buffered);
             hash.update(tail);
             crate::lake_hash::expect(name, hash.finish())?;
-            Self::create(self.dir).operation("stage artifact")?
+            Mode::CreateReadOnly
+                .stage(&self.path)
+                .operation("stage artifact")?
         };
-        file.write_all(buffered)
+        file.writer()
+            .write_all(buffered)
             .operation("write staged artifact")?;
-        file.write_all(tail).operation("write staged artifact")?;
+        file.writer()
+            .write_all(tail)
+            .operation("write staged artifact")?;
         Ok(file)
     }
 }
@@ -895,74 +812,33 @@ impl<'a> ArtifactFile<'a> {
 impl Write for ArtifactFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if self.scratch.is_none() && self.file.is_none() {
-            self.scratch = self.pool.and_then(Scratch::take);
+            self.scratch = self.pool.and_then(Buffers::try_acquire);
+            if let Some(scratch) = &mut self.scratch {
+                scratch.value.clear();
+                scratch.value.reserve_exact(SCRATCH_BYTES);
+            }
         }
         if self
             .scratch
             .as_ref()
-            .is_some_and(|s| s.bytes.len() == SCRATCH_BYTES)
+            .is_some_and(|s| s.value.len() == SCRATCH_BYTES)
         {
             self.drain()?;
         }
         if let Some(scratch) = &mut self.scratch {
-            let n = bytes.len().min(SCRATCH_BYTES - scratch.bytes.len());
-            scratch.bytes.extend_from_slice(&bytes[..n]);
+            let n = bytes.len().min(SCRATCH_BYTES - scratch.value.len());
+            scratch.value.extend_from_slice(&bytes[..n]);
             return Ok(n);
         }
-        self.file()?.write(bytes)
+        self.file()?.writer().write(bytes)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.drain()?;
         match &mut self.file {
-            Some(file) => file.flush(),
+            Some(file) => file.writer().flush(),
             None => Ok(()),
         }
-    }
-}
-
-// Keep just the allocation between downloads on a worker. Take it out
-// before calling the store: a nested download needs its own buffer.
-thread_local! {
-    static TAIL: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-}
-
-struct Download<'a> {
-    staging: ArtifactFile<'a>,
-    tail: Vec<u8>,
-    limit: usize,
-}
-
-impl Download<'_> {
-    fn spill(&mut self) -> std::io::Result<()> {
-        self.staging.write_all(&self.tail)?;
-        self.tail.clear();
-        Ok(())
-    }
-}
-
-impl Write for Download<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        // Like BufWriter, pass large writes straight through. Keep the
-        // threshold independent of any previous download on this worker.
-        if bytes.len() > self.limit - self.tail.len() {
-            self.spill()?;
-        }
-        if bytes.len() >= self.limit {
-            return self.staging.write(bytes);
-        }
-        // Allocate only for buffered writes. A growing Vec could otherwise
-        // overshoot the per-reader limit on the last short chunk.
-        if bytes.len() > self.tail.capacity() - self.tail.len() {
-            self.tail.reserve_exact(self.limit - self.tail.len());
-        }
-        self.tail.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.spill()?;
-        self.staging.flush()
     }
 }
 
@@ -974,29 +850,16 @@ pub(crate) fn stage_download(
     capacity: usize,
     reuse: bool,
     read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>>,
-) -> Result<Option<tempfile::NamedTempFile>> {
-    let staging = ArtifactFile::new(dir, if reuse { Some(&SCRATCH) } else { None });
-    let mut output = Download {
-        staging,
-        tail: if reuse {
-            TAIL.try_with(Cell::take).unwrap_or_default()
-        } else {
-            Vec::new()
-        },
-        limit: capacity,
-    };
-    // Never flush an unchecked prefix on error or absence. Only the bytes
-    // from this download can enter the final length and Lake hash check.
-    let result = match read(&mut output) {
-        Ok(Some(len)) => output.staging.finish(name, len, &output.tail).map(Some),
-        Ok(None) => Ok(None),
-        Err(error) => Err(error),
-    };
-    if reuse {
-        output.tail.clear();
-        let _ = TAIL.try_with(|slot| slot.set(output.tail));
-    }
-    result
+) -> Result<Option<Staged>> {
+    let staging = ArtifactFile::new(dir.join(name), reuse.then_some(&SCRATCH));
+    let mut output = BufWriter::with_capacity(capacity, staging);
+    // Do not flush a missing or failed response, even on drop.
+    let result = read(&mut output);
+    let (staging, tail) = output.into_parts();
+    let Some(len) = result? else { return Ok(None) };
+    staging
+        .finish(name, len, &tail.map_err(|_| Error::Worker)?)
+        .map(Some)
 }
 
 // Unlike demand reads, snapshots give us the decoded length up front.
@@ -1009,7 +872,7 @@ struct SnapshotDownload<'a> {
 
 impl Write for SnapshotDownload<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let n = self.staging.file()?.write(bytes)?;
+        let n = self.staging.file()?.writer().write(bytes)?;
         self.hash.update(&bytes[..n]);
         Ok(n)
     }
@@ -1039,12 +902,7 @@ impl Staging {
     }
 
     /// Stage a loose snapshot artifact, checking its CID, length and Lake name.
-    pub fn stage_snapshot(
-        &self,
-        name: &str,
-        cid: &Sha256,
-        len: u64,
-    ) -> Result<Option<tempfile::NamedTempFile>> {
+    pub fn stage_snapshot(&self, name: &str, cid: &Sha256, len: u64) -> Result<Option<Staged>> {
         let read = |output: &mut dyn Write| {
             let actual = crate::demand::body(|| self.blobs.read_to(cid, output, None))?;
             if actual.is_some_and(|n| n != len) {
@@ -1059,7 +917,7 @@ impl Staging {
             return stage_download(&self.artifacts, name, TAIL_BYTES, true, read);
         }
         let mut output = SnapshotDownload {
-            staging: ArtifactFile::new(&self.artifacts, None),
+            staging: ArtifactFile::new(self.artifacts.join(name), None),
             hash: crate::lake_hash::Hasher::new(len),
         };
         if read(&mut output)?.is_none() {
@@ -1074,14 +932,17 @@ impl Staging {
         name: &str,
         cid: &str,
         batch: Option<(&covalence_kv_s3::S3Kv, &AtomicUsize)>,
-    ) -> Result<Option<tempfile::NamedTempFile>> {
+    ) -> Result<Option<Staged>> {
         let cid: Sha256 = cid
             .parse()
             .map_err(|_| invalid(format!("output {} names an invalid CID", self.key)))?;
         if let Some(bytes) = self.archives.get(name) {
             crate::lake_hash::check(name, bytes)?;
-            let mut pending = ArtifactFile::create(&self.artifacts).operation("stage artifact")?;
+            let mut pending = Mode::CreateReadOnly
+                .stage(&self.artifacts.join(name))
+                .operation("stage artifact")?;
             pending
+                .writer()
                 .write_all(bytes)
                 .operation("stage checked archive")?;
             return Ok(Some(pending));
@@ -1112,15 +973,7 @@ fn serve(
     let key = key(scope, package, input)?;
     let started = Instant::now();
     let kv = pool.store();
-    let response = if matches!(pool, Pool::Prefetch(_)) {
-        // Don't buffer an unbounded record per speculative worker. Never
-        // parse a prefix: a full range might still have bytes after it.
-        const LIMIT: u64 = 64 * 1024;
-        kv.get_range(key.as_bytes(), 0, LIMIT)
-            .map(|reply| reply.filter(|bytes| bytes.len() < LIMIT as usize))
-    } else {
-        kv.get(key.as_bytes())
-    };
+    let response = kv.get(key.as_bytes());
     crate::demand::lookup(started.elapsed());
     let Some(bytes) = response.map_err(store_error("read output"))? else {
         return Ok(false);
@@ -1131,11 +984,6 @@ fn serve(
         return Err(invalid(format!(
             "output {key} names other artifacts than it lists"
         )));
-    }
-    // Archive preflight can hold a whole module in memory. Leave those
-    // entries to the usual on-demand path, not the wider prefetch.
-    if matches!(pool, Pool::Prefetch(_)) && names.iter().any(|n| n.ends_with(".ltar")) {
-        return Ok(false);
     }
     let blobs = crate::pool::blobs(kv, scope)?;
     // Check archives before installing any of this entry's artifacts or its
@@ -1167,15 +1015,9 @@ fn serve(
         blobs,
         archives,
     });
-    let install = |name: &str, staged: Option<tempfile::NamedTempFile>| -> Result<bool> {
-        let Some(pending) = staged else {
-            return Ok(false);
-        };
-        if let Err(error) = pending.persist_noclobber(artifacts.join(name))
-            && error.error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(error.error).operation("place artifact");
-        }
+    let install = |staged: Option<Staged>| -> Result<bool> {
+        let Some(file) = staged else { return Ok(false) };
+        file.commit().operation("place artifact")?;
         Ok(true)
     };
 
@@ -1222,35 +1064,31 @@ fn serve(
                     break;
                 }
                 missing.next();
-                helpers.push((name, worker));
+                helpers.push(worker);
             }
             // Drain even after an error, but install only the verified
             // prefix in order. A failed spawn left its file for later.
             let mut result = staging
                 .stage(first, first_cid, Some((&socket.kv, &readers)))
-                .and_then(|file| install(first, file));
-            for (name, worker) in helpers {
+                .and_then(install);
+            for worker in helpers {
                 let staged = worker.recv();
                 if let Ok(true) = result {
                     result = match staged {
-                        Ok((_slot, file)) => file.and_then(|file| install(name, file)),
+                        Ok((_slot, file)) => file.and_then(install),
                         Err(_) => Err(Error::Worker),
                     };
                 }
             }
             result?
         } else {
-            install(first, staging.stage(first, first_cid, None)?)?
+            install(staging.stage(first, first_cid, None)?)?
         };
         if !complete {
             return Ok(false);
         }
     }
-    let placed = install_record(
-        path,
-        &encode(&entry.record)?,
-        matches!(pool, Pool::Prefetch(_)),
-    )?;
+    let placed = install_record(path, &encode(&entry.record)?, false)?;
     if placed {
         crate::demand::installed(entry.artifacts.len(), local);
     }
@@ -1285,24 +1123,19 @@ pub(crate) fn install_record(path: &Path, bytes: &[u8], speculative: bool) -> Re
         parent,
         "create Lake outputs folder",
         "stage Lake outputs",
-        || tempfile::NamedTempFile::new_in(parent),
+        || Mode::Private.stage(path),
     )?;
-    pending.write_all(bytes).operation("write Lake outputs")?;
+    pending
+        .writer()
+        .write_all(bytes)
+        .operation("write Lake outputs")?;
     installed(pending.as_file())?;
     if speculative {
-        if let Err(error) = pending.persist_noclobber(path) {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Ok(false);
-            }
-            return Err(error.error).operation("place prefetched Lake outputs");
-        }
+        pending.commit_new()
     } else {
-        pending
-            .persist(path)
-            .map_err(|error| error.error)
-            .operation("place Lake outputs")?;
+        pending.commit()
     }
-    Ok(true)
+    .operation("place Lake outputs")
 }
 
 /// Date a record this tool installs, from a seed or a lookup, before any
@@ -1358,41 +1191,22 @@ const WIDE: usize = 4 * READ_AHEAD;
 const EXTRA: usize = 32;
 const EXTRA_RANGE: u64 = 2 * 1024 * 1024;
 const MAX_HELPERS: usize = WIDE + EXTRA;
-static HELPERS: AtomicUsize = AtomicUsize::new(0);
-static EXTRA_HELPERS: AtomicUsize = AtomicUsize::new(0);
-
-struct ReaderSlot(&'static AtomicUsize);
-
-impl ReaderSlot {
-    fn try_acquire(used: &'static AtomicUsize, limit: usize) -> Option<Self> {
-        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < limit).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| Self(used))
-    }
-}
-
-impl Drop for ReaderSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
+static HELPERS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(WIDE));
+static EXTRA_HELPERS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(EXTRA));
 
 struct Socket {
     extra: OnceLock<Option<Arc<covalence_kv_s3::S3Kv>>>,
-    prefetch: Option<prefetch::Plan>,
-    index: IndexCache,
+    index: PublishedIndex,
     kv: Arc<covalence_kv_s3::S3Kv>,
     artifacts: PathBuf,
 }
 
 impl Socket {
-    fn helper(&self) -> Option<(ReaderSlot, Arc<covalence_kv_s3::S3Kv>)> {
-        if let Some(slot) = ReaderSlot::try_acquire(&HELPERS, WIDE) {
+    fn helper(&self) -> Option<(Permit<'static>, Arc<covalence_kv_s3::S3Kv>)> {
+        if let Some(slot) = HELPERS.try_acquire() {
             return Some((slot, self.kv.clone()));
         }
-        let slot = ReaderSlot::try_acquire(&EXTRA_HELPERS, EXTRA)?;
+        let slot = EXTRA_HELPERS.try_acquire()?;
         // Only resolve a second connection pool under contention. If it
         // cannot start, leave the file for the normal demand reader.
         let kv = self.extra.get_or_init(|| {
@@ -1412,14 +1226,13 @@ impl Socket {
 #[derive(Clone, Copy)]
 enum Pool<'a> {
     Local(&'a Arc<dyn Kv>),
-    Prefetch(&'a Arc<dyn Kv>),
     Socket(&'a Arc<Socket>),
 }
 
 impl Pool<'_> {
     fn store(self) -> Arc<dyn Kv> {
         match self {
-            Self::Local(kv) | Self::Prefetch(kv) => kv.clone(),
+            Self::Local(kv) => kv.clone(),
             Self::Socket(socket) => socket.kv.clone(),
         }
     }
@@ -1427,7 +1240,7 @@ impl Pool<'_> {
 
 impl Service {
     /// This process's service, started on first use.
-    fn get(project: &Project, scope: &str) -> Result<&'static Service> {
+    fn get(project: &Project) -> Result<&'static Service> {
         let mut service = SERVICE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1450,10 +1263,9 @@ impl Service {
             socket,
             requests: Arc::new(Socket {
                 extra: OnceLock::new(),
-                prefetch: prefetch::Plan::configured(scope),
                 kv,
                 artifacts,
-                index: IndexCache::default(),
+                index: PublishedIndex::default(),
             }),
             served: served_list(project),
             _folder: folder,
@@ -1518,7 +1330,7 @@ fn answer(pool: Pool<'_>, request: &Request, artifacts: &Path, served: &Path) ->
         }
         None => {
             let cache = match pool {
-                Pool::Local(_) | Pool::Prefetch(_) => None,
+                Pool::Local(_) => None,
                 Pool::Socket(socket) => Some(&socket.index),
             };
             crate::restore::serve(&pool.store(), request, artifacts, &mut stderr, cache)?
@@ -1539,6 +1351,7 @@ pub(crate) fn lookups(
     command: &mut std::process::Command,
     project: &Project,
     scope: &str,
+    index: Option<(&Path, &Arc<SessionIndex>)>,
 ) -> Result<()> {
     command
         .env(
@@ -1565,7 +1378,11 @@ pub(crate) fn lookups(
             }
         }
         None => {
-            command.env(SOCKET, &Service::get(project, scope)?.socket);
+            let service = Service::get(project)?;
+            if let Some((token, index)) = index {
+                service.requests.index.publish(scope, token, index);
+            }
+            command.env(SOCKET, &service.socket);
         }
     }
     command.env(
@@ -1645,12 +1462,6 @@ fn lookup(
         || path.file_name().and_then(|name| name.to_str()) != Some(file)
     {
         return Err(invalid("unsafe Lake outputs destination"));
-    }
-    if let Pool::Socket(socket) = pool
-        && let Some(plan) = &socket.prefetch
-        && plan.hit(&scope, package, input, &folder, artifacts, served)
-    {
-        return Ok(true);
     }
     if !serve(pool, &scope, package, input, path, artifacts)? {
         return Ok(false);
@@ -2358,6 +2169,14 @@ mod tests {
         ));
     }
 
+    fn staged_bytes(staged: &Staged) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut file = staged.as_file();
+        file.rewind().unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn download_tails_are_private_across_nested_reads_misses_and_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -2370,7 +2189,7 @@ mod tests {
                 Ok(Some(6))
             })?
             .unwrap();
-            assert_eq!(fs::read(nested.path()).unwrap(), b"nested");
+            assert_eq!(staged_bytes(&nested), b"nested");
             out.write_all(&bytes[6..8]).unwrap();
             out.write_all(&bytes[8..11]).unwrap();
             out.flush().unwrap();
@@ -2380,7 +2199,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(fs::read(staged.path()).unwrap(), bytes);
+        assert_eq!(staged_bytes(&staged), bytes);
         drop(staged);
 
         // Reuse the allocation but not its previous limit or any bytes,
@@ -2411,8 +2230,8 @@ mod tests {
     fn socket_scratch_checks_prefix_and_tail_even_when_full_or_spilled() {
         let dir = tempfile::tempdir().unwrap();
         // Concurrent eager installs can occupy all the process-wide slots.
-        let pool = buffers();
-        let start = || ArtifactFile::new(dir.path(), Some(&pool));
+        let pool = Buffers::new(SCRATCH_SLOTS);
+        let start = || ArtifactFile::new(dir.path().join("staged"), Some(&pool));
         let bytes = vec![17; SCRATCH_BYTES + 13];
         let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
         let len = bytes.len() as u64;
@@ -2423,7 +2242,7 @@ mod tests {
             staged.write_all(&bytes[16_385..split]).unwrap();
             assert_eq!(staged.file.is_some(), split > SCRATCH_BYTES);
             let checked = staged.finish(&name, len, &bytes[split..]).unwrap();
-            assert_eq!(fs::read(checked.path()).unwrap(), bytes);
+            assert_eq!(staged_bytes(&checked), bytes);
 
             let mut staged = start();
             staged.write_all(&bytes[..split]).unwrap();
@@ -2445,7 +2264,7 @@ mod tests {
         let checked = staged
             .finish(&large, multiple.len() as u64, &multiple[split..])
             .unwrap();
-        assert_eq!(fs::read(checked.path()).unwrap(), multiple);
+        assert_eq!(staged_bytes(&checked), multiple);
         drop(checked);
 
         // Even if every buffer is tied up, another reader makes progress.
@@ -2457,12 +2276,11 @@ mod tests {
         }
         let spilled = readers.into_iter().find(|r| r.file.is_some()).unwrap();
         let file = spilled.finish(&name, len, &bytes[16_385..]).unwrap();
-        assert_eq!(fs::read(file.path()).unwrap(), bytes);
+        assert_eq!(staged_bytes(&file), bytes);
         drop(file);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-        let idle = pool.lock().unwrap();
-        assert_eq!(idle.len(), SCRATCH_SLOTS);
-        assert!(idle.iter().all(Vec::is_empty));
+        let slots: Vec<_> = std::iter::from_fn(|| pool.try_acquire()).collect();
+        assert_eq!(slots.len(), SCRATCH_SLOTS);
     }
 
     #[test]
@@ -2481,7 +2299,7 @@ mod tests {
             |name: &str| stage.stage(name, &cid.to_string(), Some((&kv, &AtomicUsize::new(1))));
         let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
         let file = read(&name).unwrap().unwrap();
-        assert_eq!(fs::read(file.path()).unwrap(), bytes);
+        assert_eq!(staged_bytes(&file), bytes);
         drop(file);
 
         *bytes.last_mut().unwrap() ^= 1;
@@ -2562,7 +2380,7 @@ mod tests {
             assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 0);
             let pending = stage.stage(&name, &cid, None).unwrap().unwrap();
             assert!(!path.exists());
-            pending.persist_noclobber(&path).unwrap();
+            assert!(pending.commit().unwrap());
             assert!(path.metadata().unwrap().permissions().readonly());
             assert_eq!(fs::read(&path).unwrap(), bytes);
             fs::remove_file(&path).unwrap();
@@ -2592,7 +2410,8 @@ mod tests {
         let artifacts = fresh.path().join("artifacts");
         fs::create_dir_all(&artifacts).unwrap();
         let output = fresh.path().join("outputs/demo/output.json");
-        for source in [Pool::Local(&pool), Pool::Prefetch(&pool)] {
+        {
+            let source = Pool::Local(&pool);
             let error = serve(source, SCOPE, "demo", input, &output, &artifacts).unwrap_err();
             assert!(error.to_string().contains("failed its hash check"));
             assert!(!output.exists());
@@ -2657,15 +2476,21 @@ mod tests {
 
     #[test]
     fn small_streams_share_upload_capacity_without_using_a_large_slot() {
-        let slots = LargeTransfers::default();
+        let slots = TransferBudget::uploads();
         let commit = slots.acquire();
-        assert!(slots.for_stream(SHARED_UPLOAD_BYTES).is_none());
-        let stream = slots.for_stream(SHARED_UPLOAD_BYTES + 1).unwrap();
-        assert_eq!(*slots.busy.lock().unwrap(), 2);
+        assert!(
+            slots
+                .for_stream(crate::blobs::SHARED_UPLOAD_BYTES)
+                .is_none()
+        );
+        let stream = slots
+            .for_stream(crate::blobs::SHARED_UPLOAD_BYTES + 1)
+            .unwrap();
+        assert_eq!(LARGE_TRANSFERS - slots.available(), 2);
         drop(stream);
-        assert_eq!(*slots.busy.lock().unwrap(), 1);
+        assert_eq!(LARGE_TRANSFERS - slots.available(), 1);
         drop(commit);
-        assert_eq!(*slots.busy.lock().unwrap(), 0);
+        assert_eq!(LARGE_TRANSFERS - slots.available(), 0);
     }
 
     #[test]
@@ -2739,14 +2564,14 @@ mod tests {
 
     #[test]
     fn streamed_constituents_are_rewound_for_upload_and_rechecked_to_eof_on_retry() {
-        let limit = SHARED_UPLOAD_BYTES as usize;
+        let limit = crate::blobs::SHARED_UPLOAD_BYTES as usize;
         check_streamed_constituent(None, limit + 1);
-        let slots = LargeTransfers::default();
+        let slots = TransferBudget::uploads();
         check_streamed_constituent(Some(&slots), limit);
         check_streamed_constituent(Some(&slots), limit + 1);
     }
 
-    fn check_streamed_constituent(large: Option<&LargeTransfers>, len: usize) {
+    fn check_streamed_constituent(large: Option<&TransferBudget>, len: usize) {
         let cache = tempfile::tempdir().unwrap();
         let artifacts = cache.path().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
@@ -2999,8 +2824,7 @@ mod tests {
         let record = serde_json::json!({"data": names, "log": ["keep diagnostics"]});
         let socket = Arc::new(Socket {
             extra: OnceLock::from(Some(small)),
-            prefetch: None,
-            index: IndexCache::default(),
+            index: PublishedIndex::default(),
             kv: kv.clone(),
             artifacts: artifacts.path().into(),
         });
@@ -3032,9 +2856,14 @@ mod tests {
             .into_iter()
             .filter_map(|attempt| attempt.join().unwrap())
             .collect();
+        let available = |pool: &Semaphore| {
+            std::iter::from_fn(|| pool.try_acquire())
+                .collect::<Vec<_>>()
+                .len()
+        };
         assert_eq!(busy.len(), MAX_HELPERS);
-        assert_eq!(HELPERS.load(Ordering::Relaxed), WIDE);
-        assert_eq!(EXTRA_HELPERS.load(Ordering::Relaxed), EXTRA);
+        assert_eq!(available(&HELPERS), 0);
+        assert_eq!(available(&EXTRA_HELPERS), 0);
         let requests = vec![socket.clone(); MAX_HELPERS];
         // No spare slot: an early miss must still read no second file.
         assert!(!take(expired).unwrap());
@@ -3050,10 +2879,10 @@ mod tests {
         assert!(socket.helper().is_some());
         drop(requests);
         drop(busy);
-        assert_eq!(EXTRA_HELPERS.load(Ordering::Relaxed), 0);
+        assert_eq!(available(&EXTRA_HELPERS), EXTRA);
         assert!(!read().unwrap());
         assert_eq!(reads(), 2 + 3 + 2 + READ_AHEAD);
-        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
+        assert_eq!(available(&HELPERS), WIDE);
         assert!(!output.exists());
         assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 0);
         // Valid CID, wrong Lake filename on the helper. Only the verified
@@ -3068,7 +2897,7 @@ mod tests {
                 small_reads() - before,
                 if held == WIDE { READ_AHEAD } else { 0 }
             );
-            assert_eq!(EXTRA_HELPERS.load(Ordering::Relaxed), 0);
+            assert_eq!(available(&EXTRA_HELPERS), EXTRA);
             drop(wide);
             assert!(!output.exists());
             assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 1);
@@ -3077,7 +2906,7 @@ mod tests {
                 fs::read(&first).unwrap(),
                 fs::read(dir.path().join(&names[0])).unwrap()
             );
-            assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
+            assert_eq!(available(&HELPERS), WIDE);
             if held == WIDE {
                 fs::remove_file(first).unwrap();
             }
@@ -3101,7 +2930,7 @@ mod tests {
         let before = reads();
         assert!(take(files).unwrap());
         assert_eq!(reads() - before, 1 + names.len() - 5);
-        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
+        assert_eq!(available(&HELPERS), WIDE);
         assert_eq!(fs::read(&output).unwrap(), encode(&record).unwrap());
         assert_eq!(server.conditional_writes.lock().unwrap().len(), names.len());
         server

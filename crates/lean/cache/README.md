@@ -179,10 +179,7 @@ runs.
   this publisher's winning, plus the upstream snapshot Lake fetched for a
   pinned commit, for the artifacts on disk. A pin's map can still lack
   modules no publisher built.
-  `--head-workers N` limits concurrent S3 HEAD requests for the map's
-  artifacts (1–256, default 64). Each worker uses one thread. This does not
-  change uploads or local directory checks. It cannot be combined with
-  `--outputs-only`.
+  The bucket checks up to 64 map artifacts at once.
 - `put` then records the targets `build` checked under `lake/src/`, in the
   record `{"tree": <link>, "targets": [...]}` behind the pointer
   `lake/src/rev/<owner>/<repo>/<commit>`. A commit `hiloop prove publish`
@@ -423,8 +420,7 @@ keeps the root object alongside revision map nodes.
   target build, it fills missing records from the snapshot. Without targets,
   `get` tries all snapshot records for workspace packages only when no
   searched revision has a map. A build placed without Lake needs no prefill.
-  Snapshot downloads use the same bounded bucket reads as [report
-  prefetch](#reading-ahead-without-a-seed).
+  Snapshot downloads use up to 128 readers with one 2 MiB range each.
 - `get` checks the canonical JSON against the verified root bytes without
   building a second encoded copy. It validates the scope, workspace and
   references across all packages, even for a narrow target. It checks the
@@ -486,34 +482,6 @@ per attempted pack. Packs can expire independently. They trade extra storage
 and publication work for fewer reads; changing the batch can change which
 files share a pack. The JSON report still counts files, not requests.
 
-### Reading ahead without a seed
-
-For a broad restore from a bucket, you can supply a local copy of a successful
-`put`'s `outputs.json`, including one from `put --outputs-only`:
-
-```sh
-COVALENCE_LAKE_PREFETCH_OUTPUTS=/cache/outputs.json \
-  cov-lake-cache get --repository example/proofs -- MyLibrary
-```
-
-The report suggests input hashes, not output data. The first lookup matching
-a complete row for this platform and toolchain starts one batch for that
-package. Matching lookups wait for the batch. For each missing record the
-service reads the pool's own entry, checks and installs its missing files as
-for a normal lookup, then installs the record only if still absent. Lake
-still checks the build. Unlisted inputs, archives, records of 64 KiB or more
-and unsuccessful prefetches use normal lookups. Invalid reports and reports
-over 32 MiB are ignored. No report is copied between hosts automatically.
-
-Use this only when you expect to need most outputs in the package. The batch
-can transfer files the targets never use. It uses up to 128 workers, each
-reading one file at a time in 2 MiB ranges, without per-file helpers. This
-limits simultaneous artifact range payloads in the batch to 256 MiB, not
-total process memory. Normal demand can run alongside it. Prefetched records
-count toward both the by-input total and the socket demand statistics, even
-if Lake never asks for them. The option also applies to `build` with the
-bundled overlay. Stock Lake and offline pools do not use it.
-
 ## Local pool
 
 `LAKE_CI_POOL_DIR` names a directory to use as the pool instead of a bucket,
@@ -537,7 +505,7 @@ as it does a bucket, with the same checks:
   input asked for.
 - Each write creates a file whole or not at all, and never replaces an output
   or an artifact, so several `put`s may fill one directory at once. A killed
-  `put` can leave a file named `.tmp` and six random characters beside the
+  `put` can leave a file named `.covalence-` and six random characters beside the
   key it was writing; nothing reads it.
 - As with a bucket, the checks say what the bytes are, not which build made
   them. Use only directories whose writers you trust.

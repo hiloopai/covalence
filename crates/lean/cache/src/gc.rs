@@ -185,127 +185,39 @@ fn local_hashes(directory: &Path, limit: usize) -> Option<HashSet<u64>> {
     {
         return None;
     }
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(HashSet::new()),
-        Err(_) => return None,
-    };
-    let mut hashes = HashSet::new();
-    for (i, entry) in entries.enumerate() {
-        if i == limit {
-            return None;
-        }
-        let name = entry.ok()?.file_name();
-        if !name.is_ascii() {
-            return None;
-        }
-        // Accept uppercase hex as well for case-insensitive volumes.
-        if let Some(prefix) = name.to_str()?.get(..16)
-            && let Ok(hash) = u64::from_str_radix(prefix, 16)
-        {
-            hashes.insert(hash);
-        }
-    }
-    Some(hashes)
+    crate::names::local_hashes(directory, limit)
 }
 
-/// Lake maps and snapshots share a handful of suffixes across many files.
-/// The full suffix (including an empty one) and the 16 lowercase hex digits
-/// together identify the file. Only validated names reach this index.
-#[derive(Default)]
-struct ArtifactNames {
-    groups: BTreeMap<Box<str>, HashSet<u64>>,
-    other: HashSet<Box<str>>,
-}
-
+type ArtifactNames = crate::names::SuffixMap<()>;
 impl ArtifactNames {
-    fn key(name: &str) -> (u64, &str) {
-        let (hash, suffix) = name.split_at(16);
-        (mapping::hash_value(hash), suffix)
+    fn add(&mut self, name: &str) -> bool {
+        self.insert(name, ()).is_none()
     }
-
-    fn insert(&mut self, name: &str) -> bool {
-        let (hash, suffix) = Self::key(name);
-        // A valid mapping can have a different extension for every file.
-        // Bound the number of sets; a suffix always keeps its group.
-        if let Some(group) = self.groups.get_mut(suffix) {
-            group.insert(hash)
-        } else if self.groups.len() < 32 {
-            self.groups.insert(suffix.into(), HashSet::from([hash]));
-            true
-        } else {
-            self.other.insert(name.into())
-        }
-    }
-
     fn contains(&self, name: &str) -> bool {
-        let (hash, suffix) = Self::key(name);
-        match self.groups.get(suffix) {
-            Some(group) => group.contains(&hash),
-            None => self.other.contains(name),
-        }
+        self.get(name).is_some()
     }
-
-    fn remove(&mut self, name: &str) {
-        let (hash, suffix) = Self::key(name);
-        if let Some(group) = self.groups.get_mut(suffix) {
-            group.remove(&hash);
-        } else {
-            self.other.remove(name);
-        }
-    }
-
     fn is_empty(&self) -> bool {
-        self.other.is_empty() && self.groups.values().all(HashSet::is_empty)
+        self.len() == 0
     }
 
-    fn len(&self) -> usize {
-        self.groups.values().map(HashSet::len).sum::<usize>() + self.other.len()
-    }
-
-    // Never filter a path longer than the search probe: its lookup may
-    // fail even if absent. A prefix hit still needs an exact lookup.
+    // A longer path may fail lookup even when absent.
     fn retain_local(&mut self, local: &HashSet<u64>) {
-        for (suffix, group) in &mut self.groups {
-            if 16 + suffix.len() <= PROBE.len() {
-                group.retain(|hash| local.contains(hash));
-            }
-        }
-        self.other
-            .retain(|name| name.len() > PROBE.len() || local.contains(&Self::key(name).0));
+        self.retain(|key| 16 + key.suffix.len() > PROBE.len() || local.contains(&key.hash));
     }
 
-    // Fixed-width lowercase hex sorts in numeric order. Break ties by the
-    // complete suffix, including names beyond the group limit. Release each
-    // hash table as we copy its keys into the sort buffer.
     fn remove_files(mut self, filter: ArtifactFilter) -> Result<(usize, u64)> {
-        // After excluding surviving records, the final count can justify
-        // a larger listing before allocating the sort buffer.
         let mut path = filter.finish(&mut self);
-        let mut names = Vec::with_capacity(self.len());
-        for (suffix, group) in &mut self.groups {
-            names.extend(
-                std::mem::take(group)
-                    .into_iter()
-                    .map(|hash| (hash, suffix.as_ref())),
-            );
-        }
-        names.extend(self.other.iter().map(|name| Self::key(name)));
-        names.sort_unstable();
-
-        // Stop at the first unlink error in the original filename order.
+        // Stop at the first unlink error in filename order.
         let (mut artifacts, mut bytes) = (0, 0);
-        let mut name = String::new();
-        for (hash, suffix) in names {
-            name.clear();
-            write!(name, "{hash:016x}{suffix}").expect("write to String");
-            path.push(&name);
+        self.visit(|name, ()| {
+            path.push(name);
             if let Some(size) = remove(&path)? {
                 artifacts += 1;
                 bytes += size;
             }
             path.pop();
-        }
+            Ok(())
+        })?;
         Ok((artifacts, bytes))
     }
 }
@@ -345,12 +257,12 @@ impl ArtifactFilter {
     fn absent(&self, name: &str) -> bool {
         name.len() <= PROBE.len()
             && self.local.as_ref().is_some_and(|local| {
-                local.is_empty() || !local.contains(&ArtifactNames::key(name).0)
+                local.is_empty() || !local.contains(&crate::names::LakeName::split(name).hash)
             })
     }
 
     fn insert(&mut self, names: &mut ArtifactNames, name: &str) {
-        if !names.insert(name) || self.local.is_some() {
+        if !names.add(name) || self.local.is_some() {
             return;
         }
         self.indexed += 1;
@@ -664,11 +576,7 @@ fn exclude_live(outputs: &Path, candidates: &mut ArtifactNames) -> Result<()> {
             .map(str::len)
             .sum();
         let (first, second) = records.split_at(middle);
-        for result in
-            crate::storage::parallel_with(2, &[first, second], |_, run| Ok(check(&package, run)))?
-        {
-            result?;
-        }
+        crate::storage::parallel_ordered(2, [first, second], |run| check(&package, run))?;
     }
     Ok(())
 }
@@ -1119,13 +1027,13 @@ mod tests {
     fn protection_keeps_exact_names_across_many_suffixes() {
         let mut protected = ArtifactNames::default();
         for i in 0..80 {
-            protected.insert(&format!("ffffffffffffffff.ext{i}"));
+            protected.add(&format!("ffffffffffffffff.ext{i}"));
         }
         for i in 0..80 {
             let name = format!("0000000000000000.ext{i}");
             assert!(protected.contains(&format!("ffffffffffffffff.ext{i}")));
             assert!(!protected.contains(&name));
-            protected.insert(&name);
+            protected.add(&name);
             assert!(protected.contains(&name));
             assert!(!protected.contains(&format!("0000000000000000.Ext{i}")));
         }
@@ -1249,7 +1157,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut names = ArtifactNames::default();
         for i in 0..5 * LOCAL_LIMIT {
-            names.insert(&format!("{i:016x}.ir"));
+            names.add(&format!("{i:016x}.ir"));
         }
         for i in 0..LOCAL_LIMIT {
             fs::write(dir.join(format!("{i:016x}.other")), []).unwrap();
@@ -1257,7 +1165,7 @@ mod tests {
         // The initial listing would overflow, but the candidate budget
         // covers this directory. Exercise both sides of the suffix cap.
         for i in 0..40 {
-            names.insert(&format!("0000000000000001.ext{i}"));
+            names.add(&format!("0000000000000001.ext{i}"));
         }
         let first = dir.join("0000000000000000.ir");
         let overflow = dir.join("0000000000000001.ext39");
@@ -1286,13 +1194,13 @@ mod tests {
             let cache = Cache::new();
             let mut names = ArtifactNames::default();
             for i in 0..5 * LOCAL_LIMIT {
-                names.insert(&format!("{i:016x}.ir"));
+                names.add(&format!("{i:016x}.ir"));
             }
             for i in 0..extensions {
-                names.insert(&format!("0000000000000000.ext{i}"));
+                names.add(&format!("0000000000000000.ext{i}"));
             }
             let long = format!("ffffffffffffffff.{}", "x".repeat(256));
-            names.insert(&long);
+            names.add(&long);
             let dir = cache.path.join("artifacts");
             fs::create_dir_all(&dir).unwrap();
             let error = names
@@ -1548,7 +1456,7 @@ mod tests {
         }
         let mut candidates = ArtifactNames::default();
         for i in 0..1024 {
-            candidates.insert(&format!("{i:016x}.ir"));
+            candidates.add(&format!("{i:016x}.ir"));
         }
         exclude_live(&outputs, &mut candidates).unwrap();
         assert!(candidates.is_empty());
@@ -1575,7 +1483,7 @@ mod tests {
             let name = format!("{i:016x}.ir");
             let path = package.join(format!("trace {i}\nα.{}", "x".repeat(i % 17)));
             fs::write(path, format!(r#"{{"data":"{name}"}}"#)).unwrap();
-            candidates.insert(&name);
+            candidates.add(&name);
         }
         exclude_live(&outputs, &mut candidates).unwrap();
         assert!(candidates.is_empty());

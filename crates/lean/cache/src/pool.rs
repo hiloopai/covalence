@@ -18,7 +18,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -30,13 +30,14 @@ use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Cid, Claim, Fact, Format, Packed32, Sha256, storage};
 use covalence_lib_dasl::Value;
+use covalence_lib_data::Semaphore;
 use covalence_lib_data::{Bytes, BytesMut};
 
 use crate::{
     blobs::Blobs,
-    error::{Error, IoResult, Result, invalid},
+    error::{Error, IoResult, Result, cas_error, invalid},
     mapping,
-    storage::{ARCHIVE_WORKERS, POOL_DIR, WORKERS, parallel, parallel_fold, parallel_with},
+    storage::{ARCHIVE_WORKERS, Lanes, WORKERS, parallel, parallel_fold, parallel_with},
 };
 
 /// The version of this layout, mixed into every toolchain scope.
@@ -93,13 +94,6 @@ fn cid_error(operation: &'static str) -> impl FnOnce(covalence_lib_cid::Error) -
 
 fn map_error(operation: &'static str) -> impl FnOnce(covalence_cas_prolly::Error) -> Error {
     move |source| Error::Map {
-        operation: operation.into(),
-        source,
-    }
-}
-
-fn cas_error(operation: &'static str) -> impl FnOnce(covalence_cas_trait::Error) -> Error {
-    move |source| Error::Cas {
         operation: operation.into(),
         source,
     }
@@ -171,90 +165,44 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
     build_with(cas, entries, Entry::to_value)
 }
 
-/// A retained Git pin row. Links are sorted and unique by full name; the
-/// merge replaces whole rows and never needs a per-row search tree.
-#[derive(Debug)]
-pub(crate) struct PinEntry {
-    row: mapping::Row,
-    cids: Box<[Sha256]>,
-}
-
-impl PinEntry {
-    /// Resolve a checked mapping in file order, skipping incomplete rows.
-    pub(crate) fn resolve(
-        row: mapping::Row,
-        cid: impl FnMut(&str) -> Option<Sha256>,
-    ) -> Option<Self> {
-        let cids = row.files().map(cid).collect::<Option<_>>()?;
-        Some(Self { row, cids })
-    }
-
-    /// Number of checked links, including distinct suffixes of one hash.
-    pub(crate) fn link_count(&self) -> usize {
-        self.cids.len()
-    }
-
-    /// The checked names and corresponding CIDs in full name order.
-    pub(crate) fn links(&self) -> impl Iterator<Item = (&str, &Sha256)> {
-        self.row.files().zip(&self.cids)
-    }
-
-    pub(crate) fn into_entry(self) -> Entry {
-        let artifacts = self
-            .links()
-            .map(|(name, cid)| (name.to_owned(), *cid))
-            .collect();
-        Entry {
-            output: self.row.output().to_owned(),
+/// Pins and installs both retain checked links in full name order.
+impl InstallEntry {
+    pub(crate) fn resolve(row: mapping::Row, cid: impl Fn(&str) -> Option<Sha256>) -> Option<Self> {
+        let artifacts = row
+            .files()
+            .map(|name| Some((name.to_owned(), cid(name)?)))
+            .collect::<Option<_>>()?;
+        Some(Self {
+            output: row.into_output(),
             artifacts,
-        }
-    }
-}
-
-impl PartialEq for PinEntry {
-    fn eq(&self, other: &Self) -> bool {
-        // Compare names, not their inline/owned representation.
-        self.row.output() == other.row.output()
-            && self.cids == other.cids
-            && self.row.files().eq(other.row.files())
-    }
-}
-
-/// Read the entire checked parent without retaining decoded leaves.
-pub(crate) fn pin_entries(map: &LexiconTree) -> Result<BTreeMap<String, PinEntry>> {
-    read_rows(map.scan())?
-        .map(|row| {
-            let (input, value) = row?;
-            let (output, links) = Entry::decode(value)?;
-            let (names, cids): (Vec<_>, Vec<_>) = links.collect::<Result<_>>()?;
-            Ok((
-                input,
-                PinEntry {
-                    row: mapping::Row::with_files(output, names),
-                    cids: cids.into_boxed_slice(),
-                },
-            ))
         })
-        .collect()
+    }
+
+    fn to_value(&self) -> Value {
+        Entry::value(
+            &self.output,
+            self.artifacts
+                .iter()
+                .map(|(name, cid)| (name.as_str(), *cid)),
+        )
+    }
 }
 
-/// Store the merged Git pin using the same encoding as ordinary entries.
+pub(crate) fn pin_entries(map: &LexiconTree) -> Result<BTreeMap<String, InstallEntry>> {
+    read_entries(map.scan(), InstallEntry::from_value)?.collect()
+}
+
 pub(crate) fn build_pin(
     cas: Arc<dyn Cas>,
-    rows: &BTreeMap<String, PinEntry>,
+    rows: &BTreeMap<String, InstallEntry>,
 ) -> Result<LexiconTree> {
-    build_with(cas, rows, |entry| {
-        Entry::value(
-            entry.row.output(),
-            entry.links().map(|(name, cid)| (name, *cid)),
-        )
-    })
+    build_with(cas, rows, InstallEntry::to_value)
 }
 
 /// Rewrite only paths affected by this checked, sorted pin contribution.
 pub(crate) fn update_pin(
     parent: &LexiconTree,
-    changes: BTreeMap<String, Entry>,
+    changes: BTreeMap<String, InstallEntry>,
 ) -> Result<LexiconTree> {
     let edits = changes.into_iter().map(|(input, entry)| {
         covalence_cas_prolly::Edit::Insert(
@@ -364,16 +312,19 @@ fn checked_outputs(
 }
 
 /// Decode each input, descriptor and artifact link from a revision walk.
-pub(crate) fn read_entries(rows: Rows) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
-    Ok(read_rows(rows)?.map(|row| {
+pub(crate) fn read_entries<T>(
+    rows: Rows,
+    decode: fn(Value) -> Result<T>,
+) -> Result<impl Iterator<Item = Result<(String, T)>>> {
+    Ok(read_rows(rows)?.map(move |row| {
         let (input, value) = row?;
-        Ok((input, Entry::from_value(value)?))
+        Ok((input, decode(value)?))
     }))
 }
 
 /// Every entry of a revision map.
 pub fn entries(map: &LexiconTree) -> Result<BTreeMap<String, Entry>> {
-    read_entries(map.range(..))?.collect()
+    read_entries(map.range(..), Entry::from_value)?.collect()
 }
 
 /// What turns a host holding one revision map into one holding another.
@@ -430,12 +381,7 @@ impl<T> Changes<T> {
             })?
         } else {
             // With no base, the transfer itself keeps the entire target.
-            changed = read_rows(to.scan())?
-                .map(|row| {
-                    let (key, value) = row?;
-                    Ok((key, decode(value)?))
-                })
-                .collect::<Result<_>>()?;
+            changed = read_entries(to.scan(), decode)?.collect::<Result<_>>()?;
             HashSet::new()
         };
         Ok(Self {
@@ -470,15 +416,11 @@ pub(crate) struct InstallEntry {
 }
 
 impl InstallEntry {
-    fn from_value(value: Value) -> Result<Self> {
+    pub(crate) fn from_value(value: Value) -> Result<Self> {
         let (output, links) = Entry::decode(value)?;
-        let mut artifacts = Vec::with_capacity(links.len());
-        for link in links {
-            artifacts.push(link?);
-        }
         Ok(Self {
             output,
-            artifacts: artifacts.into_boxed_slice(),
+            artifacts: links.collect::<Result<_>>()?,
         })
     }
 }
@@ -495,49 +437,11 @@ pub(crate) fn install_plan(
         .values()
         .flat_map(|entry| &entry.artifacts)
         .filter(|(_, cid)| !changes.replaced.contains(cid));
-    // A small set of borrowed names is cheaper than grouping and sorting.
-    // For large installs keep only the decoded hashes per suffix, as in
-    // seeded_plan. The changed entries already own every suffix we need.
-    let count = if changes.entries.len() < 1024 {
-        links.map(|(name, _)| name).collect::<HashSet<_>>().len()
-    } else {
-        let mut names = BTreeMap::<&str, NameHashes>::new();
-        for (name, _) in links {
-            let (hash, suffix) = name.split_at(16);
-            names.entry(suffix).or_default().insert(hash);
-        }
-        names.values_mut().map(NameHashes::compact).sum()
-    };
-    Ok((changes.entries, count))
-}
-
-// A map can contain a million links. Keep just the eight bytes of each
-// validated hash per suffix, rather than a hash table of hex strings.
-// Only equality matters here, not the order of the decoded numbers.
-#[derive(Default)]
-struct NameHashes(Vec<u64>);
-
-impl NameHashes {
-    fn insert(&mut self, hash: &str) {
-        // Bound scratch for repeated links. After compaction leave room
-        // for at least as many new hashes as survived, so a nearly full
-        // buffer won't need sorting again on the next insertion.
-        if self.0.len() == self.0.capacity() && self.0.len() >= 1024 {
-            let distinct = self.compact();
-            self.0.reserve(distinct);
-        }
-        let mut bytes = [0; 8];
-        data_encoding::HEXLOWER
-            .decode_mut(hash.as_bytes(), &mut bytes)
-            .expect("validated Lake hash");
-        self.0.push(u64::from_ne_bytes(bytes));
+    let mut names = crate::names::SuffixMap::default();
+    for (name, _) in links {
+        names.insert(name, ());
     }
-
-    fn compact(&mut self) -> usize {
-        self.0.sort_unstable();
-        self.0.dedup();
-        self.0.len()
-    }
+    Ok((changes.entries, names.len()))
 }
 
 /// Plan a full install when the seed already placed some outputs. Visit
@@ -552,47 +456,19 @@ pub(crate) fn seeded_plan(
     let mut changed = 0;
     // Count distinct full names, not just the hashes used for downloads.
     // Group by suffix so we don't keep one String allocation per artifact.
-    let mut names = BTreeMap::<String, NameHashes>::new();
-    let mut seeds = seeded.range::<String, _>(..).peekable();
-    for row in read_rows(to.scan())? {
-        let (input, value) = row?;
-        let (output, links) = Entry::decode(value)?;
-        // Both scans are in key order. Walk matching runs together, but
-        // seek past extra seed keys rather than scanning a large gap.
-        if seeds.peek().is_some_and(|&key| key < &input) {
-            seeds = seeded.range::<String, _>(&input..).peekable();
+    let mut names = crate::names::SuffixMap::default();
+    for row in read_entries(to.scan(), InstallEntry::from_value)? {
+        let (input, entry) = row?;
+        for (name, cid) in &entry.artifacts {
+            on_link(name, *cid);
+            names.insert(name, ());
         }
-        let covered = seeds.next_if(|&key| key == &input).is_some();
-        let mut artifacts = Vec::with_capacity(if covered { 0 } else { links.len() });
-        for link in links {
-            let (name, cid) = link?;
-            on_link(&name, cid);
-            let (hash, suffix) = name.split_at(16);
-            let hashes = match names.get_mut(suffix) {
-                Some(hashes) => hashes,
-                None => names.entry(suffix.to_owned()).or_default(),
-            };
-            hashes.insert(hash);
-            if !covered {
-                artifacts.push((name, cid));
-            }
-        }
-        if !covered {
-            entries.insert(
-                input,
-                InstallEntry {
-                    output,
-                    artifacts: artifacts.into_boxed_slice(),
-                },
-            );
+        if !seeded.contains(&input) {
+            entries.insert(input, entry);
         }
         changed += 1;
     }
-    Ok((
-        entries,
-        changed,
-        names.values_mut().map(NameHashes::compact).sum(),
-    ))
+    Ok((entries, changed, names.len()))
 }
 
 /// The part of a transfer needed to publish a revision.
@@ -652,33 +528,30 @@ pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Resul
 /// walk. Each tree level is one parallel round of requests. Artifacts, which
 /// are raw links, are not copied.
 pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usize> {
-    let directory = std::env::var_os(POOL_DIR).is_some_and(|dir| !dir.is_empty());
+    let directory = crate::storage::pool_directory().is_some();
     let mut slow = false;
     let levels = node_levels(root, |frontier| {
         // Sample only HEADs, not SQLite reads or node validation. As with
         // artifact uploads, require 90% slow probes before widening.
-        let fast = AtomicUsize::new(0);
+        let lanes = Lanes::default();
         let present = |cid: &Cid| {
-            let start = Instant::now();
-            let found = to.has(cid).map_err(cas_error("inspect map node"))?;
-            if start.elapsed() < Duration::from_millis(4) {
-                fast.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(found)
+            lanes
+                .measure(|| to.has(cid))
+                .map_err(cas_error("inspect map node"))
         };
         // A wide frontier may have only a few misses. Leave the first
         // 8 MiB uncompressed to avoid setting up codecs on small deltas.
         // Shared buffers (e.g. from an in-memory CAS) already live in the
         // source; packing them would only add a second copy.
-        let staging = Staging::default();
+        let staging = Semaphore::new(4);
         let retained = AtomicUsize::new(0);
-        let read = |i, cid: &Cid| {
+        let read = |_, cid: &Cid| {
             let node = read_node(from, cid)?;
             let bytes = node.fact.bytes();
             let pack = frontier.len() >= PACK_LEVEL
                 && bytes.is_unique()
                 && retained.fetch_add(bytes.len(), Ordering::Relaxed) >= 8 * 1024 * 1024;
-            staging.stage(node, i, pack)
+            stage(&staging, node, pack)
         };
         let nodes = if slow && frontier.len() > WORKERS {
             // Only widen the network probes. Keep the ordinary limit on
@@ -701,7 +574,7 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
             .flatten()
             .collect()
         };
-        slow = !directory && fast.into_inner() <= frontier.len() / 10;
+        slow = !directory && lanes.wide(frontier.len());
         Ok(nodes)
     })?;
     let mut copied = 0;
@@ -736,22 +609,14 @@ const NODE_BATCH: usize = 32;
 const PACK_LEVEL: usize = 8 * NODE_BATCH;
 
 // Bound compression scratch independently of the number of requests.
-#[derive(Default)]
-struct Staging([Mutex<Packer>; 4]);
-
-impl Staging {
-    fn stage(&self, node: MapNode, i: usize, pack: bool) -> Result<MapNode<Payload>> {
-        let MapNode { fact, children } = node;
-        let fact = if pack && (4096..=512 * 1024).contains(&fact.bytes().len()) {
-            self.0[i % self.0.len()]
-                .lock()
-                .map_err(|_| Error::Worker)?
-                .pack(fact)?
-        } else {
-            Payload::Resident(fact)
-        };
-        Ok(MapNode { fact, children })
-    }
+fn stage(pool: &Semaphore<Packer>, node: MapNode, pack: bool) -> Result<MapNode<Payload>> {
+    let MapNode { fact, children } = node;
+    let fact = if pack && (4096..=512 * 1024).contains(&fact.bytes().len()) {
+        pool.acquire().value.pack(fact)?
+    } else {
+        Payload::Resident(fact)
+    };
+    Ok(MapNode { fact, children })
 }
 
 #[derive(Default)]
@@ -893,17 +758,17 @@ fn commit_level(local: &dyn Cas, level: &[Payload]) -> Result<()> {
 /// and schedule remote reads only for misses. Unlike a bucket, SQLite has
 /// one writer, so commit siblings together rather than racing to write them.
 pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) -> Result<usize> {
-    let directory = std::env::var_os(POOL_DIR).is_some_and(|dir| !dir.is_empty());
+    let directory = crate::storage::pool_directory().is_some();
     let mut wave = None;
     let levels = node_levels(root, |frontier| {
         let missing = local
             .missing(frontier)
             .map_err(cas_error("inspect map node"))?;
         let workers = map_read_width(directory, wave);
-        let staging = Staging::default();
+        let staging = Semaphore::new(4);
         let start = Instant::now();
-        let nodes = parallel_with(workers, &missing, |i, cid| {
-            staging.stage(read_node(from, cid)?, i, missing.len() >= PACK_LEVEL)
+        let nodes = parallel_with(workers, &missing, |_, cid| {
+            stage(&staging, read_node(from, cid)?, missing.len() >= PACK_LEVEL)
         })?;
         // Sample only levels that fit in one ordinary wave, not SQLite
         // probes or the accumulated time of several rounds of GETs.
@@ -927,7 +792,7 @@ pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) 
 fn map_read_width(directory: bool, wave: Option<Duration>) -> usize {
     if directory {
         4
-    } else if wave.is_some_and(|elapsed| elapsed >= Duration::from_millis(4)) {
+    } else if Lanes::slow_wave(wave) {
         ARCHIVE_WORKERS
     } else {
         WORKERS
@@ -1156,7 +1021,7 @@ mod tests {
         let output = format!(r#""{name}""#);
         let pin = |file: &str| {
             let row = mapping::Row::with_files(output.clone(), vec![file.to_owned()]);
-            PinEntry::resolve(row, |_| Some(Sha256::of(b"same"))).unwrap()
+            InstallEntry::resolve(row, |_| Some(Sha256::of(b"same"))).unwrap()
         };
         // Whitespace forces the general decoder and owned names, but
         // serialization produces exactly the same descriptor.
@@ -1168,7 +1033,7 @@ mod tests {
         );
         std::fs::write(&path, text).unwrap();
         let row = mapping::rows(&path).unwrap().pop_first().unwrap().1;
-        let recorded = PinEntry::resolve(row, |_| Some(Sha256::of(b"same"))).unwrap();
+        let recorded = InstallEntry::resolve(row, |_| Some(Sha256::of(b"same"))).unwrap();
         assert_eq!(pin(name), recorded);
         assert_ne!(pin(name), pin("0000000000000001"));
         assert_ne!(pin(name), pin("0000000000000001.ilean"));

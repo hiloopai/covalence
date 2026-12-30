@@ -32,7 +32,7 @@ use covalence_lib_serde::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{Error, IoResult, Result, invalid, json},
+    error::{Error, IoResult, Result, invalid, json, store_error},
     mapping, overlay,
     project::{Package, Project, digest},
     storage::parallel_with,
@@ -805,13 +805,6 @@ impl Placement {
             }
             files.push((path.0.into_owned().into_boxed_str(), content));
         })
-    }
-}
-
-fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::Error) -> Error {
-    move |source| Error::Store {
-        operation: operation.into(),
-        source,
     }
 }
 

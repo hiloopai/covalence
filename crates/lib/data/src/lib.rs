@@ -16,6 +16,9 @@
 //! - Serialization lives in `covalence-lib-serde`.
 #![deny(missing_docs)]
 
+mod idle;
+pub use idle::{Idle, Permit, Semaphore};
+
 use std::{io, pin::Pin};
 
 pub use arrayvec::{ArrayString, ArrayVec};

@@ -1,13 +1,12 @@
 //! Files another process may read while this one writes them: Lake's cache
 //! and the host's mirrors are shared by every checkout on a host.
 
+use crate::error::{IoResult, Result};
+use covalence_cas_fs::materialize::{Mode, Staged};
 use std::{
-    fs::File,
     io::{self, Write},
     path::Path,
 };
-
-use crate::error::{IoResult, Result};
 
 /// Write `bytes` to `path` whole: a reader sees the old file or the new one,
 /// never a partial one.
@@ -19,35 +18,31 @@ pub(crate) fn write(path: &Path, bytes: impl AsRef<[u8]>, operation: &str) -> Re
 pub(crate) fn write_with(
     path: &Path,
     operation: &str,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> Result<()> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let mut pending = tempfile::NamedTempFile::new_in(parent).operation(operation)?;
-    write(pending.as_file_mut()).operation(operation)?;
-    // As `fs::write` leaves it, not the temporary file's owner-only mode.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        pending
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))
-            .operation(operation)?;
-    }
-    pending
-        .persist(path)
-        .map_err(|error| error.error)
-        .operation(operation)?;
+    let mut pending = Mode::Private.stage(path).operation(operation)?;
+    write(pending.writer()).operation(operation)?;
+    commit(pending, true).operation(operation)?;
     Ok(())
+}
+
+/// Shared mappings and directory pool files must be readable by other users.
+pub(crate) fn commit(file: Staged, replace: bool) -> io::Result<bool> {
+    #[cfg(unix)]
+    file.as_file()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    if replace {
+        file.commit()
+    } else {
+        file.commit_new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_failed_write_leaves_the_old_file_and_removes_the_temporary_file() {
-        use std::io::{self, Write};
+        use std::io;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("record.json");

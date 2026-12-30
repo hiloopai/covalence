@@ -558,7 +558,7 @@ impl Project {
                 continue;
             }
             let mut command = self.lake()?;
-            crate::outputs::lookups(&mut command, self, &identity.scope)?;
+            crate::outputs::lookups(&mut command, self, &identity.scope, None)?;
             // The bundled overlay records a module without an archive as its
             // outputs, instead of packing one: restores take either.
             command
@@ -773,9 +773,7 @@ fn scan_traces(
         } else {
             2
         };
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(limit)
+        crate::mapping::scan_workers(limit)
     } else {
         1
     };
@@ -790,18 +788,15 @@ fn scan_traces(
     // A batch can add only string rows, never replace an existing
     // row. Thus each reader can discard objects for known non-string
     // rows. Apply additions, duplicates and errors in walk order.
-    let mut paths = paths.into_iter();
-    while !paths.as_slice().is_empty() {
-        let window: Vec<_> = paths.by_ref().take(1024).collect();
-        let batches: Vec<_> = window.chunks(32).collect();
-        let records = crate::storage::parallel_with(workers, &batches, |_, batch| {
-            Ok(batch
+    for window in crate::storage::windows(paths, 1024) {
+        let records = crate::storage::parallel_ordered(workers, window.chunks(32), |batch| {
+            batch
                 .iter()
                 .map(|path| Trace::read(build, path, rows))
-                .collect::<Result<Vec<_>>>())
+                .collect::<Result<Vec<_>>>()
         })?;
         for batch in records {
-            for trace in batch?.into_iter().flatten() {
+            for trace in batch.into_iter().flatten() {
                 apply(rows, trace);
             }
         }

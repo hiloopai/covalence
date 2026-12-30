@@ -7,14 +7,13 @@
 //! into Lake's artifact folder, and everything it publishes from it, is
 //! checked against its name here.
 
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::Path,
-    sync::Mutex,
-};
-
-use crate::error::{IoResult, Result, invalid};
+#[cfg(test)]
+use crate::error::IoResult;
+use crate::error::{Result, invalid};
+use covalence_lib_data::Idle;
+use std::io::{self, Read};
+#[cfg(test)]
+use std::{fs::File, path::Path};
 
 const M: u64 = 0xc6a4a793_5bd1e995;
 const R: u32 = 47;
@@ -134,7 +133,8 @@ pub(crate) fn check(name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Fails unless the file at `path` holds what `name` claims.
-pub(crate) fn check_file(name: &str, path: &Path) -> Result<()> {
+#[cfg(test)]
+fn check_file(name: &str, path: &Path) -> Result<()> {
     let file = File::open(path).operation(format!("open {}", path.display()))?;
     let len = file
         .metadata()
@@ -166,11 +166,9 @@ const BLOCK_BYTES: usize = 64 * 1024;
 // Batch large reads without allocating a new buffer per warm hit or spill.
 // Keep at most 512 KiB idle across all workers, even after a wide restore.
 fn copy_large(reader: &mut impl Read, writer: &mut impl io::Write) -> io::Result<()> {
-    static IDLE: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+    static IDLE: Idle<Box<[u8]>> = Idle::new(8);
     let mut block = IDLE
-        .try_lock()
-        .ok()
-        .and_then(|mut idle| idle.pop())
+        .take()
         .unwrap_or_else(|| vec![0; BLOCK_BYTES].into_boxed_slice());
     loop {
         match reader.read(&mut block) {
@@ -180,11 +178,7 @@ fn copy_large(reader: &mut impl Read, writer: &mut impl io::Write) -> io::Result
             Err(e) => return Err(e),
         }
     }
-    if let Ok(mut idle) = IDLE.try_lock()
-        && idle.len() < 8
-    {
-        idle.push(block);
-    }
+    IDLE.offer(block);
     Ok(())
 }
 

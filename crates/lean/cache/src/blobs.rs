@@ -4,12 +4,13 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
     path::Path,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, mpsc},
 };
 
 use covalence_cas_kv::{Compression, KvCas};
 use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Format, Sha256, storage};
+use covalence_lib_data::{Permit, Semaphore};
 use sha2::Digest;
 
 use crate::error::{Error, IoResult, Result, invalid};
@@ -17,7 +18,7 @@ use crate::error::{Error, IoResult, Result, invalid};
 pub(crate) struct Blobs {
     kv: Arc<dyn Kv>,
     store: KvCas<storage::Sha256>,
-    decodes: Decodes,
+    decodes: TransferBudget,
 }
 
 // A snapshot can have 128 GETs outstanding. Only a few large responses
@@ -28,44 +29,55 @@ pub(crate) struct Blobs {
 const DECODERS: usize = 8;
 const LARGE_RESPONSE: usize = 16 * 1024;
 
-#[derive(Default)]
-struct Decodes {
-    active: Mutex<usize>,
-    ready: Condvar,
+// All small uploads together fit one 16 MiB share, even at 64 lanes.
+// Each larger upload (or output commit) needs its own two 8 MiB parts.
+pub(crate) const SHARED_UPLOAD_BYTES: u64 = 256 * 1024;
+pub(crate) const LARGE_TRANSFERS: usize = crate::storage::WORKERS - 1;
+
+pub(crate) struct TransferBudget {
+    permits: Semaphore,
+    shared: u64,
 }
 
-struct Permit<'a>(&'a Decodes);
-
-impl Decodes {
-    fn acquire(&self, len: usize) -> Option<Permit<'_>> {
-        if len < LARGE_RESPONSE {
-            return None;
+impl TransferBudget {
+    pub fn uploads() -> Self {
+        Self {
+            permits: Semaphore::new(LARGE_TRANSFERS),
+            shared: SHARED_UPLOAD_BYTES,
         }
-        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let mut active = self
-            .ready
-            .wait_while(active, |n| *n >= DECODERS)
-            .unwrap_or_else(|e| e.into_inner());
-        *active += 1;
-        Some(Permit(self))
     }
-}
 
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        *self.0.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.0.ready.notify_one();
+    fn downloads() -> Self {
+        Self {
+            permits: Semaphore::new(DECODERS),
+            shared: LARGE_RESPONSE as u64 - 1,
+        }
+    }
+
+    pub fn for_stream(&self, len: u64) -> Option<Permit<'_>> {
+        (len > self.shared).then(|| self.acquire())
+    }
+
+    pub fn acquire(&self) -> Permit<'_> {
+        self.permits.acquire()
+    }
+
+    #[cfg(test)]
+    pub fn available(&self) -> usize {
+        std::iter::from_fn(|| self.permits.try_acquire())
+            .collect::<Vec<_>>()
+            .len()
     }
 }
 
 struct Body<'a> {
-    decodes: &'a Decodes,
+    decodes: &'a TransferBudget,
     stored: &'a mut dyn Write,
 }
 
 impl Write for Body<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let _permit = self.decodes.acquire(bytes.len());
+        let _permit = self.decodes.for_stream(bytes.len() as u64);
         self.stored.write(bytes)
     }
 
@@ -73,7 +85,7 @@ impl Write for Body<'_> {
     // bytes arrive and release before the next GET. A multipart decoder
     // can still retain its window between ranges. Small writes pass through.
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let _permit = self.decodes.acquire(bytes.len());
+        let _permit = self.decodes.for_stream(bytes.len() as u64);
         self.stored.write_all(bytes)
     }
 
@@ -277,7 +289,7 @@ impl Blobs {
         Self {
             kv,
             store,
-            decodes: Decodes::default(),
+            decodes: TransferBudget::downloads(),
         }
     }
 
@@ -299,16 +311,18 @@ impl Blobs {
         reserve_upload: impl FnOnce() -> G,
     ) -> Result<(Sha256, bool)> {
         let cid = check_artifact(name, &mut input, len)?;
-        if probe && self.has(&cid)? {
-            return Ok((cid, true));
-        }
-        let _slot = reserve_upload();
-        input.rewind().operation("rewind Lake artifact")?;
-        let created = self
-            .store
-            .put_new_stream(&cid, &mut input, len)
-            .map_err(artifact_error(&cid))?;
-        Ok((cid, !created))
+        let result = crate::storage::put_absent(
+            probe,
+            || self.has(&cid),
+            || {
+                let _slot = reserve_upload();
+                input.rewind().operation("rewind Lake artifact")?;
+                self.store
+                    .put_new_stream(&cid, &mut input, len)
+                    .map_err(artifact_error(&cid))
+            },
+        )?;
+        Ok((cid, result != crate::storage::Put::Created))
     }
 
     #[cfg(test)]
@@ -447,11 +461,11 @@ mod tests {
 
     #[test]
     fn only_large_deliveries_hold_a_slot_and_errors_return_it() {
-        struct Check<'a>(&'a Decodes);
+        struct Check<'a>(&'a TransferBudget);
 
         impl Write for Check<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                let active = *self.0.active.try_lock().unwrap();
+                let active = DECODERS - self.0.available();
                 if bytes.len() < LARGE_RESPONSE {
                     assert_eq!(active, 0);
                     Ok(bytes.len())
@@ -462,12 +476,12 @@ mod tests {
             }
 
             fn flush(&mut self) -> io::Result<()> {
-                assert_eq!(*self.0.active.try_lock().unwrap(), 0);
+                assert_eq!(DECODERS - self.0.available(), 0);
                 Ok(())
             }
         }
 
-        let decodes = Decodes::default();
+        let decodes = TransferBudget::downloads();
         let mut body = Body {
             decodes: &decodes,
             stored: &mut Check(&decodes),
@@ -495,11 +509,11 @@ mod tests {
         for invalid in [frame[..frame.len() - 1].to_vec(), frame.repeat(2)] {
             kv.put(key.as_bytes(), invalid.into()).unwrap();
             assert!(read(&mut io::sink()).is_err());
-            assert_eq!(*blobs.decodes.active.lock().unwrap(), 0);
+            assert_eq!(DECODERS - blobs.decodes.available(), 0);
         }
         kv.put(key.as_bytes(), frame.into()).unwrap();
         assert!(read(&mut &mut [0u8; 8][..]).is_err());
-        assert_eq!(*blobs.decodes.active.lock().unwrap(), 0);
+        assert_eq!(DECODERS - blobs.decodes.available(), 0);
         std::thread::scope(|scope| {
             for _ in 0..2 * DECODERS {
                 scope.spawn(|| {
@@ -509,7 +523,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(*blobs.decodes.active.lock().unwrap(), 0);
+        assert_eq!(DECODERS - blobs.decodes.available(), 0);
     }
 
     #[test]

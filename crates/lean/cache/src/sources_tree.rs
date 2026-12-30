@@ -17,12 +17,11 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
 };
 
 use covalence_cas_kv::KvCas;
@@ -33,23 +32,16 @@ use covalence_lib_dasl::{DecodeProfile, Event, Value};
 use covalence_lib_data::Bytes;
 
 use crate::{
-    error::{Error, IoResult, Result, invalid},
+    error::{Error, IoResult, Result, cas_error, invalid},
     mapping,
     project::Project,
-    storage::{POOL_DIR, WORKERS, parallel, parallel_with},
+    storage::{self, WORKERS, parallel, parallel_with},
 };
 
 /// Sample size for delta hints and threshold for pipelining uploads.
 const BATCH: usize = 256;
 /// First path components a tree may not use.
 const RESERVED: [&str; 3] = [".git", ".lake", ".beam"];
-
-fn cas_error(operation: &'static str) -> impl FnOnce(covalence_cas_trait::Error) -> Error {
-    move |source| Error::Cas {
-        operation: operation.into(),
-        source,
-    }
-}
 
 fn dasl_error(operation: &'static str) -> impl FnOnce(covalence_lib_dasl::Error) -> Error {
     move |source| Error::Dasl {
@@ -327,9 +319,7 @@ fn read_groups<T: Send>(
 ) -> Result<Vec<T>> {
     const MIN_GROUP: usize = 4096;
     const MAX_READERS: usize = 4;
-    let width = (objects.len() / MIN_GROUP)
-        .min(MAX_READERS)
-        .min(thread::available_parallelism().map_or(1, usize::from));
+    let width = (objects.len() / MIN_GROUP).min(crate::mapping::scan_workers(MAX_READERS));
     if width < 2 {
         return Ok(vec![read(Command::new("git").current_dir(root), objects)?]);
     }
@@ -537,23 +527,25 @@ impl Probes {
         }
         // A hit anywhere switches subsequent workers back to probing. Only
         // a hint: concurrent conditional creates still cannot overwrite.
-        if data.len() > SPECULATIVE_BYTES || hits.load(Ordering::Relaxed) != 0 {
-            if !cas.has(&cid).map_err(cas_error("inspect source blob"))? {
-                return put_blob(cas, cid, data);
-            }
-            check_blob(cid, covalence_lib_cid::Blake3::of(&data).into())?;
-        } else {
-            let expected = cid.cast().map_err(|source| Error::Cid {
-                operation: "check a source blob".into(),
-                source,
-            })?;
-            // Check the reread against the snapshot even on a losing PUT.
-            if cas
-                .put_new_stream(&expected, &mut &data[..], data.len() as u64)
-                .map_err(cas_error("upload source blob"))?
-            {
-                return Ok(());
-            }
+        let probe = data.len() > SPECULATIVE_BYTES || hits.load(Ordering::Relaxed) != 0;
+        let result = storage::put_absent(
+            probe,
+            || cas.has(&cid).map_err(cas_error("inspect source blob")),
+            || {
+                let expected = cid.cast().map_err(|source| Error::Cid {
+                    operation: "check a source blob".into(),
+                    source,
+                })?;
+                // The stream checks the reread even on a losing create.
+                cas.put_new_stream(&expected, &mut &data[..], data.len() as u64)
+                    .map_err(cas_error("upload source blob"))
+            },
+        )?;
+        match result {
+            storage::Put::Hit => check_blob(cid, covalence_lib_cid::Blake3::of(&data).into())?,
+            storage::Put::Created => return Ok(()),
+            storage::Put::Lost if probe => return Ok(()),
+            storage::Put::Lost => (),
         }
         hits.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -574,19 +566,16 @@ fn candidates<'a>(
     // Time actual HEADs, not thread startup or the slowest response. Spread
     // them across Git's delta groups rather than training on one cold run.
     let mut width = WORKERS;
-    let local = std::env::var_os(POOL_DIR).is_some_and(|path| !path.is_empty());
+    let local = crate::storage::pool_directory().is_some();
     let mut sampled = HashMap::new();
     if fresh.len() > BATCH && !local {
         const N: usize = 4 * WORKERS;
         let sample: [_; N] = std::array::from_fn(|i| fresh[i * fresh.len() / N]);
-        let results = parallel(&sample, |_, (_, cid)| {
-            let start = Instant::now();
-            let found = probe(cid)?;
-            Ok((found, start.elapsed() >= Duration::from_millis(4)))
-        })?;
-        if results.iter().filter(|(_, slow)| *slow).count() >= 3 * WORKERS {
+        let lanes = storage::Lanes::default();
+        let results = parallel(&sample, |_, (_, cid)| lanes.measure(|| probe(cid)))?;
+        if lanes.wide(N) {
             width = BUCKET_WORKERS;
-            if results.iter().all(|(found, _)| !found) {
+            if results.iter().all(|found| !found) {
                 let probes = Probes::Cold {
                     sampled: sample.iter().map(|(_, cid)| *cid).collect(),
                     hits: AtomicUsize::new(0),
@@ -597,7 +586,7 @@ fn candidates<'a>(
                 ));
             }
         }
-        for ((_, cid), (found, _)) in sample.into_iter().zip(results) {
+        for ((_, cid), found) in sample.into_iter().zip(results) {
             sampled.insert(*cid, found);
         }
     }
@@ -613,37 +602,8 @@ fn candidates<'a>(
     Ok((missing, Probes::Complete(width)))
 }
 
-// Reserve one of the bucket's sixteen 16 MiB shares for all small PUTs
-// together. Each larger upload may need two full 8 MiB parts. Take its
-// slot before enqueueing so the wider pool cannot retain more large blobs.
+// Take the slot before enqueueing to bound large blobs held by the queue.
 const BUCKET_WORKERS: usize = 64;
-const SMALL_BYTES: usize = 16 * 1024 * 1024 / BUCKET_WORKERS;
-
-#[derive(Default)]
-struct LargeBlobs {
-    busy: Mutex<usize>,
-    ready: Condvar,
-}
-
-struct LargeSlot<'a>(&'a LargeBlobs);
-
-impl LargeBlobs {
-    fn acquire(&self) -> LargeSlot<'_> {
-        let mut busy = self
-            .ready
-            .wait_while(self.busy.lock().unwrap(), |n| *n >= WORKERS - 1)
-            .unwrap();
-        *busy += 1;
-        LargeSlot(self)
-    }
-}
-
-impl Drop for LargeSlot<'_> {
-    fn drop(&mut self) {
-        *self.0.busy.lock().unwrap() -= 1;
-        self.0.ready.notify_one();
-    }
-}
 
 fn put_blob(cas: &KvCas, cid: Cid, data: Bytes) -> Result<()> {
     let stored = Put::<Cid>::put(cas, data).map_err(cas_error("upload source blob"))?;
@@ -682,7 +642,7 @@ fn upload(
         Probes::Complete(width) => width,
         Probes::Cold { .. } => BUCKET_WORKERS,
     };
-    let large = LargeBlobs::default();
+    let large = crate::blobs::TransferBudget::uploads();
     thread::scope(|scope| -> Result<()> {
         let (send, recv) = mpsc::sync_channel(2 * WORKERS);
         let large = &large;
@@ -691,8 +651,11 @@ fn upload(
                 read_groups(root, objects, |git, group| {
                     let result = read_objects(git, group, |i, data| {
                         let cid = by_object[group[i]];
-                        let slot =
-                            (width > WORKERS && data.len() > SMALL_BYTES).then(|| large.acquire());
+                        let slot = if width > WORKERS {
+                            large.for_stream(data.len() as u64)
+                        } else {
+                            None
+                        };
                         send.send(Ok((cid, Bytes::from(data), slot)))
                             .map_err(|_| invalid("source upload stopped"))
                     });
@@ -1068,7 +1031,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init", "-q"]);
-        let large = vec![42; SMALL_BYTES + 1];
+        let large = vec![42; crate::blobs::SHARED_UPLOAD_BYTES as usize + 1];
         std::fs::write(root.join("large"), &large).unwrap();
         std::fs::write(root.join("small"), b"small").unwrap();
         git(root, &["add", "."]);

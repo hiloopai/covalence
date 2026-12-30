@@ -176,7 +176,7 @@ pub(crate) fn pins(
     // With fast reads, competing with seed extraction for disk time can
     // cost more than the round trips saved. Sample the pointer GETs we
     // already need. Require even the fastest hit to take at least 16 ms.
-    let bucket = std::env::var_os(storage::POOL_DIR).is_none_or(|dir| dir.is_empty());
+    let bucket = storage::pool_directory().is_none();
     resolve_pins(
         project,
         kv,

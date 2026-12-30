@@ -16,7 +16,7 @@ fn run(command: &mut Command) -> String {
 }
 
 #[test]
-fn a_partial_put_report_warms_only_missing_outputs_and_lake_still_checks_inputs() {
+fn demand_fetches_only_missing_outputs_and_lake_still_checks_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     let cache = dir.path().join("cache");
@@ -51,7 +51,7 @@ fn a_partial_put_report_warms_only_missing_outputs_and_lake_still_checks_inputs(
         command
             .current_dir(&root)
             // By-input keys cross workspaces. Use another publisher so this
-            // still exercises report-driven prefetch without a snapshot.
+            // still exercises demand without a snapshot.
             .args([
                 action,
                 "--repository",
@@ -92,17 +92,13 @@ fn a_partial_put_report_warms_only_missing_outputs_and_lake_still_checks_inputs(
     ]));
     run(cli("put").arg("--outputs-only"));
     let report = root.join("build/lake-cache/outputs.json");
-    let mut hints: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
-    let rows = hints["outputs"].as_array_mut().unwrap();
+    let hints: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    let rows = hints["outputs"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
-    rows.pop(); // A genuine on-demand lookup.
     let warm = cache
         .join("outputs/demo")
         .join(format!("{}.json", rows[0]["input"].as_str().unwrap()));
     let original = fs::read(&warm).unwrap();
-    rows.push(rows[1].clone()); // No duplicate GET.
-    let partial = dir.path().join("partial.json");
-    fs::write(&partial, serde_json::to_vec(&hints).unwrap()).unwrap();
     for file in fs::read_dir(cache.join("outputs/demo")).unwrap() {
         let path = file.unwrap().path();
         if path != warm {
@@ -114,16 +110,10 @@ fn a_partial_put_report_warms_only_missing_outputs_and_lake_still_checks_inputs(
     server.reads.lock().unwrap().clear();
     server.writes.lock().unwrap().clear();
     server.deny.store(true, Ordering::Relaxed);
-    let restore = || {
-        run(cli("get")
-            .env("COVALENCE_LAKE_PREFETCH_OUTPUTS", &partial)
-            .args(["--", "Demo"]))
-    };
+    let restore = || run(cli("get").args(["--", "Demo"]));
     let log = restore();
     assert!(
-        log.contains("prefetched 2 outputs by input hash")
-            && log.contains("fetched 3 outputs by input hash")
-            && !log.contains("Built Demo"),
+        log.contains("fetched 3 outputs by input hash") && !log.contains("Built Demo"),
         "{log}"
     );
     assert_eq!(fs::read(&warm).unwrap(), original);
@@ -143,9 +133,7 @@ fn a_partial_put_report_warms_only_missing_outputs_and_lake_still_checks_inputs(
     fs::write(root.join("Demo.lean"), "module\npublic import Demo.A\npublic import Demo.B\npublic import Demo.C\npublic def combined : Nat := valueA + valueB\n").unwrap();
     let changed = restore();
     assert!(
-        changed.contains("prefetched 3 outputs")
-            && changed.contains("Built Demo ")
-            && !changed.contains("Built Demo."),
+        changed.contains("Built Demo ") && !changed.contains("Built Demo."),
         "{changed}"
     );
     assert!(server.writes.lock().unwrap().is_empty());

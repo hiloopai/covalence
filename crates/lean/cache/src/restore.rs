@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{Arc, Mutex, RwLock, Weak},
@@ -23,7 +23,7 @@ use covalence_kv_trait::Kv;
 use covalence_lib_cid::{Bdasl, Cid, Sha256};
 use covalence_lib_serde::{
     Deserialize, Serialize,
-    serde::{Serializer, de, ser::SerializeMap},
+    serde::{Serializer, ser::SerializeMap},
 };
 use serde_json::json;
 
@@ -43,100 +43,77 @@ pub(crate) const BASE: &str = "https://covalence-lake.invalid";
 const SERVICE: &str = "covalence";
 const FORMAT: &str = "%{stderr}%{json}\n";
 
-const INDEX_ROW: usize = 81;
-
-// Partition by the first hex digit so only one part needs sort scratch
-// at a time, and the sorted parts concatenate in byte order.
-type IndexPart = Vec<([u8; 16], Sha256)>;
-
-#[derive(Default)]
-struct SessionIndex([IndexPart; 16]);
+// Lake asks for a hash, not a full name. Later validated links win,
+// including links with different suffixes and links in later packages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionIndex(BTreeMap<u64, Sha256>);
 
 impl SessionIndex {
     fn insert(&mut self, name: &str, cid: Sha256) {
-        let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
-        let prefix = (hash[0] as char).to_digit(16).expect("validated Lake hash");
-        Self::push(&mut self.0[prefix as usize], (*hash, cid));
+        self.0.insert(crate::names::LakeName::split(name).hash, cid);
     }
 
-    fn push(part: &mut IndexPart, row: ([u8; 16], Sha256)) {
-        // Allow a small batch before sorting. At capacity, keep only the
-        // distinct hashes and make room for at least that many new links.
-        // This bounds both repeated links and the cost of sorting again.
-        if part.len() == part.capacity() && part.len() >= 512 {
-            Self::compact(part);
-            part.reserve(part.len());
-        }
-        part.push(row);
+    fn get(&self, hash: &str) -> Option<&Sha256> {
+        self.0.get(&mapping::hash_value(hash))
     }
 
-    fn compact(part: &mut IndexPart) {
-        // Stable order makes the last CID for each hash win, even across
-        // earlier compactions and package boundaries.
-        part.sort_by_key(|&(hash, _)| u128::from_be_bytes(hash));
-        part.dedup_by(|later, earlier| {
-            if later.0 != earlier.0 {
-                return false;
-            }
-            earlier.1 = later.1;
-            true
-        });
-    }
-
-    // Commit only a fully checked walk. Later packages win on collisions.
     fn merge(&mut self, other: Self) {
-        for (part, incoming) in self.0.iter_mut().zip(other.0) {
-            if part.is_empty() {
-                *part = incoming;
-            } else {
-                for row in incoming {
-                    Self::push(part, row);
-                }
-            }
-        }
+        self.0.extend(other.0);
     }
 
-    fn ordered(&mut self) -> OrderedIndex<'_> {
-        for part in &mut self.0 {
-            Self::compact(part);
-        }
-        OrderedIndex(&self.0)
-    }
-}
-
-struct OrderedIndex<'a>(&'a [IndexPart]);
-
-impl OrderedIndex<'_> {
-    fn len(&self) -> usize {
-        self.0.iter().map(Vec::len).sum()
-    }
-
-    // Compact JSON has 16 hash digits, a 59-byte raw SHA-256 CID, four
-    // quotes, a colon and a separator per row. The last brace replaces
-    // the final comma. This hint only selects the output buffer.
-    fn encoded_size(&self) -> usize {
-        self.len()
-            .saturating_mul(INDEX_ROW)
-            .saturating_add(1)
-            .max(2)
-    }
-
+    // The offline stand-in is a separate process and opens no socket.
     fn write_json(&self, writer: impl Write) -> io::Result<()> {
-        let capacity = self.encoded_size().min(128 << 10);
-        let mut out = io::BufWriter::with_capacity(capacity, writer);
+        let mut out = io::BufWriter::new(writer);
         serde_json::to_writer(&mut out, self)?;
         out.flush()
     }
+
+    fn read(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).operation("read artifact index")?;
+        let entries: BTreeMap<String, String> = json(&bytes)?;
+        let mut index = Self::default();
+        for (hash, cid) in entries {
+            let cid = cid
+                .parse()
+                .map_err(|_| invalid("invalid artifact index CID"))?;
+            if mapping::hex(&hash, 16) {
+                index.insert(&hash, cid);
+            }
+        }
+        Ok(index)
+    }
 }
 
-impl Serialize for OrderedIndex<'_> {
+impl Serialize for SessionIndex {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (hash, cid) in self.0.iter().flatten() {
-            let hash = str::from_utf8(hash).expect("validated Lake hash");
-            map.serialize_entry(hash, &format_args!("{cid}"))?;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (hash, cid) in &self.0 {
+            map.serialize_entry(&format_args!("{hash:016x}"), &format_args!("{cid}"))?;
         }
         map.end()
+    }
+}
+
+// A bucket request may only select the live session, never supply a file
+// to read. The directory token and scope identify it; dropping the session
+// or beginning the next update revokes its weak reference.
+#[derive(Default)]
+pub(crate) struct PublishedIndex(RwLock<Option<(String, PathBuf, Weak<SessionIndex>)>>);
+
+impl PublishedIndex {
+    pub fn publish(&self, scope: &str, token: &Path, index: &Arc<SessionIndex>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((scope.into(), token.into(), Arc::downgrade(index)));
+    }
+
+    fn resolve(&self, scope: &str, token: &Path) -> Result<Arc<SessionIndex>> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(s, id, _)| s == scope && id == token)
+            .and_then(|(_, _, index)| index.upgrade())
+            .ok_or_else(|| invalid("unknown or expired artifact index"))
     }
 }
 
@@ -210,8 +187,7 @@ pub(crate) struct Session {
     local: Local,
     remote: KvCas,
     blobs: Blobs,
-    index: SessionIndex,
-    published: Option<Arc<LargeIndex>>,
+    index: Arc<SessionIndex>,
     /// Whether a Lake run has loaded the workspace alone.
     configured: bool,
     /// Do not let a narrow prefetch suppress the next cold seed.
@@ -235,18 +211,17 @@ impl Session {
             settings,
             "write Lake cache configuration",
         )?;
-        let mut session = Self {
+        let session = Self {
             directory,
             scope: scope.to_owned(),
             local,
             remote: pool::store(kv.clone(), scope)?,
             blobs: pool::blobs(kv.clone(), scope)?,
-            index: SessionIndex::default(),
-            published: None,
+            index: Arc::default(),
             configured: false,
             deferred_seed: false,
         };
-        session.save_index(false)?;
+        session.save_local_index()?;
         Ok(session)
     }
 
@@ -259,41 +234,30 @@ impl Session {
         &self.scope
     }
 
-    fn save_index(&mut self, lazy: bool) -> Result<()> {
-        const SAVE: &str = "save artifact index";
-        let path = self.directory.path().join("index.json");
-        let index = self.index.ordered();
-        // Only materialize the JSON when the build can lend it to the service.
-        // Check the actual bytes again before retaining them.
-        self.published = if lazy
-            && LargeIndex::lendable(index.encoded_size())
-            && env::var_os("LAKE_CI_BUCKET").is_some()
-        {
-            let bytes = encode(&index)?;
-            crate::atomic::write(&path, &bytes, SAVE)?;
-            LargeIndex::published(bytes)
-        } else {
-            crate::atomic::write_with(&path, SAVE, |file| index.write_json(file))?;
-            None
-        };
+    fn save_local_index(&self) -> Result<()> {
+        if storage::local_pool()?.is_some() {
+            crate::atomic::write_with(
+                &self.directory.path().join("index.json"),
+                "save artifact index",
+                |file| self.index.write_json(file),
+            )?;
+        }
         Ok(())
     }
 
     /// Lake, configured to fetch through this session.
     pub fn lake(&self, project: &Project) -> Result<Command> {
         let mut command = project.lake()?;
+        let token = self.directory.path().join("index.json");
         command
             .env("LAKE_CONFIG", self.directory.path().join("config.toml"))
-            .env(
-                "CURL",
-                env::current_exe().operation("locate cache executable")?,
-            )
-            .env("COVALENCE_LAKE_SCOPE", &self.scope)
-            .env(
-                "COVALENCE_LAKE_INDEX",
-                self.directory.path().join("index.json"),
-            );
-        crate::outputs::lookups(&mut command, project, &self.scope)?;
+            .env("COVALENCE_LAKE_INDEX", &token);
+        crate::outputs::lookups(
+            &mut command,
+            project,
+            &self.scope,
+            Some((&token, &self.index)),
+        )?;
         Ok(command)
     }
 
@@ -317,8 +281,8 @@ impl Session {
         };
         let mut files = Vec::new();
         let local = &self.local;
-        let overlap =
-            self.deferred_seed && env::var_os(storage::POOL_DIR).is_none_or(|dir| dir.is_empty());
+        let session_index = Arc::make_mut(&mut self.index);
+        let overlap = self.deferred_seed && storage::pool_directory().is_none();
         let download = |root| pool::download_nodes(&self.remote, &*local.nodes(), root);
         stage_maps(installs, overlap, download, |install, nodes| {
             let (package, root_package, root) = install;
@@ -384,13 +348,13 @@ impl Session {
                 full = Some(index);
             }
             if let Some(index) = full {
-                self.index.merge(index);
+                session_index.merge(index);
             } else {
                 // Eager installs serve only the transfer. Without a base the
                 // transfer already covers the whole target.
                 for entry in entries.values() {
                     for (name, cid) in &entry.artifacts {
-                        self.index.insert(name, *cid);
+                        session_index.insert(name, *cid);
                     }
                 }
             }
@@ -425,15 +389,14 @@ impl Session {
                 } else {
                     archives::install(&self.blobs, &artifacts, &entries)?
                 };
-                let parallel =
-                    *root_package && thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+                let parallel = *root_package && mapping::scan_workers(2) > 1;
                 for part in write_mappings(file, &outputs, parallel)? {
                     files.push((package, *root_package, part));
                 }
             }
             Ok(())
         })?;
-        self.save_index(lazy)?;
+        self.save_local_index()?;
         if files.len() > 1 {
             self.configure(project)?;
         }
@@ -492,12 +455,6 @@ impl Session {
     /// builds the module.
     pub fn build(self, project: &Project, targets: &[String]) -> Result<()> {
         let mut command = self.lake(project)?;
-        // No more installs. Release the construction map before Lake can
-        // ask for its first artifact. Keep the session directory alive.
-        drop(self.index);
-        if let Some(index) = &self.published {
-            index.lend();
-        }
         run(
             "Lake target restore",
             command.args(["build", "--wfail"]).args(targets),
@@ -884,408 +841,6 @@ fn report(log: &Mutex<Vec<u8>>, index: usize, found: Option<u64>) -> Result<()> 
     Ok(())
 }
 
-/// The CIDs of the artifacts this session may serve, by Lake hash.
-#[derive(Debug, PartialEq, Eq)]
-enum Index {
-    // Session writes unique 16-byte keys in ascending byte order. Keep that
-    // run directly, without allocating a tree and a string per entry.
-    Ordered(Box<[([u8; 16], Sha256)]>),
-    General(BTreeMap<String, Sha256>),
-}
-
-impl Index {
-    fn get(&self, key: &str) -> Option<&Sha256> {
-        match self {
-            Self::Ordered(rows) => {
-                let hash: &[u8; 16] = key.as_bytes().try_into().ok()?;
-                let pos = rows.binary_search_by_key(&hash, |(name, _)| name).ok()?;
-                Some(&rows[pos].1)
-            }
-            Self::General(map) => map.get(key),
-        }
-    }
-}
-
-/// One retained index per socket service. The local stand-in serves just one
-/// request and needs no cache. Never trust the caller's path or file times as
-/// evidence that the set of permitted artifacts is unchanged.
-#[derive(Default)]
-pub(crate) struct IndexCache {
-    saved: RwLock<Option<Arc<CachedIndex>>>,
-    // Let cold readers compare against the input even while the writer
-    // is parsing it. Only `saved` can supply a validated map.
-    pending: Mutex<Weak<Vec<u8>>>,
-    in_flight: Mutex<Weak<LargeIndex>>,
-}
-
-// The socket cache retains at most one input, up to about 200k entries.
-const MAX_CACHED_BYTES: usize = 16 << 20;
-// Bound the serialized copy kept by the producing build too (~400k entries).
-const MAX_BUILD_BYTES: usize = 32 << 20;
-
-// A build can lend the socket service its own serialized index across
-// successive waves of downloads. The service owns neither it nor its map.
-// Concurrent builds may displace the hint: every reader must still compare
-// its own file through EOF. Never register bytes supplied by a request.
-static BUILD_INDEX: Mutex<Weak<LargeIndex>> = Mutex::new(Weak::new());
-
-struct LargeIndex {
-    bytes: Vec<u8>,
-    decoded: Mutex<Option<Arc<Index>>>,
-}
-
-impl LargeIndex {
-    fn new(bytes: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
-            bytes,
-            decoded: Mutex::new(None),
-        })
-    }
-
-    fn lendable(size: usize) -> bool {
-        // Smaller indexes already fit the service cache. Bound the extra
-        // storage even for a very large workspace, and decode only on demand.
-        size > MAX_CACHED_BYTES && size <= MAX_BUILD_BYTES
-    }
-
-    fn published(mut bytes: Vec<u8>) -> Option<Arc<Self>> {
-        if !Self::lendable(bytes.len()) {
-            return None;
-        }
-        bytes.shrink_to_fit();
-        Some(Self::new(bytes))
-    }
-
-    fn lend(self: &Arc<Self>) {
-        *BUILD_INDEX.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(self);
-    }
-
-    fn result(&self) -> Result<Arc<Index>> {
-        let mut shared = self.decoded.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(decoded) = &*shared {
-            return Ok(decoded.clone());
-        }
-        let decoded = Arc::new(decode_index(&self.bytes)?);
-        *shared = Some(decoded.clone());
-        Ok(decoded)
-    }
-}
-
-impl IndexCache {
-    fn pending_input(&self) -> Option<Arc<Vec<u8>>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .upgrade()
-    }
-
-    // Compare against an overlapping reader or the build's published bytes.
-    // File length is only a hint to avoid displacing the small-index fast
-    // path. Only an exact comparison through EOF can reuse the result.
-    fn large_input(&self, file: &fs::File) -> Option<Arc<LargeIndex>> {
-        let active = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .upgrade()
-            .or_else(|| {
-                BUILD_INDEX
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .upgrade()
-            })?;
-        let meta = file.metadata().ok()?;
-        (meta.is_file() && meta.len() == active.bytes.len() as u64).then_some(active)
-    }
-
-    fn decode_bounded(&self, bytes: Arc<Vec<u8>>) -> Result<Arc<Index>> {
-        // Another reader may have installed these bytes since our snapshot.
-        let mut saved = self.saved.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(previous) = &*saved
-            && (Arc::ptr_eq(&previous.bytes, &bytes) || previous.bytes == bytes)
-        {
-            return Ok(previous.decoded.clone());
-        }
-        // Publish only the immutable input. If decoding fails, the last
-        // reader drops it and the previous validated entry stays intact.
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&bytes);
-        let decoded = Arc::new(decode_index(&bytes)?);
-        *saved = Some(Arc::new(CachedIndex {
-            bytes,
-            decoded: decoded.clone(),
-        }));
-        Ok(decoded)
-    }
-
-    fn decode_large(&self, bytes: Vec<u8>) -> Result<Arc<Index>> {
-        let mut slot = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.upgrade() {
-            drop(slot);
-            // Compare outside the service lock. Unrelated inputs never wait
-            // for the active decode, even if the files have the same size.
-            if active.bytes != bytes {
-                drop(active);
-                return decode_index(&bytes).map(Arc::new);
-            }
-            drop(bytes);
-            return active.result();
-        }
-        let active = LargeIndex::new(bytes);
-        *slot = Arc::downgrade(&active);
-        drop(slot);
-        active.result()
-    }
-}
-
-struct CachedIndex {
-    bytes: Arc<Vec<u8>>,
-    decoded: Arc<Index>,
-}
-
-// Check the entire input, including EOF, without a copy per concurrent hit.
-// On a mismatch keep the matching prefix and finish reading the same file.
-fn changed_index(mut input: impl Read, previous: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let mut buffer = [0; 64 * 1024];
-    let mut offset = 0;
-    loop {
-        let n = match input.read(&mut buffer) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => other?,
-        };
-        if n == 0 {
-            return Ok((offset != previous.len()).then(|| previous[..offset].to_vec()));
-        }
-        if !previous[offset..].starts_with(&buffer[..n]) {
-            let mut bytes = Vec::with_capacity(offset + n);
-            bytes.extend_from_slice(&previous[..offset]);
-            bytes.extend_from_slice(&buffer[..n]);
-            input.read_to_end(&mut bytes)?;
-            return Ok(Some(bytes));
-        }
-        offset += n;
-    }
-}
-
-fn index(path: &Path, cache: Option<&IndexCache>) -> Result<Arc<Index>> {
-    const READ: &str = "read artifact index";
-    let Some(cache) = cache else {
-        return decode_index(&fs::read(path).operation(READ)?).map(Arc::new);
-    };
-    // Compare hits outside the lock. If another request is decoding, keep
-    // reading independently rather than queuing unrelated files behind it.
-    let file = fs::File::open(path).operation(READ)?;
-    let mut bytes = if let Some(active) = cache.large_input(&file) {
-        let Some(bytes) = changed_index(file, &active.bytes).operation(READ)? else {
-            return active.result();
-        };
-        bytes
-    } else if let Some(previous) = cache.saved.try_read().ok().and_then(|slot| slot.clone()) {
-        let Some(bytes) = changed_index(file, &previous.bytes).operation(READ)? else {
-            return Ok(previous.decoded.clone());
-        };
-        bytes
-    } else if let Some(input) = cache.pending_input() {
-        let Some(bytes) = changed_index(file, &input).operation(READ)? else {
-            return cache.decode_bounded(input);
-        };
-        bytes
-    } else {
-        let mut bytes = Vec::new();
-        let mut file = file;
-        file.read_to_end(&mut bytes).operation(READ)?;
-        bytes
-    };
-    if bytes.len() > MAX_CACHED_BYTES {
-        return cache.decode_large(bytes);
-    }
-    bytes.shrink_to_fit();
-    cache.decode_bounded(Arc::new(bytes))
-}
-
-// Session writes ordered, unescaped keys and CIDs. Borrow both strings and
-// check every CID, even after a match. Discard partial results on any error,
-// including trailing data: only the general decoder can resolve duplicates.
-fn visit_ordered(
-    bytes: &[u8],
-    visit: impl FnMut(&str, Sha256) -> std::result::Result<(), &'static str>,
-) -> serde_json::Result<()> {
-    struct Entries<F>(F);
-
-    impl<'de, F: FnMut(&str, Sha256) -> std::result::Result<(), &'static str>> de::Visitor<'de>
-        for Entries<F>
-    {
-        type Value = ();
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map")
-        }
-
-        fn visit_map<M: de::MapAccess<'de>>(
-            mut self,
-            mut map: M,
-        ) -> std::result::Result<(), M::Error> {
-            let mut previous = None;
-            while let Some((hash, text)) = map.next_entry::<&str, &str>()? {
-                if previous.is_some_and(|prev| prev >= hash) {
-                    return Err(de::Error::custom("unordered artifact index"));
-                }
-                previous = Some(hash);
-                (self.0)(hash, text.parse().map_err(de::Error::custom)?)
-                    .map_err(de::Error::custom)?;
-            }
-            Ok(())
-        }
-    }
-
-    let mut reader = serde_json::Deserializer::from_slice(bytes);
-    de::Deserializer::deserialize_map(&mut reader, Entries(visit))?;
-    reader.end()
-}
-
-// Only recognize the exact fixed-width JSON emitted by SessionIndex. The
-// two alphabets exclude quotes, escapes and control bytes. Everything else
-// goes through the normal JSON reader, including duplicate resolution.
-fn session_row(row: &[u8; INDEX_ROW], last: bool) -> Option<([u8; 16], Sha256)> {
-    let separator = if last { b'}' } else { b',' };
-    let (hash, rest) = row.strip_prefix(b"\"")?.split_first_chunk()?;
-    if !mapping::hex(str::from_utf8(hash).ok()?, 16) {
-        return None;
-    }
-    let text = rest
-        .strip_prefix(b"\":\"")?
-        .strip_suffix(&[b'"', separator])?;
-    Some((*hash, str::from_utf8(text).ok()?.parse().ok()?))
-}
-
-// Split large sessions directly into the final array. A one-shot lookup
-// maps to (), so it allocates no per-row storage. Never use even a single
-// result unless every worker checked its full slice, including the split keys.
-fn session_rows<T: Copy + Send>(
-    bytes: &[u8],
-    map: impl Fn(([u8; 16], Sha256)) -> T + Sync,
-) -> Option<Vec<T>> {
-    const MIN_ROWS: usize = 4096;
-    let (rows, extra) = bytes.strip_prefix(b"{")?.as_chunks::<INDEX_ROW>();
-    if !extra.is_empty() || rows.len() < MIN_ROWS {
-        return None;
-    }
-    let first = session_row(&rows[0], false)?;
-    // Don't multiply the thread budget across concurrent service requests.
-    // A busy or single-core host can still check the same rows inline.
-    static PARALLEL: Mutex<()> = Mutex::new(());
-    let permit = PARALLEL.try_lock().ok();
-    let workers = if permit.is_some() {
-        thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4)
-            .min(rows.len() / MIN_ROWS)
-    } else {
-        1
-    };
-    let mut output = vec![map(first); rows.len()];
-    let check = |start: usize, slice: &mut [T]| {
-        for (offset, slot) in slice.iter_mut().enumerate() {
-            let i = start + offset;
-            let row = session_row(&rows[i], i + 1 == rows.len())?;
-            // Compare with the original preceding key even at a split.
-            if rows[i - 1][1..17] >= row.0[..] {
-                return None;
-            }
-            *slot = map(row);
-        }
-        Some(())
-    };
-    thread::scope(|scope| {
-        let width = (rows.len() - 1).div_ceil(workers);
-        let mut chunks = output[1..].chunks_mut(width);
-        let local = chunks.next()?;
-        let mut tasks = Vec::new();
-        for (i, chunk) in chunks.enumerate() {
-            let start = 1 + (i + 1) * width;
-            tasks.push(
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || check(start, chunk))
-                    .ok()?,
-            );
-        }
-        let mut checked = check(1, local);
-        for task in tasks {
-            checked = checked.and(task.join().ok().flatten());
-        }
-        checked
-    })?;
-    Some(output)
-}
-
-fn ordered_index(bytes: &[u8]) -> serde_json::Result<Index> {
-    if let Some(rows) = session_rows(bytes, std::convert::identity) {
-        return Ok(Index::Ordered(rows.into_boxed_slice()));
-    }
-    let mut rows = Vec::new();
-    visit_ordered(bytes, |hash, cid| {
-        // Nonstandard keys remain legal in the general reader. Never
-        // truncate a longer key to a hash prefix.
-        let name = hash
-            .as_bytes()
-            .try_into()
-            .map_err(|_| "nonstandard artifact key width")?;
-        rows.push((name, cid));
-        Ok(())
-    })?;
-    Ok(Index::Ordered(rows.into_boxed_slice()))
-}
-
-fn decode_index(bytes: &[u8]) -> Result<Index> {
-    ordered_index(bytes).or_else(|_| general_index(bytes).map(Index::General))
-}
-
-fn general_index(bytes: &[u8]) -> Result<BTreeMap<String, Sha256>> {
-    // Preserve arbitrary order, escaping, diagnostics and last-key wins:
-    // a later duplicate can replace even an invalid CID string.
-    let index: BTreeMap<String, String> = json(bytes)?;
-    index
-        .into_iter()
-        .map(|(hash, cid)| {
-            Ok((
-                hash,
-                cid.parse()
-                    .map_err(|_| invalid("invalid artifact index CID"))?,
-            ))
-        })
-        .collect()
-}
-
-// A local stand-in exits after this one request. Unlike the socket service
-// or a bulk transfer it has no use for the other rows after validation.
-fn lookup(path: &Path, cache: Option<&IndexCache>, key: &str) -> Result<Option<Sha256>> {
-    if cache.is_some() {
-        return Ok(index(path, cache)?.get(key).copied());
-    }
-    let bytes = fs::read(path).operation("read artifact index")?;
-    let matched = std::sync::OnceLock::new();
-    if session_rows(&bytes, |(hash, cid)| {
-        if hash == key.as_bytes() {
-            matched.get_or_init(|| cid);
-        }
-    })
-    .is_some()
-    {
-        return Ok(matched.into_inner());
-    }
-    let mut found = None;
-    let checked = visit_ordered(&bytes, |hash, cid| {
-        if hash == key {
-            found = Some(cid);
-        }
-        Ok(())
-    });
-    if checked.is_ok() {
-        Ok(found)
-    } else {
-        Ok(general_index(&bytes)?.get(key).copied())
-    }
-}
-
 /// Stream one artifact from the pool into a new file at `path`.
 /// Downloads `cid` to `path` whole or not at all. Lake skips a download whose
 /// path exists and reads the file at once, so a file written in place could
@@ -1295,23 +850,21 @@ fn fetch(store: &Blobs, cid: &Sha256, path: &Path) -> Result<Option<u64>> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("artifact has no parent"))?;
-    let mut pending = tempfile::NamedTempFile::new_in(parent).operation("stage Lake artifact")?;
-    let Some(bytes) = crate::demand::body(|| store.get_to(cid, &mut pending))? else {
-        eprintln!("{cid} is missing from the pool");
-        return Ok(None);
-    };
-    pending.flush().operation("flush Lake artifact")?;
     let name = path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(|s| s.to_str())
         .ok_or_else(|| invalid("artifact has no name"))?;
-    crate::lake_hash::check_file(name, pending.path())?;
-    match pending.persist_noclobber(path) {
-        Ok(_) => Ok(Some(bytes)),
-        // Another download placed the same content first.
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(Some(bytes)),
-        Err(error) => Err(error.error).operation("place Lake artifact"),
+    let mut size = None;
+    let file = crate::outputs::stage_download(parent, name, 16 * 1024, false, |out| {
+        size = crate::demand::body(|| store.get_to(cid, out))?;
+        Ok(size)
+    })?;
+    if let Some(staged) = file {
+        staged.commit().operation("place Lake artifact")?;
+    } else {
+        eprintln!("{cid} is missing from the pool");
     }
+    Ok(size)
 }
 
 /// Serves one artifact a build finds missing; a miss makes Lake build it.
@@ -1321,7 +874,7 @@ fn download_file(
     artifacts: &Path,
     path: &Path,
     log: &mut Vec<u8>,
-    cache: Option<&IndexCache>,
+    index: &SessionIndex,
 ) -> Result<u8> {
     let url = request.args.last().map(String::as_str).unwrap_or_default();
     let hash = key(url, &request.scope)?;
@@ -1339,12 +892,12 @@ fn download_file(
     {
         return Err(invalid("unsafe artifact destination"));
     }
-    let Some(cid) = lookup(request.index()?, cache, &hash)? else {
+    let Some(cid) = index.get(&hash) else {
         log.extend_from_slice(format!("{hash} is not in the installed maps\n").as_bytes());
         // curl's exit status for an HTTP error under `--fail`.
         return Ok(22);
     };
-    match fetch(store, &cid, path)? {
+    match fetch(store, cid, path)? {
         Some(_) => Ok(0),
         None => Ok(22),
     }
@@ -1454,9 +1007,13 @@ pub(crate) fn serve(
     request: &Request,
     artifacts: &Path,
     log: &mut Vec<u8>,
-    cache: Option<&IndexCache>,
+    published: Option<&PublishedIndex>,
 ) -> Result<u8> {
     let args = &request.args;
+    let index = || match published {
+        Some(active) => active.resolve(&request.scope, request.index()?),
+        None => SessionIndex::read(request.index()?).map(Arc::new),
+    };
     let store = pool::blobs(kv.clone(), &request.scope)?;
     let file = ["-s", "-S", "-f", "-o"];
     if args.len() == file.len() + 3 && args[..file.len()] == file && args[file.len() + 1] == "-L" {
@@ -1466,7 +1023,7 @@ pub(crate) fn serve(
             artifacts,
             Path::new(&args[file.len()]),
             log,
-            cache,
+            &*index()?,
         );
     }
     let Some(config) = bulk_config(args) else {
@@ -1477,7 +1034,7 @@ pub(crate) fn serve(
     if lines.is_empty() || !lines.len().is_multiple_of(2) {
         return Err(invalid("incomplete Lake transfer configuration"));
     }
-    let index = index(request.index()?, cache)?;
+    let index = index()?;
     let mut destinations = BTreeSet::new();
     // Validate every requested artifact before starting any downloads.
     let transfers = lines
@@ -1535,14 +1092,12 @@ pub(crate) fn serve(
 mod tests {
     use super::*;
 
-    fn bindings(index: &Index) -> BTreeMap<String, Sha256> {
-        match index {
-            Index::Ordered(rows) => rows
-                .iter()
-                .map(|(hash, cid)| (str::from_utf8(hash).unwrap().to_owned(), *cid))
-                .collect(),
-            Index::General(map) => map.clone(),
-        }
+    fn bindings(index: &SessionIndex) -> BTreeMap<String, Sha256> {
+        index
+            .0
+            .iter()
+            .map(|(hash, cid)| (format!("{hash:016x}"), *cid))
+            .collect()
     }
 
     #[test]
@@ -1765,7 +1320,7 @@ mod tests {
             session
                 .install(&project, &installs, lazy, &seeded, &BTreeMap::new())
                 .unwrap();
-            index(&session.directory.path().join("index.json"), None).unwrap()
+            session.index
         };
         let expected = |ids: &[u8]| -> BTreeMap<_, _> {
             ids.iter().map(|&i| (hash(i), Sha256::of(&[i]))).collect()
@@ -1818,10 +1373,8 @@ mod tests {
         let empty = pool::build(local.nodes(), &BTreeMap::new()).unwrap().root();
         let kv = MemoryKv::default().into_dyn();
         let mut session = Session::new(&project, &kv, "test", local).unwrap();
-        session
-            .index
-            .insert("0123456789abcdef.c", Sha256::of(b"previous"));
-        let previous = encode(&session.index.ordered()).unwrap();
+        Arc::make_mut(&mut session.index).insert("0123456789abcdef.c", Sha256::of(b"previous"));
+        let previous = encode(&*session.index).unwrap();
         // A seed covering even the bad row cannot hide a malformed target
         // or publish the first row's CID before the walk finishes.
         let seeded = Seeded::from([(package.name.clone(), rows.keys().cloned().collect())]);
@@ -1836,11 +1389,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), "malformed revision map entry");
-            assert_eq!(encode(&session.index.ordered()).unwrap(), previous);
-            assert_eq!(
-                fs::read(session.directory.path().join("index.json")).unwrap(),
-                b"{}"
-            );
+            assert_eq!(encode(&*session.index).unwrap(), previous);
             for level in [Installed::Mappings, Installed::Artifacts] {
                 assert_eq!(
                     session.local.installed(level, "test", "demo").unwrap(),
@@ -1864,7 +1413,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), "malformed revision map entry");
-            assert_eq!(encode(&session.index.ordered()).unwrap(), previous);
+            assert_eq!(encode(&*session.index).unwrap(), previous);
             assert_eq!(
                 session
                     .local
@@ -1879,8 +1428,7 @@ mod tests {
     fn session_index_keeps_the_last_cid_per_hash_in_order() {
         let mut index = SessionIndex::default();
         let mut expected = BTreeMap::new();
-        assert_eq!(encode(&index.ordered()).unwrap(), b"{}");
-        assert_eq!(index.ordered().encoded_size(), 2);
+        assert_eq!(encode(&index).unwrap(), b"{}");
         for (name, byte) in [
             ("ffffffffffffffff.olean.private", b'a'),
             ("0000000000000001", b'b'),
@@ -1891,9 +1439,9 @@ mod tests {
             let cid = Sha256::of(&[byte]);
             index.insert(name, cid);
             expected.insert(&name[..16], cid.to_string());
-            let actual = encode(&index.ordered()).unwrap();
+            let actual = encode(&index).unwrap();
             assert_eq!(actual, encode(&expected).unwrap());
-            assert_eq!(ordered_index(&actual).unwrap().get(&name[..16]), Some(&cid));
+            assert_eq!(index.get(&name[..16]), Some(&cid));
         }
     }
 
@@ -1911,11 +1459,8 @@ mod tests {
             }
             index.merge(incoming);
             let mut bytes = Vec::new();
-            let ordered = index.ordered();
-            ordered.write_json(&mut bytes).unwrap();
-            assert_eq!(bytes.len(), ordered.encoded_size());
+            index.write_json(&mut bytes).unwrap();
             assert_eq!(bytes, encode(&expected).unwrap());
-            assert!(ordered_index(&bytes).is_ok());
         }
     }
 
@@ -1938,12 +1483,10 @@ mod tests {
             let cid = Sha256::of(&package.to_le_bytes());
             index.insert("0000000000000abc", cid);
             expected.insert("0000000000000abc".to_owned(), cid.to_string());
-            let ordered = index.ordered();
             let mut actual = Vec::new();
-            ordered.write_json(&mut actual).unwrap();
-            assert_eq!(actual.len(), ordered.encoded_size());
+            index.write_json(&mut actual).unwrap();
             assert_eq!(actual, encode(&expected).unwrap());
-            assert_eq!(actual, encode(&index.ordered()).unwrap());
+            assert_eq!(actual, encode(&index).unwrap());
         }
     }
 
@@ -1956,9 +1499,9 @@ mod tests {
             index.insert("ffffffffffffffff.ir", first);
         }
         index.insert("ffffffffffffffff.olean", last);
-        assert!(index.0.iter().map(Vec::len).sum::<usize>() <= 512);
+        assert!(index.0.len() == 1);
         assert_eq!(
-            encode(&index.ordered()).unwrap(),
+            encode(&index).unwrap(),
             encode(&BTreeMap::from([("ffffffffffffffff", last.to_string())])).unwrap()
         );
     }
@@ -1975,78 +1518,8 @@ mod tests {
                 Err(io::Error::other("flush failed"))
             }
         }
-        let error = SessionIndex::default()
-            .ordered()
-            .write_json(Fails)
-            .unwrap_err();
+        let error = SessionIndex::default().write_json(Fails).unwrap_err();
         assert_eq!(error.to_string(), "flush failed");
-    }
-
-    #[test]
-    fn ordered_index_matches_escaped_unordered_and_repeated_entries() {
-        let a = "0000000000000001";
-        let b = "0000000000000002";
-        let first = Sha256::of(b"first");
-        let second = Sha256::of(b"second");
-        let expected = BTreeMap::from([(a.to_owned(), first), (b.to_owned(), second)]);
-        let bytes = encode(&BTreeMap::from([
-            (a, first.to_string()),
-            (b, second.to_string()),
-        ]))
-        .unwrap();
-        assert_eq!(bindings(&ordered_index(&bytes).unwrap()), expected);
-        for text in [
-            format!(r#"{{"{b}":"{second}","{a}":"{first}"}}"#),
-            format!(r#"{{"{a}":"{second}","{a}":"{first}","{b}":"{second}"}}"#),
-            format!(r#"{{"{a}":"bad","000000000000000\u0031":"{first}","{b}":"{second}"}}"#),
-            String::from_utf8(bytes)
-                .unwrap()
-                .replace("\":\"b", r#"":"\u0062"#),
-        ] {
-            assert_eq!(bindings(&decode_index(text.as_bytes()).unwrap()), expected);
-        }
-        let bad = format!(r#"{{"{a}":"{first}","{a}":"bad"}}"#);
-        assert_eq!(
-            decode_index(bad.as_bytes()).unwrap_err().to_string(),
-            "invalid artifact index CID"
-        );
-    }
-
-    #[test]
-    fn flat_index_matches_the_general_reader_at_boundaries_and_gaps() {
-        let entries: BTreeMap<_, _> = (1_u64..=513)
-            .step_by(2)
-            .map(|n| {
-                (
-                    format!("{n:016x}"),
-                    Sha256::of(&n.to_le_bytes()).to_string(),
-                )
-            })
-            .collect();
-        let bytes = encode(&entries).unwrap();
-        let index = decode_index(&bytes).unwrap();
-        assert!(matches!(index, Index::Ordered(_)));
-        let reference = general_index(&bytes).unwrap();
-        for n in 0..=514 {
-            let key = format!("{n:016x}");
-            assert_eq!(index.get(&key), reference.get(&key));
-        }
-        assert_eq!(index.get("0000000000000001.extra"), None);
-        assert_eq!(index.get("1"), None);
-    }
-
-    #[test]
-    fn nonstandard_keys_do_not_alias_hashes_or_hide_invalid_cids() {
-        let hash = "0000000000000001";
-        let longer = format!("{hash}.extra");
-        let cid = Sha256::of(b"first");
-        let text = format!(r#"{{"{longer}":"{cid}","x":"{cid}"}}"#);
-        let index = decode_index(text.as_bytes()).unwrap();
-        assert_eq!(index.get(hash), None);
-        assert_eq!(index.get(&longer), Some(&cid));
-        assert_eq!(index.get("x"), Some(&cid));
-        let bad = format!(r#"{{"{hash}":"{cid}","{longer}":"bad"}}"#);
-        assert!(decode_index(bad.as_bytes()).is_err());
     }
 
     #[test]
@@ -2057,6 +1530,7 @@ mod tests {
         let b = "0000000000000002";
         let first = Sha256::of(b"first");
         let second = Sha256::of(b"second");
+        let lookup = |key: &str| SessionIndex::read(&path).map(|idx| idx.get(key).copied());
         let ordered = format!(r#"{{"{a}":"{first}","{b}":"{second}"}}"#);
         for text in [
             ordered.clone(),
@@ -2065,9 +1539,9 @@ mod tests {
             format!(r#"{{"{a}":"bad","000000000000000\u0031":"{first}","{b}":"{second}"}}"#),
         ] {
             fs::write(&path, text).unwrap();
-            assert_eq!(lookup(&path, None, a).unwrap(), Some(first));
-            assert_eq!(lookup(&path, None, b).unwrap(), Some(second));
-            assert_eq!(lookup(&path, None, "0000000000000003").unwrap(), None);
+            assert_eq!(lookup(a).unwrap(), Some(first));
+            assert_eq!(lookup(b).unwrap(), Some(second));
+            assert_eq!(lookup("0000000000000003").unwrap(), None);
         }
         for text in [
             format!(r#"{{"{a}":"{first}","{a}":"bad"}}"#),
@@ -2076,287 +1550,27 @@ mod tests {
             ordered[..ordered.len() - 1].to_owned(),
         ] {
             fs::write(&path, text).unwrap();
-            let error = index(&path, None).unwrap_err().to_string();
+            let error = SessionIndex::read(&path).unwrap_err().to_string();
             for key in [a, "0000000000000003"] {
-                assert_eq!(lookup(&path, None, key).unwrap_err().to_string(), error);
+                assert_eq!(lookup(key).unwrap_err().to_string(), error);
             }
         }
     }
 
     #[test]
-    fn session_slices_validate_every_row_before_returning_a_match() {
-        let mut source = SessionIndex::default();
-        // After the first row, two equal slices meet at key 4097.
-        for i in 0..8193u64 {
-            source.insert(&format!("{i:016x}"), Sha256::of(&i.to_le_bytes()));
-        }
-        let bytes = encode(&source.ordered()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index");
-        let first = "0000000000000000";
-        let last = "0000000000002000";
-        let reference = general_index(&bytes).unwrap();
-        let rows = session_rows(&bytes, std::convert::identity).unwrap();
-        assert_eq!(
-            bindings(&Index::Ordered(rows.into_boxed_slice())),
-            reference
-        );
-        fs::write(&path, &bytes).unwrap();
-        for key in [first, last, "0000000000002001"] {
-            assert_eq!(
-                lookup(&path, None, key).unwrap(),
-                reference.get(key).copied()
-            );
-        }
-
-        let seam = 1 + 4097 * INDEX_ROW;
-        for offset in [
-            0,
-            seam - 1,
-            seam,
-            seam + 17,
-            seam + 18,
-            seam + 19,
-            seam + 79,
-            bytes.len() - 1,
-        ] {
-            let mut bad = bytes.clone();
-            bad[offset] = b'!';
-            assert!(session_rows(&bad, |_| ()).is_none());
-            assert!(decode_index(&bad).is_err());
-        }
-        let mut wrong = bytes.clone();
-        let cid = covalence_lib_cid::Blake3::of(b"other algorithm").to_string();
-        let tail = bytes.len() - INDEX_ROW + 20;
-        wrong[tail..tail + cid.len()].copy_from_slice(cid.as_bytes());
-        fs::write(&path, &wrong).unwrap();
-        let error = general_index(&wrong).unwrap_err().to_string();
-        assert_eq!(decode_index(&wrong).unwrap_err().to_string(), error);
-        assert_eq!(lookup(&path, None, first).unwrap_err().to_string(), error);
-
-        // A duplicate straddling the split must still take its last value,
-        // even if the first occurrence isn't a valid CID.
-        let mut duplicate = bytes;
-        duplicate.copy_within(seam + 1..seam + 17, seam + 1 - INDEX_ROW);
-        for corrupt in [false, true] {
-            if corrupt {
-                duplicate[seam - INDEX_ROW + 20] = b'!';
-            }
-            assert!(session_rows(&duplicate, |_| ()).is_none());
-            let expected = general_index(&duplicate).unwrap();
-            assert_eq!(bindings(&decode_index(&duplicate).unwrap()), expected);
-            fs::write(&path, &duplicate).unwrap();
-            for key in ["0000000000001000", "0000000000001001"] {
-                assert_eq!(
-                    lookup(&path, None, key).unwrap(),
-                    expected.get(key).copied()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn only_identical_valid_index_bytes_can_reuse_a_decoding() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("index.json");
-        let cache = IndexCache::default();
-        let load = || index(&path, Some(&cache));
-        let hash = "0123456789abcdef";
-        let first = Sha256::of(b"first");
-        let second = Sha256::of(b"second");
-        let write = |cid: Sha256| {
-            fs::write(&path, encode(&json!({hash: cid.to_string()})).unwrap()).unwrap();
-        };
-        write(first);
-        let original = load().unwrap();
-        assert!(Arc::ptr_eq(&original, &load().unwrap()));
-        // Same path and size, but a different CID. A reader already in flight
-        // keeps the snapshot it checked.
-        write(second);
-        assert_eq!(load().unwrap().get(hash), Some(&second));
-        assert_eq!(original.get(hash), Some(&first));
-        fs::write(
-            &path,
-            encode(&json!({hash: second.to_string(), "other": "bad"})).unwrap(),
-        )
-        .unwrap();
-        assert!(load().is_err());
-        fs::write(&path, "{").unwrap();
-        assert!(load().is_err());
-        fs::remove_file(&path).unwrap();
-        assert!(load().is_err());
-    }
-
-    #[test]
-    fn index_reuse_requires_exact_bytes_through_eof() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("index.json");
-        let cache = IndexCache::default();
-        let load = || index(&path, Some(&cache));
-        let prefix = " ".repeat(512 * 1024);
-        let write = |tail: &str| fs::write(&path, format!("{prefix}{tail}")).unwrap();
-        write("{}");
-        let original = load().unwrap();
-        assert!(Arc::ptr_eq(&original, &load().unwrap()));
-        for invalid in ["{", "{!", "{}!", r#"{"other":"bad"}"#] {
-            write(invalid);
-            assert!(load().is_err());
-        }
-        write("{} ");
-        let longer = load().unwrap();
-        assert!(!Arc::ptr_eq(&original, &longer));
-        write("{}");
-        assert!(!Arc::ptr_eq(&longer, &load().unwrap()));
-    }
-
-    #[test]
-    fn pending_index_shares_input_but_never_authorizes_a_download() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("index.json");
-        let cache = IndexCache::default();
-        let load = || index(&path, Some(&cache));
-        // Model a reader that published its input but has not installed a map.
-        let publish = |bytes| {
-            let input = Arc::new(bytes);
-            *cache.pending.lock().unwrap() = Arc::downgrade(&input);
-            input
-        };
-        let first = Sha256::of(b"first");
-        let second = Sha256::of(b"second");
-        let bad = publish(encode(&json!({"a":first.to_string(), "b":"bad"})).unwrap());
-        fs::write(&path, &*bad).unwrap();
-        assert!(load().is_err());
-        assert!(cache.saved.read().unwrap().is_none());
-        drop(bad);
-        assert!(cache.pending_input().is_none());
-
-        let row = |cid: Sha256| encode(&json!({"a":cid.to_string()})).unwrap();
-        let input = publish(row(first));
-        fs::write(&path, &*input).unwrap();
-        assert_eq!(load().unwrap().get("a"), Some(&first));
-        let saved = cache.saved.write().unwrap().take().unwrap();
-        assert!(Arc::ptr_eq(&input, &saved.bytes));
-
-        // Same length, different bytes: do not return the pending mapping.
-        fs::write(&path, row(second)).unwrap();
-        assert_eq!(load().unwrap().get("a"), Some(&second));
-    }
-
-    #[test]
-    fn short_index_reads_are_not_eof() {
-        struct Broken;
-        impl Read for Broken {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("failed read"))
-            }
-        }
-        let split = || b"{".as_slice().chain(b"}".as_slice());
-        assert!(changed_index(split(), b"{}").unwrap().is_none());
-        assert!(changed_index(split().chain(Broken), b"{}").is_err());
-        assert!(changed_index(split().chain(Broken), b"[]").is_err());
-    }
-
-    #[test]
-    fn large_indexes_share_only_identical_in_flight_work() {
-        let cache = IndexCache::default();
-        let hash = "0123456789abcdef";
-        let first = Sha256::of(b"first");
-        let second = Sha256::of(b"second");
-        let bytes = |cid: Sha256| encode(&json!({hash: cid.to_string()})).unwrap();
-        let decoded = Arc::new(decode_index(&bytes(first)).unwrap());
-        // Hold the first request open without relying on thread timing.
-        let active = Arc::new(LargeIndex {
-            bytes: bytes(first),
-            decoded: Mutex::new(Some(decoded.clone())),
-        });
-        *cache.in_flight.lock().unwrap() = Arc::downgrade(&active);
-        let load = |cid| cache.decode_large(bytes(cid)).unwrap();
-        assert!(Arc::ptr_eq(&decoded, &load(first)));
-        assert_eq!(load(second).get(hash), Some(&second));
-        assert!(cache.decode_large(b"{\"other\":\"bad\"}".to_vec()).is_err());
-        drop(active);
-        // Keeping the result alive must not retain the input for reuse.
-        assert!(!Arc::ptr_eq(&decoded, &load(first)));
-        assert!(cache.in_flight.lock().unwrap().upgrade().is_none());
-    }
-
-    #[test]
-    fn an_oversized_read_checks_the_tail_and_preserves_the_saved_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index.json");
-        let cache = IndexCache::default();
-        let load = || index(&path, Some(&cache)).unwrap();
-        fs::write(&path, "{}").unwrap();
-        let saved = load();
-
-        let first = Sha256::of(b"first");
-        let second = Sha256::of(b"second");
-        // Model a concurrent decode. Only the final block differs.
-        let padded = |cid: Sha256| {
-            let mut bytes = vec![b' '; 16 << 20];
-            bytes.extend(encode(&json!({"key": cid.to_string()})).unwrap());
-            bytes
-        };
-        let bytes = padded(first);
-        let decoded = Arc::new(decode_index(&bytes).unwrap());
-        let active = Arc::new(LargeIndex {
-            bytes,
-            decoded: Mutex::new(Some(decoded.clone())),
-        });
-        *cache.in_flight.lock().unwrap() = Arc::downgrade(&active);
-        fs::write(&path, &active.bytes).unwrap();
-        assert!(Arc::ptr_eq(&load(), &decoded));
-
-        let mut changed = padded(second);
-        assert_eq!(changed.len(), active.bytes.len());
-        fs::write(&path, &changed).unwrap();
-        assert_eq!(load().get("key"), Some(&second));
-        *changed.last_mut().unwrap() = b'!';
-        fs::write(&path, changed).unwrap();
-        assert!(index(&path, Some(&cache)).is_err());
-        fs::write(&path, "{}").unwrap();
-        assert!(Arc::ptr_eq(&load(), &saved));
-        drop(active);
-        assert!(cache.in_flight.lock().unwrap().upgrade().is_none());
-    }
-
-    #[test]
-    fn a_build_lends_only_its_exact_index_across_downloads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index.json");
-        let cache = IndexCache::default();
-        let load = || index(&path, Some(&cache));
-        let first = Sha256::of(b"first");
-        let second = Sha256::of(b"second");
-        let padded = |cid: Sha256| {
-            let mut bytes = vec![b' '; MAX_CACHED_BYTES];
-            bytes.extend(encode(&json!({"key": cid.to_string()})).unwrap());
-            bytes
-        };
-        assert!(LargeIndex::published(vec![0; MAX_CACHED_BYTES]).is_none());
-        assert!(LargeIndex::published(vec![0; MAX_BUILD_BYTES + 1]).is_none());
-        let published = LargeIndex::published(padded(first)).unwrap();
-        published.lend();
-        assert!(published.decoded.lock().unwrap().is_none());
-        fs::write(&path, &published.bytes).unwrap();
-        let original = load().unwrap();
-        assert_eq!(original.get("key"), Some(&first));
-        assert!(Arc::ptr_eq(&original, &load().unwrap()));
-        assert!(cache.saved.read().unwrap().is_none());
-
-        let mut changed = padded(second);
-        assert_eq!(changed.len(), published.bytes.len());
-        fs::write(&path, &changed).unwrap();
-        assert_eq!(load().unwrap().get("key"), Some(&second));
-        *changed.last_mut().unwrap() = b'!';
-        fs::write(&path, changed).unwrap();
-        assert!(load().is_err());
-        fs::remove_file(&path).unwrap();
-        assert!(load().is_err());
-        fs::write(&path, &published.bytes).unwrap();
-        assert!(Arc::ptr_eq(&original, &load().unwrap()));
-        drop(published);
-        assert!(!Arc::ptr_eq(&original, &load().unwrap()));
+    fn socket_index_is_bound_to_scope_and_session_not_caller_bytes() {
+        let cache = PublishedIndex::default();
+        let path = Path::new("session");
+        let mut index = Arc::new(SessionIndex::default());
+        cache.publish("s", path, &index);
+        assert!(Arc::ptr_eq(&index, &cache.resolve("s", path).unwrap()));
+        assert!(cache.resolve("other", path).is_err());
+        assert!(cache.resolve("s", Path::new("other")).is_err());
+        Arc::make_mut(&mut index);
+        assert!(cache.resolve("s", path).is_err());
+        cache.publish("s", path, &index);
+        drop(index);
+        assert!(cache.resolve("s", path).is_err());
     }
 
     #[test]
@@ -2396,7 +1610,7 @@ mod tests {
             ]),
         };
         let mut log = Vec::new();
-        let cache = IndexCache::default();
+        let cache = PublishedIndex::default();
         // A valid requested entry does not excuse a bad later CID or trailing
         // data. Neither may authorize a download or populate the cache.
         let valid = fs::read_to_string(&index).unwrap();
@@ -2408,9 +1622,11 @@ mod tests {
             assert!(serve(&kv, &ask(&hash), &artifacts, &mut log, None).is_err());
             assert!(serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).is_err());
             assert!(fs::read_dir(&artifacts).unwrap().next().is_none());
-            assert!(cache.saved.read().unwrap().is_none());
         }
         fs::write(&index, valid).unwrap();
+        let active = Arc::new(SessionIndex::read(&index).unwrap());
+        cache.publish(scope, &index, &active);
+        fs::remove_file(&index).unwrap();
         assert_eq!(
             serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).unwrap(),
             0
@@ -2432,7 +1648,8 @@ mod tests {
         // Removing permission from a warm index must prevent another download.
         let destination = artifacts.join(format!("{hash}.ltar"));
         fs::remove_file(&destination).unwrap();
-        fs::write(&index, "{}").unwrap();
+        let empty = Arc::new(SessionIndex::default());
+        cache.publish(scope, &index, &empty);
         assert_eq!(
             serve(&kv, &ask(&hash), &artifacts, &mut log, Some(&cache)).unwrap(),
             22

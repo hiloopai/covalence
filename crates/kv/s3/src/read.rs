@@ -3,10 +3,9 @@
 use std::{
     cell::Cell,
     io::{Read, Write},
-    sync::Mutex,
 };
 
-use covalence_lib_data::Bytes;
+use covalence_lib_data::{Bytes, Idle};
 use covalence_lib_error::snafu::{OptionExt, ResultExt};
 use rusty_s3::S3Action;
 
@@ -22,33 +21,29 @@ const MIN_BUFFER: usize = 16 * 1024;
 const MAX_BUFFER: usize = 512 * 1024;
 const SLOTS: usize = 4;
 
-#[derive(Default)]
-pub(super) struct Buffers(Mutex<Vec<Vec<u8>>>);
+pub(super) struct Buffers(Idle<Vec<u8>>);
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Self(Idle::new(SLOTS))
+    }
+}
 
 impl Buffers {
     fn take(&self, announced: usize) -> Vec<u8> {
         if !(MIN_BUFFER..=MAX_BUFFER).contains(&announced) {
             return Vec::new();
         }
-        let mut buffer = self
-            .0
-            .try_lock()
-            .ok()
-            .and_then(|mut idle| idle.pop())
-            .unwrap_or_default();
+        let mut buffer = self.0.take().unwrap_or_default();
         // Don't double a smaller spare beyond the part or retention limit.
         buffer.reserve_exact(announced);
         buffer
     }
 
     fn offer(&self, mut buffer: Vec<u8>) {
-        if buffer.len() >= MIN_BUFFER
-            && buffer.capacity() <= MAX_BUFFER
-            && let Ok(mut idle) = self.0.try_lock()
-            && idle.len() < SLOTS
-        {
+        if buffer.len() >= MIN_BUFFER && buffer.capacity() <= MAX_BUFFER {
             buffer.clear();
-            idle.push(buffer);
+            self.0.offer(buffer);
         }
     }
 }
@@ -364,7 +359,7 @@ mod tests {
         assert_eq!(second, vec![2; MIN_BUFFER]);
         pool.offer(second);
         assert!(read(MIN_BUFFER + 1).is_err());
-        assert!(pool.0.lock().unwrap().is_empty());
+        assert!(pool.0.take().is_none());
     }
 
     #[test]
@@ -374,17 +369,14 @@ mod tests {
         oversized.resize(MIN_BUFFER, 0);
         pool.offer(oversized);
         pool.offer(vec![0; MIN_BUFFER - 1]);
-        assert!(pool.0.lock().unwrap().is_empty());
+        assert!(pool.0.take().is_none());
         for _ in 0..=SLOTS {
             pool.offer(vec![0; MIN_BUFFER]);
         }
         assert_eq!(pool.take(MIN_BUFFER - 1).capacity(), 0);
         assert_eq!(pool.take(MAX_BUFFER + 1).capacity(), 0);
-        let busy = pool.0.lock().unwrap();
-        assert_eq!(busy.len(), SLOTS);
-        let mut independent = pool.take(MIN_BUFFER);
-        independent.resize(MIN_BUFFER, 1);
-        pool.offer(independent);
-        assert_eq!(busy.len(), SLOTS);
+        let held: Vec<_> = std::iter::from_fn(|| pool.0.take()).collect();
+        assert_eq!(held.len(), SLOTS);
+        assert!(pool.take(MIN_BUFFER).is_empty());
     }
 }

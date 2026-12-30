@@ -20,6 +20,19 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Rust callers can inspect DRISL with `Value::visit_with_profile` without
   building an owned value. Lake uses it to read published source trees.
 
+### Changed
+
+- New Zstandard blocks in `covalence-cas-kv` declare their decoded size so
+  small blocks need less decoder memory. Existing blocks remain readable.
+
+### Removed
+
+- **Breaking:** Drop `--head-workers` from `cov-lake-cache put` commands.
+  S3 artifact checks use the previous default of 64 workers.
+- **Breaking:** `cov-lake-cache` no longer reads `COVALENCE_LAKE_PREFETCH_OUTPUTS`.
+  Unset it; Lake still fetches missing outputs on demand. For broad restores,
+  use `get --seed` with a seed published by `put --seed`.
+
 ## [0.1.0-dev.24] - 2026-12-29
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.24)

@@ -473,136 +473,27 @@ impl RecordPattern {
     }
 }
 
-// Lake typically uses the same few extensions across the whole build.
-// Bound the dictionary even when every file has a different suffix. An
-// uncached suffix follows its bucket's other literals in insertion order.
-const LITERAL: u8 = 16;
-
 #[derive(Default)]
-struct Bucket {
-    keys: Vec<u64>,
-    literals: String,
-}
-
-impl Bucket {
-    // The bucket number supplies the high byte of the hash. Use the free
-    // byte for a suffix index and a selection bit, not a lossy fingerprint.
-    fn push(&mut self, hash: u64, tag: u8, suffix: &str, retain: bool) {
-        if tag == LITERAL {
-            self.literals.push_str(suffix);
-            self.literals.push('\0');
-        } else if self.literals.is_empty()
-            && self.keys.len() >= 128
-            && self.keys.len() == self.keys.capacity()
-        {
-            // Shared references need not survive until the artifact table.
-            // Leave room for at least as many new keys as we kept, so a
-            // nearly distinct batch cannot force a sort on every insertion.
-            self.compact();
-            self.keys.reserve(self.keys.len());
-        }
-        self.keys
-            .push((hash << 8) | (u64::from(tag) << 1) | u64::from(!retain));
-    }
-
-    // Without literals, the suffix tag is an exact identity. The low bit
-    // sorts selected before skipped, preserving the union on every pass.
-    fn compact(&mut self) {
-        self.keys.sort_unstable();
-        self.keys.dedup_by_key(|key| *key >> 1);
-    }
-
-    fn visit(
-        mut self,
-        suffixes: &[Box<str>],
-        mut visit: impl FnMut(u64, &str) -> Result<()>,
-    ) -> Result<()> {
-        if self.literals.is_empty() {
-            self.compact();
-            let suffix = |key: u64| suffixes[usize::from((key as u8) >> 1)].as_ref();
-            // Packed order is wire order except when different extensions
-            // share a hash. Only those ties need a string comparison.
-            for group in self.keys.chunk_by_mut(|a, b| *a >> 8 == *b >> 8) {
-                group.sort_unstable_by_key(|&key| suffix(key));
-                for &key in group.iter() {
-                    visit(key, suffix(key))?;
-                }
-            }
-            return Ok(());
-        }
-
-        // Literal suffixes follow insertion order; resolve them before
-        // sorting. Earlier compacted keys have only interned suffixes.
-        let mut literals = self.literals.split_terminator('\0');
-        let mut keys = Vec::with_capacity(self.keys.len());
-        for &key in &self.keys {
-            let tag = (key as u8) >> 1;
-            let suffix = if tag == LITERAL {
-                literals.next().expect("stored suffix")
-            } else {
-                &suffixes[usize::from(tag)]
-            };
-            keys.push((key, suffix));
-        }
-        // Compare full suffixes, not their encounter order. Selected sorts
-        // first, so deduplication preserves the union across all references.
-        keys.sort_unstable_by_key(|&(key, suffix)| (key >> 8, suffix, key & 1));
-        keys.dedup_by_key(|(key, suffix)| (*key >> 8, *suffix));
-        for (key, suffix) in keys {
-            visit(key, suffix)?;
-        }
-        Ok(())
-    }
-}
-
-// Partition by the first byte so bucket order is wire order. Sort only one
-// bucket's references at a time, comparing the entire name including suffix.
 struct Names {
-    buckets: Vec<Bucket>,
-    suffixes: Vec<Box<str>>,
+    files: crate::names::SuffixMap<bool>,
     selected: bool,
 }
 
 impl Names {
     fn new() -> Self {
-        Self {
-            buckets: (0..=u8::MAX).map(|_| Bucket::default()).collect(),
-            suffixes: Vec::new(),
-            selected: false,
-        }
+        Self::default()
     }
 
     fn push(&mut self, file: &str, retain: bool) {
-        let (hash, suffix) = file.split_at(16);
-        let hash = u64::from_str_radix(hash, 16).expect("validated Lake hash");
-        let tag = self.suffix(suffix);
-        self.buckets[(hash >> 56) as usize].push(hash, tag, suffix, retain);
+        // Selection is the union of all references to the complete name.
+        if retain || self.files.get(file).is_none() {
+            self.files.insert(file, retain);
+        }
         self.selected |= retain;
     }
 
-    fn suffix(&mut self, suffix: &str) -> u8 {
-        if let Some(tag) = self.suffixes.iter().position(|s| s.as_ref() == suffix) {
-            return tag as u8;
-        }
-        let tag = self.suffixes.len() as u8;
-        if tag < LITERAL {
-            self.suffixes.push(suffix.into());
-        }
-        tag
-    }
-
-    fn visit(self, mut visit: impl FnMut(&str, bool) -> Result<()>) -> Result<()> {
-        use std::fmt::Write;
-        let mut name = String::new();
-        for (prefix, bucket) in (0..=u8::MAX).zip(self.buckets) {
-            bucket.visit(&self.suffixes, |key, suffix| {
-                let hash = (u64::from(prefix) << 56) | (key >> 8);
-                name.clear();
-                write!(name, "{hash:016x}{suffix}").expect("write to string");
-                visit(&name, key & 1 == 0)
-            })?;
-        }
-        Ok(())
+    fn visit(self, visit: impl FnMut(&str, bool) -> Result<()>) -> Result<()> {
+        self.files.visit(visit)
     }
 
     fn package(
@@ -749,8 +640,6 @@ impl Names {
         // pack can be useful. Still match every key and validate every row.
         let plan_packs = self.selected;
         let mut table = Table::default();
-        // Release each bucket as we go. Pack boundaries are independent
-        // of the hash prefix, so the table carries a group across buckets.
         let mut separator = b"\"".as_slice();
         self.visit(|key, keep| {
             if key.ends_with(".ltar") {
@@ -1327,7 +1216,7 @@ mod tests {
                     *expected.entry(key).or_default() |= keep;
                 }
             }
-            assert!(names.buckets[255].keys.len() <= 128);
+            assert!(names.files.len() == 21);
             if literals {
                 for i in (0..32).rev() {
                     let key = format!("ffffffffffffffff.a{i}");
@@ -1346,13 +1235,16 @@ mod tests {
         let mut expected = BTreeMap::new();
         // Fill the dictionary in reverse order, then mix in literal suffixes
         // including the empty suffix and extensions of earlier ones.
-        let suffixes = (0..LITERAL).rev().map(|i| format!(".x{i}")).chain([
-            ".x1.more".into(),
-            ".x".into(),
-            "".into(),
-            ".x1".into(),
-            "".into(),
-        ]);
+        let suffixes = (0..crate::names::GROUPS)
+            .rev()
+            .map(|i| format!(".x{i}"))
+            .chain([
+                ".x1.more".into(),
+                ".x".into(),
+                "".into(),
+                ".x1".into(),
+                "".into(),
+            ]);
         for suffix in suffixes {
             for hash in [u64::MAX, 1 << 56, (1 << 56) - 1, 0, 1] {
                 let key = format!("{hash:016x}{suffix}");

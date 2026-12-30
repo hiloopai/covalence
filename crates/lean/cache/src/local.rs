@@ -284,50 +284,34 @@ impl Directory {
         mut inputs: impl Iterator<Item = &'a str>,
         workers: usize,
     ) -> Result<bool> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         enum Batch {
             Checked(Result<bool>),
             SerialFrom(usize),
         }
-
         // A cleared cache should miss before we start any workers.
         if !self.check_serial(artifacts, inputs.by_ref().take(32))? {
             return Ok(false);
         }
         // Bound read-ahead and scratch space even for very large installs.
-        let mut window = Vec::new();
-        loop {
-            window.clear();
-            window.extend(inputs.by_ref().take(4096));
-            if window.is_empty() {
-                return Ok(true);
-            }
-            let batches: Vec<_> = window.chunks(64).collect();
-            let stop = AtomicUsize::new(batches.len());
-            let results = storage::parallel_with(workers, &batches, |i, batch| {
-                if i > stop.load(Ordering::Relaxed) {
-                    return Ok(Batch::SerialFrom(0));
-                }
+        for window in storage::windows(inputs, 4096) {
+            let results = storage::parallel_ordered(workers, window.chunks(64), |batch| {
                 let mut bytes = Vec::new();
                 let mut buffer = String::new();
                 for (j, input) in batch.iter().enumerate() {
                     let name = output_name(input, &mut buffer);
                     if self.read_ahead(name.as_ref(), &mut bytes).is_none() {
-                        stop.fetch_min(i, Ordering::Relaxed);
                         return Ok(Batch::SerialFrom(j));
                     }
-                    let result = artifacts.has_artifacts(&bytes);
-                    if !matches!(result, Ok(true)) {
-                        stop.fetch_min(i, Ordering::Relaxed);
-                        return Ok(Batch::Checked(result));
+                    match artifacts.has_artifacts(&bytes) {
+                        Ok(true) => (),
+                        other => return Ok(Batch::Checked(other)),
                     }
                 }
                 Ok(Batch::Checked(Ok(true)))
             })?;
-            // Resolve in input order: an earlier miss wins over a later
-            // error and vice versa, even across serial fallbacks.
-            for (batch, result) in batches.into_iter().zip(results) {
+            // An earlier miss wins over a later error, including across a
+            // serial fallback for a file that cannot safely be read ahead.
+            for (batch, result) in window.chunks(64).zip(results) {
                 let intact = match result {
                     Batch::Checked(result) => result?,
                     Batch::SerialFrom(j) => {
@@ -339,6 +323,7 @@ impl Directory {
                 }
             }
         }
+        Ok(true)
     }
 
     /// Reject files found in a directory detached during the scan.
