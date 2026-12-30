@@ -525,7 +525,7 @@ type Closure = BTreeMap<String, BTreeSet<String>>;
 
 // Keep all selected input keys in wire order for the install lock. None denotes a
 // confirmed output hit, which needs no record body or artifact bindings.
-type Batch<'a> = Vec<(String, Option<Record<'a>>)>;
+type Batch<'a> = Vec<(stream::Input, Option<Record<'a>>)>;
 
 // A validated projection is not a publishable BuildSnapshot. Never form
 // packs across gaps left by discarded rows of the original artifact table.
@@ -549,7 +549,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
         for (package, records) in &self.records {
             package.hash(&mut hash);
             for (input, _) in records {
-                input.hash(&mut hash);
+                input.as_str().hash(&mut hash);
             }
         }
         let folder = cache.join("covalence/locks");
@@ -583,7 +583,7 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
         kv: &Arc<dyn Kv>,
         cache: &Path,
     ) -> Result<(usize, usize)> {
-        let mut records = Vec::new();
+        let mut batches = Vec::new();
         let entries = self.artifacts.entries();
         let mut hints = vec![Hint::Unused; entries.len()];
         let mut files = Vec::new();
@@ -597,12 +597,13 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
             if dir.canonicalize().operation("locate snapshot outputs")? != dir {
                 return Err(invalid("unsafe snapshot outputs directory"));
             }
-            // Reuse the probe path. Only a miss needs its own destination.
+            // Keep one checked directory per package, not a full destination
+            // path per missing output. Reuse the probe path for placement.
+            let mut records = Vec::new();
             let mut path = dir;
             for (input, record) in batch {
                 let Some(record) = record else { continue };
-                path.push(input);
-                path.set_extension("json");
+                input.push_json(&mut path);
                 let mut hit = path.exists();
                 // Do not delay a fully warm checkout. On the first miss,
                 // wait before planning any transfers, then check again. A
@@ -622,18 +623,15 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
                         hints[i] = Hint::Missing;
                         files.push(i);
                     }
-                    records.push((
-                        &package.name,
-                        input,
-                        path.clone(),
-                        record,
-                        start..files.len(),
-                    ));
+                    records.push((input, record, start..files.len()));
                 }
                 path.pop();
             }
+            if !records.is_empty() {
+                batches.push((&package.name, path, records));
+            }
         }
-        if records.is_empty() {
+        if batches.is_empty() {
             return Ok((0, 0));
         }
         // Check the selected files before installing records. Use the same
@@ -721,22 +719,28 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
             .count();
         let served = outputs::served_list(project);
         let mut installed = 0;
-        for (package, input, path, record, range) in &records {
-            let rows = &files[range.clone()];
-            // An expired artifact is a miss for its records alone.
-            if rows.iter().any(|&i| placements[i] == Placement::Missing)
-                || !outputs::install_record(path, &record.encoded()?, true)?
-            {
-                continue;
+        for (package, mut path, records) in batches {
+            for (input, record, range) in records {
+                let rows = &files[range];
+                // An expired artifact is a miss for its records alone.
+                if rows.iter().any(|&i| placements[i] == Placement::Missing) {
+                    continue;
+                }
+                input.push_json(&mut path);
+                let placed = outputs::install_record(&path, &record.encoded()?, true)?;
+                path.pop();
+                if !placed {
+                    continue;
+                }
+                outputs::note(&served, package, input.as_str())?;
+                installed += 1;
+                demand::installed(
+                    rows.len(),
+                    rows.iter()
+                        .filter(|&&i| placements[i] == Placement::Local)
+                        .count(),
+                );
             }
-            outputs::note(&served, package, input)?;
-            installed += 1;
-            demand::installed(
-                rows.len(),
-                rows.iter()
-                    .filter(|&&i| placements[i] == Placement::Local)
-                    .count(),
-            );
         }
         Ok((installed, downloaded))
     }
@@ -881,6 +885,9 @@ mod tests {
             text.replace("o/r", "o/other"),
             text.replace("demo", "../demo"),
             text.replacen("0123456789abcdef", "0000000000000000", 1),
+            text.replace("0123456789abcdef", "0123456789abcdeF"),
+            text.replace("0123456789abcdef", "0123456789abcde/"),
+            text.replace("0123456789abcdef", "0123456789abcde"),
             text.replace("null", r#"null,"data":null"#),
             text.replace("null", r#"null,"service":"other""#),
             text.replace("null", r#"null,"x":{"z":0,"a":1}"#),
@@ -1015,7 +1022,7 @@ mod tests {
         let selected = spilled(&bytes, Some(&closure), &mut storage).unwrap();
         assert_eq!(selected.records["demo"].len(), 1);
         let (key, body) = &selected.records["demo"][0];
-        assert_eq!(key, input);
+        assert_eq!(key.as_str(), input);
         assert_eq!(
             body.as_ref().unwrap().encoded().unwrap(),
             encode(&record).unwrap()
@@ -1086,9 +1093,22 @@ mod tests {
             encode(&warm.artifacts).unwrap()
         );
         let root = Blake3::of(&bytes);
+        // A process with String keys must contend on the same stripe,
+        // including listed keys and leading zeroes in wire order.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut legacy = DefaultHasher::new();
+        root.digest().hash(&mut legacy);
+        for (name, package) in &snapshot.packages {
+            name.hash(&mut legacy);
+            for key in package.records.keys() {
+                key.hash(&mut legacy);
+            }
+        }
+        let stripe = format!("snapshot-{:02x}.lock", legacy.finish() as u8);
         drop(resident.install_lock(&cache, &root).unwrap());
         drop(cold.install_lock(&cache, &root).unwrap());
         drop(warm.install_lock(&cache, &root).unwrap());
+        assert!(cache.join("covalence/locks").join(stripe).is_file());
         assert_eq!(
             fs::read_dir(cache.join("covalence/locks")).unwrap().count(),
             1

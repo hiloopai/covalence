@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     range::Range,
 };
 
@@ -298,12 +298,34 @@ fn confirmed(cache: &Path, name: &str, batch: &Batch) -> bool {
     // checked input key is a single 16-digit component without an extension.
     let mut path = dir;
     hits.all(|(key, _)| {
-        path.push(key);
-        path.set_extension("json");
+        key.push_json(&mut path);
         let present = path.exists();
         path.pop();
         present
     })
+}
+
+// Only checked record keys survive the scan. Keep the exact digits (including
+// leading zeroes) inline, without allocating a string for every selected row.
+#[derive(Clone, Copy)]
+pub(super) struct Input([u8; 16]);
+
+impl Input {
+    fn parse(key: &str) -> Result<Self> {
+        if !mapping::hex(key, 16) {
+            return Err(invalid("invalid snapshot input"));
+        }
+        Ok(Self(input_key(key)?))
+    }
+
+    pub(super) fn push_json(&self, path: &mut PathBuf) {
+        path.push(self.as_str());
+        path.set_extension("json");
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        str::from_utf8(&self.0).expect("validated snapshot hex digits")
+    }
 }
 
 // Each indexed input must match a checked 16-digit record key below.
@@ -585,10 +607,8 @@ impl Names {
         let mut lookup = cache.filter(|_| keep && closure.is_none());
         let mut pattern = RecordPattern::default();
         let count = input.rows(|key, input| {
-            if !mapping::hex(key, 16) {
-                return Err(invalid("invalid snapshot input"));
-            }
-            let indexed = required.remove(key.as_bytes());
+            let key = Input::parse(key)?;
+            let indexed = required.remove(&key.0);
             if indexed.is_none()
                 && let Some(cache) = lookup.take()
             {
@@ -612,10 +632,7 @@ impl Names {
                     });
                 }
                 if selected {
-                    records.push((
-                        key.to_owned(),
-                        retain.then(|| Record::retained(&bytes[..len])),
-                    ));
+                    records.push((key, retain.then(|| Record::retained(&bytes[..len]))));
                 }
                 Ok(((), len))
             })
@@ -1035,7 +1052,7 @@ mod tests {
         let rows = &warm.records["demo"];
         assert_eq!(rows.len(), LIST_THRESHOLD + 1);
         for (i, (input, record)) in rows.iter().enumerate() {
-            assert_eq!(input, &key(i));
+            assert_eq!(input.as_str(), key(i));
             assert_eq!(record.is_none(), i == 0 || i == LIST_THRESHOLD);
         }
         assert_eq!(warm.artifacts.entries().len(), 1);
@@ -1043,7 +1060,7 @@ mod tests {
         let closure = Closure::from([("demo".into(), ["Demo".into()].into())]);
         let targeted = read(&root, Some(&closure), &cache, &mut storage).unwrap();
         assert_eq!(targeted.records["demo"].len(), 1);
-        assert_eq!(targeted.records["demo"][0].0, key(2));
+        assert_eq!(targeted.records["demo"][0].0.as_str(), key(2));
         assert!(targeted.artifacts.entries().is_empty());
         #[cfg(unix)]
         {
@@ -1103,11 +1120,11 @@ mod tests {
                 .unwrap();
             assert_eq!(batch.len(), records.len());
             for (i, (key, body)) in batch.iter().enumerate() {
-                assert_eq!(key, &format!("{i:016x}"));
+                assert_eq!(key.as_str(), format!("{i:016x}"));
                 if matches!(i, 0 | 2) {
                     assert_eq!(
                         &*body.as_ref().unwrap().encoded().unwrap(),
-                        encode(&records[key]).unwrap()
+                        encode(&records[key.as_str()]).unwrap()
                     );
                 } else {
                     assert!(body.is_none());
