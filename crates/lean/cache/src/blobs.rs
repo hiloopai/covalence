@@ -19,18 +19,29 @@ pub(crate) struct Blobs {
     store: KvCas<storage::Sha256>,
 }
 
-/// Bridge a download pushing decoded bytes and tar pulling small reads.
+/// Bridge a download pushing bytes and an unpacker pulling small reads.
 /// At most `queued` blocks plus one at each end. Flush the last block
 /// before dropping the writer. Dropping either end wakes its peer.
 pub(crate) fn archive_pipe<const BLOCK_BYTES: usize>(queued: usize) -> (impl Read, impl Write) {
     let (send, blocks) = mpsc::sync_channel(queued);
+    // Reuse the buffers across threads instead of allocating and freeing
+    // one per block. All buffers can come back while the sender is
+    // descheduled. Only the forward channel applies backpressure.
+    let (recycle, spare) = mpsc::sync_channel(queued + 2);
     (
         ArchiveReader {
             blocks,
+            recycle,
+            // A second handoff per block slowed small, file-heavy seeds.
+            // Let short streams finish without returning buffers. This
+            // costs at most 1 MiB per seed chunk or 4 MiB per toolchain
+            // in extra allocations, not additional blocks in flight.
+            skip: 16,
             current: Default::default(),
         },
         ArchiveWriter::<BLOCK_BYTES> {
             send,
+            spare,
             current: Vec::with_capacity(BLOCK_BYTES),
         },
     )
@@ -38,6 +49,7 @@ pub(crate) fn archive_pipe<const BLOCK_BYTES: usize>(queued: usize) -> (impl Rea
 
 struct ArchiveWriter<const BLOCK_BYTES: usize> {
     send: mpsc::SyncSender<Vec<u8>>,
+    spare: mpsc::Receiver<Vec<u8>>,
     current: Vec<u8>,
 }
 
@@ -53,10 +65,15 @@ impl<const BLOCK_BYTES: usize> Write for ArchiveWriter<BLOCK_BYTES> {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.current.is_empty() {
-            let block = std::mem::replace(&mut self.current, Vec::with_capacity(BLOCK_BYTES));
             self.send
-                .send(block)
+                .send(std::mem::take(&mut self.current))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            // Send first: when the queue is full the reader can return
+            // its finished buffer before taking the next block.
+            self.current = self
+                .spare
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(BLOCK_BYTES));
         }
         Ok(())
     }
@@ -64,15 +81,23 @@ impl<const BLOCK_BYTES: usize> Write for ArchiveWriter<BLOCK_BYTES> {
 
 struct ArchiveReader {
     blocks: mpsc::Receiver<Vec<u8>>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
+    skip: usize,
     current: std::collections::VecDeque<u8>,
 }
 
 impl Read for ArchiveReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if self.current.is_empty() && !bytes.is_empty() {
+            if self.skip == 0 && self.current.capacity() != 0 {
+                let _ = self
+                    .recycle
+                    .try_send(std::mem::take(&mut self.current).into());
+            }
             let Ok(block) = self.blocks.recv() else {
                 return Ok(0);
             };
+            self.skip = self.skip.saturating_sub(1);
             self.current = block.into();
         }
         self.current.read(bytes)
@@ -341,6 +366,33 @@ pub(crate) fn decode_file(
 mod tests {
     use super::*;
     use covalence_kv_memory::MemoryKv;
+
+    #[test]
+    fn reused_archive_blocks_only_deliver_the_flushed_bytes() {
+        let (mut reader, mut writer) = archive_pipe::<8>(1);
+        // Alternate full and short blocks, reading across the boundary.
+        // A zero-length read must neither block nor return a partial buffer.
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        for i in 0..32 {
+            let block = [i; 8];
+            writer.write_all(&block).unwrap();
+            writer.flush().unwrap();
+            let mut first = [0; 3];
+            reader.read_exact(&mut first).unwrap();
+            assert_eq!(first, [i; 3]);
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            writer.write_all(&[i + 1]).unwrap();
+            writer.flush().unwrap();
+            writer.flush().unwrap();
+            let mut rest = [0; 6];
+            reader.read_exact(&mut rest).unwrap();
+            assert_eq!(rest, [i, i, i, i, i, i + 1]);
+        }
+        // An abandoned, unflushed tail isn't an archive block.
+        writer.write_all(b"tail").unwrap();
+        drop(writer);
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn skipping_a_probe_still_checks_the_source_and_preserves_the_winner() {
