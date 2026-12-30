@@ -36,7 +36,7 @@ use crate::{
     blobs::Blobs,
     error::{Error, IoResult, Result, invalid},
     mapping,
-    storage::{ARCHIVE_WORKERS, POOL_DIR, WORKERS, parallel, parallel_with},
+    storage::{ARCHIVE_WORKERS, POOL_DIR, WORKERS, parallel, parallel_fold, parallel_with},
 };
 
 /// The version of this layout, mixed into every toolchain scope.
@@ -664,6 +664,20 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
             }
             Ok(found)
         };
+        // A wide frontier may have only a few misses. Leave the first
+        // 8 MiB uncompressed to avoid setting up codecs on small deltas.
+        // Shared buffers (e.g. from an in-memory CAS) already live in the
+        // source; packing them would only add a second copy.
+        let staging = Staging::default();
+        let retained = AtomicUsize::new(0);
+        let read = |i, cid: &Cid| {
+            let node = read_node(from, cid)?;
+            let bytes = node.fact.bytes();
+            let pack = frontier.len() >= PACK_LEVEL
+                && bytes.is_unique()
+                && retained.fetch_add(bytes.len(), Ordering::Relaxed) >= 8 * 1024 * 1024;
+            staging.stage(node, i, pack)
+        };
         let nodes = if slow && frontier.len() > WORKERS {
             // Only widen the network probes. Keep the ordinary limit on
             // simultaneous source reads, whose sizes we don't know yet.
@@ -673,13 +687,13 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
                 .zip(hits)
                 .filter_map(|(cid, hit)| (!hit).then_some(*cid))
                 .collect::<Vec<_>>();
-            parallel(&missing, |_, cid| read_node(from, cid))?
+            parallel(&missing, read)?
         } else {
-            parallel(frontier, |_, cid| {
+            parallel(frontier, |i, cid| {
                 if present(cid)? {
                     return Ok(None);
                 }
-                read_node(from, cid).map(Some)
+                read(i, cid).map(Some)
             })?
             .into_iter()
             .flatten()
@@ -692,8 +706,10 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
     for level in levels.into_iter().rev() {
         copied += level.len();
         let width = map_upload_width(slow, &level);
-        parallel_with(width, &level, |_, fact| {
-            to.put(fact.bytes().clone())
+        // Each worker reuses its decoder and releases the reconstructed
+        // bytes after the PUT. Never hold a staging lock across I/O.
+        parallel_fold(width, &level, |decoder, payload| {
+            to.put(payload.bytes(decoder)?)
                 .map_err(cas_error("store map node"))?;
             Ok(())
         })?;
@@ -703,19 +719,38 @@ pub fn copy_nodes(from: &dyn Cas, to: &dyn Cas, root: Cid<Bdasl>) -> Result<usiz
 
 // Match the small artifact PUT ceiling and limit the uncompressed
 // payload of a widened wave to 24 MiB. Never widen large-node writes.
-fn map_upload_width(slow: bool, level: &[Fact]) -> usize {
-    if slow && level.len() > WORKERS && level.iter().all(|fact| fact.bytes().len() <= 512 * 1024) {
+fn map_upload_width(slow: bool, level: &[Payload]) -> usize {
+    if slow && level.len() > WORKERS && level.iter().all(|node| node.len() <= 512 * 1024) {
         48
     } else {
         WORKERS
     }
 }
 
-// We must finish checking the missing subtree before the first local
-// write. For wide levels pack checked payloads into shared slabs:
-// otherwise each decoded node keeps its growable buffer until commit.
+// Check the entire missing subtree before the first write in either
+// direction. On wide levels pack the checked nodes into shared slabs
+// instead of retaining all their uncompressed bytes until commit.
 const NODE_BATCH: usize = 32;
 const PACK_LEVEL: usize = 8 * NODE_BATCH;
+
+// Bound compression scratch independently of the number of requests.
+#[derive(Default)]
+struct Staging([Mutex<Packer>; 4]);
+
+impl Staging {
+    fn stage(&self, node: MapNode, i: usize, pack: bool) -> Result<MapNode<Payload>> {
+        let MapNode { fact, children } = node;
+        let fact = if pack && (4096..=512 * 1024).contains(&fact.bytes().len()) {
+            self.0[i % self.0.len()]
+                .lock()
+                .map_err(|_| Error::Worker)?
+                .pack(fact)?
+        } else {
+            Payload::Resident(fact)
+        };
+        Ok(MapNode { fact, children })
+    }
+}
 
 #[derive(Default)]
 struct Packer {
@@ -761,6 +796,13 @@ enum Payload {
 }
 
 impl Payload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resident(fact) => fact.bytes().len(),
+            Self::Packed { len, .. } => *len,
+        }
+    }
+
     fn cid(&self) -> &Cid {
         match self {
             Self::Resident(fact) => fact.claim(),
@@ -780,7 +822,7 @@ impl Payload {
                 let decoded = decoder
                     .decompress(bytes, *len)
                     .operation("unpack staged map node")?;
-                // Recheck before the local store sees any reconstructed bytes.
+                // Recheck before the destination sees any reconstructed bytes.
                 cid.check(&decoded)
                     .map_err(cid_error("verify staged map node"))?;
                 Ok(decoded.into())
@@ -856,23 +898,10 @@ pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) 
             .missing(frontier)
             .map_err(cas_error("inspect map node"))?;
         let workers = map_read_width(directory, wave);
-        // Limit scratch even with 64 simultaneous bucket GETs. Never hold
-        // a lock during I/O. Small levels and outsize nodes stay as-is.
-        let packers: [Mutex<Packer>; 4] = Default::default();
+        let staging = Staging::default();
         let start = Instant::now();
         let nodes = parallel_with(workers, &missing, |i, cid| {
-            let MapNode { fact, children } = read_node(from, cid)?;
-            let fact = if missing.len() >= PACK_LEVEL
-                && (4096..=512 * 1024).contains(&fact.bytes().len())
-            {
-                packers[i % packers.len()]
-                    .lock()
-                    .map_err(|_| Error::Worker)?
-                    .pack(fact)?
-            } else {
-                Payload::Resident(fact)
-            };
-            Ok(MapNode { fact, children })
+            staging.stage(read_node(from, cid)?, i, missing.len() >= PACK_LEVEL)
         })?;
         // Sample only levels that fit in one ordinary wave, not SQLite
         // probes or the accumulated time of several rounds of GETs.
@@ -1468,15 +1497,18 @@ mod tests {
     #[test]
     fn only_widen_uploads_of_small_nodes_to_slow_stores() {
         let source = MemoryCas::default().into_dyn();
-        let fact = |size| {
+        let mut packer = Packer::default();
+        let mut packed = |size| {
             let key = source.put(vec![0; size].into()).unwrap();
-            source.get_fact(&key).unwrap().unwrap()
+            packer
+                .pack(source.get_fact(&key).unwrap().unwrap())
+                .unwrap()
         };
-        let mut level = vec![fact(512 * 1024); WORKERS + 1];
+        let mut level: Vec<_> = (0..=WORKERS).map(|_| packed(512 * 1024)).collect();
         assert_eq!(map_upload_width(false, &level), WORKERS);
         assert_eq!(map_upload_width(true, &level[..WORKERS]), WORKERS);
         assert_eq!(map_upload_width(true, &level), 48);
-        level[WORKERS] = fact(512 * 1024 + 1);
+        level[WORKERS] = packed(512 * 1024 + 1);
         assert_eq!(map_upload_width(true, &level), WORKERS);
     }
 
@@ -1579,11 +1611,11 @@ mod tests {
     }
 
     #[test]
-    fn wide_download_round_trips_checked_nodes_and_reuses_the_cached_tree() {
+    fn wide_copies_round_trip_checked_nodes_and_reuse_the_cached_tree() {
         let source = Arc::new(MemoryCas::default());
         let mut rows = inputs(24_000);
         for entry in rows.values_mut() {
-            entry.output = format!(r#"{{"o":{},"extra":"{}"}}"#, entry.output, "x".repeat(128));
+            entry.output = format!(r#"{{"o":{},"extra":"{}"}}"#, entry.output, "x".repeat(512));
         }
         let root = build(source.clone(), &rows).unwrap().root();
         let db = Arc::new(covalence_cas_sqlite::SqliteCas::open_in_memory().unwrap());
@@ -1593,7 +1625,16 @@ mod tests {
             download_nodes(&MemoryCas::default(), &*db, root).unwrap(),
             0
         );
-        assert_eq!(entries(&LexiconTree::open(db, root)).unwrap(), rows);
+        let remote = Arc::new(MemoryCas::default());
+        assert_eq!(copy_nodes(&*db, &*remote, root).unwrap(), source.len());
+        assert_eq!(
+            copy_nodes(&MemoryCas::default(), &*remote, root).unwrap(),
+            0
+        );
+        for fact in source.facts() {
+            assert_eq!(remote.get_fact(fact.claim()).unwrap().unwrap(), fact);
+        }
+        assert_eq!(entries(&LexiconTree::open(remote, root)).unwrap(), rows);
     }
 
     #[test]
