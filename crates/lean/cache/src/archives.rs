@@ -299,7 +299,9 @@ fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<(D
     let mut sample = (Duration::ZERO, 0);
     let staged = crate::outputs::stage_download(artifacts, name, 64 * 1024, true, |output| {
         let start = Instant::now();
-        let len = blobs.get_to(cid, output)?;
+        // As in snapshot restores, gate large compressed deliveries, not
+        // outstanding GETs. Only loose files use this staging writer.
+        let len = blobs.read_to(cid, output, None)?;
         sample = (start.elapsed(), len.unwrap_or_default());
         Ok(len)
     })?
@@ -1082,7 +1084,10 @@ mod tests {
         for index in 0..=storage::ARCHIVE_WORKERS {
             let mut bytes = index.to_le_bytes().to_vec();
             if index < 2 {
-                bytes.resize(64 * 1024 + index, 0);
+                // Keep both sides of the staging boundary large even after
+                // compression. MemoryKv delivers each frame in one write.
+                bytes.extend((0..16_384u32).flat_map(u32::to_le_bytes));
+                bytes.truncate(64 * 1024 + index);
             }
             let name = format!("{:016x}.o", crate::lake_hash::of(&bytes));
             let cid = Sha256::of(&bytes);
