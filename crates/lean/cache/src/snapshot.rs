@@ -647,13 +647,20 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
         let artifacts = cache.join("artifacts");
         probe_files(&artifacts, entries, &mut hints);
         let mut placements = vec![Placement::Missing; entries.len()];
-        packs::restore(self, store.as_ref(), &artifacts, &hints, &mut placements)?;
-        let blobs = pool::blobs(store, &self.scope)?;
+        let blobs = pool::blobs(store.clone(), &self.scope)?;
         let staging = outputs::Staging::plain(artifacts.clone(), blobs);
         let check = |i: usize| {
             let (name, artifact) = &entries[i];
             materialize(&staging, &artifacts, name.borrow(), artifact)
         };
+        let checked = packs::restore(
+            self,
+            store.as_ref(),
+            &artifacts,
+            &hints,
+            &mut placements,
+            check,
+        )?;
         // Don't put 128 network workers on tiny local reads. Broad tmpfs
         // scans can overlap hashing before the first individual download;
         // on disk parallel opens in the same directory contend instead.
@@ -692,6 +699,16 @@ impl<S: Borrow<str> + Serialize + Sync> Selection<'_, S> {
         } else {
             storage::WORKERS
         };
+        // Size the reader pool using the original mix. Completing the large
+        // jobs early must not widen the remaining batch. A missing blob is
+        // a final result too, not a reason to issue the same GET again.
+        if !checked.is_empty() {
+            for (i, placement) in checked {
+                placements[i] = placement;
+                hints[i] = Hint::Unused;
+            }
+            pending.retain(|&i| hints[i] != Hint::Unused);
+        }
         drop(hints);
         check_hits(&hits, &mut placements, check)?;
         let fetched = storage::parallel_with(workers, &pending, |_, &i| check(i))?;

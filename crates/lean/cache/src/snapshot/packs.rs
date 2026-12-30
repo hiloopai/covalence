@@ -250,20 +250,49 @@ pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Resu
     Ok(())
 }
 
+// Pack ranges are ordered, disjoint and can span oversized rows. Only
+// eligible rows inside a scheduled range can be served by a pack. Fetch
+// the others directly without waiting for the last pack to be placed.
+fn independent<S>(
+    entries: &[(S, Artifact<S>)],
+    hints: &[Hint],
+    packs: &[(Range<usize>, u64)],
+) -> Vec<usize> {
+    let mut ranges = packs.iter().peekable();
+    hints
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &hint)| {
+            if hint != Hint::Missing {
+                return None;
+            }
+            while ranges.next_if(|(range, _)| range.end <= i).is_some() {}
+            let packed = Size::eligible(entries[i].1.bytes)
+                && ranges.peek().is_some_and(|(range, _)| range.contains(&i));
+            (!packed).then_some(i)
+        })
+        // Half as many readers: leave excess work to the normal pass.
+        .take(packs.len() / 2)
+        .collect()
+}
+
+// Return checks of independent files separately so the caller can size
+// its remaining worker pool against the original batch of loose files.
 pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     snapshot: &Selection<S>,
     kv: &dyn Kv,
     dir: &Path,
     hints: &[Hint],
     placements: &mut [Placement],
-) -> Result<()> {
+    check: impl Fn(usize) -> Result<Placement> + Sync,
+) -> Result<Vec<(usize, Placement)>> {
     if hints
         .iter()
         .filter(|&&h| h == Hint::Missing)
         .nth(1)
         .is_none()
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let entries = snapshot.artifacts.entries();
     let packs = snapshot
@@ -275,7 +304,7 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
         })
         .collect::<Vec<_>>();
     if packs.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Stripe the jobs over four reusable 1 MiB buffers only after each
     // GET. Always lock the destination last: concurrent creates in one flat
@@ -356,8 +385,56 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     } else {
         storage::WORKERS
     };
-    storage::parallel_with(width, rest, |i, pack| install(i, pack, None))?;
-    Ok(())
+    // Only overlap slow bucket reads. 32 pack readers plus 16 individual
+    // readers stay within the large-file budget. Neither group can claim
+    // the other's files, and no records are published until both succeed.
+    let early = if width > storage::WORKERS {
+        independent(entries, hints, &packs)
+    } else {
+        Vec::new()
+    };
+    if early.is_empty() {
+        storage::parallel_with(width, rest, |i, pack| install(i, pack, None))?;
+        return Ok(Vec::new());
+    }
+    alongside(&early, check, rest, |i, pack| install(i, pack, None))
+}
+
+// Join both groups even on an error. Stop issuing work in the other
+// group after a failure; no partial result can escape either group.
+fn alongside<T: Sync>(
+    files: &[usize],
+    check: impl Fn(usize) -> Result<Placement> + Sync,
+    packs: &[T],
+    install: impl Fn(usize, &T) -> Result<()> + Sync,
+) -> Result<Vec<(usize, Placement)>> {
+    use std::sync::atomic::AtomicBool;
+
+    let pack_failed = AtomicBool::new(false);
+    let file_failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let downloads = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                storage::parallel(files, |_, &i| {
+                    if pack_failed.load(Ordering::Relaxed) {
+                        // The pack error takes precedence below.
+                        return Err(Error::Worker);
+                    }
+                    let placement =
+                        check(i).inspect_err(|_| file_failed.store(true, Ordering::Relaxed))?;
+                    Ok((i, placement))
+                })
+            })
+            .operation("start snapshot downloads")?;
+        let packed = storage::parallel_with(2 * storage::WORKERS, packs, |i, pack| {
+            if file_failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            install(i, pack).inspect_err(|_| pack_failed.store(true, Ordering::Relaxed))
+        });
+        let individual = downloads.join().map_err(|_| Error::Worker)?;
+        packed.and(individual)
+    })
 }
 
 #[cfg(test)]
@@ -378,6 +455,48 @@ mod tests {
                 bytes: bytes.len() as u64,
             },
         )
+    }
+
+    #[test]
+    fn overlap_only_selects_missing_rows_without_a_scheduled_pack() {
+        let mut entries = (0..22).map(|i| artifact(&[i])).collect::<Vec<_>>();
+        let packs = (0..8)
+            .map(|i| (2 * i + 1..2 * i + 3, 2))
+            .collect::<Vec<_>>();
+        let mut hints = [Hint::Missing; 22];
+        entries[4].1.bytes = MAX_BYTES + 1;
+        entries[5].1.bytes = MAX_BYTES;
+        entries[6].1.bytes = MAX_BYTES + 1;
+        hints[6] = Hint::Unused;
+        hints[17] = Hint::Present;
+        // Before, inside and after the pack ranges, capped at four jobs.
+        assert_eq!(independent(&entries, &hints, &packs), [0, 4, 18, 19]);
+    }
+
+    #[test]
+    fn concurrent_downloads_keep_row_identity_and_propagate_either_failure() {
+        let files = [9, 11, 17];
+        let check = |i| {
+            Ok(match i {
+                9 => Placement::Local,
+                11 => Placement::Missing,
+                17 => Placement::Downloaded,
+                _ => unreachable!(),
+            })
+        };
+        let result = alongside(&files, check, &[()], |_, _| Ok(())).unwrap();
+        assert!(
+            result
+                == [
+                    (9, Placement::Local),
+                    (11, Placement::Missing),
+                    (17, Placement::Downloaded)
+                ]
+        );
+        let failure = alongside(&files, |_| Err(invalid("bad blob")), &[()], |_, _| Ok(()));
+        assert!(failure.err().unwrap().to_string().contains("bad blob"));
+        let failure = alongside(&files, check, &[()], |_, _| Err(invalid("bad placement")));
+        assert!(failure.err().unwrap().to_string().contains("bad placement"));
     }
 
     #[test]
@@ -462,7 +581,15 @@ mod tests {
         hints[..2].fill(Hint::Missing);
         let place = || {
             let mut placed = vec![Placement::Missing; hints.len()];
-            restore(&snapshot, &kv, dir.path(), &hints, &mut placed).unwrap();
+            restore(
+                &snapshot,
+                &kv,
+                dir.path(),
+                &hints,
+                &mut placed,
+                |_| unreachable!(),
+            )
+            .unwrap();
             placed
         };
         let store = |bytes: &[u8]| {
@@ -515,7 +642,15 @@ mod tests {
         hints[3] = Hint::Unused;
         hints[4] = Hint::Present;
         let mut placed = [Placement::Missing; 6];
-        restore(&snapshot, &kv, dir.path(), &hints, &mut placed).unwrap();
+        restore(
+            &snapshot,
+            &kv,
+            dir.path(),
+            &hints,
+            &mut placed,
+            |_| unreachable!(),
+        )
+        .unwrap();
         for (i, (name, file)) in entries.iter().enumerate() {
             let path = dir.path().join(name);
             if i == 1 || i == 5 {
@@ -589,7 +724,15 @@ mod tests {
         }
         let hints = vec![Hint::Missing; files.len()];
         let mut placed = vec![Placement::Missing; files.len()];
-        restore(&snapshot, &kv, dir.path(), &hints, &mut placed).unwrap();
+        restore(
+            &snapshot,
+            &kv,
+            dir.path(),
+            &hints,
+            &mut placed,
+            |_| unreachable!(),
+        )
+        .unwrap();
         for (name, p) in files.keys().zip(placed) {
             assert_eq!(p == Placement::Downloaded, expected.contains(name.as_str()));
         }
