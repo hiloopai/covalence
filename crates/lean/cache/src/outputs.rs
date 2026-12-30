@@ -145,33 +145,79 @@ fn traced(
     since: Option<std::time::SystemTime>,
 ) -> Result<BTreeSet<(String, String)>> {
     let mut inputs = BTreeSet::new();
-    let mut bytes = Vec::new();
     for (package, build) in builds {
         let traces = crate::project::files(build, "trace")?;
-        // The walk emits siblings together. Keep only one directory open.
-        for group in traces.chunk_by(|a, b| a.parent() == b.parent()) {
-            let parent = group[0].parent().expect("build entry has a parent");
-            let dir = Directory::new(parent.to_owned(), group.len());
-            for trace in group {
-                let name = trace.file_name().expect("build entry has a name");
-                let error = |source| Error::Io {
-                    operation: format!("read {}", trace.display()),
-                    source,
-                };
-                let written = dir.modified(name).map_err(error)?;
-                if since.is_some_and(|since| written < since) {
-                    continue;
-                }
-                dir.read(name, &mut bytes).map_err(error)?;
-                if let Some(input) = crate::modules::trace::input_bytes(&bytes)
-                    && mapping::hex(&input, 16)
-                {
-                    inputs.insert((package.clone(), input));
-                }
+        // Siblings arrive together. Never split a directory across workers:
+        // its handle must still match the path after reading the last trace.
+        let groups: Vec<_> = traces.chunk_by(|a, b| a.parent() == b.parent()).collect();
+        let mut workers = if traces.len() >= 256 && groups.len() > 1 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+        } else {
+            1
+        };
+        let mut add = |batch: Vec<String>| {
+            inputs.extend(batch.into_iter().map(|input| (package.clone(), input)));
+        };
+        let mut remaining = groups.as_slice();
+        if workers > 1 && since.is_some() && !storage::on_tmpfs(build) {
+            // Metadata-only scans can contend on disk. Probe one directory
+            // before fanning out, without checking any trace twice.
+            let (first, rest) = remaining.split_at(1);
+            let sample = trace_inputs(first, since)?;
+            if sample.is_empty() {
+                workers = 1;
             }
-            if !dir.current() {
-                return Err(invalid("build directory changed while reading Lake traces"));
+            add(sample);
+            remaining = rest;
+        }
+        if workers == 1 {
+            add(trace_inputs(remaining, since)?);
+        } else {
+            let batches: Vec<_> = remaining
+                .chunks(remaining.len().div_ceil(workers))
+                .collect();
+            // Keep read errors as ordered results: report the same first
+            // failing trace even when another batch finishes earlier.
+            for batch in storage::parallel_with(workers, &batches, |_, batch| {
+                Ok(trace_inputs(batch, since))
+            })? {
+                add(batch?);
             }
+        }
+    }
+    Ok(inputs)
+}
+
+fn trace_inputs(
+    groups: &[&[PathBuf]],
+    since: Option<std::time::SystemTime>,
+) -> Result<Vec<String>> {
+    let mut bytes = Vec::new();
+    let mut inputs = Vec::new();
+    for &group in groups {
+        let parent = group[0].parent().expect("build entry has a parent");
+        let dir = Directory::new(parent.to_owned(), group.len());
+        for trace in group {
+            let name = trace.file_name().expect("build entry has a name");
+            let error = |source| Error::Io {
+                operation: format!("read {}", trace.display()),
+                source,
+            };
+            let written = dir.modified(name).map_err(error)?;
+            if since.is_some_and(|since| written < since) {
+                continue;
+            }
+            dir.read(name, &mut bytes).map_err(error)?;
+            if let Some(input) = crate::modules::trace::input_bytes(&bytes)
+                && mapping::hex(&input, 16)
+            {
+                inputs.push(input);
+            }
+        }
+        if !dir.current() {
+            return Err(invalid("build directory changed while reading Lake traces"));
         }
     }
     Ok(inputs)
@@ -1558,6 +1604,49 @@ mod tests {
                 matches!(error, Error::Io { operation, .. } if operation == format!("read {}", broken.display()))
             );
         }
+    }
+
+    #[test]
+    fn sibling_batches_keep_all_inputs_and_the_first_read_error() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path();
+        let builds = [("demo".to_owned(), build.to_owned())];
+        let mut expected = BTreeSet::new();
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        for i in 0..8 {
+            let group = build.join(format!("Group{i}"));
+            fs::create_dir(&group).unwrap();
+            for j in 0..40 {
+                // Repeat a hash across directories and reject trailing garbage.
+                let key = format!("{:016x}", i * 39 + j);
+                let trace = if j == 1 {
+                    format!(r#"{{"depHash":"{key}"}}!"#)
+                } else {
+                    expected.insert(("demo".to_owned(), key.clone()));
+                    format!(r#"{{"depHash":"{key}"}}"#)
+                };
+                fs::write(group.join(format!("M{j}.trace")), trace).unwrap();
+            }
+        }
+        assert_eq!(traced(&builds, Some(since)).unwrap(), expected);
+        // Discover walk order instead of assuming a directory enumeration order.
+        let paths = crate::project::files(build, "trace").unwrap();
+        let late = &paths[280];
+        let early = &paths[79];
+        let break_link = |path: &Path| {
+            fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink("missing", path).unwrap();
+        };
+        let check = |path: &Path| {
+            let Err(Error::Io { operation, .. }) = traced(&builds, None) else {
+                panic!("expected an unreadable trace");
+            };
+            assert_eq!(operation, format!("read {}", path.display()));
+        };
+        break_link(late);
+        check(late);
+        break_link(early);
+        check(early);
     }
 
     #[test]
