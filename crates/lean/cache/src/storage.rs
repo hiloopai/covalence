@@ -798,6 +798,68 @@ fn repository_entries(
     rows.repository(known)
 }
 
+// Check a short recording first so we only index names it can reuse.
+fn narrow_entries(
+    path: &Path,
+    directory: &Path,
+    parent: &LexiconTree,
+) -> Result<RepositoryEntries> {
+    let mut known = ArtifactLinks::default();
+    let rows = Mapping::recorded(path, directory);
+    let wanted: HashSet<_> = rows
+        .iter()
+        .flat_map(|mapping| mapping.rows.values())
+        .flat_map(mapping::Row::files)
+        .collect();
+    // Still check every parent row, even on a local error. A later
+    // input may replace the CID for a name we have already seen.
+    pool::scan_rows(
+        parent.scan(),
+        |_| {},
+        |name, cid| {
+            if wanted.contains(name) {
+                known.insert(name, cid);
+            }
+        },
+    )?;
+    rows?.repository(known)
+}
+
+// When nearly the entire parent disappears, a diff would cache its leaves
+// and collect every removed CID. Instead keep the small target and cross
+// off CIDs supplied by changed or removed rows during a streaming walk.
+fn narrow_upload(parent: &LexiconTree, target: &LexiconTree) -> Result<pool::UploadPlan> {
+    let mut changed = pool::entries(target)?;
+    let mut needed: HashSet<_> = changed
+        .values()
+        .flat_map(|entry| entry.artifacts.values().copied())
+        .collect();
+    for row in pool::read_entries(parent.scan())? {
+        let (key, old) = row?;
+        if changed.get(&key) == Some(&old) {
+            changed.remove(&key);
+        } else {
+            for cid in old.artifacts.values() {
+                needed.remove(cid);
+            }
+        }
+    }
+    // As in transfer, the last eligible input for each full name wins.
+    let count = changed.len();
+    let mut artifacts = BTreeMap::new();
+    for entry in changed.into_values() {
+        for (name, cid) in entry.artifacts {
+            if needed.contains(&cid) {
+                artifacts.insert(name, cid);
+            }
+        }
+    }
+    Ok(pool::UploadPlan {
+        changed: count,
+        artifacts: artifacts.into_iter().collect(),
+    })
+}
+
 #[derive(Serialize)]
 #[serde(crate = "covalence_lib_serde::serde")]
 struct Publication {
@@ -1072,6 +1134,18 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         None => None,
     };
     let path = project.mapping(&package.name);
+    // A targeted repository build can replace thousands of rows with a
+    // short recording. Use its size only as a hint; read and check it all.
+    // Git pins merge with their parent rather than replacing it.
+    let narrow = if let Some(parent) = &parent_map
+        && matches!(package.source, Source::Repository)
+        && path.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024)
+        && pool::output_count(parent)? >= 4096
+    {
+        Some(parent)
+    } else {
+        None
+    };
     // Only the published parent supplies known CIDs. A repository replaces
     // its rows, while publishers of a Git pin contribute to the same map.
     // Publish the module index before the revision pointer. A reader that
@@ -1079,7 +1153,10 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     // rows before planning uploads from the stored map.
     let (map, entry_count) = match &package.source {
         Source::Repository => {
-            let entries = repository_entries(&path, artifacts, parent_map.as_ref())?;
+            let entries = match narrow {
+                Some(parent) => narrow_entries(&path, artifacts, parent)?,
+                None => repository_entries(&path, artifacts, parent_map.as_ref())?,
+            };
             if entries.rows.is_empty() {
                 return Ok(None);
             }
@@ -1140,7 +1217,10 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     let pool::UploadPlan {
         changed,
         artifacts: wanted,
-    } = pool::upload_plan(parent_map.as_ref(), &map)?;
+    } = match narrow {
+        Some(parent) if entry_count <= 512 => narrow_upload(parent, &map)?,
+        _ => pool::upload_plan(parent_map.as_ref(), &map)?,
+    };
     let artifact_count = wanted.len();
     let (mut missing, slow_bucket) = plan_uploads(
         |cid| blobs.has(cid),
@@ -1831,6 +1911,51 @@ mod tests {
     }
 
     #[test]
+    fn narrow_upload_matches_the_diff_even_when_the_last_removal_supplies_a_cid() {
+        use covalence_cas_memory::MemoryCas;
+
+        let cas = MemoryCas::default().into_dyn();
+        let row = |i: u64, suffix: &str, bytes: &[u8]| {
+            let name = format!("0000000000000000.{suffix}");
+            (
+                format!("{i:016x}"),
+                Entry {
+                    output: format!("\"{name}\""),
+                    artifacts: BTreeMap::from([(name, Sha256::of(bytes))]),
+                },
+            )
+        };
+        let mut old = BTreeMap::from([
+            row(1, "a", b"changed"),
+            row(2, "b", b"unchanged"),
+            row(9, "z", b"removed"),
+        ]);
+        let target = pool::build(
+            cas.clone(),
+            &BTreeMap::from([
+                row(1, "a", b"first"),
+                row(2, "b", b"unchanged"),
+                row(3, "c", b"unchanged"),
+                row(4, "a", b"last eligible"),
+                row(5, "a", b"removed"),
+                row(6, "d", b"changed"),
+            ]),
+        )
+        .unwrap();
+        let parent = pool::build(cas.clone(), &old).unwrap();
+        let expected = pool::upload_plan(Some(&parent), &target).unwrap();
+        let plan = narrow_upload(&parent, &target).unwrap();
+        assert_eq!(plan.changed, expected.changed);
+        assert_eq!(plan.artifacts, expected.artifacts);
+        assert_eq!(plan.artifacts.len(), 2);
+
+        old.insert("ffffffffffffffff".into(), row(0, "../bad", b"late").1);
+        let bad = pool::build(cas, &old).unwrap();
+        assert!(narrow_upload(&bad, &target).is_err());
+        assert!(narrow_upload(&parent, &bad).is_err());
+    }
+
+    #[test]
     fn a_repository_checks_the_whole_parent_and_uses_the_last_link_per_name() {
         use covalence_cas_memory::MemoryCas;
 
@@ -1855,7 +1980,10 @@ mod tests {
         let cas = MemoryCas::default().into_dyn();
         let parent = pool::build(cas.clone(), &entries).unwrap();
         let rows = repository_entries(&path, dir.path(), Some(&parent)).unwrap();
-        let rows = pool::entries(&rows.build(cas.clone()).unwrap()).unwrap();
+        let narrow = narrow_entries(&path, dir.path(), &parent).unwrap();
+        let built = rows.build(cas.clone()).unwrap();
+        assert_eq!(narrow.build(cas.clone()).unwrap().root(), built.root());
+        let rows = pool::entries(&built).unwrap();
         assert_eq!(rows.len(), 1024);
         let last = Sha256::of(&1023_u64.to_le_bytes());
         assert!(rows.values().all(|row| row.artifacts[name] == last));
@@ -1876,6 +2004,12 @@ mod tests {
             .insert("../bad".into(), last);
         let bad = pool::build(cas, &entries).unwrap();
         assert!(publish(&bad).contains("malformed revision map entry"));
+        assert_eq!(
+            narrow_entries(&path, dir.path(), &bad)
+                .unwrap_err()
+                .to_string(),
+            publish(&bad)
+        );
     }
 
     #[test]
