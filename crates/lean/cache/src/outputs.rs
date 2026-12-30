@@ -94,7 +94,7 @@ pub(crate) fn built(project: &Project) -> Result<Built> {
     let since = fs::metadata(started_marker(project))
         .and_then(|marker| marker.modified())
         .ok();
-    let served = served(project)?;
+    let served = served(&served_list(project))?;
     let builds = project
         .packages()?
         .into_iter()
@@ -107,7 +107,7 @@ pub(crate) fn built(project: &Project) -> Result<Built> {
         &project.cache_dir()?.join("outputs"),
         &builds,
         since,
-        &served,
+        served,
     )
 }
 
@@ -120,23 +120,23 @@ pub(crate) fn served_list(project: &Project) -> PathBuf {
     project.record.join("served")
 }
 
-fn served(project: &Project) -> Result<BTreeSet<(String, String)>> {
-    let path = served_list(project);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(source) => {
-            return Err(Error::Io {
-                operation: format!("read {}", path.display()),
-                source,
-            });
-        }
-    };
-    Ok(text
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(package, input)| (package.to_owned(), input.to_owned()))
-        .collect())
+// Capture the log before scanning builds. Keep just its text until we
+// know which inputs the checkout actually traced.
+fn served(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(source) => Err(Error::Io {
+            operation: format!("read {}", path.display()),
+            source,
+        }),
+    }
+}
+
+// Fixed-width lowercase hex sorts in numeric order. Require that exact
+// spelling on both sides: e.g. uppercase in the log must not hide a build.
+fn input_hash(input: &str) -> Option<u64> {
+    mapping::hex(input, 16).then(|| u64::from_str_radix(input, 16).expect("validated Lake hash"))
 }
 
 /// The inputs the traces under each package's build folder name, of the
@@ -144,8 +144,8 @@ fn served(project: &Project) -> Result<BTreeSet<(String, String)>> {
 fn traced(
     builds: &[(String, PathBuf)],
     since: Option<std::time::SystemTime>,
-) -> Result<BTreeSet<(String, String)>> {
-    let mut inputs = BTreeSet::new();
+) -> Result<BTreeMap<&str, BTreeSet<u64>>> {
+    let mut inputs = BTreeMap::new();
     for (package, build) in builds {
         let traces = crate::project::files(build, "trace")?;
         // Siblings arrive together. Never split a directory across workers:
@@ -158,9 +158,7 @@ fn traced(
         } else {
             1
         };
-        let mut add = |batch: Vec<String>| {
-            inputs.extend(batch.into_iter().map(|input| (package.clone(), input)));
-        };
+        let hashes = inputs.entry(package.as_str()).or_insert_with(BTreeSet::new);
         let mut remaining = groups.as_slice();
         if workers > 1 && since.is_some() && !storage::on_tmpfs(build) {
             // Metadata-only scans can contend on disk. Probe one directory
@@ -170,11 +168,11 @@ fn traced(
             if sample.is_empty() {
                 workers = 1;
             }
-            add(sample);
+            hashes.extend(sample);
             remaining = rest;
         }
         if workers == 1 {
-            add(trace_inputs(remaining, since)?);
+            hashes.extend(trace_inputs(remaining, since)?);
         } else {
             let batches: Vec<_> = remaining
                 .chunks(remaining.len().div_ceil(workers))
@@ -184,17 +182,14 @@ fn traced(
             for batch in storage::parallel_with(workers, &batches, |_, batch| {
                 Ok(trace_inputs(batch, since))
             })? {
-                add(batch?);
+                hashes.extend(batch?);
             }
         }
     }
     Ok(inputs)
 }
 
-fn trace_inputs(
-    groups: &[&[PathBuf]],
-    since: Option<std::time::SystemTime>,
-) -> Result<Vec<String>> {
+fn trace_inputs(groups: &[&[PathBuf]], since: Option<std::time::SystemTime>) -> Result<Vec<u64>> {
     let mut bytes = Vec::new();
     let mut inputs = Vec::new();
     for &group in groups {
@@ -212,9 +207,9 @@ fn trace_inputs(
             }
             dir.read(name, &mut bytes).map_err(error)?;
             if let Some(input) = crate::modules::trace::input_bytes(&bytes)
-                && mapping::hex(&input, 16)
+                && let Some(hash) = input_hash(&input)
             {
-                inputs.push(input);
+                inputs.push(hash);
             }
         }
         if !dir.current() {
@@ -230,17 +225,32 @@ fn records(
     outputs: &Path,
     builds: &[(String, PathBuf)],
     since: Option<std::time::SystemTime>,
-    served: &BTreeSet<(String, String)>,
+    served: String,
 ) -> Result<Built> {
     let mut found = Vec::new();
     let mut unfinished = 0;
-    let inputs = traced(builds, since)?;
-    let pending = inputs.difference(served).collect::<Vec<_>>();
+    // The log can include an entire restored snapshot, not just this
+    // build's traces. Subtract it directly instead of indexing every row.
+    let mut pending = traced(builds, since)?;
+    for line in served.lines() {
+        if let Some((package, input)) = line.split_once('\t')
+            && let Some(hashes) = pending.get_mut(package)
+            && !hashes.is_empty()
+            && let Some(hash) = input_hash(input)
+        {
+            hashes.remove(&hash);
+        }
+    }
+    drop(served);
     let mut bytes = Vec::new();
-    for group in pending.chunk_by(|a, b| a.0 == b.0) {
-        let folder = outputs.join(&group[0].0);
-        let dir = Directory::new(folder.clone(), group.len());
-        for &(package, input) in group {
+    for (package, hashes) in pending {
+        if hashes.is_empty() {
+            continue;
+        }
+        let folder = outputs.join(package);
+        let dir = Directory::new(folder.clone(), hashes.len());
+        for hash in hashes {
+            let input = format!("{hash:016x}");
             let name = format!("{input}.json");
             let operation = || format!("read {}", folder.join(&name).display());
             let io_error = |source| Error::Io {
@@ -279,7 +289,7 @@ fn records(
             if record["service"].is_string() || names_an_archive(&record["data"]) {
                 continue;
             }
-            found.push((package.clone(), input.clone(), record));
+            found.push((package.to_owned(), input, record));
         }
         if !dir.current() {
             return Err(invalid(
@@ -1644,7 +1654,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             traced(&builds, None).unwrap(),
-            BTreeSet::from([("demo".into(), input.into())])
+            BTreeMap::from([("demo", BTreeSet::from([0x0123_4567_89ab_cdef]))])
         );
         let index = || crate::modules::Index::traced(build, |_| true);
         assert_eq!(
@@ -1680,13 +1690,16 @@ mod tests {
                 let trace = if j == 1 {
                     format!(r#"{{"depHash":"{key}"}}!"#)
                 } else {
-                    expected.insert(("demo".to_owned(), key.clone()));
+                    expected.insert(i * 39 + j);
                     format!(r#"{{"depHash":"{key}"}}"#)
                 };
                 fs::write(group.join(format!("M{j}.trace")), trace).unwrap();
             }
         }
-        assert_eq!(traced(&builds, Some(since)).unwrap(), expected);
+        assert_eq!(
+            traced(&builds, Some(since)).unwrap(),
+            BTreeMap::from([("demo", expected)])
+        );
         // Discover walk order instead of assuming a directory enumeration order.
         let paths = crate::project::files(build, "trace").unwrap();
         let late = &paths[280];
@@ -1719,7 +1732,7 @@ mod tests {
         let (_one, one) = checkout(&["00000000000000aa"]);
         let (_two, two) = checkout(&["00000000000000bb", "00000000000000dd"]);
         let inputs = |builds| {
-            records(outputs.path(), builds, None, &BTreeSet::new())
+            records(outputs.path(), builds, None, String::new())
                 .unwrap()
                 .into_iter()
                 .map(|(_, input, _)| input)
@@ -1733,7 +1746,7 @@ mod tests {
         // Nor does a trace older than the run, nor a record from before it.
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         assert!(
-            records(outputs.path(), &one, Some(later), &BTreeSet::new())
+            records(outputs.path(), &one, Some(later), String::new())
                 .unwrap()
                 .is_empty()
         );
@@ -1768,7 +1781,7 @@ mod tests {
         .unwrap();
         fs::rename(record(2), output.join("target")).unwrap();
         symlink("target", record(2)).unwrap();
-        let scan = || records(root.path(), &builds, Some(since), &BTreeSet::new());
+        let scan = || records(root.path(), &builds, Some(since), String::new());
         let found = scan().unwrap();
         assert_eq!(
             found.iter().map(|row| &row.1).collect::<Vec<_>>(),
@@ -1804,7 +1817,7 @@ mod tests {
         }
         let (_root, builds) =
             checkout(&["00000000000000aa", "00000000000000bb", "00000000000000cc"]);
-        let found = records(outputs.path(), &builds, None, &BTreeSet::new()).unwrap();
+        let found = records(outputs.path(), &builds, None, String::new()).unwrap();
         assert_eq!(
             found
                 .into_iter()
@@ -1825,8 +1838,8 @@ mod tests {
             fs::write(package.join(format!("{input}.json")), record).unwrap();
         }
         let (_root, builds) = checkout(&["00000000000000aa", "00000000000000bb"]);
-        let served = BTreeSet::from([("demo".to_owned(), "00000000000000aa".to_owned())]);
-        let found = records(outputs.path(), &builds, None, &served).unwrap();
+        let served = "demo\t00000000000000aa\n".to_owned();
+        let found = records(outputs.path(), &builds, None, served).unwrap();
         assert_eq!(
             found
                 .into_iter()
@@ -1834,6 +1847,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["00000000000000bb"]
         );
+    }
+
+    #[test]
+    fn served_rows_subtract_only_exact_pairs_and_keep_trace_order() {
+        let zero = "0000000000000000";
+        let low = "000000000000000a";
+        let high = "ffffffffffffffff";
+        let (_first, mut builds) = checkout(&[high, zero, zero]);
+        let (_second, more) = checkout(&[low, zero, "000000000000000B", "+00000000000000c"]);
+        builds.extend(more);
+        builds.push(("alpha".into(), builds[0].1.clone()));
+        let outputs = tempfile::tempdir().unwrap();
+        for package in ["demo", "alpha"] {
+            let dir = outputs.path().join(package);
+            fs::create_dir(&dir).unwrap();
+            for input in [zero, low, high, "000000000000000b", "000000000000000c"] {
+                fs::write(dir.join(format!("{input}.json")), "{}").unwrap();
+            }
+        }
+        // Even a broken output must not be read if the pool served it.
+        fs::write(outputs.path().join(format!("alpha/{high}.json")), "{]").unwrap();
+        let log = format!(
+            "demo\t{zero}\r\ndemo\t{zero}\nother\t{low}\ndemo\t{low}\textra\n\
+             demo\t000000000000000A\ndemo\t+00000000000000a\ndemo\ta\n\
+             demo\tFFFFFFFFFFFFFFFF\nmalformed\nalpha\t{high}"
+        );
+        let found = records(outputs.path(), &builds, None, log).unwrap();
+        let keys = found
+            .iter()
+            .map(|(package, input, _)| (package.as_str(), input.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [("alpha", zero), ("demo", low), ("demo", high)]);
+    }
+
+    #[test]
+    fn missing_served_log_is_empty_but_invalid_utf8_fails() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("served");
+        assert!(served(&path).unwrap().is_empty());
+        fs::write(&path, b"demo\t000000000000000a\n\xff").unwrap();
+        assert!(matches!(
+            served(&path),
+            Err(Error::Io { operation, source }) if operation == format!("read {}", path.display())
+                && source.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]
@@ -1873,7 +1931,7 @@ mod tests {
         .unwrap();
         let (root, builds) = checkout(&inputs);
         let outputs = cache.path().join("outputs");
-        let found = records(&outputs, &builds, None, &BTreeSet::new()).unwrap();
+        let found = records(&outputs, &builds, None, String::new()).unwrap();
         let (outcomes, entries) = publish(cache.path(), kv.clone(), "scope", found).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.input != "00000000000000bb"));
@@ -1903,7 +1961,7 @@ mod tests {
             .and_then(|marker| marker.modified())
             .unwrap();
         assert!(
-            records(&outputs, &builds, Some(since), &BTreeSet::new())
+            records(&outputs, &builds, Some(since), String::new())
                 .unwrap()
                 .is_empty()
         );
@@ -1936,7 +1994,7 @@ mod tests {
             .unwrap();
         }
         let builds = vec![("demo".to_owned(), root.join(".lake/build"))];
-        let found = records(&cache.join("outputs"), &builds, None, &BTreeSet::new()).unwrap();
+        let found = records(&cache.join("outputs"), &builds, None, String::new()).unwrap();
         let project = Project {
             record: root.join("record"),
             root,
@@ -2439,12 +2497,12 @@ mod tests {
             "0123456789abcde1",
             "0123456789abcde2",
         ]);
-        let found = records(outputs.path(), &builds, None, &BTreeSet::new()).unwrap();
+        let found = records(outputs.path(), &builds, None, String::new()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, "0123456789abcdef");
         // A malformed record is no write in progress.
         fs::write(package.join("0123456789abcde2.json"), "{]").unwrap();
-        assert!(records(outputs.path(), &builds, None, &BTreeSet::new()).is_err());
+        assert!(records(outputs.path(), &builds, None, String::new()).is_err());
     }
 
     fn test_bucket(root: &Path) -> (support::Server, Arc<covalence_kv_s3::S3Kv>) {
