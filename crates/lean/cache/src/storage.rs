@@ -494,6 +494,52 @@ impl ArtifactLinks {
     }
 }
 
+// A targeted restore can install an upstream mapping without most of its
+// artifacts. For large snapshots, try one bounded listing before spending
+// a lookup per link. Directory size is only a hint to avoid dense scans.
+fn snapshot_prefixes(directory: &Path, rows: usize) -> Option<HashSet<[u8; 16]>> {
+    use std::os::unix::fs::MetadataExt;
+
+    if rows < 1024 {
+        return None;
+    }
+    let limit = (rows / 2).min(64 * 1024);
+    let before = directory.metadata().ok()?;
+    if before.len() > 64 * limit as u64 {
+        return None;
+    }
+    let mut prefixes = HashSet::new();
+    for (i, entry) in fs::read_dir(directory).ok()?.enumerate() {
+        if i == limit {
+            return None;
+        }
+        let name = entry.ok()?.file_name();
+        // Allow case-insensitive filesystems. Don't guess at Unicode aliases.
+        if !name.is_ascii() {
+            return None;
+        }
+        if let Some(mut prefix) = name.as_encoded_bytes().first_chunk::<16>().copied() {
+            prefix.make_ascii_lowercase();
+            prefixes.insert(prefix);
+        }
+    }
+    // Unlike GC, publication doesn't exclude other cache writers. Discard
+    // the listing on a visible change. As with individual probes, an artifact
+    // arriving after its absence was observed can wait for the next put.
+    let after = directory.metadata().ok()?;
+    let stamp = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    (stamp(&before) == stamp(&after)).then_some(prefixes)
+}
+
 /// A mapping and the directory that supplies its artifacts. A recording
 /// requires every file; a partial upstream snapshot contributes only the
 /// rows whose artifacts are present.
@@ -569,7 +615,7 @@ impl<'a> Mapping<'a> {
             .collect())
     }
 
-    // A snapshot can be partial. Probe every occurrence in row/file order,
+    // A snapshot can be partial. Check every occurrence in row/file order,
     // including files in incomplete rows. Keep only a flag per link, not
     // a path or worker result per file. A recording was already checked.
     fn snapshot_presence(&self) -> Result<Vec<bool>> {
@@ -578,7 +624,18 @@ impl<'a> Mapping<'a> {
         }
         let folder = crate::local::Directory::new(self.directory.to_owned(), self.rows.len());
         let workers = mapping::check_workers(self.directory, self.rows.len());
-        let probe = |name: &str| folder.is_file(name);
+        let prefixes = snapshot_prefixes(self.directory, self.rows.len());
+        // Only a miss can bypass the probe. A prefix says nothing about the
+        // suffix, file type or symlink target, even for a known parent CID.
+        let probe = |name: &str| {
+            prefixes.as_ref().is_none_or(|set| {
+                set.contains(
+                    name.as_bytes()
+                        .first_chunk::<16>()
+                        .expect("validated Lake hash"),
+                )
+            }) && folder.is_file(name)
+        };
         let hits = if workers == 1 {
             self.rows
                 .values()
@@ -2373,6 +2430,77 @@ mod tests {
                 .to_string()
                 .contains("directory changed")
         );
+    }
+
+    #[test]
+    fn sparse_snapshots_still_check_possible_hits_and_require_recorded_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.jsonl");
+        let root = dir.path().join("artifacts");
+        fs::create_dir(&root).unwrap();
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        for i in 0..1024 {
+            text.push_str(&format!("[\"{i:016x}\",{i}]\n"));
+        }
+        text.push_str(
+            r#"["0000000000000400",null]
+["0000000000000401",[4,1024]]
+"#,
+        );
+        fs::write(&path, text).unwrap();
+        let cid = Sha256::of(b"parent");
+        let known = [0, 1, 2, 3, 4, 1023]
+            .map(|n| (format!("{n:016x}.art"), cid))
+            .into();
+        fs::write(root.join("0000000000000001.olean"), b"alias").unwrap();
+        fs::create_dir(root.join("0000000000000002.art")).unwrap();
+        std::os::unix::fs::symlink("target", root.join("0000000000000003.art")).unwrap();
+        fs::write(root.join("0000000000000004.art"), b"known").unwrap();
+        let read = || Mapping::upstream(&path, &root).unwrap().entries(&known);
+        let rows = read().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains_key("0000000000000400"));
+        assert_eq!(rows["0000000000000004"].artifacts.len(), 1);
+        assert!(Mapping::recorded(&path, &root).is_err());
+
+        fs::write(root.join("target"), b"present").unwrap();
+        fs::write(root.join("00000000000003ff.art"), b"known").unwrap();
+        let rows = read().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows["0000000000000003"].artifacts["0000000000000003.art"],
+            cid
+        );
+        assert!(rows.contains_key("00000000000003ff"));
+        // A hit must be hashed even in an incomplete row.
+        fs::remove_file(root.join("0000000000000004.art")).unwrap();
+        fs::write(root.join("0000000000000400.art"), b"corrupt").unwrap();
+        assert!(
+            read()
+                .unwrap_err()
+                .to_string()
+                .contains("holds other bytes")
+        );
+    }
+
+    #[test]
+    fn snapshot_listings_require_an_unambiguous_complete_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("ABCDEF0123456789.ext"), []).unwrap();
+        assert!(
+            snapshot_prefixes(root, 1024)
+                .unwrap()
+                .contains(b"abcdef0123456789")
+        );
+        let other = root.join("é");
+        fs::write(&other, []).unwrap();
+        assert!(snapshot_prefixes(root, 1024).is_none());
+        fs::remove_file(other).unwrap();
+        for i in 0..512 {
+            fs::write(root.join(i.to_string()), []).unwrap();
+        }
+        assert!(snapshot_prefixes(root, 1024).is_none());
     }
 
     #[test]
