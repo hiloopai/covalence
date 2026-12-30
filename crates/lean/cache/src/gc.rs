@@ -162,6 +162,45 @@ struct Snapshot {
     mapping: PathBuf,
 }
 
+// A mappings-only install may name millions of files without having any
+// of them locally. Under the exclusive cache lock a small directory listing
+// can rule out absent hashes before we index, sort or probe those names.
+// A hit is only a hint: keep using the full, case-sensitive filename for
+// protection and deletion, including aliases, links and non-files.
+const LOCAL_LIMIT: usize = 4096;
+const PROBE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn local_hashes(directory: &Path) -> Option<HashSet<u64>> {
+    // Listing does not imply search permission. Only skip lookups through
+    // this length, and fall back on any ambiguity or listing failure.
+    if !matches!(directory.join(PROBE).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
+    };
+    let mut hashes = HashSet::new();
+    for (i, entry) in entries.enumerate() {
+        if i == LOCAL_LIMIT {
+            return None;
+        }
+        let name = entry.ok()?.file_name();
+        if !name.is_ascii() {
+            return None;
+        }
+        // Accept uppercase hex as well for case-insensitive volumes.
+        if let Some(prefix) = name.to_str()?.get(..16)
+            && let Ok(hash) = u64::from_str_radix(prefix, 16)
+        {
+            hashes.insert(hash);
+        }
+    }
+    Some(hashes)
+}
+
 /// Lake maps and snapshots share a handful of suffixes across many files.
 /// The full suffix (including an empty one) and the 16 lowercase hex digits
 /// together identify the file. Only validated names reach this index.
@@ -254,15 +293,22 @@ struct Reach {
 /// All kept maps and snapshots are checked before the first expired one.
 enum Track<'a> {
     Validate,
-    Keep(&'a mut ArtifactNames),
-    Expire(&'a ArtifactNames, &'a mut ArtifactNames),
+    Keep(&'a mut ArtifactNames, Option<&'a HashSet<u64>>),
+    Expire(
+        &'a ArtifactNames,
+        &'a mut ArtifactNames,
+        Option<&'a HashSet<u64>>,
+    ),
 }
 
 impl Track<'_> {
     fn insert(&mut self, name: &str) {
         match self {
-            Self::Keep(keep) => keep.insert(name),
-            Self::Expire(keep, names) if !keep.contains(name) => names.insert(name),
+            Self::Keep(_, Some(local)) | Self::Expire(_, _, Some(local))
+                if name.len() <= PROBE.len()
+                    && (local.is_empty() || !local.contains(&ArtifactNames::key(name).0)) => {}
+            Self::Keep(keep, _) => keep.insert(name),
+            Self::Expire(keep, names, _) if !keep.contains(name) => names.insert(name),
             _ => {}
         }
     }
@@ -614,10 +660,17 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     // Low disk can trigger a sweep even when nothing has aged out. In
     // that case check the kept maps but don't index their contents.
     let mut protected = ArtifactNames::default();
-    let mut track = if deleted.is_empty() && dead_snapshots.is_empty() {
-        Track::Validate
+    let artifacts = directory.join("artifacts");
+    let evict = !deleted.is_empty() || !dead_snapshots.is_empty();
+    let hashes = if evict {
+        local_hashes(&artifacts)
     } else {
-        Track::Keep(&mut protected)
+        None
+    };
+    let mut track = if evict {
+        Track::Keep(&mut protected, hashes.as_ref())
+    } else {
+        Track::Validate
     };
     let mut keep = Reach::default();
     for scope in kept.keys() {
@@ -628,7 +681,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     }
     let mut lose = Reach::default();
     let mut candidates = ArtifactNames::default();
-    let mut expire = Track::Expire(&protected, &mut candidates);
+    let mut expire = Track::Expire(&protected, &mut candidates, hashes.as_ref());
     for scope in deleted.keys() {
         lose.scope(&local, scope, &mut expire)?;
     }
@@ -645,9 +698,14 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     let empty = HashSet::new();
     for (package, inputs) in lose.inputs {
         let kept = keep.inputs.get(&package).unwrap_or(&empty);
-        let mut expired: Vec<_> = inputs.difference(kept).copied().collect();
-        expired.sort_unstable();
         let mut path = outputs.join(package);
+        let mut expired: Vec<_> = inputs.difference(kept).copied().collect();
+        if expired.len() > LOCAL_LIMIT
+            && let Some(local) = local_hashes(&path)
+        {
+            expired.retain(|hash| local.contains(hash));
+        }
+        expired.sort_unstable();
         for input in expired {
             filename.clear();
             write!(filename, "{input:016x}.json").expect("write to String");
@@ -660,7 +718,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     }
     drop((keep.inputs, protected));
     exclude_live(&outputs, &mut candidates)?;
-    let (artifacts, bytes) = candidates.remove_files(directory.join("artifacts"))?;
+    let (artifacts, bytes) = candidates.remove_files(artifacts)?;
     for snapshot in &dead_snapshots {
         if !keep.mappings.contains(&snapshot.mapping) {
             remove(&snapshot.mapping)?;
@@ -988,6 +1046,62 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), text);
         assert!(cache.has(&format!("outputs/dep/{input}.json")));
         assert!(cache.has(&format!("artifacts/{artifact}")));
+    }
+
+    #[test]
+    fn sparse_snapshot_removes_record_only_links_and_keeps_live_aliases() {
+        let cache = Cache::new();
+        let input = "ffffffffffffffff";
+        let dead = "0000000000000001.ir";
+        let live = "0000000000000001.c";
+        cache.snapshot("dep", OLD_TOOLCHAIN, 30, input, dead);
+        cache.record("local", input, &[live]);
+        // Only the on-disk expired record names `dead`. Its input sorts
+        // after thousands of absent records, one naming the live alias.
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        for i in 0..LOCAL_LIMIT {
+            writeln!(text, r#"["{i:016x}","{i:016x}.c"]"#).unwrap();
+        }
+        writeln!(text, r#"["{input}",null]"#).unwrap();
+        let path = cache.path.join(format!("revisions/dep/{:040}.jsonl", 30));
+        fs::write(path, text).unwrap();
+        let report = sweep(&cache.path, cutoff()).unwrap().unwrap();
+        assert_eq!((report.records, report.artifacts, report.bytes), (1, 1, 19));
+        assert!(cache.has(&format!("artifacts/{live}")));
+        assert!(!cache.has(&format!("artifacts/{dead}")));
+    }
+
+    #[test]
+    fn a_partial_listing_never_rules_out_a_hash() {
+        let cache = Cache::new();
+        let files = cache.path.join("artifacts");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("FFFFFFFFFFFFFFFF.ir"), []).unwrap();
+        assert_eq!(local_hashes(&files).unwrap(), HashSet::from([u64::MAX]));
+        for i in 0..LOCAL_LIMIT {
+            fs::write(files.join(format!("{i:016x}")), []).unwrap();
+        }
+        assert!(local_hashes(&files).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_artifacts_does_not_hide_overlong_name_errors() {
+        let cache = Cache::new();
+        let input = "0000000000000001";
+        let artifact = "0000000000000001.ir";
+        cache.snapshot("dep", OLD_TOOLCHAIN, 30, input, artifact);
+        fs::remove_file(cache.path.join("artifacts").join(artifact)).unwrap();
+        let long = format!("{input}.{}", "x".repeat(256));
+        let path = cache.path.join(format!("revisions/dep/{:040}.jsonl", 30));
+        fs::write(
+            &path,
+            format!("\"{}\"\n[\"{input}\",\"{long}\"]\n", mapping::SCHEMA),
+        )
+        .unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert!(matches!(error, Error::Io { operation, .. } if operation.ends_with(&long)));
+        assert!(path.is_file());
     }
 
     #[test]
