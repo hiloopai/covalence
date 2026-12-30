@@ -126,8 +126,9 @@ impl Encoders {
     }
 }
 
-// Pack GETs use a single range. Bound each compressed body as before, but
-// touch only the bytes received, not a full output-sized buffer per read.
+// One compressed buffer per reader. A missing pack needs no allocation.
+// A smaller pack must still enforce its own limit, not the spare capacity.
+#[derive(Default)]
 struct Frame {
     bytes: Vec<u8>,
     limit: usize,
@@ -138,6 +139,11 @@ impl Write for Frame {
         if bytes.len() > self.limit - self.bytes.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
+        let needed = self.bytes.len() + bytes.len();
+        if needed > self.bytes.capacity() {
+            let capacity = needed.next_power_of_two().min(self.limit);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -145,6 +151,12 @@ impl Write for Frame {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct Decoder {
+    context: Option<zstd::bulk::Decompressor<'static>>,
+    raw: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -264,31 +276,36 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
         Ok(())
     }
 
-    fn frame(&self, kv: &dyn Kv, key: &str) -> Option<Vec<u8>> {
-        let limit = zstd::zstd_safe::compress_bound(self.bytes as usize);
-        let mut frame = Frame {
-            bytes: Vec::with_capacity(limit),
-            limit,
-        };
-        let len = kv.get_to(key.as_bytes(), &mut frame).ok()??;
-        let bytes = frame.bytes;
+    fn frame<'b>(&self, kv: &dyn Kv, key: &str, frame: &'b mut Frame) -> Option<&'b [u8]> {
+        frame.bytes.clear();
+        frame.limit = zstd::zstd_safe::compress_bound(self.bytes as usize);
+        let len = kv.get_to(key.as_bytes(), frame).ok()??;
+        let bytes = frame.bytes.as_slice();
         if bytes.len() as u64 != len
-            || zstd::zstd_safe::find_frame_compressed_size(&bytes).ok()? != bytes.len()
+            || zstd::zstd_safe::find_frame_compressed_size(bytes).ok()? != bytes.len()
         {
             return None;
         }
         Some(bytes)
     }
 
-    fn decode<'b>(&self, frame: &[u8], scratch: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+    fn decode<'b>(&self, frame: &[u8], scratch: &'b mut Decoder) -> Option<&'b [u8]> {
         let size = self.bytes as usize;
-        if scratch.len() < size {
-            scratch.reserve_exact(size - scratch.len());
-            scratch.resize(size, 0);
+        if scratch.raw.len() < size {
+            scratch
+                .raw
+                .reserve_exact(size.next_power_of_two() - scratch.raw.len());
+            scratch.raw.resize(size, 0);
         }
-        let len = zstd::bulk::decompress_to_buffer(frame, &mut scratch[..size]).ok()?;
-        let raw = &scratch[..len];
+        // Keep the context only after a successful decode. A bad frame
+        // cannot leave decoder state for the next pack on this stripe.
+        let mut decoder = scratch.context.take().unwrap_or_default();
+        let len = decoder
+            .decompress_to_buffer(frame, &mut scratch.raw[..size])
+            .ok()?;
+        let raw = &scratch.raw[..len];
         self.verify(raw).ok()?;
+        scratch.context = Some(decoder);
         Some(raw)
     }
 }
@@ -325,14 +342,13 @@ pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Resu
     Ok(())
 }
 
+// A scheduled pack's row range and total decoded length.
+type Job = (Range<usize>, u64);
+
 // Pack ranges are ordered, disjoint and can span oversized rows. Only
 // eligible rows inside a scheduled range can be served by a pack. Fetch
 // the others directly without waiting for the last pack to be placed.
-fn independent<S>(
-    entries: &[(S, Artifact<S>)],
-    hints: &[Hint],
-    packs: &[(Range<usize>, u64)],
-) -> Vec<usize> {
+fn independent<S>(entries: &[(S, Artifact<S>)], hints: &[Hint], packs: &[Job]) -> Vec<usize> {
     let mut ranges = packs.iter().peekable();
     hints
         .iter()
@@ -384,12 +400,14 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     // Stripe the jobs over four reusable 1 MiB buffers only after each
     // GET. Always lock the destination last: concurrent creates in one flat
     // directory contend on its metadata. No lock spans a store read.
-    let scratch = [const { Mutex::new(Vec::new()) }; 4];
+    let scratch = std::array::from_fn::<_, 4, _>(|_| Mutex::new(Decoder::default()));
+    // Distribute completed frames, not outstanding reads, across stripes.
+    let next = AtomicUsize::new(0);
     let folder = Mutex::new((
         Folder::open(dir).operation("open snapshot artifacts")?,
         placements,
     ));
-    let install = |i: usize, (range, bytes): &(Range<usize>, u64), sample: Option<&AtomicUsize>| {
+    let install = |input: &mut Frame, (range, bytes): &Job, sample: Option<&AtomicUsize>| {
         // Expand only active jobs. Use the same rows to form the canonical
         // key, verify every slice and record successful atomic creates.
         let rows = range
@@ -406,7 +424,7 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
         demand::body(|| -> Result<_> {
             // Only a pack failure is a miss. Local errors must propagate.
             let timer = sample.map(|count| (count, Instant::now()));
-            let frame = pack.frame(kv, &key);
+            let frame = pack.frame(kv, &key, input);
             if let Some((slow, start)) = timer
                 && start.elapsed() >= Duration::from_millis(12)
             {
@@ -415,13 +433,13 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
             let Some(frame) = frame else {
                 return Ok(None);
             };
+            let i = next.fetch_add(1, Ordering::Relaxed);
             let mut buffer = scratch[i % scratch.len()]
                 .lock()
                 .map_err(|_| Error::Worker)?;
-            let Some(raw) = pack.decode(&frame, &mut buffer) else {
+            let Some(raw) = pack.decode(frame, &mut buffer) else {
                 return Ok(None);
             };
-            drop(frame);
             let mut guard = folder.lock().map_err(|_| Error::Worker)?;
             let (folder, placed) = &mut *guard;
             for (j, (name, _, bytes)) in rows.zip(pack.slices(raw)) {
@@ -454,7 +472,9 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     };
     let (first, rest) = packs.split_at(probe);
     let slow = AtomicUsize::new(0);
-    storage::parallel(first, |i, pack| install(i, pack, Some(&slow)))?;
+    storage::parallel_fold(storage::WORKERS, first, |input, pack| {
+        install(input, pack, Some(&slow))
+    })?;
     let width = if slow.into_inner() >= storage::WORKERS * 3 / 4 {
         2 * storage::WORKERS
     } else {
@@ -468,11 +488,12 @@ pub(super) fn restore<S: Borrow<str> + Serialize + Sync>(
     } else {
         Vec::new()
     };
+    let install = |input: &mut Frame, pack: &Job| install(input, pack, None);
     if early.is_empty() {
-        storage::parallel_with(width, rest, |i, pack| install(i, pack, None))?;
+        storage::parallel_fold(width, rest, install)?;
         return Ok(Vec::new());
     }
-    alongside(&early, check, rest, |i, pack| install(i, pack, None))
+    alongside(&early, check, rest, install)
 }
 
 // Join both groups even on an error. Stop issuing work in the other
@@ -481,7 +502,7 @@ fn alongside<T: Sync>(
     files: &[usize],
     check: impl Fn(usize) -> Result<Placement> + Sync,
     packs: &[T],
-    install: impl Fn(usize, &T) -> Result<()> + Sync,
+    install: impl Fn(&mut Frame, &T) -> Result<()> + Sync,
 ) -> Result<Vec<(usize, Placement)>> {
     use std::sync::atomic::AtomicBool;
 
@@ -501,11 +522,11 @@ fn alongside<T: Sync>(
                 })
             })
             .operation("start snapshot downloads")?;
-        let packed = storage::parallel_with(2 * storage::WORKERS, packs, |i, pack| {
+        let packed = storage::parallel_fold(2 * storage::WORKERS, packs, |input, pack| {
             if file_failed.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            install(i, pack).inspect_err(|_| pack_failed.store(true, Ordering::Relaxed))
+            install(input, pack).inspect_err(|_| pack_failed.store(true, Ordering::Relaxed))
         });
         let individual = downloads.join().map_err(|_| Error::Worker)?;
         packed.and(individual)
@@ -752,6 +773,47 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_reuses_storage_but_not_lengths_or_failed_decoder_state() {
+        let kv = MemoryKv::default();
+        let mut input = Frame::default();
+        let mut scratch = Decoder::default();
+        let large = (0..=255u8).collect::<Vec<_>>();
+        let (a, first) = artifact(&large);
+        let (b, last) = artifact(b"x");
+        let large_pack = Pack {
+            files: vec![(&a, &first), (&b, &last)],
+            bytes: first.bytes + last.bytes,
+        };
+        let small_pack = Pack {
+            files: vec![(&b, &last), (&b, &last)],
+            bytes: 2,
+        };
+        assert!(large_pack.frame(&kv, "missing", &mut input).is_none());
+        assert_eq!(input.bytes.capacity(), 0);
+        let raw = [large.as_slice(), b"x"].concat();
+        let put = |data: &[u8]| {
+            kv.put(b"key", zstd::bulk::compress(data, 1).unwrap().into())
+                .unwrap();
+        };
+        put(&raw);
+        let frame = large_pack.frame(&kv, "key", &mut input).unwrap();
+        assert_eq!(large_pack.decode(frame, &mut scratch).unwrap(), raw);
+        let capacity = input.bytes.capacity();
+        assert!(capacity > zstd::zstd_safe::compress_bound(2));
+        // The previous frame fits the allocation but exceeds this pack's bound.
+        assert!(small_pack.frame(&kv, "key", &mut input).is_none());
+        assert!(input.bytes.is_empty());
+        for data in [b"xxx".as_slice(), b"xx", b"x", b"xx"] {
+            put(data);
+            let frame = small_pack.frame(&kv, "key", &mut input).unwrap();
+            let decoded = small_pack.decode(frame, &mut scratch);
+            assert_eq!(decoded, (data.len() == 2).then_some(data));
+            assert_eq!(scratch.context.is_some(), data.len() == 2);
+            assert_eq!(input.bytes.capacity(), capacity);
+        }
+    }
+
+    #[test]
     fn reused_buffers_keep_concurrent_packs_and_misses_independent() {
         let kv = MemoryKv::default();
         let dir = tempfile::tempdir().unwrap();
@@ -927,9 +989,10 @@ mod tests {
         let retry = Encoders::new(ENCODERS);
         pack.publish(&kv, "a/b", dir.path(), &retry).unwrap();
         assert_eq!(initialized(&retry), 0);
-        let mut scratch = Vec::new();
-        let frame_bytes = pack.frame(&kv, &key).unwrap();
-        assert_eq!(pack.decode(&frame_bytes, &mut scratch).unwrap(), b"onetwo");
+        let mut scratch = Decoder::default();
+        let mut input = Frame::default();
+        let frame_bytes = pack.frame(&kv, &key, &mut input).unwrap();
+        assert_eq!(pack.decode(frame_bytes, &mut scratch).unwrap(), b"onetwo");
         for bad in [
             frame(b"onetw"),
             frame(b"onetwox"),
@@ -940,8 +1003,8 @@ mod tests {
         ] {
             kv.put(key.as_bytes(), bad.into()).unwrap();
             assert!(
-                pack.frame(&kv, &key)
-                    .and_then(|f| pack.decode(&f, &mut scratch))
+                pack.frame(&kv, &key, &mut input)
+                    .and_then(|f| pack.decode(f, &mut scratch))
                     .is_none()
             );
         }
