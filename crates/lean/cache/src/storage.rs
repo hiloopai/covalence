@@ -495,15 +495,23 @@ impl ArtifactLinks {
 }
 
 // A targeted restore can install an upstream mapping without most of its
-// artifacts. For large snapshots, try one bounded listing before spending
+// artifacts. For large snapshots, try a bounded listing before spending
 // a lookup per link. Directory size is only a hint to avoid dense scans.
+fn snapshot_budget(rows: usize) -> usize {
+    if rows < 1024 {
+        0
+    } else {
+        (rows / 2).min(64 * 1024)
+    }
+}
+
 fn snapshot_prefixes(directory: &Path, rows: usize) -> Option<HashSet<[u8; 16]>> {
     use std::os::unix::fs::MetadataExt;
 
-    if rows < 1024 {
+    let limit = snapshot_budget(rows);
+    if limit == 0 {
         return None;
     }
-    let limit = (rows / 2).min(64 * 1024);
     let before = directory.metadata().ok()?;
     if before.len() > 64 * limit as u64 {
         return None;
@@ -546,16 +554,39 @@ fn snapshot_prefixes(directory: &Path, rows: usize) -> Option<HashSet<[u8; 16]>>
 struct Mapping<'a> {
     directory: &'a Path,
     rows: BTreeMap<String, mapping::Row>,
-    /// Keep the handle until the parent scan has also finished.
-    checked: Option<crate::local::Directory>,
+    scan: Scan,
+}
+
+enum Scan {
+    // Keep the handle until the parent scan has also finished.
+    Recorded(crate::local::Directory),
+    Snapshot {
+        folder: crate::local::Directory,
+        prefixes: Option<HashSet<[u8; 16]>>,
+    },
 }
 
 impl<'a> Mapping<'a> {
     fn upstream(path: &Path, directory: &'a Path) -> Result<Self> {
+        // Budget the listing before parsing so we needn't retain wholly
+        // absent rows. Estimate one short module per 128 bytes. If that
+        // underestimates the budget, the exact count can still help later.
+        let estimate = path.metadata().map_or(0, |m| (m.len() / 128) as usize);
+        let folder = crate::local::Directory::new(directory.to_owned(), estimate);
+        let mut prefixes = snapshot_prefixes(directory, estimate);
+        let rows = if let Some(set) = &prefixes {
+            mapping::snapshot_rows(path, set)?
+        } else {
+            let rows = mapping::rows(path)?;
+            if snapshot_budget(rows.len()) > snapshot_budget(estimate) {
+                prefixes = snapshot_prefixes(directory, rows.len());
+            }
+            rows
+        };
         Ok(Self {
             directory,
-            rows: mapping::rows(path)?,
-            checked: None,
+            rows,
+            scan: Scan::Snapshot { folder, prefixes },
         })
     }
 
@@ -576,12 +607,12 @@ impl<'a> Mapping<'a> {
         Ok(Self {
             directory,
             rows,
-            checked: Some(folder),
+            scan: Scan::Recorded(folder),
         })
     }
 
     fn check_directory(&self) -> Result<()> {
-        if let Some(folder) = &self.checked
+        if let Scan::Recorded(folder) = &self.scan
             && !folder.current()
         {
             return Err(invalid(
@@ -619,12 +650,10 @@ impl<'a> Mapping<'a> {
     // including files in incomplete rows. Keep only a flag per link, not
     // a path or worker result per file. A recording was already checked.
     fn snapshot_presence(&self) -> Result<Vec<bool>> {
-        if self.checked.is_some() {
+        let Scan::Snapshot { folder, prefixes } = &self.scan else {
             return Ok(Vec::new());
-        }
-        let folder = crate::local::Directory::new(self.directory.to_owned(), self.rows.len());
+        };
         let workers = mapping::check_workers(self.directory, self.rows.len());
-        let prefixes = snapshot_prefixes(self.directory, self.rows.len());
         // Only a miss can bypass the probe. A prefix says nothing about the
         // suffix, file type or symlink target, even for a known parent CID.
         let probe = |name: &str| {
@@ -675,6 +704,7 @@ impl<'a> Mapping<'a> {
     {
         self.check_directory()?;
         let hits = self.snapshot_presence()?;
+        drop(self.scan);
         // A fully present snapshot needs no second set of known names.
         let complete = !hits.contains(&false);
         let mut hits = hits.into_iter();
@@ -2480,6 +2510,59 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("holds other bytes")
+        );
+    }
+
+    #[test]
+    fn sparse_snapshot_discards_only_wholly_absent_rows_after_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.jsonl");
+        let root = dir.path().join("artifacts");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("0000000000000001.art"), b"known").unwrap();
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        for i in 0..4096 {
+            text.push_str(&format!("[\"{i:016x}\",\"{i:016x}.art\"]\n"));
+        }
+        text.push_str(
+            r#"["0000000000001000",null]
+["0000000000001001",[2,3,4,5,6,7,8,9,1]]
+["0000000000001002",[2,3,4,5,6,7,8,9,10]]
+"#,
+        );
+        fs::write(&path, &text).unwrap();
+        let read = || Mapping::upstream(&path, &root);
+        let snapshot = read().unwrap();
+        assert_eq!(snapshot.rows.len(), 3);
+        assert!(snapshot.rows.contains_key("0000000000001001"));
+        let known = HashMap::from([("0000000000000001.art".to_owned(), Sha256::of(b"known"))]);
+        let entries = snapshot.entries(&known).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key("0000000000001000"));
+        assert!(entries.contains_key("0000000000000001"));
+
+        // A skipped row must still participate in duplicate detection, in
+        // either order. Even a late invalid alias must fail the whole read.
+        for tail in [
+            r#"["0000000000000000",0]"#,
+            r#"["0000000000000000",1]"#,
+            r#"["0000000000000001",0]"#,
+            r#"["0000000000001003",[2,"0000000000000002.bad/"]]"#,
+        ] {
+            fs::write(&path, format!("{text}{tail}\n")).unwrap();
+            assert!(read().is_err(), "{tail}");
+        }
+
+        fs::write(&path, text).unwrap();
+        let detached = read().unwrap();
+        fs::rename(&root, dir.path().join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(
+            detached
+                .entries(&known)
+                .unwrap_err()
+                .to_string()
+                .contains("directory changed")
         );
     }
 

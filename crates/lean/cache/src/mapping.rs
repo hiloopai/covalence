@@ -320,6 +320,42 @@ pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, Row>> {
     read(mapping, Row::new)
 }
 
+/// Keep linkless rows and rows with at least one possible local artifact.
+/// Even an incomplete row can name a file that publication must verify.
+pub(crate) fn snapshot_rows(
+    mapping: &Path,
+    prefixes: &HashSet<[u8; 16]>,
+) -> Result<BTreeMap<String, Row>> {
+    let mut inputs = HashSet::new();
+    let mut rows = BTreeMap::new();
+    read_into(
+        mapping,
+        |output, names| {
+            // Test borrowed names before copying the descriptor or sorting
+            // the spill buffer. Aliases all have the same prefix.
+            let absent = |name: &str| !prefixes.contains(hash(name));
+            if (names.len != 0 || !names.wide.is_empty())
+                && names.files[..names.len].iter().all(|name| absent(name))
+                && names.wide.iter().all(|name| absent(name))
+            {
+                return Ok(None);
+            }
+            Row::new(output, names).map(Some)
+        },
+        |input, row| {
+            // Reject duplicates across both retained and discarded rows.
+            if !inputs.insert(hash_value(&input)) {
+                return false;
+            }
+            if let Some(row) = row {
+                rows.insert(input.into_owned(), row);
+            }
+            true
+        },
+    )?;
+    Ok(rows)
+}
+
 /// Checked output descriptors by input hash, without retaining artifact lists.
 pub(crate) fn outputs(mapping: &Path) -> Result<BTreeMap<String, String>> {
     read(mapping, |output, _| output.encode())
