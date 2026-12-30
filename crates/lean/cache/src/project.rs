@@ -688,6 +688,127 @@ impl Project {
     }
 }
 
+// A later trace can add an archive to a previously absent mapping row.
+// Keep its possible replacement compact until we know we need it. Only
+// round-trip strings, flags and lists of names; preserve arbitrary JSON
+// (in particular numbers) directly.
+enum Expected {
+    Parsed(serde_json::Map<String, serde_json::Value>),
+    Pending(Vec<u8>),
+}
+
+impl Expected {
+    fn pending(outputs: serde_json::Map<String, serde_json::Value>) -> Result<Self> {
+        use serde_json::Value;
+        let simple = |v: &Value| {
+            v.is_string()
+                || v.is_boolean()
+                || v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+        };
+        if outputs.values().all(simple) {
+            Ok(Self::Pending(encode(&outputs)?))
+        } else {
+            Ok(Self::Parsed(outputs))
+        }
+    }
+
+    fn unpack(self) -> Result<serde_json::Map<String, serde_json::Value>> {
+        match self {
+            Self::Parsed(outputs) => Ok(outputs),
+            Self::Pending(bytes) => json(&bytes),
+        }
+    }
+}
+
+enum Output {
+    Artifact(String),
+    Module(Expected),
+}
+
+struct Trace {
+    input: String,
+    name: Option<String>,
+    output: Option<Output>,
+}
+
+impl Trace {
+    fn read(build: &Path, path: &Path, rows: &BTreeMap<String, String>) -> Result<Option<Self>> {
+        use serde_json::Value;
+        let Some((input, outputs)) = crate::modules::trace::record(path)? else {
+            return Ok(None);
+        };
+        let output = match outputs {
+            Value::String(name) if mapping::hex(&input, 16) && mapping::artifact_name(&name) => {
+                Some(Output::Artifact(name))
+            }
+            Value::Object(mut outputs) => {
+                outputs.remove("l");
+                match rows.get(&input) {
+                    Some(row) if !row.starts_with('"') => None,
+                    Some(_) => Some(Output::Module(Expected::Parsed(outputs))),
+                    None => Some(Output::Module(Expected::pending(outputs)?)),
+                }
+            }
+            _ => None,
+        };
+        Ok(Some(Self {
+            input,
+            name: Index::trace_name(build, path),
+            output,
+        }))
+    }
+}
+
+/// Read ahead only on regular files. Reconcile in the original walk order.
+fn scan_traces(
+    build: &Path,
+    rows: &mut BTreeMap<String, String>,
+    mut apply: impl FnMut(&mut BTreeMap<String, String>, Trace),
+) -> Result<()> {
+    let (paths, regular) = files_with_kind(build, "trace")?;
+    let workers = if regular && paths.len() >= 256 {
+        // Disk-backed overlays contend on concurrent lookups sooner than tmpfs.
+        let limit = if crate::storage::on_tmpfs(build) {
+            4
+        } else {
+            2
+        };
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(limit)
+    } else {
+        1
+    };
+    if workers == 1 {
+        for path in paths {
+            if let Some(trace) = Trace::read(build, &path, rows)? {
+                apply(rows, trace);
+            }
+        }
+        return Ok(());
+    }
+    // A batch can add only string rows, never replace an existing
+    // row. Thus each reader can discard objects for known non-string
+    // rows. Apply additions, duplicates and errors in walk order.
+    let mut paths = paths.into_iter();
+    while !paths.as_slice().is_empty() {
+        let window: Vec<_> = paths.by_ref().take(1024).collect();
+        let batches: Vec<_> = window.chunks(32).collect();
+        let records = crate::storage::parallel_with(workers, &batches, |_, batch| {
+            Ok(batch
+                .iter()
+                .map(|path| Trace::read(build, path, rows))
+                .collect::<Result<Vec<_>>>())
+        })?;
+        for batch in records {
+            for trace in batch?.into_iter().flatten() {
+                apply(rows, trace);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reconcile Lake's mapping and index its final inputs in one trace walk.
 /// `-o` omits native outputs of platform-independent packages. Add those
 /// present in the cache, and check archives against module traces before
@@ -708,34 +829,25 @@ fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Inde
                 Ok(meta) => !meta.is_dir(),
                 Err(error) => error.kind() != io::ErrorKind::NotFound,
             });
-    for path in files(build, "trace")? {
-        let Some((input, outputs)) = crate::modules::trace::record(&path)? else {
-            continue;
-        };
-        if let Some(name) = Index::trace_name(build, &path) {
+    let apply = |rows: &mut BTreeMap<String, String>, trace: Trace| {
+        let input = trace.input;
+        if let Some(name) = trace.name {
             // Ambiguous names need the indexer's original traversal order.
             reindex |= index.modules.insert(name, input.clone()).is_some();
         }
-        match outputs {
-            Value::String(name)
-                if mapping::hex(&input, 16)
-                    && mapping::artifact_name(&name)
-                    && !rows.contains_key(&input)
-                    && artifacts.join(&name).is_file() =>
+        match trace.output {
+            Some(Output::Artifact(name))
+                if !rows.contains_key(&input) && artifacts.join(&name).is_file() =>
             {
                 rows.insert(input, Value::String(name).to_string());
             }
-            // Only a string descriptor can be an archive. An absent row
-            // might still be added by another trace for the same input.
-            Value::Object(mut outputs)
-                if rows.get(&input).is_none_or(|row| row.starts_with('"')) =>
-            {
-                outputs.remove("l");
-                traced.insert(input, outputs);
+            Some(Output::Module(expected)) => {
+                traced.insert(input, expected);
             }
             _ => {}
         }
-    }
+    };
+    scan_traces(build, &mut rows, apply)?;
     let added = original != rows.len();
     let repaired = check_archive_rows(&mut rows, traced, artifacts)?;
     if added || repaired {
@@ -758,7 +870,7 @@ fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Inde
 /// cache; a row without such a trace stays.
 fn check_archive_rows(
     rows: &mut BTreeMap<String, String>,
-    traced: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    traced: BTreeMap<String, Expected>,
     artifacts: &Path,
 ) -> Result<bool> {
     // Checking one archive decodes the entire module, including all three
@@ -769,17 +881,19 @@ fn check_archive_rows(
         archive: String,
         expected: serde_json::Map<String, serde_json::Value>,
     }
-    let checks: Vec<_> = traced
-        .into_iter()
-        .filter_map(|(input, expected)| {
-            let archive = serde_json::from_str::<String>(rows.get(&input)?).ok()?;
-            archive.ends_with(".ltar").then_some(Check {
+    let mut checks = Vec::new();
+    for (input, expected) in traced {
+        if let Some(row) = rows.get(&input)
+            && let Ok(archive) = serde_json::from_str::<String>(row)
+            && archive.ends_with(".ltar")
+        {
+            checks.push(Check {
                 input,
                 archive,
-                expected,
-            })
-        })
-        .collect();
+                expected: expected.unpack()?,
+            });
+        }
+    }
     let matches = |check: &Check| {
         fs::read(artifacts.join(&check.archive))
             .ok()
@@ -1008,12 +1122,70 @@ mod tests {
             let input = format!("{i:016x}");
             let name = if i % 3 == 0 { damaged } else { archive };
             rows.insert(input.clone(), format!(r#""{name}""#));
-            traced.insert(input, expected.clone());
+            traced.insert(input, Expected::Parsed(expected.clone()));
         }
         assert!(check_archive_rows(&mut rows, traced, dir.path()).unwrap());
         for i in 0..67 {
             assert_eq!(rows.contains_key(&format!("{i:016x}")), i % 3 != 0);
         }
+    }
+
+    #[test]
+    fn recording_checks_late_archives_against_the_last_object_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        let modules = build.join("lib/lean");
+        let later = modules.join("next");
+        fs::create_dir_all(&later).unwrap();
+        let mapping = dir.path().join("m.jsonl");
+        fs::write(&mapping, "\"2026-03-17\"\n").unwrap();
+        // Files in a directory precede its children. Force both the
+        // replacement and the added archive into later windows.
+        for folder in [&build, &modules] {
+            for i in 0..1024 {
+                fs::write(folder.join(format!("stub{i}.trace")), "{}").unwrap();
+            }
+        }
+        fs::write(
+            build.join("old.trace"),
+            r#"{"depHash":"000000000000000a","outputs":{"o":"../escape"}}"#,
+        )
+        .unwrap();
+        let module = modules.join("A.trace");
+        fs::write(&module, r#"{"depHash":"000000000000000a","outputs":{"o":["000000000000000b.olean"],"m":true,"l":"ignored"}}"#).unwrap();
+        fs::write(
+            later.join("archive.trace"),
+            r#"{"depHash":"000000000000000a","outputs":"000000000000000c.ltar"}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("000000000000000c.ltar"), "bad").unwrap();
+        fs::write(dir.path().join("000000000000000b.olean"), "present").unwrap();
+        let index = record_outputs(&mapping, &build, dir.path()).unwrap();
+        assert_eq!(
+            index.modules,
+            Index::record(&build, &mapping).unwrap().modules
+        );
+        assert_eq!(index.modules["A"], "000000000000000a");
+        assert_eq!(
+            mapping::outputs(&mapping).unwrap()["000000000000000a"],
+            serde_json::json!({"o": ["000000000000000b.olean"], "m": true}).to_string()
+        );
+        fs::write(&mapping, "\"2026-03-17\"\n").unwrap();
+        fs::write(
+            module,
+            r#"{"depHash":"000000000000000a","outputs":{"o":["../escape"]}}"#,
+        )
+        .unwrap();
+        assert!(record_outputs(&mapping, &build, dir.path()).is_err());
+        assert!(mapping::outputs(&mapping).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_outputs_preserve_nonstandard_values_until_validation() {
+        let value = serde_json::json!({"o":[1, u64::MAX], "extra":{"n":-1.25}});
+        let outputs = value.as_object().unwrap().clone();
+        let pending = Expected::pending(outputs.clone()).unwrap();
+        assert_eq!(pending.unpack().unwrap(), outputs);
     }
 
     #[test]
