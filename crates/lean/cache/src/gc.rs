@@ -223,16 +223,17 @@ impl ArtifactNames {
         (mapping::hash_value(hash), suffix)
     }
 
-    fn insert(&mut self, name: &str) {
+    fn insert(&mut self, name: &str) -> bool {
         let (hash, suffix) = Self::key(name);
         // A valid mapping can have a different extension for every file.
         // Bound the number of sets; a suffix always keeps its group.
         if let Some(group) = self.groups.get_mut(suffix) {
-            group.insert(hash);
+            group.insert(hash)
         } else if self.groups.len() < 32 {
             self.groups.insert(suffix.into(), HashSet::from([hash]));
+            true
         } else {
-            self.other.insert(name.into());
+            self.other.insert(name.into())
         }
     }
 
@@ -261,26 +262,25 @@ impl ArtifactNames {
         self.groups.values().map(HashSet::len).sum::<usize>() + self.other.len()
     }
 
+    // Never filter a path longer than the search probe: its lookup may
+    // fail even if absent. A prefix hit still needs an exact lookup.
+    fn retain_local(&mut self, local: &HashSet<u64>) {
+        for (suffix, group) in &mut self.groups {
+            if 16 + suffix.len() <= PROBE.len() {
+                group.retain(|hash| local.contains(hash));
+            }
+        }
+        self.other
+            .retain(|name| name.len() > PROBE.len() || local.contains(&Self::key(name).0));
+    }
+
     // Fixed-width lowercase hex sorts in numeric order. Break ties by the
     // complete suffix, including names beyond the group limit. Release each
     // hash table as we copy its keys into the sort buffer.
-    fn remove_files(mut self, mut path: PathBuf) -> Result<(usize, u64)> {
-        // The initial listing may have hit its cap. Retry only for a large
-        // set of unprotected names, after excluding surviving records and
-        // before allocating the sort buffer. Never filter a path longer
-        // than the search probe: its lookup may fail even if absent.
-        let limit = listing_limit(self.len());
-        if limit > LOCAL_LIMIT
-            && let Some(local) = local_hashes(&path, limit)
-        {
-            for (suffix, group) in &mut self.groups {
-                if 16 + suffix.len() <= PROBE.len() {
-                    group.retain(|hash| local.contains(hash));
-                }
-            }
-            self.other
-                .retain(|name| name.len() > PROBE.len() || local.contains(&Self::key(name).0));
-        }
+    fn remove_files(mut self, filter: ArtifactFilter) -> Result<(usize, u64)> {
+        // After excluding surviving records, the final count can justify
+        // a larger listing before allocating the sort buffer.
+        let mut path = filter.finish(&mut self);
         let mut names = Vec::with_capacity(self.len());
         for (suffix, group) in &mut self.groups {
             names.extend(
@@ -316,25 +316,94 @@ struct Reach {
     mappings: BTreeSet<PathBuf>,
 }
 
+// The initial listing can overflow even when only a small fraction of a
+// large revision is installed. Try again as the indexes grow, before we
+// retain a whole revision's worth of missing names. Count distinct names
+// across both indexes, not references repeated across revisions.
+struct ArtifactFilter {
+    directory: PathBuf,
+    local: Option<HashSet<u64>>,
+    indexed: usize,
+    tried: usize,
+}
+
+impl ArtifactFilter {
+    fn new(directory: PathBuf, evict: bool) -> Self {
+        Self {
+            local: if evict {
+                local_hashes(&directory, LOCAL_LIMIT)
+            } else {
+                None
+            },
+            directory,
+            indexed: 0,
+            tried: LOCAL_LIMIT,
+        }
+    }
+
+    fn absent(&self, name: &str) -> bool {
+        name.len() <= PROBE.len()
+            && self.local.as_ref().is_some_and(|local| {
+                local.is_empty() || !local.contains(&ArtifactNames::key(name).0)
+            })
+    }
+
+    fn insert(&mut self, names: &mut ArtifactNames, name: &str) {
+        if !names.insert(name) || self.local.is_some() {
+            return;
+        }
+        self.indexed += 1;
+        // Quadruple the listing budget at most twice during the walk.
+        if self.indexed == 16 * LOCAL_LIMIT || self.indexed == 64 * LOCAL_LIMIT {
+            let limit = listing_limit(self.indexed);
+            // Avoid speculative scans of dense directories. Estimate 24 bytes
+            // per entry (16 hex digits plus a short extension and overhead).
+            // Directory sizes vary by filesystem: this hint only defers a
+            // retry. Only a complete listing can rule out an artifact.
+            if self
+                .directory
+                .metadata()
+                .is_ok_and(|m| m.len() <= 24 * limit as u64)
+            {
+                self.try_listing(names, limit);
+            }
+        }
+    }
+
+    fn try_listing(&mut self, names: &mut ArtifactNames, limit: usize) {
+        self.tried = limit;
+        self.local = local_hashes(&self.directory, limit);
+        if let Some(local) = &self.local {
+            names.retain_local(local);
+        }
+    }
+
+    fn finish(mut self, names: &mut ArtifactNames) -> PathBuf {
+        let limit = listing_limit(names.len());
+        if self.local.is_none() && limit > self.tried {
+            self.try_listing(names, limit);
+        }
+        self.directory
+    }
+}
+
 /// All kept maps and snapshots are checked before the first expired one.
 enum Track<'a> {
     Validate,
-    Keep(&'a mut ArtifactNames, Option<&'a HashSet<u64>>),
+    Keep(&'a mut ArtifactNames, &'a mut ArtifactFilter),
     Expire(
         &'a ArtifactNames,
         &'a mut ArtifactNames,
-        Option<&'a HashSet<u64>>,
+        &'a mut ArtifactFilter,
     ),
 }
 
 impl Track<'_> {
     fn insert(&mut self, name: &str) {
         match self {
-            Self::Keep(_, Some(local)) | Self::Expire(_, _, Some(local))
-                if name.len() <= PROBE.len()
-                    && (local.is_empty() || !local.contains(&ArtifactNames::key(name).0)) => {}
-            Self::Keep(keep, _) => keep.insert(name),
-            Self::Expire(keep, names, _) if !keep.contains(name) => names.insert(name),
+            Self::Keep(_, filter) | Self::Expire(_, _, filter) if filter.absent(name) => {}
+            Self::Keep(keep, filter) => filter.insert(keep, name),
+            Self::Expire(keep, names, filter) if !keep.contains(name) => filter.insert(names, name),
             _ => {}
         }
     }
@@ -688,13 +757,9 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     let mut protected = ArtifactNames::default();
     let artifacts = directory.join("artifacts");
     let evict = !deleted.is_empty() || !dead_snapshots.is_empty();
-    let hashes = if evict {
-        local_hashes(&artifacts, LOCAL_LIMIT)
-    } else {
-        None
-    };
+    let mut filter = ArtifactFilter::new(artifacts, evict);
     let mut track = if evict {
-        Track::Keep(&mut protected, hashes.as_ref())
+        Track::Keep(&mut protected, &mut filter)
     } else {
         Track::Validate
     };
@@ -707,7 +772,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     }
     let mut lose = Reach::default();
     let mut candidates = ArtifactNames::default();
-    let mut expire = Track::Expire(&protected, &mut candidates, hashes.as_ref());
+    let mut expire = Track::Expire(&protected, &mut candidates, &mut filter);
     for scope in deleted.keys() {
         lose.scope(&local, scope, &mut expire)?;
     }
@@ -744,7 +809,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     }
     drop((keep.inputs, protected));
     exclude_live(&outputs, &mut candidates)?;
-    let (artifacts, bytes) = candidates.remove_files(artifacts)?;
+    let (artifacts, bytes) = candidates.remove_files(filter)?;
     for snapshot in &dead_snapshots {
         if !keep.mappings.contains(&snapshot.mapping) {
             remove(&snapshot.mapping)?;
@@ -1114,6 +1179,60 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_during_the_walk_preserves_protection_and_late_record_links() {
+        let cache = Cache::new();
+        let input = "ffffffffffffffff";
+        let kept = "0000000000000000.ir";
+        let expired = "0000000000000000.c";
+        let late = "ffffffffffffffff.olean";
+        cache.snapshot("dep", NEW_TOOLCHAIN, 1, "0000000000000000", kept);
+        cache.snapshot("dep", OLD_TOOLCHAIN, 30, input, expired);
+        // No local record can rescue the kept artifact. The expired record
+        // adds a file that isn't in either mapping, after the second listing.
+        fs::remove_file(cache.path.join("outputs/dep/0000000000000000.json")).unwrap();
+        cache.record("dep", input, &[kept, late]);
+        let dir = cache.path.join("artifacts");
+        for i in 0..LOCAL_LIMIT {
+            fs::write(dir.join(format!("{i:016x}.unrelated")), []).unwrap();
+        }
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        writeln!(text, r#"["{input}","{expired}"]"#).unwrap();
+        for i in 1..=16 * LOCAL_LIMIT {
+            writeln!(text, r#"["{i:016x}","{i:016x}.c"]"#).unwrap();
+        }
+        fs::write(
+            cache.path.join(format!("revisions/dep/{:040}.jsonl", 30)),
+            text,
+        )
+        .unwrap();
+        let report = sweep(&cache.path, cutoff()).unwrap().unwrap();
+        assert_eq!((report.records, report.artifacts), (1, 2));
+        assert!(dir.join(kept).exists());
+        assert!(dir.join("0000000000000000.unrelated").exists());
+        assert!(!dir.join(expired).exists());
+        assert!(!dir.join(late).exists());
+    }
+
+    #[test]
+    fn repeated_references_do_not_grow_the_listing_budget() {
+        let cache = Cache::new();
+        let dir = cache.path.join("artifacts");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..=LOCAL_LIMIT {
+            fs::write(dir.join(format!("{i:016x}.ir")), []).unwrap();
+        }
+        let mut filter = ArtifactFilter::new(dir, true);
+        let mut protected = ArtifactNames::default();
+        let mut track = Track::Keep(&mut protected, &mut filter);
+        for _ in 0..16 * LOCAL_LIMIT {
+            track.insert("0000000000000000.ir");
+        }
+        assert_eq!(filter.indexed, 1);
+        assert_eq!(filter.tried, LOCAL_LIMIT);
+        assert!(filter.local.is_none());
+    }
+
+    #[test]
     fn wider_listing_keeps_grouped_and_overflow_candidates_in_order() {
         let cache = Cache::new();
         let dir = cache.path.join("artifacts");
@@ -1138,7 +1257,9 @@ mod tests {
             fs::write(path, []).unwrap();
         }
         fs::create_dir(&bad).unwrap();
-        let error = names.remove_files(dir.clone()).unwrap_err();
+        let error = names
+            .remove_files(ArtifactFilter::new(dir.clone(), true))
+            .unwrap_err();
         assert!(
             matches!(error, Error::Io { operation, .. } if operation == format!("delete {}", bad.display()))
         );
@@ -1164,7 +1285,9 @@ mod tests {
             names.insert(&long);
             let dir = cache.path.join("artifacts");
             fs::create_dir_all(&dir).unwrap();
-            let error = names.remove_files(dir).unwrap_err();
+            let error = names
+                .remove_files(ArtifactFilter::new(dir, false))
+                .unwrap_err();
             assert!(matches!(error, Error::Io { operation, .. } if operation.ends_with(&long)));
         }
     }
