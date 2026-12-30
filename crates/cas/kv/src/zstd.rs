@@ -25,10 +25,34 @@ use super::io_error;
 // larger writes increased allocator overhead on parallel uploads.
 const SMALL_BLOCK_LIMIT: u64 = 16 * 1024;
 
-// At most 16 workers retain a context, each no larger than 4 MiB.
-// Larger workspaces (e.g. high compression levels) are never kept.
-const MAX_IDLE_BYTES: usize = 4 * 1024 * 1024;
-static AVAILABLE: AtomicUsize = AtomicUsize::new(16);
+// Split the 64 MiB idle budget between 16 thread-local slots (60 MiB)
+// and two smaller shared slots (4 MiB). A busy encoder loop stays local,
+// but workers outnumbering the slots can reuse level-1 scratch while
+// other workers are waiting on uploads.
+const LOCAL_SLOTS: usize = 16;
+const MAX_IDLE_BYTES: usize = 60 * 1024 * 1024 / LOCAL_SLOTS;
+const MAX_SHARED_BYTES: usize = 2 * 1024 * 1024;
+const SHARED_SLOTS: usize = 2;
+static AVAILABLE: AtomicUsize = AtomicUsize::new(LOCAL_SLOTS);
+static SHARED: SharedEncoders = SharedEncoders(Mutex::new(Vec::new()));
+
+// Contention is a cache miss. Never hold this lock across a codec call or I/O.
+struct SharedEncoders(Mutex<Vec<CCtx<'static>>>);
+
+impl SharedEncoders {
+    fn take(&self) -> Option<CCtx<'static>> {
+        self.0.try_lock().ok()?.pop()
+    }
+
+    fn offer(&self, context: CCtx<'static>) {
+        if context.sizeof() <= MAX_SHARED_BYTES
+            && let Ok(mut idle) = self.0.try_lock()
+            && idle.len() < SHARED_SLOTS
+        {
+            idle.push(context);
+        }
+    }
+}
 
 // A permit travels with the workspace, not the thread. Discarding a
 // workspace or exiting the thread makes room for another worker.
@@ -61,7 +85,7 @@ pub(super) fn encode(
     // Take ownership before calling user I/O: a nested put gets its own
     // context. During thread-local teardown the slot may be unavailable.
     let (context, permit) = IDLE.try_with(Cell::take).ok().flatten().unzip();
-    let mut context = context.unwrap_or_default();
+    let mut context = context.or_else(|| SHARED.take()).unwrap_or_default();
     let mut encoder = Encoder::with_context(writer, &mut context);
     encoder
         .set_parameter(CParameter::CompressionLevel(level))
@@ -74,9 +98,12 @@ pub(super) fn encode(
     if bytes < SMALL_BLOCK_LIMIT
         && context.sizeof() <= MAX_IDLE_BYTES
         && context.reset(ResetDirective::SessionAndParameters).is_ok()
-        && let Some(permit) = permit.or_else(Permit::acquire)
     {
-        let _ = IDLE.try_with(|slot| slot.set(Some((context, permit))));
+        if let Some(permit) = permit.or_else(Permit::acquire) {
+            let _ = IDLE.try_with(|slot| slot.set(Some((context, permit))));
+        } else {
+            SHARED.offer(context);
+        }
     }
     Ok(())
 }
@@ -361,6 +388,52 @@ mod tests {
         let mut stored = Vec::new();
         encode(&mut bytes, &mut stored, level).unwrap();
         assert_eq!(stored, fresh.finish().unwrap());
+    }
+
+    #[test]
+    fn overflow_scratch_is_bounded_and_contention_is_a_miss() {
+        let shared = SharedEncoders(Mutex::new(Vec::new()));
+        for _ in 0..=SHARED_SLOTS {
+            shared.offer(CCtx::default());
+        }
+        let guard = shared.0.lock().unwrap();
+        assert_eq!(guard.len(), SHARED_SLOTS);
+        assert!(shared.take().is_none());
+        drop(guard);
+        for _ in 0..SHARED_SLOTS {
+            assert!(shared.take().is_some());
+        }
+        let guard = shared.0.lock().unwrap();
+        shared.offer(CCtx::default());
+        drop(guard);
+        assert!(shared.take().is_none());
+
+        let mut large = CCtx::default();
+        let mut encoder = Encoder::with_context(io::sink(), &mut large);
+        encoder
+            .set_parameter(CParameter::CompressionLevel(6))
+            .unwrap();
+        encoder.write_all(b"large workspace").unwrap();
+        encoder.finish().unwrap();
+        large.reset(ResetDirective::SessionAndParameters).unwrap();
+        assert!(large.sizeof() > MAX_SHARED_BYTES);
+        shared.offer(large);
+        assert!(shared.take().is_none());
+    }
+
+    #[test]
+    fn more_publishers_than_local_slots_still_produce_independent_frames() {
+        let workers = LOCAL_SLOTS + 4;
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                scope.spawn(move || {
+                    let payload = [worker as u8; 1024];
+                    for level in [1, 1, -2, 1, 3, 1] {
+                        check_frame(&payload, level);
+                    }
+                });
+            }
+        });
     }
 
     #[test]
