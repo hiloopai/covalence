@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
     ops::Range,
@@ -310,20 +310,27 @@ pub(crate) fn outputs(mapping: &Path) -> Result<BTreeMap<String, String>> {
     read(mapping, |output, _| output.encode())
 }
 
+/// Decode a validated 16-digit lowercase Lake hash.
+pub(crate) fn hash_value(input: &str) -> u64 {
+    u64::from_str_radix(input, 16).expect("validated Lake hash")
+}
+
 /// Visit checked names in file order, keeping the first alias per hash
 /// within each row. Discard the visitor's work if any row fails validation.
-/// Return the unique inputs in sorted order only after checking the whole file.
-pub(crate) fn visit_artifacts(
-    mapping: &Path,
-    mut visit: impl FnMut(&str),
-) -> Result<BTreeSet<String>> {
-    let rows = read(mapping, |_, names| {
-        for name in names.into_files() {
-            visit(&name);
-        }
-        Ok(())
-    })?;
-    Ok(rows.into_keys().collect())
+/// Return the unique input hashes only after checking the whole file.
+pub(crate) fn visit_artifacts(mapping: &Path, mut visit: impl FnMut(&str)) -> Result<HashSet<u64>> {
+    let mut inputs = HashSet::new();
+    read_into(
+        mapping,
+        |_, names| {
+            for name in names.into_files() {
+                visit(&name);
+            }
+            Ok(())
+        },
+        |input, ()| inputs.insert(hash_value(&input)),
+    )?;
+    Ok(inputs)
 }
 
 /// The input hashes of a fully checked mapping.
@@ -331,12 +338,24 @@ pub(crate) fn inputs(mapping: &Path) -> Result<BTreeSet<String>> {
     Ok(read(mapping, |_, _| Ok(()))?.into_keys().collect())
 }
 
-// Check every descriptor before projecting the row, even for input-only
-// readers. A projection may run before a later row fails validation.
 fn read<T>(
     mapping: &Path,
-    mut keep: impl FnMut(Descriptor<'_>, Names<'_>) -> Result<T>,
+    keep: impl FnMut(Descriptor<'_>, Names<'_>) -> Result<T>,
 ) -> Result<BTreeMap<String, T>> {
+    let mut rows = BTreeMap::new();
+    read_into(mapping, keep, |input, row| {
+        rows.insert(input.into_owned(), row).is_none()
+    })?;
+    Ok(rows)
+}
+
+// Check every descriptor before projecting the row, even for input-only
+// readers. Insert receives a validated key and must reject duplicates.
+fn read_into<T>(
+    mapping: &Path,
+    mut keep: impl FnMut(Descriptor<'_>, Names<'_>) -> Result<T>,
+    mut insert: impl FnMut(Cow<'_, str>, T) -> bool,
+) -> Result<()> {
     let mut reader = BufReader::new(File::open(mapping).operation("open Lake output mappings")?);
     let header = (&mut reader)
         .lines()
@@ -346,7 +365,6 @@ fn read<T>(
     if json::<Value>(header.as_bytes())? != SCHEMA {
         return Err(invalid("unsupported Lake mapping schema"));
     }
-    let mut rows = BTreeMap::new();
     let mut line = String::new();
     while reader
         .read_line(&mut line)
@@ -358,13 +376,16 @@ fn read<T>(
             None => &line,
         };
         let (input, row) = if let Some((input, output, names)) = compact(text) {
-            (input.to_owned(), keep(Descriptor::Compact(output), names)?)
+            (
+                Cow::Borrowed(input),
+                keep(Descriptor::Compact(output), names)?,
+            )
         } else {
             let (input, output): (String, Value) = json(text.as_bytes())?;
             let row = keep(Descriptor::Parsed(&output), Names::from_output(&output)?)?;
-            (input, row)
+            (Cow::Owned(input), row)
         };
-        if !hex(&input, 16) || rows.insert(input, row).is_some() {
+        if !hex(&input, 16) || !insert(input, row) {
             return Err(invalid("invalid or duplicate Lake input mapping"));
         }
         // Reuse the row buffer without pinning an outlier for the whole scan.
@@ -373,7 +394,7 @@ fn read<T>(
             line = String::new();
         }
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// Write `rows` of input hash and output descriptor as a Lake mapping file.
@@ -699,7 +720,7 @@ mod tests {
         assert_eq!(records[last], output);
         let mut files = Vec::new();
         let keys = visit_artifacts(&path, |file| files.push(file.to_owned())).unwrap();
-        assert_eq!(keys.into_iter().collect::<Vec<_>>(), [first, last]);
+        assert_eq!(keys, HashSet::from([1, u64::MAX]));
         assert_eq!(files, ["0000000000000001.art", "0000000000000002.ir"]);
     }
 

@@ -174,10 +174,7 @@ struct ArtifactNames {
 impl ArtifactNames {
     fn key(name: &str) -> (u64, &str) {
         let (hash, suffix) = name.split_at(16);
-        (
-            u64::from_str_radix(hash, 16).expect("validated Lake hash"),
-            suffix,
-        )
+        (mapping::hash_value(hash), suffix)
     }
 
     fn insert(&mut self, name: &str) {
@@ -250,7 +247,7 @@ impl ArtifactNames {
 /// The output records and snapshot mappings some scopes reach.
 #[derive(Default)]
 struct Reach {
-    inputs: BTreeMap<String, BTreeSet<String>>,
+    inputs: BTreeMap<String, HashSet<u64>>,
     mappings: BTreeSet<PathBuf>,
 }
 
@@ -297,7 +294,7 @@ impl Reach {
                 pool::scan_rows(
                     map.scan(),
                     |input| {
-                        inputs.insert(input);
+                        inputs.insert(mapping::hash_value(&input));
                     },
                     |name, _| track.insert(name),
                 )?;
@@ -311,7 +308,7 @@ impl Reach {
             return Ok(());
         }
         if matches!(track, Track::Validate) {
-            mapping::inputs(&snapshot.mapping)?;
+            mapping::visit_artifacts(&snapshot.mapping, |_| {})?;
             return Ok(());
         }
         // Reachability does not need a per-input list of owned names. A
@@ -435,6 +432,24 @@ fn record_names(bytes: &[u8], path: &Path) -> Result<Vec<String>> {
         .get("data")
         .ok_or_else(|| invalid(format!("Lake output record {} has no data", path.display())))?;
     mapping::names(data)
+}
+
+/// Include any additional artifacts from the on-disk record before unlinking it.
+fn remove_record(path: &Path, expire: &mut Track<'_>) -> Result<bool> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(Error::Io {
+                operation: format!("read {}", path.display()),
+                source,
+            });
+        }
+    };
+    for name in record_names(&bytes, path)? {
+        expire.insert(&name);
+    }
+    Ok(remove(path)?.is_some())
 }
 
 /// Protect artifacts named by any remaining record, including local builds.
@@ -624,32 +639,26 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     // Records first, so an artifact goes only when no record names it.
     let outputs = directory.join("outputs");
     let mut records = 0;
-    // Preserve (package, input) order, including partial progress on error.
-    let empty = BTreeSet::new();
-    let expired = lose.inputs.iter().flat_map(|(package, inputs)| {
-        let kept = keep.inputs.get(package).unwrap_or(&empty);
-        inputs.difference(kept).map(move |input| (package, input))
-    });
-    for (package, input) in expired {
-        let path = outputs.join(package).join(format!("{input}.json"));
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(Error::Io {
-                    operation: format!("read {}", path.display()),
-                    source,
-                });
+    // Fixed-width lowercase hex sorts in numeric order. Sort only the
+    // expired inputs, one package at a time, before its first deletion.
+    let mut filename = String::new();
+    let empty = HashSet::new();
+    for (package, inputs) in lose.inputs {
+        let kept = keep.inputs.get(&package).unwrap_or(&empty);
+        let mut expired: Vec<_> = inputs.difference(kept).copied().collect();
+        expired.sort_unstable();
+        let mut path = outputs.join(package);
+        for input in expired {
+            filename.clear();
+            write!(filename, "{input:016x}.json").expect("write to String");
+            path.push(&filename);
+            if remove_record(&path, &mut expire)? {
+                records += 1;
             }
-        };
-        for name in record_names(&bytes, &path)? {
-            expire.insert(&name);
-        }
-        if remove(&path)?.is_some() {
-            records += 1;
+            path.pop();
         }
     }
-    drop((keep.inputs, protected, lose.inputs));
+    drop((keep.inputs, protected));
     exclude_live(&outputs, &mut candidates)?;
     let (artifacts, bytes) = candidates.remove_files(directory.join("artifacts"))?;
     for snapshot in &dead_snapshots {
@@ -979,6 +988,31 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), text);
         assert!(cache.has(&format!("outputs/dep/{input}.json")));
         assert!(cache.has(&format!("artifacts/{artifact}")));
+    }
+
+    #[test]
+    fn expired_records_stop_in_input_order_and_skip_hashes_kept_by_snapshots() {
+        let cache = Cache::new();
+        let first = "0000000000000000";
+        let kept = "000000000000000f";
+        let bad = "8000000000000000";
+        let last = "ffffffffffffffff";
+        cache.scope(
+            OLD,
+            OLD_TOOLCHAIN,
+            30,
+            &[(last, &[]), (bad, &[]), (kept, &[]), (first, &[])],
+        );
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        cache.snapshot("pkg", NEW_TOOLCHAIN, 1, kept, "0000000000000001.ir");
+        let record = |input: &str| cache.path.join(format!("outputs/pkg/{input}.json"));
+        fs::write(record(bad), "{}").unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert!(error.to_string().contains(bad));
+        assert!(!record(first).exists());
+        for input in [kept, bad, last] {
+            assert!(record(input).exists());
+        }
     }
 
     #[test]
