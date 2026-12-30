@@ -410,14 +410,56 @@ pub(crate) fn nearest(
         .find_map(|(commit, root)| root.map(|root| (commit, root))))
 }
 
+// Group common extensions without retaining one owned name per parent link.
+// Both sources validate 16 lowercase hex digits, so the number and the full
+// suffix (including dots, or empty) identify the original name exactly.
+#[derive(Debug, Default)]
+struct RepositoryLinks {
+    groups: BTreeMap<String, HashMap<u64, Sha256>>,
+    other: HashMap<String, Sha256>,
+}
+
+impl RepositoryLinks {
+    fn insert(&mut self, name: &str, cid: Sha256) {
+        // Bound the number of tables even for one-off custom extensions.
+        // Groups are never evicted: one suffix always takes the same path.
+        let (hash, suffix) = name.split_at(16);
+        let full = self.groups.len() >= 32;
+        let links = match self.groups.get_mut(suffix) {
+            Some(links) => links,
+            None if full => {
+                self.other.insert(name.to_owned(), cid);
+                return;
+            }
+            None => self.groups.entry(suffix.to_owned()).or_default(),
+        };
+        links.insert(
+            u64::from_str_radix(hash, 16).expect("validated Lake hash"),
+            cid,
+        );
+    }
+
+    fn get(&self, name: &str) -> Option<Sha256> {
+        let (hash, suffix) = name.split_at(16);
+        match self.groups.get(suffix) {
+            Some(links) => links.get(&u64::from_str_radix(hash, 16).expect("validated Lake hash")),
+            None => self.other.get(name),
+        }
+        .copied()
+    }
+}
+
 /// Queue each new file once in name order, building paths only as needed.
-fn hash_files(directory: &Path, mut names: Vec<&str>) -> Result<HashMap<String, Sha256>> {
+fn hash_files<'a>(
+    directory: &Path,
+    mut names: Vec<&'a str>,
+) -> Result<impl Iterator<Item = (&'a str, Sha256)> + use<'a>> {
     names.sort_unstable();
     names.dedup();
     let hashes = parallel(&names, |_, name| {
         blobs::hash_artifact(name, &directory.join(name)).map(|(cid, _)| cid)
     })?;
-    Ok(names.into_iter().map(str::to_owned).zip(hashes).collect())
+    Ok(names.into_iter().zip(hashes))
 }
 
 /// A mapping and the directory that supplies its artifacts. A recording
@@ -460,31 +502,52 @@ impl<'a> Mapping<'a> {
         })
     }
 
-    /// Resolve artifact CIDs, hashing only names not supplied by the parent.
-    fn entries(self, known: &HashMap<String, Sha256>) -> Result<BTreeMap<String, Entry>> {
-        Ok(self.resolved(known)?.collect())
-    }
-
-    // A repository owns its CID table. A Git pin can borrow both names and
-    // CIDs from the parent entries it must retain for the merge.
-    fn resolved<K, V>(self, known: &HashMap<K, V>) -> Result<impl Iterator<Item = (String, Entry)>>
-    where
-        K: Borrow<String> + Eq + Hash,
-        V: Borrow<Sha256>,
-    {
-        let Self {
-            directory,
-            rows,
-            checked,
-        } = self;
-        let complete = checked.is_some();
-        if let Some(folder) = checked
+    fn check_directory(&self) -> Result<()> {
+        if let Some(folder) = &self.checked
             && !folder.current()
         {
             return Err(invalid(
                 "Lake artifact directory changed during publication",
             ));
         }
+        Ok(())
+    }
+
+    // Fill the parent table with all missing CIDs before writing any nodes.
+    fn repository(self, mut links: RepositoryLinks) -> Result<RepositoryEntries> {
+        self.check_directory()?;
+        let files = self
+            .rows
+            .values()
+            .flat_map(|(_, names)| names)
+            .filter(|name| links.get(name).is_none())
+            .map(String::as_str)
+            .collect();
+        for (name, cid) in hash_files(self.directory, files)? {
+            links.insert(name, cid);
+        }
+        Ok(RepositoryEntries {
+            rows: self.rows,
+            links,
+        })
+    }
+
+    #[cfg(test)]
+    fn entries(self, known: &HashMap<String, Sha256>) -> Result<BTreeMap<String, Entry>> {
+        Ok(self.resolved(known)?.collect())
+    }
+
+    // Git pins can borrow both names and CIDs from the retained parent.
+    fn resolved<K, V>(self, known: &HashMap<K, V>) -> Result<impl Iterator<Item = (String, Entry)>>
+    where
+        K: Borrow<String> + Eq + Hash,
+        V: Borrow<Sha256>,
+    {
+        self.check_directory()?;
+        let complete = self.checked.is_some();
+        let Self {
+            directory, rows, ..
+        } = self;
         // Only a partial mapping still needs presence checks. Check even
         // the files of incomplete rows: other rows may name them too.
         let mut present: HashSet<&String> = HashSet::new();
@@ -503,7 +566,9 @@ impl<'a> Mapping<'a> {
                 }
             }
         }
-        let hashes = hash_files(directory, files)?;
+        let hashes: HashMap<_, _> = hash_files(directory, files)?
+            .map(|(name, cid)| (name.to_owned(), cid))
+            .collect();
         Ok(rows
             .into_iter()
             .filter_map(move |(input, (output, names))| {
@@ -558,16 +623,32 @@ fn pinned_entries(
     Ok(parent)
 }
 
+// A repository replaces all rows. Keep their original name lists and look
+// up the checked CIDs as Prolly pulls each row, not in a second full map.
+#[derive(Debug)]
+struct RepositoryEntries {
+    rows: BTreeMap<String, (String, Vec<String>)>,
+    links: RepositoryLinks,
+}
+
+impl RepositoryEntries {
+    fn build(&self, cas: Arc<dyn Cas>) -> Result<LexiconTree> {
+        pool::build_recording(cas, &self.rows, |name| {
+            self.links.get(name).expect("published or hashed artifact")
+        })
+    }
+}
+
 // Walk the parent in input order while checking the recording. The last
 // input naming each artifact wins, as when flattening the full entry map.
 fn repository_entries(
     path: &Path,
     directory: &Path,
     parent: Option<&LexiconTree>,
-) -> Result<BTreeMap<String, Entry>> {
-    let mut known = HashMap::new();
+) -> Result<RepositoryEntries> {
+    let mut known = RepositoryLinks::default();
     let Some(parent) = parent else {
-        return Mapping::recorded(path, directory)?.entries(&known);
+        return Mapping::recorded(path, directory)?.repository(known);
     };
     let rows = thread::scope(|threads| {
         let checking = thread::Builder::new()
@@ -580,7 +661,7 @@ fn repository_entries(
             parent.scan(),
             |_| {},
             |name, cid| {
-                known.insert(name.to_owned(), cid);
+                known.insert(name, cid);
             },
         );
         // Join both before hashing and preserve parent error priority.
@@ -588,7 +669,7 @@ fn repository_entries(
         scan?;
         rows
     })?;
-    rows.entries(&known)
+    rows.repository(known)
 }
 
 #[derive(Serialize)]
@@ -809,8 +890,20 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     let path = project.mapping(&package.name);
     // Only the published parent supplies known CIDs. A repository replaces
     // its rows, while publishers of a Git pin contribute to the same map.
-    let entries = match &package.source {
-        Source::Repository => repository_entries(&path, artifacts, parent_map.as_ref())?,
+    // Publish the module index before the revision pointer. A reader that
+    // finds the new index first can only prefetch less. Release the source
+    // rows before planning uploads from the stored map.
+    let (map, entry_count) = match &package.source {
+        Source::Repository => {
+            let entries = repository_entries(&path, artifacts, parent_map.as_ref())?;
+            if entries.rows.is_empty() {
+                return Ok(None);
+            }
+            let map = entries.build(local.nodes())?;
+            drop(entries.links);
+            modules::publish(project, kv, scope, package, &commit, &entries.rows)?;
+            (map, entries.rows.len())
+        }
         Source::Git { .. } => {
             // Don't cache decoded leaves alongside the full parent. A diff
             // can reload changed leaves from the local node store.
@@ -824,24 +917,21 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             let snapshots = pins
                 .iter()
                 .map(|pin| revisions.join(format!("{pin}.jsonl")));
-            pinned_entries(parent, snapshots, &path, artifacts)?
+            let entries = pinned_entries(parent, snapshots, &path, artifacts)?;
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            let map = pool::build(local.nodes(), &entries)?;
+            modules::publish(project, kv, scope, package, &commit, &entries)?;
+            if parent_map
+                .as_ref()
+                .is_some_and(|parent| parent.root() == map.root())
+            {
+                return Ok(None);
+            }
+            (map, entries.len())
         }
     };
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    let map = pool::build(local.nodes(), &entries)?;
-    // Publish before the revision pointer. A reader that finds the new
-    // index first can only prefetch less.
-    modules::publish(project, kv, scope, package, &commit, &entries)?;
-    if parent.as_ref().is_some_and(|(_, root)| *root == map.root())
-        && package.source != Source::Repository
-    {
-        return Ok(None);
-    }
-    // The upload plan reads the stored map. Keep only the row count for the report.
-    let entry_count = entries.len();
-    drop(entries);
     let pool::UploadPlan {
         changed,
         artifacts: wanted,
@@ -1301,6 +1391,7 @@ mod tests {
         let cas = MemoryCas::default().into_dyn();
         let parent = pool::build(cas.clone(), &entries).unwrap();
         let rows = repository_entries(&path, dir.path(), Some(&parent)).unwrap();
+        let rows = pool::entries(&rows.build(cas.clone()).unwrap()).unwrap();
         assert_eq!(rows.len(), 1024);
         let last = Sha256::of(&1023_u64.to_le_bytes());
         assert!(rows.values().all(|row| row.artifacts[name] == last));
@@ -1324,6 +1415,63 @@ mod tests {
     }
 
     #[test]
+    fn repository_recordings_match_materialized_entries_across_suffixes_and_new_links() {
+        use covalence_cas_memory::MemoryCas;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording");
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        let mut known = HashMap::new();
+        let mut parent = BTreeMap::new();
+        // One hash, including its bare spelling, aliases in a single row,
+        // multipart suffixes and more extensions than the grouped fast path.
+        let mut names = vec![
+            "ffffffffffffffff".to_owned(),
+            "ffffffffffffffff.olean.private".to_owned(),
+        ];
+        names.extend((0..80).map(|i| format!("ffffffffffffffff.part{i}")));
+        for (i, name) in names.iter().enumerate().rev() {
+            let cid = Sha256::of(name.as_bytes());
+            fs::write(dir.path().join(name), "already published").unwrap();
+            known.insert(name.clone(), cid);
+            parent.insert(
+                format!("{i:016x}"),
+                Entry {
+                    output: format!("\"{name}\""),
+                    artifacts: BTreeMap::from([(name.clone(), cid)]),
+                },
+            );
+            text.push_str(&format!(
+                "[\"{i:016x}\",[\"{name}\",\"ffffffffffffffff.alias\"]]\n"
+            ));
+        }
+        let new = format!("{:016x}.part79", crate::lake_hash::of(b"new"));
+        fs::write(dir.path().join(&new), b"new").unwrap();
+        text.push_str(&format!("[\"a000000000000001\",\"{new}\"]\n[\"a000000000000002\",[\"{new}\",\"ffffffffffffffff\"]]\n[\"a000000000000003\",null]\n"));
+        fs::write(&path, text).unwrap();
+        let cas = MemoryCas::default().into_dyn();
+        let base = pool::build(cas.clone(), &parent).unwrap();
+        let reference = Mapping::recorded(&path, dir.path())
+            .unwrap()
+            .entries(&known)
+            .unwrap();
+        let expected = pool::build(cas.clone(), &reference).unwrap();
+        let actual = repository_entries(&path, dir.path(), Some(&base))
+            .unwrap()
+            .build(cas)
+            .unwrap();
+        assert_eq!(actual.root(), expected.root());
+        assert_eq!(pool::entries(&actual).unwrap(), reference);
+        fs::write(dir.path().join(&new), b"bad").unwrap();
+        assert!(
+            repository_entries(&path, dir.path(), Some(&base))
+                .unwrap_err()
+                .to_string()
+                .contains("holds other bytes")
+        );
+    }
+
+    #[test]
     fn a_replaced_artifact_directory_cannot_supply_known_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.jsonl");
@@ -1337,10 +1485,18 @@ mod tests {
         }
         fs::write(&path, recording).unwrap();
         let rows = Mapping::recorded(&path, &artifacts).unwrap();
+        let recording = Mapping::recorded(&path, &artifacts).unwrap();
         fs::rename(&artifacts, dir.path().join("old")).unwrap();
         fs::create_dir(&artifacts).unwrap();
         let known = HashMap::from([(name.to_owned(), Sha256::of(b"known"))]);
         assert!(rows.entries(&known).is_err());
+        assert!(
+            recording
+                .repository(RepositoryLinks::default())
+                .unwrap_err()
+                .to_string()
+                .contains("directory changed")
+        );
     }
 
     #[test]

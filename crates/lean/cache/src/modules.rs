@@ -31,7 +31,6 @@ use covalence_lib_serde::{
 use crate::{
     error::{Error, IoResult, Result, encode, json},
     mapping,
-    pool::Entry,
     project::{Package, Project, Source},
 };
 
@@ -736,7 +735,7 @@ impl<'a> SortedIndex<'a> {
         self.modules = merged;
     }
 
-    fn retain_mapped(&mut self, entries: &BTreeMap<String, Entry>) {
+    fn retain_mapped<T>(&mut self, entries: &BTreeMap<String, T>) {
         // Inputs are hashes, so name order scatters lookups across the tree.
         // Only build a borrowed lookup table when it costs at most one key
         // per probe. A narrow recording can cover very little of a map.
@@ -758,13 +757,13 @@ impl<'a> SortedIndex<'a> {
 
 /// Publish only mapped modules. Git pins accumulate contributions from
 /// different publishers; repository packages replace the previous index.
-pub(crate) fn publish(
+pub(crate) fn publish<T>(
     project: &Project,
     kv: &dyn Kv,
     scope: &str,
     package: &Package,
     commit: &str,
-    entries: &BTreeMap<String, Entry>,
+    entries: &BTreeMap<String, T>,
 ) -> Result<()> {
     let path = project.modules(&package.name);
     let raw = match fs::read(&path) {
@@ -1480,15 +1479,7 @@ globs = ["A.*"]
             dir: PathBuf::new(),
         };
         let entries = ["old", "new", "kept"]
-            .map(|input| {
-                (
-                    input.to_owned(),
-                    Entry {
-                        output: String::new(),
-                        artifacts: BTreeMap::new(),
-                    },
-                )
-            })
+            .map(|input| (input.to_owned(), ()))
             .into();
         let kv = covalence_kv_memory::MemoryKv::default();
         let key = project.modules_key("t", &package, &commit).unwrap();

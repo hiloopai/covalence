@@ -109,13 +109,18 @@ type Artifact = (String, Sha256);
 
 impl Entry {
     fn to_value(&self) -> Value {
-        let artifacts = self
-            .artifacts
-            .iter()
-            .map(|(name, &cid)| (name.clone(), Value::Link(cid.into())))
+        Self::value(
+            &self.output,
+            self.artifacts.iter().map(|(name, &cid)| (name, cid)),
+        )
+    }
+
+    fn value<'a>(output: &str, links: impl Iterator<Item = (&'a String, Sha256)>) -> Value {
+        let artifacts = links
+            .map(|(name, cid)| (name.clone(), Value::Link(cid.into())))
             .collect();
         Value::Map(BTreeMap::from([
-            ("output".into(), Value::String(self.output.clone())),
+            ("output".into(), Value::String(output.to_owned())),
             ("artifacts".into(), Value::Map(artifacts)),
         ]))
     }
@@ -161,6 +166,25 @@ fn input(key: &[u8]) -> Result<String> {
 
 /// Store a revision map of `entries`, keyed by Lake input hash.
 pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<LexiconTree> {
+    build_with(cas, entries, Entry::to_value)
+}
+
+/// Build directly from checked recording rows and their resolved links.
+pub(crate) fn build_recording(
+    cas: Arc<dyn Cas>,
+    rows: &BTreeMap<String, (String, Vec<String>)>,
+    cid: impl Fn(&str) -> Sha256,
+) -> Result<LexiconTree> {
+    build_with(cas, rows, |(output, names)| {
+        Entry::value(output, names.iter().map(|name| (name, cid(name))))
+    })
+}
+
+fn build_with<T>(
+    cas: Arc<dyn Cas>,
+    entries: &BTreeMap<String, T>,
+    value: impl Fn(&T) -> Value,
+) -> Result<LexiconTree> {
     // Check all keys before the first store write, then let Prolly pull
     // values as it fills each leaf instead of holding a second full map.
     if entries.keys().any(|input| !mapping::hex(input, 16)) {
@@ -168,7 +192,7 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
     }
     let entries = entries
         .iter()
-        .map(|(input, entry)| (Bytes::copy_from_slice(input.as_bytes()), entry.to_value()));
+        .map(|(input, entry)| (Bytes::copy_from_slice(input.as_bytes()), value(entry)));
     LexiconTree::build(cas, entries).map_err(map_error("build revision map"))
 }
 
