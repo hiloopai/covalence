@@ -576,16 +576,18 @@ pub(crate) fn restore(
         let nearest = storage::nearest(&**kv, project, scope, &packages[0], &commits)?;
         let looked_up = started.elapsed();
         let mut installed = local.installed(Installed::Mappings, scope, &packages[0].name)?;
-        // Installed roots are shared by package, even between unrelated
-        // workspaces. Without a matching map, only this workspace's own
-        // marker can tell us to skip a targeted seed. Recheck after waiting.
+        // An installed root is shared by package name. A different root is
+        // still a diff base, but may belong to another workspace. In that
+        // case only our own warm hint should suppress a targeted seed.
         let namespace = project.namespace();
         let marker = cache
             .join("covalence/seeded")
             .join(scope)
             .join(seed_key(&namespace));
         let needs_seed = |installed: Option<_>| match nearest {
-            Some(_) => installed.is_none(),
+            Some((_, root)) => {
+                installed.is_none() || (lazy && installed != Some(root) && !marker.is_file())
+            }
             None => lazy && !marker.is_file(),
         };
         let seeding_lock = if seed && needs_seed(installed) {

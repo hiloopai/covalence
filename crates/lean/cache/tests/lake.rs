@@ -141,9 +141,13 @@ impl Fixture {
     }
 
     fn cli(&self, action: &str) -> Command {
+        self.cli_for(action, REPOSITORY)
+    }
+
+    fn cli_for(&self, action: &str, repository: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cov-lake-cache"));
         self.env(&mut cmd);
-        cmd.args([action, "--repository", REPOSITORY]);
+        cmd.args([action, "--repository", repository]);
         cmd
     }
 
@@ -1263,17 +1267,10 @@ fn a_targeted_get_can_seed_once_without_a_matching_revision_map() {
     assert!(mapped.is_file());
 }
 
-#[test]
-fn another_workspaces_map_does_not_suppress_a_targeted_seed() {
-    let fixture = Fixture::new();
-    let other = |action: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cov-lake-cache"));
-        fixture.env(&mut cmd);
-        cmd.args([action, "--repository", "t/q"]);
-        cmd
-    };
-    checked(other("build").args(["--", "Demo"]));
-    checked(other("put").arg("--seed"));
+/// Publish two workspaces, then seed the host from the other one.
+fn install_other_workspace(fixture: &Fixture) -> (PathBuf, String) {
+    checked(fixture.cli_for("build", "t/q").args(["--", "Demo"]));
+    checked(fixture.cli_for("put", "t/q").arg("--seed"));
     let revision = fixture.revision();
     // Publish a fork with the same package, sharing A but not B.
     fs::write(
@@ -1292,8 +1289,9 @@ fn another_workspaces_map_does_not_suppress_a_targeted_seed() {
     )
     .unwrap();
     checked(
-        other("get")
-            .env("COVALENCE_LAKE_COMMITS", revision)
+        fixture
+            .cli_for("get", "t/q")
+            .env("COVALENCE_LAKE_COMMITS", &revision)
             .arg("--seed"),
     );
     let mapped = fixture
@@ -1301,6 +1299,45 @@ fn another_workspaces_map_does_not_suppress_a_targeted_seed() {
         .join("covalence/mapped")
         .join(scope)
         .join("demo");
+    (mapped, revision)
+}
+
+#[test]
+fn a_matching_revision_can_seed_over_another_workspaces_map() {
+    let fixture = Fixture::new();
+    let (mapped, other) = install_other_workspace(&fixture);
+    let original = fs::read(&mapped).unwrap();
+    let start = fixture.server.reads.lock().unwrap().len();
+    let broad = ["--seed", "--", "Demo"];
+    let first = log(&checked(fixture.cli("get").args(broad)));
+    assert!(first.contains("Lake cache: seeded"), "{first}");
+    assert!(!first.contains("Built Demo"), "{first}");
+    assert_ne!(fs::read(mapped).unwrap(), original);
+    assert!(
+        fixture.server.reads.lock().unwrap()[start..]
+            .iter()
+            .all(|key| !key.contains("/cas/sha2-256/"))
+    );
+    // Switching the shared map back and forth should not reseed either workspace.
+    let start = fixture.server.reads.lock().unwrap().len();
+    checked(
+        fixture
+            .cli_for("get", "t/q")
+            .env("COVALENCE_LAKE_COMMITS", other)
+            .args(broad),
+    );
+    checked(fixture.cli("get").args(broad));
+    assert!(
+        fixture.server.reads.lock().unwrap()[start..]
+            .iter()
+            .all(|key| !key.contains("/seed/"))
+    );
+}
+
+#[test]
+fn another_workspaces_map_does_not_suppress_a_targeted_seed() {
+    let fixture = Fixture::new();
+    let (mapped, _) = install_other_workspace(&fixture);
     let original = fs::read(&mapped).unwrap();
     // Make the shared record distinguishable without changing its meaning.
     let modules: Value =
@@ -1331,7 +1368,7 @@ fn another_workspaces_map_does_not_suppress_a_targeted_seed() {
     // Both workspaces are now warm, even with no map in the search window.
     let start = fixture.server.reads.lock().unwrap().len();
     shallow(fixture.cli("get"));
-    shallow(other("get"));
+    shallow(fixture.cli_for("get", "t/q"));
     assert!(
         fixture.server.reads.lock().unwrap()[start..]
             .iter()

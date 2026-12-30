@@ -286,14 +286,17 @@ time, each chunk's SHA-256, length and file count) last. Storage stays at two
 seeds per repository and scope, with nothing to delete; a toolchain change
 leaves its scope's seeds behind with the rest of that scope.
 
-With a matching revision map, `get --seed` downloads a seed if the host
-has no installed map for the root package in this scope. Without a matching
-map, a targeted `get --seed` checks the workspace instead: a different
-repository or subfolder can use the same package name. The host remembers
-a successful seed or root map installation for this workspace and scope
-so a later shallow checkout need not seed again. This hint is not a map.
-A host upgraded with only a package map may take one extra seed on the
-first such checkout.
+With a matching revision map, `get --seed` requests a seed if the host
+has no installed root package map in this scope. A targeted `get --seed`
+also requests one if the installed map differs or no revision matches,
+unless this workspace is already marked warm. Another repository or
+subfolder can share the package name and supply a map for computing
+changes without having fetched this workspace's artifacts.
+
+The warm hint records a successful seed or root map installation for this
+workspace and scope. Even a plain `get` can set it. It is neither a map
+nor proof of a seed download. A host upgraded with only a different
+package map may take one extra seed on its first targeted restore.
 
 On a cold host that also runs small checks, `get --seed --defer-seed-up-to 5000
 -- +Demo.A` can postpone the seed. The limit counts workspace modules across
