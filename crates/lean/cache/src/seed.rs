@@ -19,7 +19,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{self, BufRead, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -1161,6 +1161,109 @@ fn unpack_width(chunks: &[Chunk], offline: bool, target: Destination<'_>) -> usi
     }
 }
 
+// Decode the escapes used by JSONL. The closing quote and each escape
+// may be split from the preceding bytes by a decoder buffer boundary.
+fn read_list(input: &mut impl BufRead) -> Option<String> {
+    let mut text = Vec::new();
+    let mut escaped = false;
+    loop {
+        let block = input.fill_buf().ok()?;
+        if block.is_empty() {
+            return None;
+        }
+        for (i, &byte) in block.iter().enumerate() {
+            if escaped {
+                text.push(match byte {
+                    b'"' | b'\\' => byte,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    _ => return None,
+                });
+                escaped = false;
+            } else {
+                match byte {
+                    b'"' => {
+                        input.consume(i + 1);
+                        return String::from_utf8(text).ok();
+                    }
+                    b'\\' => escaped = true,
+                    0..=0x1f => return None,
+                    _ => text.push(byte),
+                }
+            }
+        }
+        let len = block.len();
+        input.consume(len);
+    }
+}
+
+// The publisher writes a compact envelope, with sorted paths known from
+// upstream.json. Match its structural bytes exactly, decoding each list
+// directly into its final allocation. Other encodings, racing slots and
+// errors go through the general decoder below, before installing anything.
+fn compact_revisions(
+    bytes: &[u8],
+    commit: &str,
+    upstream: &BTreeSet<Snapshot>,
+) -> Option<Revisions> {
+    if upstream.is_empty() {
+        return None;
+    }
+    let names = upstream
+        .iter()
+        .map(|snapshot| {
+            format!(
+                "{}/{}.jsonl",
+                package_name(&snapshot.package),
+                snapshot.revision
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let decoder = zstd::Decoder::with_buffer(bytes).ok()?;
+    let mut input = io::BufReader::with_capacity(BLOCK_BYTES, decoder);
+    let mut actual = Vec::new();
+    let mut prefix = b"{\"commit\":".to_vec();
+    prefix.extend(encode(&commit).ok()?);
+    prefix.extend(b",\"files\":{");
+    let mut files = BTreeMap::new();
+    for name in names {
+        prefix.extend(encode(&name).ok()?);
+        prefix.extend(b":\"");
+        actual.resize(prefix.len(), 0);
+        input.read_exact(&mut actual).ok()?;
+        if actual != prefix {
+            return None;
+        }
+        files.insert(name, read_list(&mut input)?);
+        prefix.clear();
+        prefix.push(b',');
+    }
+    // Require both the end of the JSON and a clean end of the zstd stream.
+    let mut end = [0; 2];
+    input.read_exact(&mut end).ok()?;
+    if &end != b"}}" || !input.fill_buf().ok()?.is_empty() {
+        return None;
+    }
+    Some(Revisions {
+        commit: commit.to_owned(),
+        files,
+    })
+}
+
+fn decode_revisions(
+    bytes: Bytes,
+    commit: &str,
+    upstream: &BTreeSet<Snapshot>,
+) -> Result<Revisions> {
+    if let Some(lists) = compact_revisions(&bytes, commit, upstream) {
+        return Ok(lists);
+    }
+    let raw = zstd::decode_all(&bytes[..]).operation("decode upstream mapping lists")?;
+    drop(bytes);
+    json(&raw)
+}
+
 impl Remote {
     /// Download the seed, its artifacts straight into Lake's cache in `cache`
     /// and its output files beside it.
@@ -1193,11 +1296,7 @@ impl Remote {
             let key = format!("{prefix}/revisions.json.zst");
             kv.get(key.as_bytes())
                 .map_err(store_error("read seed upstream mapping lists"))?
-                .map(|bytes| {
-                    let raw =
-                        zstd::decode_all(&bytes[..]).operation("decode upstream mapping lists")?;
-                    json::<Revisions>(&raw)
-                })
+                .map(|bytes| decode_revisions(bytes, &self.manifest.commit, &self.upstream))
                 .transpose()?
                 // Another commit's lists raced the reader: leave them out.
                 .filter(|lists| lists.commit == self.manifest.commit)
@@ -1220,7 +1319,7 @@ impl Staged {
     /// they name. Returns the inputs it mapped.
     pub fn install(self, cache: &Path) -> Result<Seeded> {
         let started = Instant::now();
-        for (relative, text) in &self.revisions {
+        for (relative, text) in self.revisions {
             let mut parts = relative.split('/');
             let (Some(package), Some(file), None) = (parts.next(), parts.next(), parts.next())
             else {
@@ -1792,6 +1891,64 @@ mod tests {
     }
 
     #[test]
+    fn compact_lists_decode_split_escapes_and_utf8_in_path_order() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut files = BTreeMap::new();
+        let mut upstream = Vec::new();
+        for package in ["«a»", "z", "b"] {
+            let snapshot = Snapshot {
+                package: package.into(),
+                revision: commit(1),
+                scope: "t/upstream".into(),
+            };
+            let path = snapshot.revisions(cache.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let name = format!("{}/{}.jsonl", package_name(package), snapshot.revision);
+            let text = if package == "b" {
+                String::new()
+            } else {
+                "🦀\"\\\r\n\tλ".repeat(BLOCK_BYTES)
+            };
+            fs::write(path, &text).unwrap();
+            files.insert(name, text);
+            upstream.push(snapshot);
+        }
+        let bytes = compress_revisions(cache.path(), &commit(2), &upstream).unwrap();
+        let lists = compact_revisions(&bytes, &commit(2), &upstream.into_iter().collect()).unwrap();
+        assert_eq!(lists.files, files);
+    }
+
+    #[test]
+    fn revision_reader_requires_complete_valid_json_and_frames() {
+        let upstream = BTreeSet::from([Snapshot {
+            package: "p".into(),
+            revision: commit(1),
+            scope: "t/upstream".into(),
+        }]);
+        let name = format!("p/{}.jsonl", commit(1));
+        let prefix = format!(r#"{{"commit":"c","files":{{"{name}":""#);
+        let frame = |raw: &[u8]| zstd::encode_all(raw, 1).unwrap();
+        for tail in [
+            br#"\q"}}"#.as_slice(),
+            b"\t\"}}",
+            b"\xff\"}}",
+            b"x\"}",
+            b"x\"}}0",
+        ] {
+            let bytes = frame(&[prefix.as_bytes(), tail].concat());
+            assert!(decode_revisions(bytes.into(), "c", &upstream).is_err());
+        }
+        let mut bytes = frame(format!(r#"{prefix}x"}}}}"#).as_bytes());
+        bytes.push(0);
+        assert!(decode_revisions(bytes.into(), "c", &upstream).is_err());
+
+        // Valid JSON outside the compact subset still uses serde's semantics.
+        let bytes = frame(format!(r#"{prefix}\u03bb"}}}}"#).as_bytes());
+        let lists = decode_revisions(bytes.into(), "c", &upstream).unwrap();
+        assert_eq!(lists.files[&name], "λ");
+    }
+
+    #[test]
     fn a_bad_final_revision_block_does_not_publish_the_seed() {
         let (dir, _, receipt) = publisher();
         let cache = dir.path().join("cache");
@@ -1917,6 +2074,21 @@ mod tests {
             fs::read(cache.join(list)).unwrap()
         );
         assert!(!host.path().join("revisions/cslib").exists());
+        // Another commit's lists must not be installed even if the upstream
+        // record still belongs to the manifest we read.
+        let key = format!(
+            "{}/revisions.json.zst",
+            prefix(SCOPE, REPOSITORY, remote.slot).unwrap()
+        );
+        let other = compress_revisions(&cache, &commit(2), &covered).unwrap();
+        kv.put(key.as_bytes(), other).unwrap();
+        let fresh = tempfile::tempdir().unwrap();
+        remote
+            .fetch(&*kv, SCOPE, REPOSITORY, fresh.path(), false)
+            .unwrap()
+            .install(fresh.path())
+            .unwrap();
+        assert!(!fresh.path().join("revisions").exists());
         // A publish racing the reader leaves another commit's record.
         let key = format!(
             "{}/upstream.json",
