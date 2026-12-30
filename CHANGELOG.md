@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.25] - 2026-12-30
+
+See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.25)
+for Python wheels and the source distribution.
+
 ### Added
 
 - JavaScript callers can run import-free WebAssembly from bytes or a
@@ -1095,7 +1100,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.24...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.25...HEAD
+[0.1.0-dev.25]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.24...python-v0.1.0-dev.25
 [0.1.0-dev.24]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.23...python-v0.1.0-dev.24
 [0.1.0-dev.23]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.22...python-v0.1.0-dev.23
 [0.1.0-dev.22]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.21...python-v0.1.0-dev.22
