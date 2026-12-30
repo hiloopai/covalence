@@ -19,7 +19,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use covalence_lib_cid::Sha256;
@@ -38,6 +38,28 @@ use crate::{
 // contend on one artifact directory, with a decoded module per worker.
 // Neither needs extra workers to hide bucket latency.
 const DIRECTORY_WORKERS: usize = 8;
+
+// Only stream loose files this wide. An archive can hold a whole module
+// in memory until it reaches an unpacker. Sample two ordinary waves in
+// Lake hash order, and amortize the barrier over at least 16 such samples.
+const FILE_WORKERS: usize = 128;
+const SAMPLE: usize = 2 * storage::ARCHIVE_WORKERS;
+
+fn file_workers(sample: &[(Duration, u64)]) -> usize {
+    let slow = sample
+        .iter()
+        .filter(|(elapsed, _)| *elapsed >= Duration::from_millis(8))
+        .count();
+    let bytes = sample
+        .iter()
+        .map(|(_, bytes)| *bytes)
+        .fold(0u64, u64::saturating_add);
+    if slow * 10 >= SAMPLE * 9 && bytes <= SAMPLE as u64 * 256 * 1024 {
+        FILE_WORKERS
+    } else {
+        storage::ARCHIVE_WORKERS
+    }
+}
 
 /// The archive an entry's output is, if it is only one: its name in Lake's
 /// cache and its content ID.
@@ -179,9 +201,27 @@ pub(crate) fn install(
     } else {
         jobs
     };
+    // Reuse the first transfers as a latency and decoded-size sample. Hits
+    // count against widening. No extra requests, even on a partial cache.
+    let (workers, jobs) =
+        if workers == storage::ARCHIVE_WORKERS && inputs.is_empty() && jobs.len() >= 16 * SAMPLE {
+            let (first, rest) = jobs.split_at(SAMPLE);
+            let sample = storage::parallel_with(workers, first, |_, job| {
+                let Job::File(name, cid) = job else {
+                    unreachable!()
+                };
+                if !job.needs_transfer(&directory) {
+                    return Ok((Duration::ZERO, 0));
+                }
+                fetch(blobs, artifacts, name, cid)
+            })?;
+            (file_workers(&sample), rest)
+        } else {
+            (workers, jobs.as_slice())
+        };
     let split = workers > DIRECTORY_WORKERS && inputs.len() > DIRECTORY_WORKERS;
     let done = with_unpackers(artifacts, split, |unpackers| {
-        storage::parallel_with(workers, &jobs, |_, job| match job {
+        storage::parallel_with(workers, jobs, |_, job| match job {
             Job::Archive(cid) => {
                 unpack_one(blobs, artifacts, cid, &inputs[cid], unpackers).map(Some)
             }
@@ -223,13 +263,16 @@ pub(crate) fn install(
         .collect())
 }
 
-/// Download directly to an unpublished, read-only file. A bucket install
-/// can have 64 of these in flight, each of unknown decoded size.
-fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<()> {
+/// Return the checked read time and decoded size, excluding final placement.
+fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<(Duration, u64)> {
     // Share the demand readers' bounded buffers rather than rereading every
     // artifact larger than 64 KiB from disk once its decoded length is known.
+    let mut sample = (Duration::ZERO, 0);
     let staged = crate::outputs::stage_download(artifacts, name, 64 * 1024, true, |output| {
-        blobs.get_to(cid, output)
+        let start = Instant::now();
+        let len = blobs.get_to(cid, output)?;
+        sample = (start.elapsed(), len.unwrap_or_default());
+        Ok(len)
     })?
     .ok_or_else(|| invalid(format!("{cid} is missing from the pool")))?;
     if let Err(error) = staged.persist_noclobber(artifacts.join(name))
@@ -237,7 +280,7 @@ fn fetch(blobs: &Blobs, artifacts: &Path, name: &str, cid: &Sha256) -> Result<()
     {
         return Err(error.error).operation("save Lake artifact");
     }
-    Ok(())
+    Ok(sample)
 }
 
 /// One verified archive, still compressed in Lake's own format.
@@ -792,6 +835,67 @@ mod tests {
         assert!(save_missing(&path, b"wrong").is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(listing(artifacts.path()).len(), 1);
+    }
+
+    #[test]
+    fn only_slow_small_reads_widen_the_file_batch() {
+        let slow = (Duration::from_millis(8), 256 * 1024);
+        let mut sample = [slow; SAMPLE];
+        assert_eq!(file_workers(&sample), FILE_WORKERS);
+        sample[0].1 += 1;
+        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+        sample[0].1 = u64::MAX;
+        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+        sample[..SAMPLE / 10].fill((Duration::ZERO, 0));
+        assert_eq!(file_workers(&sample), FILE_WORKERS);
+        sample[SAMPLE / 10].0 = Duration::from_millis(1);
+        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+    }
+
+    #[test]
+    fn sampled_files_and_tail_both_require_verified_bytes() {
+        let blobs = Blobs::new(MemoryKv::default().into_dyn(), "lake/test/cas");
+        let source = tempfile::NamedTempFile::new().unwrap();
+        let publish = |bytes: &[u8]| {
+            fs::write(source.path(), bytes).unwrap();
+            let cid = Sha256::of(bytes);
+            blobs.put_file(&cid, source.path()).unwrap();
+            cid
+        };
+        let bytes = b"verified";
+        let good = publish(bytes);
+        let wrong = publish(b"other");
+        let hash = crate::lake_hash::of(bytes);
+        let mut entry = Entry {
+            output: "{}".into(),
+            artifacts: (0..16 * SAMPLE)
+                .map(|i| (format!("{hash:016x}.o{i:04}"), good))
+                .collect(),
+        };
+        let artifacts = tempfile::tempdir().unwrap();
+        let run = |entry: &Entry| {
+            install(
+                &blobs,
+                artifacts.path(),
+                &BTreeMap::from([("0000000000000000".into(), entry.clone())]),
+            )
+        };
+        for index in [0, 16 * SAMPLE - 1] {
+            let name = format!("{hash:016x}.o{index:04}");
+            entry.artifacts.insert(name.clone(), wrong);
+            assert!(run(&entry).unwrap_err().to_string().contains("Lake hash"));
+            assert!(!artifacts.path().join(&name).exists());
+            entry.artifacts.insert(name, good);
+        }
+        run(&entry).unwrap();
+        for name in entry.artifacts.keys() {
+            let path = artifacts.path().join(name);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(path.metadata().unwrap().permissions().readonly());
+        }
+        let before = listing(artifacts.path());
+        run(&entry).unwrap();
+        assert_eq!(listing(artifacts.path()), before);
     }
 
     #[test]
