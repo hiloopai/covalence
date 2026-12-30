@@ -60,17 +60,41 @@ impl Index {
     }
 
     /// Index only traces whose inputs belong to this publication.
-    pub fn traced(build: &Path, contains: impl Fn(&str) -> bool) -> Result<Self> {
+    pub fn traced(build: &Path, contains: impl Fn(&str) -> bool + Sync) -> Result<Self> {
         let mut modules = BTreeMap::new();
         for folder in ["lib/lean", "ir"] {
-            for trace in crate::project::files(&build.join(folder), "trace")? {
-                let Some(name) = Self::trace_name(build, &trace) else {
-                    continue;
-                };
-                if let Some(input) = trace::input(&trace)?
-                    && contains(&input)
+            let paths = crate::project::files(&build.join(folder), "trace")?;
+            let scan = |batch: &[PathBuf]| -> Result<Vec<_>> {
+                let mut rows = Vec::new();
+                for path in batch {
+                    if let Some(name) = Self::trace_name(build, path)
+                        && let Some(input) = trace::input(path)?
+                        && contains(&input)
+                    {
+                        rows.push((name, input));
+                    }
+                }
+                Ok(rows)
+            };
+            if paths.len() < 256 {
+                modules.extend(scan(&paths)?);
+                continue;
+            }
+            // Bound both concurrent trace reads and the rows waiting for
+            // insertion. Consume paths as we go, releasing their storage.
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4);
+            let mut paths = paths.into_iter();
+            while !paths.as_slice().is_empty() {
+                let window: Vec<_> = paths.by_ref().take(8192).collect();
+                let batches: Vec<_> = window.chunks(128).collect();
+                // Keep errors and duplicate names in traversal order, not
+                // worker completion order.
+                for rows in
+                    crate::storage::parallel_with(workers, &batches, |_, batch| Ok(scan(batch)))?
                 {
-                    modules.insert(name, input);
+                    modules.extend(rows?);
                 }
             }
         }
@@ -1528,6 +1552,57 @@ globs = ["A.*"]
             assert!(run(&package).is_err());
             assert_eq!(&read()[..], bad);
         }
+    }
+
+    #[test]
+    fn batched_index_filters_whole_traces_and_keeps_facet_precedence() {
+        let dir = workspace(&[
+            ("lib/lean/Demo:A.trace", r#"{"depHash":"shadowed"}"#),
+            ("ir/Demo.A.trace", r#"{"depHash":"facet"}"#),
+            ("lib/lean/Stub.trace", r#"{"depHash":"incomplete"}x"#),
+        ]);
+        let build = dir.path();
+        let lib = build.join("lib/lean");
+        // A dotted lib stem is not a module trace. Do not even read it.
+        std::os::unix::fs::symlink("missing", lib.join("Skip.o.trace")).unwrap();
+        let mut expected = BTreeMap::from([("Demo:A".to_owned(), "facet".to_owned())]);
+        for i in 0..513 {
+            let name = format!("M{i}");
+            let hash = if i % 3 == 0 {
+                "unmapped".to_owned()
+            } else {
+                let hash = format!("{i:016x}");
+                expected.insert(name.clone(), hash.clone());
+                hash
+            };
+            fs::write(
+                lib.join(format!("{name}.trace")),
+                format!(r#"{{"depHash":"old","depHash":"{hash}"}}"#),
+            )
+            .unwrap();
+        }
+        let index = Index::traced(build, |hash| hash != "unmapped").unwrap();
+        assert_eq!(index.modules, expected);
+    }
+
+    #[test]
+    fn batched_index_reports_the_first_unreadable_trace_in_walk_order() {
+        let dir = workspace(&[("target", r#"{"depHash":"used"}"#)]);
+        let build = dir.path();
+        let lib = build.join("lib/lean");
+        fs::create_dir_all(&lib).unwrap();
+        for i in 0..385 {
+            std::os::unix::fs::symlink(build.join("target"), lib.join(format!("M{i}.trace")))
+                .unwrap();
+        }
+        assert_eq!(Index::traced(build, |_| true).unwrap().modules.len(), 385);
+        // Break every link without changing the directory's enumeration.
+        let paths = crate::project::files(&lib, "trace").unwrap();
+        fs::remove_file(build.join("target")).unwrap();
+        let Err(Error::Io { operation, .. }) = Index::traced(build, |_| true) else {
+            panic!("expected an unreadable trace");
+        };
+        assert_eq!(operation, format!("read {}", paths[0].display()));
     }
 
     #[test]
