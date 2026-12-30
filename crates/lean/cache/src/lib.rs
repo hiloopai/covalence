@@ -67,7 +67,9 @@ struct Cli {
     #[arg(long)]
     seed: bool,
     /// With `get --seed`, defer the seed for explicit +Module targets whose
-    /// indexed workspace import closure contains at most N modules.
+    /// workspace import closure contains at most N modules. Require exact
+    /// index hits for all targets and dependencies. One non-target root
+    /// package import may be unindexed; it still counts toward N.
     #[arg(long, value_name = "N")]
     defer_seed_up_to: Option<std::num::NonZeroUsize>,
     /// With `put --seed`, Zstandard level for new seed chunks (default: 6).

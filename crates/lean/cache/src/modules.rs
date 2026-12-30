@@ -836,30 +836,38 @@ pub(crate) fn publish<T>(
     recorded.put(kv, &key)
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct Selection<'a> {
+    found: usize,
+    first_miss: Option<&'a str>,
+    inputs: BTreeSet<String>,
+}
+
 /// Count exact hits, but select facet inputs even for absent module keys.
-fn select(raw: &[u8], modules: &BTreeSet<String>) -> Result<(usize, BTreeSet<String>)> {
+fn select<'a>(raw: &[u8], modules: &'a BTreeSet<String>) -> Result<Selection<'a>> {
+    let mut selected = Selection::default();
     let Ok(index) = serde_json::from_slice::<SortedIndex<'_>>(raw) else {
         // Escapes need owned strings. Preserve last-wins duplicates, unordered
         // maps and all diagnostics by retrying the original decoder.
         let index: Index = json(raw)?;
-        let found = modules
-            .iter()
-            .filter(|m| index.modules.contains_key(*m))
-            .count();
-        let inputs = modules
-            .iter()
-            .flat_map(|m| index.inputs(m).cloned())
-            .collect();
-        return Ok((found, inputs));
+        for module in modules {
+            if index.modules.contains_key(module) {
+                selected.found += 1;
+            } else {
+                selected.first_miss.get_or_insert(module);
+            }
+            selected.inputs.extend(index.inputs(module).cloned());
+        }
+        return Ok(selected);
     };
     let rows = index.modules;
-    let mut found = 0;
-    let mut inputs = BTreeSet::new();
     let mut facets = String::new();
     for module in modules {
         if let Ok(i) = rows.binary_search_by_key(&module.as_str(), |&(name, _)| name) {
-            found += 1;
-            inputs.insert(rows[i].1.to_owned());
+            selected.found += 1;
+            selected.inputs.insert(rows[i].1.to_owned());
+        } else {
+            selected.first_miss.get_or_insert(module);
         }
         // Submodules can sort between the exact key and its facets.
         facets.clear();
@@ -870,10 +878,10 @@ fn select(raw: &[u8], modules: &BTreeSet<String>) -> Result<(usize, BTreeSet<Str
             if !name.starts_with(&facets) {
                 break;
             }
-            inputs.insert(input.to_owned());
+            selected.inputs.insert(input.to_owned());
         }
     }
-    Ok((found, inputs))
+    Ok(selected)
 }
 
 /// One source walk serves both revision maps and the by-input snapshot.
@@ -882,19 +890,23 @@ pub(crate) struct Prefetch {
     pub closure: BTreeMap<String, BTreeSet<String>>,
     pub inputs: BTreeMap<String, BTreeSet<String>>,
     indexed: usize,
+    // Only an isolated miss in the root can be left to demand.
+    root_gap: Option<String>,
 }
 
 impl Prefetch {
     /// Only explicit modules: a library, executable or facet can build much
     /// more than the imports visible from its namesake source file.
     pub fn can_defer_seed(&self, targets: &[String], limit: usize) -> bool {
+        let total = self.closure.values().map(BTreeSet::len).sum::<usize>();
         self.indexed > 0
-            && self.indexed <= limit
-            && self.indexed == self.closure.values().map(BTreeSet::len).sum::<usize>()
+            && total <= limit
+            && total == self.indexed + usize::from(self.root_gap.is_some())
             && !targets.is_empty()
             && targets.iter().all(|target| {
                 target.strip_prefix('+').is_some_and(|name| {
                     !name.contains([':', '+', '/', '\\'])
+                        && self.root_gap.as_deref() != Some(name)
                         && self.closure.values().any(|modules| modules.contains(name))
                 })
             })
@@ -938,11 +950,19 @@ pub(crate) fn prefetch(
     })?;
     let mut inputs = BTreeMap::new();
     let (mut found, mut total) = (0, 0);
+    let mut root_gap = None;
     for ((package, _), selection) in wanted.iter().zip(selections) {
-        total += closure[&package.name].len();
-        if let Some((count, chosen)) = selection {
-            found += count;
-            inputs.insert(package.name.clone(), chosen);
+        let size = closure[&package.name].len();
+        total += size;
+        if let Some(selected) = selection {
+            // A new import in the root may have no row in the published
+            // revision. Leave it to Lake, never invent an input for it.
+            if package.name == packages[0].name && selected.found > 0 && selected.found + 1 == size
+            {
+                root_gap = selected.first_miss.map(str::to_owned);
+            }
+            found += selected.found;
+            inputs.insert(package.name.clone(), selected.inputs);
         }
     }
     println!("Lake cache: prefetching {found} of the {total} workspace modules the targets import");
@@ -950,6 +970,7 @@ pub(crate) fn prefetch(
         closure,
         inputs,
         indexed: found,
+        root_gap,
     })
 }
 
@@ -1105,10 +1126,72 @@ mod tests {
     }
 
     #[test]
+    fn one_unindexed_root_import_still_counts_toward_the_limit() {
+        let dir = workspace(&[
+            (
+                "lake-manifest.json",
+                r#"{"name":"demo","packages":[{"name":"dep","type":"path","dir":"dep"}]}"#,
+            ),
+            ("A.lean", "import New\nimport B"),
+            ("New.lean", "import C"),
+            ("dep/B.lean", ""),
+            ("dep/C.lean", ""),
+        ]);
+        let project = Project {
+            root: dir.path().to_owned(),
+            repository: "example/demo".into(),
+            workspace: String::new(),
+            record: dir.path().join("record"),
+            lean: Default::default(),
+        };
+        let packages = project.packages().unwrap();
+        let commit = "a".repeat(40);
+        let kv = covalence_kv_memory::MemoryKv::default();
+        let put = |package, raw: &str| {
+            let key = project.modules_key("t", package, &commit).unwrap();
+            kv.put(
+                key.as_bytes(),
+                zstd::encode_all(raw.as_bytes(), 3).unwrap().into(),
+            )
+            .unwrap();
+        };
+        let targets = ["+A".into()];
+        let plan = |targets: &[String]| {
+            prefetch(&project, &kv, "t", &packages, Some(&commit), targets).unwrap()
+        };
+        put(&packages[0], r#"{"modules":{"A":"a"}}"#);
+        assert!(!plan(&targets).can_defer_seed(&targets, 4));
+        put(&packages[1], r#"{"modules":{"B":"b","C":"c"}}"#);
+        let narrow = plan(&targets);
+        assert!(narrow.can_defer_seed(&targets, 4));
+        assert!(!narrow.can_defer_seed(&targets, 3));
+        assert_eq!(narrow.inputs["demo"], BTreeSet::from(["a".into()]));
+        assert_eq!(
+            narrow.inputs["dep"],
+            BTreeSet::from(["b".into(), "c".into()])
+        );
+        let explicit = ["+A".into(), "+New".into()];
+        assert!(!plan(&explicit).can_defer_seed(&explicit, 4));
+        fs::write(dir.path().join("Other.lean"), "").unwrap();
+        fs::write(dir.path().join("New.lean"), "import C\nimport Other").unwrap();
+        assert!(!plan(&targets).can_defer_seed(&targets, 5));
+        put(
+            &packages[0],
+            r#"{"modules":{"A":"a","New":"n","Other":"o"}}"#,
+        );
+        put(&packages[1], r#"{"modules":{"B":"b"}}"#);
+        assert!(!plan(&targets).can_defer_seed(&targets, 5));
+    }
+
+    #[test]
     fn prefetch_selection_matches_exact_and_facet_lookups() {
         let modules = ["A", "A:x", "B", "Missing", "β"].map(String::from).into();
         let sorted = r#"{"modules":{"A":"a","A.Sub":"skip","A:c":"c","A:x":"x","A:x:y":"y","A:z":"a","AA":"skip","B:c":"b","β":"z"}}"#;
-        let expected = (3, ["a", "b", "c", "x", "y", "z"].map(String::from).into());
+        let expected = Selection {
+            found: 3,
+            first_miss: Some("B"),
+            inputs: ["a", "b", "c", "x", "y", "z"].map(String::from).into(),
+        };
         assert!(serde_json::from_str::<SortedIndex<'_>>(sorted).is_ok());
         assert_eq!(select(sorted.as_bytes(), &modules).unwrap(), expected);
         // Noncanonical inputs keep the original map semantics, including
@@ -1118,7 +1201,11 @@ mod tests {
         let duplicate = br#"{"modules":{"A":"old","A":"new"}}"#;
         assert_eq!(
             select(duplicate, &modules).unwrap(),
-            (1, BTreeSet::from(["new".into()]))
+            Selection {
+                found: 1,
+                first_miss: Some("A:x"),
+                inputs: BTreeSet::from(["new".into()])
+            }
         );
     }
 
