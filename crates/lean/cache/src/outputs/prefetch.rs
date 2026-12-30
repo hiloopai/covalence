@@ -12,7 +12,10 @@ use std::{
 };
 
 use covalence_kv_trait::Kv;
-use covalence_lib_serde::Deserialize;
+use covalence_lib_serde::serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeSeed, Visitor},
+};
 
 use super::{Pool, Reported, key_parts, note, serve, validate_key};
 use crate::{
@@ -35,16 +38,109 @@ pub(crate) fn bucket() -> Result<Arc<dyn Kv>> {
     ))
 }
 
-#[derive(Deserialize)]
-#[serde(crate = "covalence_lib_serde::serde")]
-struct Report<'a> {
-    #[serde(borrow)]
-    outputs: Vec<Reported<'a>>,
+// The report can hold hundreds of thousands of rows. Borrow package names
+// and keep just the validated, fixed-width hashes, not the rows or keys.
+type Hints<'a> = BTreeMap<&'a str, Vec<[u8; 16]>>;
+
+struct Report<'a>(&'a str);
+struct Outputs<'a>(&'a str);
+
+impl<'de> Visitor<'de> for Report<'_> {
+    type Value = Hints<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an outputs report")
+    }
+
+    fn visit_map<M: de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<Self::Value, M::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            crate = "covalence_lib_serde::serde",
+            field_identifier,
+            rename_all = "lowercase"
+        )]
+        enum Field {
+            Outputs,
+            #[serde(other)]
+            Other,
+        }
+        let mut outputs = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            if matches!(field, Field::Outputs) {
+                if outputs.is_some() {
+                    return Err(de::Error::duplicate_field("outputs"));
+                }
+                outputs = Some(map.next_value_seed(Outputs(self.0))?);
+            } else {
+                map.next_value::<de::IgnoredAny>()?;
+            }
+        }
+        outputs.ok_or_else(|| de::Error::missing_field("outputs"))
+    }
+
+    // Preserve the sequence representation accepted by the derived decoder.
+    fn visit_seq<S: de::SeqAccess<'de>>(
+        self,
+        mut seq: S,
+    ) -> std::result::Result<Self::Value, S::Error> {
+        seq.next_element_seed(Outputs(self.0))?
+            .ok_or_else(|| de::Error::missing_field("outputs"))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Outputs<'_> {
+    type Value = Hints<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        reader: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        reader.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Outputs<'_> {
+    type Value = Hints<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an array of reported outputs")
+    }
+
+    fn visit_seq<S: de::SeqAccess<'de>>(
+        self,
+        mut rows: S,
+    ) -> std::result::Result<Self::Value, S::Error> {
+        let scope = self.0;
+        let mut packages = Hints::new();
+        let mut expected = String::new();
+        while let Some(output) = rows.next_element::<Reported<'_>>()? {
+            if !matches!(output.outcome, "created" | "held" | "conflict")
+                || output.package.contains('/')
+                || validate_key(scope, output.package, output.input).is_err()
+            {
+                continue;
+            }
+            expected.clear();
+            expected.extend(key_parts(scope, output.package, output.input));
+            if expected == output.key {
+                let hash = output
+                    .input
+                    .as_bytes()
+                    .try_into()
+                    .expect("validated input hash");
+                packages.entry(output.package).or_default().push(hash);
+            }
+        }
+        Ok(packages)
+    }
 }
 
 pub(super) struct Plan {
     scope: String,
-    packages: BTreeMap<String, BTreeSet<String>>,
+    packages: BTreeMap<String, Vec<[u8; 16]>>,
     // At most one batch across all concurrent Lake lookups.
     placed: OnceLock<(String, BTreeSet<String>)>,
 }
@@ -71,29 +167,14 @@ impl Plan {
         if bytes.len() as u64 > LIMIT {
             return Err(crate::error::invalid("outputs report exceeds 32 MiB"));
         }
-        let mut packages = BTreeMap::<&str, Vec<&str>>::new();
-        let report: Report<'_> = serde_json::from_slice(&bytes).map_err(|source| Error::Json {
-            operation: "read outputs report".into(),
-            source,
-        })?;
-        let mut expected = String::new();
-        for output in report.outputs {
-            if !matches!(output.outcome, "created" | "held" | "conflict")
-                || output.package.contains('/')
-                || validate_key(scope, output.package, output.input).is_err()
-            {
-                continue;
-            }
-            expected.clear();
-            expected.extend(key_parts(scope, output.package, output.input));
-            if expected == output.key {
-                packages
-                    .entry(output.package)
-                    .or_default()
-                    .push(output.input);
-            }
-        }
-        // Only own the selected hints, after dropping the decoded rows.
+        let mut reader = serde_json::Deserializer::from_slice(&bytes);
+        let packages = reader
+            .deserialize_struct("Report", &["outputs"], Report(scope))
+            .and_then(|hints| reader.end().map(|()| hints))
+            .map_err(|source| Error::Json {
+                operation: "read outputs report".into(),
+                source,
+            })?;
         Ok(Self {
             scope: scope.into(),
             packages: packages
@@ -101,10 +182,8 @@ impl Plan {
                 .map(|(name, mut inputs)| {
                     inputs.sort_unstable();
                     inputs.dedup();
-                    (
-                        name.to_owned(),
-                        inputs.into_iter().map(str::to_owned).collect(),
-                    )
+                    inputs.shrink_to_fit();
+                    (name.to_owned(), inputs)
                 })
                 .collect(),
             placed: OnceLock::new(),
@@ -123,7 +202,10 @@ impl Plan {
         let Some(inputs) = self.packages.get(package) else {
             return false;
         };
-        if scope != self.scope || !inputs.contains(input) {
+        let Ok(hash) = <&[u8; 16]>::try_from(input.as_bytes()) else {
+            return false;
+        };
+        if scope != self.scope || inputs.binary_search(hash).is_err() {
             return false;
         }
         let (selected, placed) = self.placed.get_or_init(|| {
@@ -150,15 +232,15 @@ impl Plan {
     fn fill(
         &self,
         package: &str,
-        inputs: &BTreeSet<String>,
+        inputs: &[[u8; 16]],
         folder: &Path,
         artifacts: &Path,
         served: &Path,
         placed: &Mutex<BTreeSet<String>>,
     ) -> Result<()> {
         let kv = bucket()?;
-        let inputs = inputs.iter().collect::<Vec<_>>();
-        storage::parallel_with(WORKERS, &inputs, |_, &input| {
+        storage::parallel_with(WORKERS, inputs, |_, hash| {
+            let input = str::from_utf8(hash).expect("validated input hash");
             let path = folder.join(format!("{input}.json"));
             if !path.try_exists().operation("check output")?
                 && serve(
@@ -174,7 +256,7 @@ impl Plan {
                 placed
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(input.clone());
+                    .insert(input.to_owned());
             }
             Ok(())
         })?;
@@ -218,7 +300,7 @@ mod tests {
         let plan = Plan::load("scope", &path).unwrap();
         assert_eq!(
             plan.packages,
-            BTreeMap::from([("demo".to_owned(), BTreeSet::from([input.to_owned()]))])
+            BTreeMap::from([("demo".to_owned(), vec![*b"0123456789abcdef"])])
         );
         fs::write(&path, "{").unwrap();
         assert!(Plan::load("scope", &path).is_err());
@@ -231,16 +313,56 @@ mod tests {
         let row = r#"{"package":"demo","input":"0123456789abcdef","key":"lake\/scope\/out\/demo\/0123456789abcdef.json","outcome":"held"}"#;
         fs::write(&path, format!(r#"{{"outputs":[{row},{row}]}}"#)).unwrap();
         let plan = Plan::load("scope", &path).unwrap();
-        assert_eq!(
-            plan.packages["demo"],
-            BTreeSet::from(["0123456789abcdef".to_owned()])
-        );
+        assert_eq!(plan.packages["demo"], vec![*b"0123456789abcdef"]);
         for bad in [
+            "{}".to_owned(),
+            format!(r#"{{"outputs":[{row}],"outputs":[]}}"#),
+            format!(r#"[[{row}],[]]"#),
             format!(r#"{{"outputs":[{row},{{}}]}}"#),
             format!(r#"{{"outputs":[{row}]}}!"#),
         ] {
             fs::write(&path, bad).unwrap();
             assert!(Plan::load("scope", &path).is_err());
+        }
+    }
+
+    #[test]
+    fn hints_keep_exact_hashes_in_package_order_in_both_report_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outputs.json");
+        let row = |package: &str, input: &str| {
+            json!({
+                "package": package, "input": input, "outcome": "held",
+                "key": format!("lake/scope/out/{package}/{input}.json"),
+            })
+        };
+        let low = "0000000000000001";
+        let high = "ffffffffffffffff";
+        let rows = json!([
+            row("demo", high),
+            row("other", high),
+            row("demo", low),
+            row("demo", high),
+            row("demo", "FFFFFFFFFFFFFFFF"),
+            row("demo", "00000000000000010")
+        ]);
+        for report in [json!({"extra": [{}], "outputs": rows}), json!([rows])] {
+            fs::write(&path, encode(&report).unwrap()).unwrap();
+            let plan = Plan::load("scope", &path).unwrap();
+            assert_eq!(
+                plan.packages["demo"],
+                [*b"0000000000000001", *b"ffffffffffffffff"]
+            );
+            assert_eq!(plan.packages["other"], [*b"ffffffffffffffff"]);
+            for miss in [
+                "00000000000000010",
+                "000000000000000",
+                "FFFFFFFFFFFFFFFF",
+                "0000000000000002",
+            ] {
+                assert!(!plan.hit("scope", "demo", miss, dir.path(), dir.path(), dir.path()));
+            }
+            assert!(plan.placed.get().is_none());
         }
     }
 
