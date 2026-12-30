@@ -32,29 +32,27 @@ const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 512;
 
 // A level-6 workspace for a full pack costs several MiB. Keep all sixteen
-// workers for probes, reads, verification and uploads, but share a smaller
-// set of compression slots within each publication. Allocate on first use.
+// workers for probes and uploads. Share a smaller set of workspaces for
+// reading, verifying and compressing missing packs within a publication.
 const ENCODERS: usize = 8;
 type Compressor = zstd::bulk::Compressor<'static>;
 
-struct Encoders {
-    idle: Mutex<Vec<Option<Compressor>>>,
-    ready: Condvar,
+#[derive(Default)]
+struct Workspace {
+    compressor: Option<Compressor>,
+    raw: Vec<u8>,
+    frame: Vec<u8>,
 }
 
-impl Default for Encoders {
-    fn default() -> Self {
-        Self {
-            idle: Mutex::new([const { None }; ENCODERS].into()),
-            ready: Condvar::new(),
-        }
-    }
+struct Encoders {
+    idle: Mutex<Vec<Workspace>>,
+    ready: Condvar,
 }
 
 // Always return the slot, even if initialization or compression fails.
 struct Slot<'a> {
     pool: &'a Encoders,
-    compressor: Option<Compressor>,
+    workspace: Workspace,
 }
 
 impl Drop for Slot<'_> {
@@ -63,12 +61,20 @@ impl Drop for Slot<'_> {
             .idle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(self.compressor.take());
+            .push(std::mem::take(&mut self.workspace));
         self.pool.ready.notify_one();
     }
 }
 
 impl Encoders {
+    fn new(width: usize) -> Self {
+        assert!(width > 0);
+        Self {
+            idle: Mutex::new((0..width).map(|_| Workspace::default()).collect()),
+            ready: Condvar::new(),
+        }
+    }
+
     fn acquire(&self) -> Result<Slot<'_>> {
         let idle = self.idle.lock().map_err(|_| Error::Worker)?;
         let mut idle = self
@@ -77,24 +83,46 @@ impl Encoders {
             .map_err(|_| Error::Worker)?;
         Ok(Slot {
             pool: self,
-            compressor: idle.pop().ok_or(Error::Worker)?,
+            workspace: idle.pop().ok_or(Error::Worker)?,
         })
     }
 
-    // Each call writes an independent frame. Only scratch space survives,
-    // and a failed compressor is discarded. Never lock across I/O or encoding.
-    fn compress(&self, raw: &[u8]) -> Result<Vec<u8>> {
+    // Never hold the pool mutex across I/O or compression. Only the current
+    // pack's prefix is visible to the reader, verifier and compressor.
+    fn compress(&self, size: usize, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Vec<u8>> {
         let mut slot = self.acquire()?;
-        let mut compressor = match slot.compressor.take() {
-            Some(compressor) => compressor,
+        let Workspace {
+            compressor,
+            raw,
+            frame,
+        } = &mut slot.workspace;
+        // Round up within the 1 MiB pack limit so successively larger packs
+        // do not reallocate both buffers for each new high-water mark.
+        let capacity = size.next_power_of_two();
+        if size > raw.len() {
+            raw.reserve_exact(capacity - raw.len());
+            raw.resize(size, 0);
+        }
+        let raw = &mut raw[..size];
+        fill(raw)?;
+        let mut encoder = match compressor.take() {
+            Some(encoder) => encoder,
             None => zstd::bulk::Compressor::new(ZSTD_LEVEL)
                 .operation("initialize snapshot pack compressor")?,
         };
-        let frame = compressor
-            .compress(raw)
+        frame.clear();
+        frame.reserve_exact(zstd::zstd_safe::compress_bound(capacity));
+        encoder
+            .compress_to_buffer(raw, frame)
             .operation("compress snapshot pack")?;
-        slot.compressor = Some(compressor);
-        Ok(frame)
+        *compressor = Some(encoder);
+        // Return the slot before the conditional PUT. Copy compact frames,
+        // but hand off the buffer itself when copying would save little.
+        Ok(if frame.len() > frame.capacity() / 2 {
+            std::mem::take(frame)
+        } else {
+            frame.clone()
+        })
     }
 }
 
@@ -219,19 +247,18 @@ impl<'a, S: Borrow<str> + Serialize> Pack<'a, S> {
         if kv.exists(key.as_bytes()).map_err(store_error)? {
             return Ok(());
         }
-        let mut raw = vec![0; self.bytes as usize];
-        let mut rest = raw.as_mut_slice();
-        for &(name, artifact) in &self.files {
-            let (file, tail) = rest.split_at_mut(artifact.bytes as usize);
-            File::open(dir.join(name))
-                .and_then(|mut f| f.read_exact(file))
-                .operation("read snapshot pack member")?;
-            rest = tail;
-        }
-        // The shared cache may have changed since publication of the blobs.
-        self.verify(&raw)?;
-        let frame = encoders.compress(&raw)?;
-        drop(raw);
+        let frame = encoders.compress(self.bytes as usize, |raw| {
+            let mut rest = &mut *raw;
+            for &(name, artifact) in &self.files {
+                let (file, tail) = rest.split_at_mut(artifact.bytes as usize);
+                File::open(dir.join(name))
+                    .and_then(|mut f| f.read_exact(file))
+                    .operation("read snapshot pack member")?;
+                rest = tail;
+            }
+            // The shared cache may have changed since publication of the blobs.
+            self.verify(raw)
+        })?;
         kv.put_new(key.as_bytes(), frame.into())
             .map_err(store_error)?;
         Ok(())
@@ -286,8 +313,13 @@ fn wanted<S>(entries: &[(S, Artifact<S>)], hints: &[Hint]) -> Option<u64> {
 }
 
 pub(super) fn publish(snapshot: &BuildSnapshot, kv: &dyn Kv, dir: &Path) -> Result<()> {
-    let encoders = Encoders::default();
-    storage::parallel(&plan(snapshot.artifacts.entries()), |_, pack| {
+    let packs = plan(snapshot.artifacts.entries());
+    // Taking a slot before reading can start more encoders on short
+    // batches. Aim for four packs per workspace, keeping at least four
+    // slots so independent reads can still overlap.
+    let width = packs.len().div_ceil(4).clamp(4, ENCODERS);
+    let encoders = Encoders::new(width);
+    storage::parallel(&packs, |_, pack| {
         pack.publish(kv, &snapshot.scope, dir, &encoders)
     })?;
     Ok(())
@@ -788,24 +820,31 @@ mod tests {
     fn initialized(encoders: &Encoders) -> usize {
         let idle = encoders.idle.lock().unwrap();
         assert_eq!(idle.len(), ENCODERS);
-        idle.iter().flatten().count()
+        idle.iter().filter(|w| w.compressor.is_some()).count()
+    }
+
+    fn compress(encoders: &Encoders, bytes: &[u8]) -> Result<Vec<u8>> {
+        encoders.compress(bytes.len(), |raw| {
+            raw.copy_from_slice(bytes);
+            Ok(())
+        })
     }
 
     #[test]
     fn concurrent_compressions_share_slots_and_keep_independent_frames() {
-        let encoders = Encoders::default();
+        let encoders = Encoders::new(ENCODERS);
         let mut slots: Vec<_> = (0..ENCODERS).map(|_| encoders.acquire().unwrap()).collect();
         assert!(encoders.idle.lock().unwrap().is_empty());
         // Returning a slot without a usable context must let another job proceed.
         slots.pop();
-        encoders.compress(b"first").unwrap();
+        compress(&encoders, b"first").unwrap();
         drop(slots);
         assert_eq!(initialized(&encoders), 1);
 
         let jobs = [(); storage::WORKERS * 3];
         storage::parallel(&jobs, |i, ()| {
             let raw = vec![i as u8; MAX_BYTES as usize - i];
-            let frame = encoders.compress(&raw)?;
+            let frame = compress(&encoders, &raw)?;
             assert_eq!(frame, zstd::bulk::compress(&raw, ZSTD_LEVEL).unwrap());
             assert_eq!(zstd::bulk::decompress(&frame, raw.len()).unwrap(), raw);
             Ok(())
@@ -816,10 +855,10 @@ mod tests {
 
     #[test]
     fn reused_encoder_produces_independent_packs_identical_to_fresh_frames() {
-        let encoders = Encoders::default();
+        let encoders = Encoders::new(ENCODERS);
         let raw = b"module".repeat(MAX_BYTES as usize / 6);
         for bytes in [&raw[..], b"", b"short", &raw[..32000], &raw[..]] {
-            let frame = encoders.compress(bytes).unwrap();
+            let frame = compress(&encoders, bytes).unwrap();
             assert_eq!(frame, zstd::bulk::compress(bytes, ZSTD_LEVEL).unwrap());
             assert_eq!(
                 zstd::bulk::decompress(&frame, MAX_BYTES as usize).unwrap(),
@@ -827,6 +866,42 @@ mod tests {
             );
         }
         assert_eq!(initialized(&encoders), 1);
+    }
+
+    #[test]
+    fn reuse_survives_a_short_read_and_hands_off_incompressible_frames() {
+        let encoders = Encoders::new(1);
+        let raw = vec![7; MAX_BYTES as usize];
+        let first = compress(&encoders, &raw).unwrap();
+        let buffers = || {
+            let slot = encoders.acquire().unwrap();
+            (
+                slot.workspace.raw.capacity(),
+                slot.workspace.frame.capacity(),
+            )
+        };
+        let capacity = buffers();
+        assert!(capacity.0 >= raw.len() && capacity.1 >= raw.len());
+        // A truncated member must fail even when the prior pack's bytes
+        // are still present at the end of the input buffer.
+        let result = encoders.compress(raw.len(), |buf| {
+            (&raw[..raw.len() - 1])
+                .read_exact(buf)
+                .operation("read truncated member")
+        });
+        assert!(
+            matches!(result, Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let short = compress(&encoders, b"new").unwrap();
+        assert_eq!(buffers(), capacity);
+        assert_eq!(short, zstd::bulk::compress(b"new", ZSTD_LEVEL).unwrap());
+
+        let mut noise = raw.clone();
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        let owned = compress(&encoders, &noise).unwrap();
+        assert_eq!(buffers(), (capacity.0, 0));
+        assert_eq!(compress(&encoders, &raw).unwrap(), first);
+        assert_eq!(owned, zstd::bulk::compress(&noise, ZSTD_LEVEL).unwrap());
     }
 
     #[test]
@@ -841,7 +916,7 @@ mod tests {
         let key = pack.key("a/b").unwrap();
         let frame = |bytes: &[u8]| zstd::bulk::compress(bytes, 1).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let encoders = Encoders::default();
+        let encoders = Encoders::new(ENCODERS);
         fs::write(dir.path().join(&a), b"one").unwrap();
         fs::write(dir.path().join(&b), b"bad").unwrap();
         assert!(pack.publish(&kv, "a/b", dir.path(), &encoders).is_err());
@@ -849,7 +924,7 @@ mod tests {
         assert_eq!(initialized(&encoders), 0);
         fs::write(dir.path().join(&b), b"two").unwrap();
         pack.publish(&kv, "a/b", dir.path(), &encoders).unwrap();
-        let retry = Encoders::default();
+        let retry = Encoders::new(ENCODERS);
         pack.publish(&kv, "a/b", dir.path(), &retry).unwrap();
         assert_eq!(initialized(&retry), 0);
         let mut scratch = Vec::new();
