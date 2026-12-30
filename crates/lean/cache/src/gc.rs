@@ -287,26 +287,30 @@ impl Reach {
 
 /// The entries of `directory` with their names; none if it is missing.
 pub(crate) fn children(directory: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut children = Vec::new();
+    visit_children(directory, |entry, name| children.push((entry.path(), name)))?;
+    Ok(children)
+}
+
+fn visit_children(directory: &Path, mut visit: impl FnMut(fs::DirEntry, String)) -> Result<()> {
+    let list_error = |source| Error::Io {
+        operation: format!("list {}", directory.display()),
+        source,
+    };
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(Error::Io {
-                operation: format!("list {}", directory.display()),
-                source,
-            });
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(list_error(source)),
     };
-    entries
-        .map(|entry| {
-            let entry = entry.operation(format!("list {}", directory.display()))?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid(format!("non-UTF-8 name in {}", directory.display())))?;
-            Ok((entry.path(), name))
-        })
-        .collect()
+    for entry in entries {
+        let entry = entry.map_err(list_error)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid(format!("non-UTF-8 name in {}", directory.display())))?;
+        visit(entry, name);
+    }
+    Ok(())
 }
 
 fn modified(path: &Path) -> Result<SystemTime> {
@@ -397,38 +401,63 @@ fn exclude_live(outputs: &Path, candidates: &mut HashSet<Box<str>>) -> Result<()
     // in the same directory. Keep small packages on the calling thread.
     const PARALLEL_RECORDS: usize = 1024;
     let candidates = Mutex::new(candidates);
-    let check = |records: &[(PathBuf, String)]| -> Result<()> {
+    let check = |package: &Path, records: &str| -> Result<()> {
+        let mut path = package.to_owned();
+        let mut protecting = true;
         let mut bytes = Vec::with_capacity(4096);
-        for (path, _) in records {
+        for name in records.split_terminator('\0') {
+            path.push(name);
             // Reuse the buffer without asking for each file's size. Take
             // uses the generic read loop; its limit exceeds Vec's maximum
             // length, so we still read through EOF, including trailing junk.
             bytes.clear();
-            File::open(path)
+            File::open(&path)
                 .and_then(|file| file.take(u64::MAX).read_to_end(&mut bytes))
                 .operation("read Lake output record")?;
-            let names = record_names(&bytes, path)?;
+            let names = record_names(&bytes, &path)?;
+            path.pop();
             // Don't pin an unusually large record for the rest of the scan.
             if bytes.capacity() > 64 * 1024 {
                 bytes = Vec::with_capacity(4096);
             }
-            let mut candidates = candidates.lock().unwrap();
-            for name in names {
-                candidates.remove(name.as_str());
+            // The set can only shrink. Once empty, keep validating every
+            // record but stop taking the shared lock for each file.
+            if protecting {
+                let mut candidates = candidates.lock().unwrap();
+                for name in names {
+                    candidates.remove(name.as_str());
+                }
+                protecting = !candidates.is_empty();
             }
         }
         Ok(())
     };
     for (package, _) in children(outputs)? {
-        let records = children(&package)?;
-        if records.len() < PARALLEL_RECORDS {
-            check(&records)?;
+        // Finish listing before opening any record: a late directory error
+        // takes precedence. Store only the basenames, in directory order.
+        // A filename cannot contain NUL, even for nonstandard record names.
+        let mut records = String::new();
+        let mut count = 0;
+        visit_children(&package, |_, name| {
+            records.push_str(&name);
+            records.push('\0');
+            count += 1;
+        })?;
+        if count < PARALLEL_RECORDS {
+            check(&package, &records)?;
             continue;
         }
-        // Check disjoint runs concurrently but report errors in directory
-        // order. No artifact is removed until every run has succeeded.
-        let (first, second) = records.split_at(records.len() / 2);
-        for result in crate::storage::parallel_with(2, &[first, second], |_, run| Ok(check(run)))? {
+        // Split after a complete name. Both runs must pass before any
+        // artifact is removed, and the first run's errors take precedence.
+        let middle = records
+            .split_inclusive('\0')
+            .take(count / 2)
+            .map(str::len)
+            .sum();
+        let (first, second) = records.split_at(middle);
+        for result in
+            crate::storage::parallel_with(2, &[first, second], |_, run| Ok(check(&package, run)))?
+        {
             result?;
         }
     }
@@ -1037,6 +1066,68 @@ mod tests {
             exclude_live(&outputs, &mut candidates),
             Err(Error::Json { .. })
         ));
+    }
+
+    #[test]
+    fn surviving_records_use_complete_names_and_report_errors_in_listing_order() {
+        let cache = Cache::new();
+        let outputs = cache.path.join("outputs");
+        let package = outputs.join("pkg");
+        fs::create_dir_all(&package).unwrap();
+        // Include an odd final record and nonstandard filenames in both runs.
+        let mut candidates = HashSet::new();
+        for i in 0..1025 {
+            let name = format!("{i:016x}.ir");
+            let path = package.join(format!("trace {i}\nα.{}", "x".repeat(i % 17)));
+            fs::write(path, format!(r#"{{"data":"{name}"}}"#)).unwrap();
+            candidates.insert(name.into_boxed_str());
+        }
+        exclude_live(&outputs, &mut candidates).unwrap();
+        assert!(candidates.is_empty());
+
+        // Overwrite in place so the directory order stays unchanged.
+        let records = children(&package).unwrap();
+        let first = &records[511].0;
+        let second = &records[512].0;
+        for path in [first, second] {
+            fs::write(path, b"{}").unwrap();
+        }
+        for path in [first, second] {
+            let error = exclude_live(&outputs, &mut candidates).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Lake output record {} has no data", path.display())
+            );
+            fs::write(path, br#"{"data":null}"#).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_record_filename_precedes_record_errors_and_blocks_artifact_removal() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let cache = Cache::new();
+        let artifact = "0000000000000001.ir";
+        cache.scope(OLD, OLD_TOOLCHAIN, 30, &[("0000000000000001", &[artifact])]);
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        let package = cache.path.join("outputs/pkg");
+        fs::write(package.join("bad"), b"not JSON").unwrap();
+        let invalid = package.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+        fs::write(&invalid, br#"{"data":null}"#).unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("non-UTF-8 name in {}", package.display())
+        );
+        assert!(!package.join("0000000000000001.json").exists());
+        assert!(cache.path.join("artifacts").join(artifact).is_file());
+        fs::remove_file(invalid).unwrap();
+        assert!(matches!(
+            sweep(&cache.path, cutoff()),
+            Err(Error::Json { .. })
+        ));
+        assert!(cache.path.join("artifacts").join(artifact).is_file());
     }
 
     #[test]
