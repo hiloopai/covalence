@@ -224,7 +224,8 @@ fn checked_outputs(
     }))
 }
 
-fn read_entries(rows: Rows) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
+/// Decode each input, descriptor and artifact link from a revision walk.
+pub(crate) fn read_entries(rows: Rows) -> Result<impl Iterator<Item = Result<(String, Entry)>>> {
     Ok(read_rows(rows)?.map(|row| {
         let (input, value) = row?;
         Ok((input, Entry::from_value(value)?))

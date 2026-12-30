@@ -1,7 +1,9 @@
 use std::{
+    borrow::Borrow,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
+    hash::Hash,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -408,18 +410,6 @@ pub(crate) fn nearest(
         .find_map(|(commit, root)| root.map(|root| (commit, root))))
 }
 
-/// Each artifact name the entries give, with its CID.
-fn cids<'a>(entries: impl Iterator<Item = &'a Entry>) -> HashMap<String, Sha256> {
-    entries
-        .flat_map(|entry| {
-            entry
-                .artifacts
-                .iter()
-                .map(|(name, cid)| (name.clone(), *cid))
-        })
-        .collect()
-}
-
 /// Queue each new file once in name order, building paths only as needed.
 fn hash_files(directory: &Path, mut names: Vec<&str>) -> Result<HashMap<String, Sha256>> {
     names.sort_unstable();
@@ -472,6 +462,16 @@ impl<'a> Mapping<'a> {
 
     /// Resolve artifact CIDs, hashing only names not supplied by the parent.
     fn entries(self, known: &HashMap<String, Sha256>) -> Result<BTreeMap<String, Entry>> {
+        Ok(self.resolved(known)?.collect())
+    }
+
+    // A repository owns its CID table. A Git pin can borrow both names and
+    // CIDs from the parent entries it must retain for the merge.
+    fn resolved<K, V>(self, known: &HashMap<K, V>) -> Result<impl Iterator<Item = (String, Entry)>>
+    where
+        K: Borrow<String> + Eq + Hash,
+        V: Borrow<Sha256>,
+    {
         let Self {
             directory,
             rows,
@@ -487,7 +487,7 @@ impl<'a> Mapping<'a> {
         }
         // Only a partial mapping still needs presence checks. Check even
         // the files of incomplete rows: other rows may name them too.
-        let mut present = HashSet::new();
+        let mut present: HashSet<&String> = HashSet::new();
         let mut files = Vec::new();
         for (_, names) in rows.values() {
             for name in names {
@@ -496,7 +496,7 @@ impl<'a> Mapping<'a> {
                 }
                 if let Some((key, _)) = known.get_key_value(name) {
                     if !complete {
-                        present.insert(key);
+                        present.insert(key.borrow());
                     }
                 } else {
                     files.push(name.as_str());
@@ -506,21 +506,56 @@ impl<'a> Mapping<'a> {
         let hashes = hash_files(directory, files)?;
         Ok(rows
             .into_iter()
-            .filter_map(|(input, (output, names))| {
+            .filter_map(move |(input, (output, names))| {
                 let artifacts = names
                     .into_iter()
                     .map(|name| {
                         let cid = known
                             .get(&name)
+                            .map(Borrow::borrow)
                             .filter(|_| complete || present.contains(&name))
                             .or_else(|| hashes.get(&name))?;
                         Some((name, *cid))
                     })
                     .collect::<Option<BTreeMap<_, _>>>()?;
                 Some((input, Entry { output, artifacts }))
-            })
-            .collect())
+            }))
     }
+}
+
+// The last parent input naming an artifact supplies its CID to *every*
+// mapping. Earlier pins must not make new files look published to later ones.
+fn pinned_entries(
+    mut parent: BTreeMap<String, Entry>,
+    snapshots: impl Iterator<Item = PathBuf>,
+    recording: &Path,
+    directory: &Path,
+) -> Result<BTreeMap<String, Entry>> {
+    let known: HashMap<_, _> = parent.values().flat_map(|e| &e.artifacts).collect();
+    let mut changes = BTreeMap::new();
+    let mut apply = |mapping: Mapping<'_>| -> Result<()> {
+        for (input, entry) in mapping.resolved(&known)? {
+            if parent.get(&input) == Some(&entry) {
+                // A later snapshot or the recording can undo a prior change.
+                changes.remove(&input);
+            } else {
+                changes.insert(input, entry);
+            }
+        }
+        Ok(())
+    };
+    for path in snapshots {
+        if path.is_file() {
+            apply(Mapping::upstream(&path, directory)?)?;
+        }
+    }
+    apply(Mapping::recorded(recording, directory)?)?;
+    drop(known);
+    if parent.is_empty() {
+        return Ok(changes);
+    }
+    parent.extend(changes);
+    Ok(parent)
 }
 
 // Walk the parent in input order while checking the recording. The last
@@ -777,27 +812,19 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     let entries = match &package.source {
         Source::Repository => repository_entries(&path, artifacts, parent_map.as_ref())?,
         Source::Git { .. } => {
-            let mut upstream = parent_map
-                .as_ref()
-                .map(pool::entries)
-                .transpose()?
-                .unwrap_or_default();
-            let known = cids(upstream.values());
-            // Fold in the upstream snapshots Lake fetched for this package, so
-            // the pool covers at least what upstream does. Upstream services
-            // name snapshots by a pinned commit, not always the package's own.
-            for pin in pins {
-                let path = local
-                    .directory()
-                    .join("revisions")
-                    .join(&package.name)
-                    .join(format!("{pin}.jsonl"));
-                if path.is_file() {
-                    upstream.extend(Mapping::upstream(&path, artifacts)?.entries(&known)?);
-                }
-            }
-            upstream.extend(Mapping::recorded(&path, artifacts)?.entries(&known)?);
-            upstream
+            // Don't cache decoded leaves alongside the full parent. A diff
+            // can reload changed leaves from the local node store.
+            let parent = match &parent_map {
+                Some(map) => pool::read_entries(map.scan())?.collect::<Result<_>>()?,
+                None => BTreeMap::new(),
+            };
+            // Upstream services name snapshots by a pinned commit, not
+            // always the package's own. The recording takes precedence.
+            let revisions = local.directory().join("revisions").join(&package.name);
+            let snapshots = pins
+                .iter()
+                .map(|pin| revisions.join(format!("{pin}.jsonl")));
+            pinned_entries(parent, snapshots, &path, artifacts)?
         }
     };
     if entries.is_empty() {
@@ -1134,6 +1161,88 @@ mod tests {
             .unwrap();
         assert_eq!(partial.len(), 1);
         assert_eq!(partial["000000000000000b"], entries["000000000000000b"]);
+    }
+
+    #[test]
+    fn pinned_rows_can_replace_or_undo_changes_without_losing_parent_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = "0000000000000001.art";
+        fs::write(root.join(name), "present").unwrap();
+        let first = Sha256::of(b"first");
+        let last = Sha256::of(b"last");
+        let linked = |cid| Entry {
+            output: "1".into(),
+            artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+        };
+        let scalar = |output: &str| Entry {
+            output: output.into(),
+            artifacts: BTreeMap::new(),
+        };
+        let input = |i: usize| format!("{i:016x}");
+        let parent = BTreeMap::from([
+            (input(1), linked(first)),
+            (input(2), linked(last)),
+            (input(3), scalar("null")),
+            (input(4), scalar("null")),
+        ]);
+        let write = |file: &str, rows: &[(usize, &str)]| {
+            let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+            for &(i, data) in rows {
+                text.push_str(&format!("[\"{}\",{data}]\n", input(i)));
+            }
+            fs::write(root.join(file), text).unwrap();
+            root.join(file)
+        };
+        let a = write("a", &[(2, "null"), (3, "1"), (4, "1"), (5, "1"), (6, "1")]);
+        let b = write("b", &[(3, "null"), (5, "[1,2]"), (6, "false")]);
+        let record = write("record", &[(1, "1"), (4, "null"), (6, "true")]);
+        let rows = pinned_entries(parent, [a, b].into_iter(), &record, root).unwrap();
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                // Same descriptor as the parent, but its last link wins even
+                // though the first snapshot replaced that link's original row.
+                (input(1), linked(last)),
+                (input(2), scalar("null")),
+                (input(3), scalar("null")), // undone by the second snapshot
+                (input(4), scalar("null")), // undone by the recording
+                (input(5), linked(last)),   // incomplete second row contributes nothing
+                (input(6), scalar("true")),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_earlier_snapshot_cannot_supply_a_known_cid_to_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = format!("{:016x}.ir", crate::lake_hash::of(b"good"));
+        let artifact = root.join(&name);
+        fs::write(&artifact, "good").unwrap();
+        let record = root.join("record");
+        fs::write(
+            &record,
+            format!(
+                "\"{}\"\n[\"0000000000000001\",\"{name}\"]\n",
+                mapping::SCHEMA
+            ),
+        )
+        .unwrap();
+        // Replace the bytes after the first snapshot has been checked.
+        let snapshots = [record.clone(), root.join("absent")]
+            .into_iter()
+            .inspect(|path| {
+                if path != &record {
+                    fs::write(&artifact, "evil").unwrap();
+                }
+            });
+        let error = pinned_entries(BTreeMap::new(), snapshots, &record, root).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{name} holds other bytes"))
+        );
     }
 
     #[test]
