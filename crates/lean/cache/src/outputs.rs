@@ -397,12 +397,52 @@ struct Transfers {
     artifacts: BTreeMap<String, String>,
 }
 
-// Batch reads on every pass without bounding them by a stale length.
-// Each bucket publisher can hold one reader while probing or waiting
-// to upload (48 × 32 KiB), versus four × 128 KiB locally.
-fn artifact_reader(file: fs::File, len: u64, bucket: bool) -> BufReader<fs::File> {
+// A streamed constituent can be read three times: to publish it and to
+// normalize both the candidate and the incumbent. Keep the read buffer
+// between passes and outputs on a publisher, never the open file.
+thread_local! {
+    static READER: Cell<Option<BufReader<Constituent>>> = const { Cell::new(None) };
+}
+
+struct Constituent(Option<fs::File>);
+
+impl Read for Constituent {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.as_mut().expect("attached constituent").read(buf)
+    }
+}
+
+impl Seek for Constituent {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.as_mut().expect("attached constituent").seek(pos)
+    }
+}
+
+fn with_artifact_reader<T>(
+    file: fs::File,
+    len: u64,
+    bucket: bool,
+    read: impl FnOnce(&mut BufReader<Constituent>) -> Result<T>,
+) -> Result<T> {
+    // Size the buffer, not the stream: every pass must see trailing bytes.
+    // At most 48 × 32 KiB in a bucket, or four × 128 KiB locally.
     let limit = if bucket { 32 * 1024 } else { 128 * 1024 };
-    BufReader::with_capacity(len.clamp(8 * 1024, limit) as usize, file)
+    let size = (len.clamp(8 * 1024, limit) as usize).next_power_of_two();
+    // Take before calling the store so nested operations are independent.
+    let mut reader = READER
+        .try_with(Cell::take)
+        .unwrap_or_default()
+        .filter(|r| (size..=limit as usize).contains(&r.capacity()))
+        .unwrap_or_else(|| BufReader::with_capacity(size, Constituent(None)));
+    reader.get_mut().0 = Some(file);
+    let result = read(&mut reader)?;
+    // An early return can leave read-ahead from this file. Never let a
+    // subsequent pass consume it, even if the operation succeeded.
+    if reader.buffer().is_empty() {
+        reader.get_mut().0 = None;
+        let _ = READER.try_with(|slot| slot.set(Some(reader)));
+    }
+    Ok(result)
 }
 
 impl Transfers {
@@ -447,9 +487,10 @@ impl Transfers {
             } else {
                 // A HEAD carries no upload payload. Let other publishers
                 // use the transfer slots while we hash and probe this file.
-                let reader = artifact_reader(file, len, large.is_some());
-                let (cid, hit) = blobs.publish_artifact(&name, reader, len, true, || {
-                    large.and_then(|slots| slots.for_stream(len))
+                let (cid, hit) = with_artifact_reader(file, len, large.is_some(), |reader| {
+                    blobs.publish_artifact(&name, reader, len, true, || {
+                        large.and_then(|slots| slots.for_stream(len))
+                    })
                 })?;
                 (cid, hit, None)
             };
@@ -470,9 +511,10 @@ impl Transfers {
         }
         let file = fs::File::open(cache.join("artifacts").join(name))
             .operation("open output constituent")?;
-        std::io::copy(&mut artifact_reader(file, *len, bucket), writer)
-            .operation("read output constituent")?;
-        Ok(())
+        with_artifact_reader(file, *len, bucket, |reader| {
+            std::io::copy(reader, writer).operation("read output constituent")?;
+            Ok(())
+        })
     }
 }
 
@@ -2624,6 +2666,75 @@ mod tests {
         assert_eq!(*slots.busy.lock().unwrap(), 1);
         drop(commit);
         assert_eq!(*slots.busy.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_publisher_reuses_only_drained_buffers_without_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"first").unwrap();
+        let open = || fs::File::open(&path).unwrap();
+        with_artifact_reader(open(), u64::MAX, false, |reader| {
+            assert_eq!(reader.capacity(), 128 * 1024);
+            assert_eq!(reader.fill_buf().unwrap(), b"first");
+            // Returning successfully before consuming the read-ahead must
+            // not put a partially read file back into circulation.
+            Ok(())
+        })
+        .unwrap();
+        assert!(READER.take().is_none());
+        fs::write(&path, b"second").unwrap();
+        with_artifact_reader(open(), u64::MAX, false, |reader| {
+            assert_eq!(reader.fill_buf().unwrap(), b"second");
+            reader.consume(6);
+            Ok(())
+        })
+        .unwrap();
+        let idle = READER.take().unwrap();
+        assert!(idle.get_ref().0.is_none());
+        READER.set(Some(idle));
+        // A smaller file on the same worker keeps the larger buffer but
+        // reads from the newly opened file, even past a stale length.
+        fs::write(&path, b"third").unwrap();
+        with_artifact_reader(open(), 1, false, |reader| {
+            assert_eq!(reader.capacity(), 128 * 1024);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"third");
+            Ok(())
+        })
+        .unwrap();
+        with_artifact_reader(open(), u64::MAX, true, |reader| {
+            assert_eq!(reader.capacity(), 32 * 1024);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_nested_read_failure_leaves_the_outer_constituent_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = dir.path().join("inner");
+        fs::write(&outer, b"outer").unwrap();
+        fs::write(&inner, b"inner").unwrap();
+        with_artifact_reader(fs::File::open(outer).unwrap(), 5, true, |reader| {
+            assert_eq!(reader.fill_buf().unwrap(), b"outer");
+            reader.consume(1);
+            let error = with_artifact_reader(fs::File::open(inner).unwrap(), 5, true, |nested| {
+                assert_eq!(nested.fill_buf().unwrap(), b"inner");
+                Err::<(), _>(invalid("failed nested read"))
+            });
+            assert!(error.is_err());
+            assert!(READER.take().is_none());
+            assert_eq!(reader.fill_buf().unwrap(), b"uter");
+            reader.rewind().unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"outer");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
