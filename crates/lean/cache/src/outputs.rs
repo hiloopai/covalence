@@ -347,9 +347,11 @@ const BUCKET_PUBLISHERS: usize = 3 * storage::WORKERS;
 const DIRECTORY_PUBLISHERS: usize = 4;
 const BUFFER_BYTES: u64 = 64 * 1024;
 
-/// Reserve one of the bucket's sixteen 16 MiB upload shares for all
-/// buffered files together (48 × 64 KiB before Zstandard framing). Each
-/// streamed file or output commit can take a whole share on its own.
+// The per-output buffer limits what we keep for normalization, not what
+// can share an upload slot. Even if all 48 publishers upload 256 KiB at
+// once, their 12 MiB leaves 4 MiB for Zstandard framing in one 16 MiB
+// share. Larger streams and output commits each need a share of their own.
+const SHARED_UPLOAD_BYTES: u64 = 256 * 1024;
 const LARGE_TRANSFERS: usize = storage::WORKERS - 1;
 
 #[derive(Default)]
@@ -361,6 +363,10 @@ struct LargeTransfers {
 struct TransferSlot<'a>(&'a LargeTransfers);
 
 impl LargeTransfers {
+    fn for_stream(&self, len: u64) -> Option<TransferSlot<'_>> {
+        (len > SHARED_UPLOAD_BYTES).then(|| self.acquire())
+    }
+
     fn acquire(&self) -> TransferSlot<'_> {
         let mut busy = self
             .ready
@@ -443,7 +449,7 @@ impl Transfers {
                 // use the transfer slots while we hash and probe this file.
                 let reader = artifact_reader(file, len, large.is_some());
                 let (cid, hit) = blobs.publish_artifact(&name, reader, len, true, || {
-                    large.map(LargeTransfers::acquire)
+                    large.and_then(|slots| slots.for_stream(len))
                 })?;
                 (cid, hit, None)
             };
@@ -2525,16 +2531,32 @@ mod tests {
     }
 
     #[test]
-    fn streamed_constituents_are_rewound_for_upload_and_rechecked_to_eof_on_retry() {
-        check_streamed_constituent(None);
-        check_streamed_constituent(Some(&LargeTransfers::default()));
+    fn small_streams_share_upload_capacity_without_using_a_large_slot() {
+        let slots = LargeTransfers::default();
+        let commit = slots.acquire();
+        assert!(slots.for_stream(SHARED_UPLOAD_BYTES).is_none());
+        let stream = slots.for_stream(SHARED_UPLOAD_BYTES + 1).unwrap();
+        assert_eq!(*slots.busy.lock().unwrap(), 2);
+        drop(stream);
+        assert_eq!(*slots.busy.lock().unwrap(), 1);
+        drop(commit);
+        assert_eq!(*slots.busy.lock().unwrap(), 0);
     }
 
-    fn check_streamed_constituent(large: Option<&LargeTransfers>) {
+    #[test]
+    fn streamed_constituents_are_rewound_for_upload_and_rechecked_to_eof_on_retry() {
+        let limit = SHARED_UPLOAD_BYTES as usize;
+        check_streamed_constituent(None, limit + 1);
+        let slots = LargeTransfers::default();
+        check_streamed_constituent(Some(&slots), limit);
+        check_streamed_constituent(Some(&slots), limit + 1);
+    }
+
+    fn check_streamed_constituent(large: Option<&LargeTransfers>, len: usize) {
         let cache = tempfile::tempdir().unwrap();
         let artifacts = cache.path().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
-        let bytes = vec![42; 256 * 1024 + 1];
+        let bytes = vec![42; len];
         let name = format!("{:016x}.art", crate::lake_hash::of(&bytes));
         let path = artifacts.join(&name);
         fs::write(&path, &bytes).unwrap();
@@ -2559,7 +2581,7 @@ mod tests {
             })
         };
         verify().unwrap();
-        // Lose just the last partial block, then grow beyond the measured length.
+        // Lose just the last byte, then grow beyond the measured length.
         fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
         assert!(verify().unwrap_err().to_string().contains("does not hash"));
         fs::write(&path, &bytes).unwrap();
