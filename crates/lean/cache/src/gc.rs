@@ -161,36 +161,75 @@ struct Snapshot {
     mapping: PathBuf,
 }
 
-/// The output records, artifacts and snapshot mappings some scopes reach.
+/// Kept maps and snapshots share a handful of suffixes across many files.
+/// The full suffix (including an empty one) and the 16 lowercase hex digits
+/// together identify the file. Only validated names reach this index.
+#[derive(Default)]
+struct Protected {
+    groups: BTreeMap<Box<str>, HashSet<u64>>,
+    other: HashSet<Box<str>>,
+}
+
+impl Protected {
+    fn key(name: &str) -> (&str, u64) {
+        let (hash, suffix) = name.split_at(16);
+        (
+            suffix,
+            u64::from_str_radix(hash, 16).expect("validated Lake hash"),
+        )
+    }
+
+    fn insert(&mut self, name: &str) {
+        let (suffix, hash) = Self::key(name);
+        // A valid mapping can have a different extension for every file.
+        // Bound the number of sets; groups never move or lose entries.
+        if let Some(group) = self.groups.get_mut(suffix) {
+            group.insert(hash);
+        } else if self.groups.len() < 32 {
+            self.groups.insert(suffix.into(), HashSet::from([hash]));
+        } else {
+            self.other.insert(name.into());
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        let (suffix, hash) = Self::key(name);
+        match self.groups.get(suffix) {
+            Some(group) => group.contains(&hash),
+            None => self.other.contains(name),
+        }
+    }
+}
+
+/// The output records and snapshot mappings some scopes reach.
 #[derive(Default)]
 struct Reach {
-    inputs: BTreeSet<(String, String)>,
-    names: HashSet<Box<str>>,
+    inputs: BTreeMap<String, BTreeSet<String>>,
     mappings: BTreeSet<PathBuf>,
 }
 
 /// All kept maps and snapshots are checked before the first expired one.
-/// Exclude protected files on the way in rather than indexing them twice.
-#[derive(Clone, Copy)]
+/// Only deletion candidates need to retain the original path for unlinking.
 enum Track<'a> {
     Validate,
-    Keep,
-    Expire(&'a HashSet<Box<str>>),
+    Keep(&'a mut Protected),
+    Expire(&'a Protected, &'a mut HashSet<Box<str>>),
 }
 
 impl Track<'_> {
-    fn insert(self, names: &mut HashSet<Box<str>>, name: impl AsRef<str> + Into<Box<str>>) {
+    fn insert(&mut self, name: &str) {
         match self {
-            Self::Validate => return,
-            Self::Expire(keep) if keep.contains(name.as_ref()) => return,
+            Self::Keep(keep) => keep.insert(name),
+            Self::Expire(keep, names) if !keep.contains(name) => {
+                names.insert(name.into());
+            }
             _ => {}
         }
-        names.insert(name.into());
     }
 }
 
 impl Reach {
-    fn scope(&mut self, local: &Local, scope: &str, track: Track<'_>) -> Result<()> {
+    fn scope(&mut self, local: &Local, scope: &str, track: &mut Track<'_>) -> Result<()> {
         let mut roots = BTreeSet::new();
         for level in LEVELS {
             let directory = local.directory().join("covalence").join(level).join(scope);
@@ -211,19 +250,20 @@ impl Reach {
             } else {
                 // The reachability index outlives the walk, but we never
                 // revisit its leaves. Don't retain them alongside it.
+                let inputs = self.inputs.entry(package).or_default();
                 pool::scan_rows(
                     map.scan(),
                     |input| {
-                        self.inputs.insert((package.clone(), input));
+                        inputs.insert(input);
                     },
-                    |name, _| track.insert(&mut self.names, name),
+                    |name, _| track.insert(name),
                 )?;
             }
         }
         Ok(())
     }
 
-    fn snapshot(&mut self, snapshot: &Snapshot, track: Track<'_>) -> Result<()> {
+    fn snapshot(&mut self, snapshot: &Snapshot, track: &mut Track<'_>) -> Result<()> {
         if !snapshot.mapping.is_file() {
             return Ok(());
         }
@@ -231,11 +271,14 @@ impl Reach {
             mapping::inputs(&snapshot.mapping)?;
             return Ok(());
         }
-        for (input, names) in mapping::artifacts(&snapshot.mapping)? {
-            self.inputs.insert((snapshot.package.clone(), input));
-            for name in names {
-                track.insert(&mut self.names, name);
-            }
+        // Reachability does not need a per-input list of owned names. A
+        // late error still aborts the sweep before using this partial index.
+        let inputs = mapping::visit_artifacts(&snapshot.mapping, |name| track.insert(name))?;
+        // Keep the checked set itself for the first revision of a package.
+        if let Some(existing) = self.inputs.get_mut(&snapshot.package) {
+            existing.extend(inputs);
+        } else {
+            self.inputs.insert(snapshot.package.clone(), inputs);
         }
         self.mappings.insert(snapshot.mapping.clone());
         Ok(())
@@ -483,32 +526,39 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
 
     // Low disk can trigger a sweep even when nothing has aged out. In
     // that case check the kept maps but don't index their contents.
-    let track = if deleted.is_empty() && dead_snapshots.is_empty() {
+    let mut protected = Protected::default();
+    let mut track = if deleted.is_empty() && dead_snapshots.is_empty() {
         Track::Validate
     } else {
-        Track::Keep
+        Track::Keep(&mut protected)
     };
     let mut keep = Reach::default();
     for scope in kept.keys() {
-        keep.scope(&local, scope, track)?;
+        keep.scope(&local, scope, &mut track)?;
     }
     for snapshot in &kept_snapshots {
-        keep.snapshot(snapshot, track)?;
+        keep.snapshot(snapshot, &mut track)?;
     }
     let mut lose = Reach::default();
-    let expire = Track::Expire(&keep.names);
+    let mut candidates = HashSet::new();
+    let mut expire = Track::Expire(&protected, &mut candidates);
     for scope in deleted.keys() {
-        lose.scope(&local, scope, expire)?;
+        lose.scope(&local, scope, &mut expire)?;
     }
     for snapshot in &dead_snapshots {
-        lose.snapshot(snapshot, expire)?;
+        lose.snapshot(snapshot, &mut expire)?;
     }
 
     // Records first, so an artifact goes only when no record names it.
     let outputs = directory.join("outputs");
-    let mut candidates = lose.names;
     let mut records = 0;
-    for (package, input) in lose.inputs.difference(&keep.inputs) {
+    // Preserve (package, input) order, including partial progress on error.
+    let empty = BTreeSet::new();
+    let expired = lose.inputs.iter().flat_map(|(package, inputs)| {
+        let kept = keep.inputs.get(package).unwrap_or(&empty);
+        inputs.difference(kept).map(move |input| (package, input))
+    });
+    for (package, input) in expired {
         let path = outputs.join(package).join(format!("{input}.json"));
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -521,13 +571,13 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
             }
         };
         for name in record_names(&bytes, &path)? {
-            expire.insert(&mut candidates, name);
+            expire.insert(&name);
         }
         if remove(&path)?.is_some() {
             records += 1;
         }
     }
-    drop((keep.inputs, keep.names, lose.inputs));
+    drop((keep.inputs, protected, lose.inputs));
     exclude_live(&outputs, &mut candidates)?;
     let artifacts_directory = directory.join("artifacts");
     let (mut artifacts, mut bytes) = (0, 0);
@@ -834,6 +884,40 @@ mod tests {
                 name.as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn protection_keeps_exact_names_across_many_suffixes() {
+        let mut protected = Protected::default();
+        for i in 0..80 {
+            protected.insert(&format!("ffffffffffffffff.ext{i}"));
+        }
+        for i in 0..80 {
+            let name = format!("0000000000000000.ext{i}");
+            assert!(protected.contains(&format!("ffffffffffffffff.ext{i}")));
+            assert!(!protected.contains(&name));
+            protected.insert(&name);
+            assert!(protected.contains(&name));
+            assert!(!protected.contains(&format!("0000000000000000.Ext{i}")));
+        }
+    }
+
+    #[test]
+    fn duplicate_at_end_of_expired_snapshot_does_not_authorize_deletion() {
+        let cache = Cache::new();
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        let input = "000000000000000a";
+        let artifact = "0000000000000001.ir";
+        cache.snapshot("dep", OLD_TOOLCHAIN, 30, input, artifact);
+        let path = cache.path.join(format!("revisions/dep/{:040}.jsonl", 30));
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("[\"{input}\",false]\n"));
+        fs::write(&path, &text).unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid or duplicate Lake input mapping");
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+        assert!(cache.has(&format!("outputs/dep/{input}.json")));
+        assert!(cache.has(&format!("artifacts/{artifact}")));
     }
 
     #[test]

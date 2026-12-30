@@ -310,9 +310,20 @@ pub(crate) fn outputs(mapping: &Path) -> Result<BTreeMap<String, String>> {
     read(mapping, |output, _| output.encode())
 }
 
-/// Checked artifact names by input hash, without retaining descriptor JSON.
-pub(crate) fn artifacts(mapping: &Path) -> Result<BTreeMap<String, Vec<String>>> {
-    read(mapping, |_, names| Ok(names.into_owned()))
+/// Visit checked names in file order, keeping the first alias per hash
+/// within each row. Discard the visitor's work if any row fails validation.
+/// Return the unique inputs in sorted order only after checking the whole file.
+pub(crate) fn visit_artifacts(
+    mapping: &Path,
+    mut visit: impl FnMut(&str),
+) -> Result<BTreeSet<String>> {
+    let rows = read(mapping, |_, names| {
+        for name in names.into_files() {
+            visit(&name);
+        }
+        Ok(())
+    })?;
+    Ok(rows.into_keys().collect())
 }
 
 /// The input hashes of a fully checked mapping.
@@ -321,7 +332,7 @@ pub(crate) fn inputs(mapping: &Path) -> Result<BTreeSet<String>> {
 }
 
 // Check every descriptor before projecting the row, even for input-only
-// readers. No caller sees a partial mapping if a later row is invalid.
+// readers. A projection may run before a later row fails validation.
 fn read<T>(
     mapping: &Path,
     mut keep: impl FnMut(Descriptor<'_>, Names<'_>) -> Result<T>,
@@ -686,9 +697,10 @@ mod tests {
         let records = outputs(&path).unwrap();
         assert_eq!(records[first], "false");
         assert_eq!(records[last], output);
-        let files = artifacts(&path).unwrap();
-        assert!(files[first].is_empty());
-        assert_eq!(files[last], ["0000000000000001.art", "0000000000000002.ir"]);
+        let mut files = Vec::new();
+        let keys = visit_artifacts(&path, |file| files.push(file.to_owned())).unwrap();
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), [first, last]);
+        assert_eq!(files, ["0000000000000001.art", "0000000000000002.ir"]);
     }
 
     #[test]
@@ -771,7 +783,10 @@ mod tests {
             let expected = rows(&path).unwrap_err().to_string();
             assert_eq!(inputs(&path).unwrap_err().to_string(), expected);
             assert_eq!(outputs(&path).unwrap_err().to_string(), expected);
-            assert_eq!(artifacts(&path).unwrap_err().to_string(), expected);
+            assert_eq!(
+                visit_artifacts(&path, |_| {}).unwrap_err().to_string(),
+                expected
+            );
             assert_eq!(
                 check_artifacts(&path, dir.path()).unwrap_err().to_string(),
                 expected
