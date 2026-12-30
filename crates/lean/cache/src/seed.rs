@@ -66,6 +66,8 @@ const ONE_RANGE: u64 = 8 * 1024 * 1024;
 const TWO_RANGES: u64 = 2 * ONE_RANGE;
 /// Block size for artifact I/O and the compressed seed queue.
 const BLOCK_BYTES: usize = 64 * 1024;
+/// At most 4 MiB for staged tmpfs writes across the 16 unpackers.
+const WRITE_BLOCK: usize = 256 * 1024;
 /// Compress the separate upstream mapping lists more densely.
 const REVISIONS_LEVEL: i32 = 9;
 
@@ -818,6 +820,7 @@ fn unpack(reader: impl Read, target: Destination<'_>, added: &mut String) -> Res
     let mut archive = tar::Archive::new(reader);
     let mut name = String::new();
     let mut last_parent = PathBuf::new();
+    let mut buffer = tmpfs.then(Vec::new);
     let mut files = 0;
     fs::create_dir_all(artifacts).operation("create Lake artifact directory")?;
     let folder = Folder::open(artifacts).operation("open Lake artifact directory")?;
@@ -835,7 +838,7 @@ fn unpack(reader: impl Read, target: Destination<'_>, added: &mut String) -> Res
         files += 1;
         if let Some(artifact) = name.strip_prefix("artifacts/") {
             let len = entry.size();
-            if add(&folder, artifact, &mut entry, len, tmpfs)? {
+            if add(&folder, artifact, &mut entry, len, buffer.as_mut())? {
                 // Validated artifact names never contain '/'. Keep just the
                 // names until verification, not an allocated path per file.
                 added.push_str(artifact);
@@ -866,7 +869,7 @@ fn add(
     name: &str,
     reader: &mut impl Read,
     len: u64,
-    tmpfs: bool,
+    buffer: Option<&mut Vec<u8>>,
 ) -> Result<bool> {
     let Some(mut staged) = folder
         .stage_missing(name)
@@ -876,17 +879,44 @@ fn add(
         return Ok(false);
     };
     let mut checking = crate::lake_hash::Checking::new(reader, len);
-    // Coalesce tar's small reads before writing the staged file. Flush
-    // explicitly so a delayed write error also prevents publication.
-    if tmpfs {
-        let mut out = io::BufWriter::with_capacity(BLOCK_BYTES, staged.writer());
-        io::copy(&mut checking, &mut out).operation("write seed artifact")?;
-        out.flush().operation("write seed artifact")?;
+    if let Some(buffer) = buffer {
+        // Grow only on misses. Small files need less scratch; even an
+        // empty entry needs a nonempty read buffer to check for EOF.
+        let needed = len.clamp(1, WRITE_BLOCK as u64) as usize;
+        if buffer.len() < needed {
+            *buffer = vec![0; needed.next_power_of_two()];
+        }
+        copy_blocks(&mut checking, staged.writer(), buffer).operation("write seed artifact")?;
     } else {
         io::copy(&mut checking, staged.writer()).operation("write seed artifact")?;
     }
     crate::lake_hash::expect(name, checking.finish())?;
     staged.commit().operation("name seed artifact")
+}
+
+/// Coalesce short decoder reads without allocating a writer per artifact.
+/// Read through EOF so the Lake hash also checks the actual length.
+fn copy_blocks(
+    reader: &mut impl Read,
+    writer: &mut dyn Write,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut filled = 0;
+    loop {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => {
+                writer.write_all(&buffer[..filled])?;
+                return writer.flush();
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        if filled == buffer.len() {
+            writer.write_all(buffer)?;
+            filled = 0;
+        }
+    }
 }
 
 /// Download, check and unpack one chunk: its artifacts into `artifacts`,
@@ -2424,9 +2454,10 @@ mod tests {
             let artifacts = cache.path().join("artifacts");
             fs::create_dir(&artifacts).unwrap();
             let folder = Folder::open(&artifacts).unwrap();
-            let write = |name: &str, mut bytes: &[u8]| {
+            let mut buffer = tmpfs.then(Vec::new);
+            let mut write = |name: &str, mut bytes: &[u8]| {
                 let len = bytes.len() as u64;
-                add(&folder, name, &mut bytes, len, tmpfs)
+                add(&folder, name, &mut bytes, len, buffer.as_mut())
             };
             let name = "6de4304e616908fa.olean";
             assert!(write(name, b"first").unwrap());
@@ -2441,6 +2472,54 @@ mod tests {
             assert!(error.to_string().contains("holds other bytes"), "{error}");
             assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn tmpfs_blocks_check_the_tail_and_reuse_only_the_scratch_space() {
+        let cache = tempfile::tempdir().unwrap();
+        let folder = Folder::open(cache.path()).unwrap();
+        let mut buffer = Vec::new();
+        let empty = "21c42906adea99f5.olean";
+        assert!(add(&folder, empty, &mut &b"x"[..], 0, Some(&mut buffer)).is_err());
+        assert!(!cache.path().join(empty).exists());
+        let bytes: Vec<_> = (0..WRITE_BLOCK * 2 + 13).map(|n| (n % 251) as u8).collect();
+        let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
+        let len = bytes.len() as u64;
+        let path = cache.path().join(&name);
+        let mut corrupt = bytes.clone();
+        corrupt[2 * WRITE_BLOCK] ^= 1;
+        for (mut input, size) in [
+            (&bytes[..bytes.len() - 1], len),
+            (&bytes[..], len - 1),
+            (&corrupt[..], len),
+        ] {
+            assert!(add(&folder, &name, &mut input, size, Some(&mut buffer)).is_err());
+            assert!(!path.exists());
+        }
+        for data in [bytes.as_slice(), &bytes[..WRITE_BLOCK], b"short", b""] {
+            let name = format!("{:016x}.olean", crate::lake_hash::of(data));
+            let mut input = data;
+            assert!(
+                add(
+                    &folder,
+                    &name,
+                    &mut input,
+                    data.len() as u64,
+                    Some(&mut buffer)
+                )
+                .unwrap()
+            );
+            assert_eq!(fs::read(cache.path().join(name)).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn tmpfs_blocks_report_a_write_error_in_the_last_partial_block() {
+        let mut block = [0; 4];
+        let mut output = [0; 5];
+        let error = copy_blocks(&mut &b"abcdef"[..], &mut &mut output[..], &mut block).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(&output, b"abcde");
     }
 
     #[test]
