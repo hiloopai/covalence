@@ -1,0 +1,12 @@
+# Opt in with CLIPPY_CONF_DIR for the Lake library only. See check.py.
+disallowed-types = [
+    { path = "std::sync::Condvar", reason = "share the Lake permit implementation instead of adding a semaphore" },
+]
+disallowed-methods = [
+    { path = "std::thread::available_parallelism", reason = "centralize CPU limits in the worker policy" },
+    { path = "tempfile::NamedTempFile::persist_noclobber", reason = "use covalence_cas_fs::materialize::Staged::commit for create-only placement" },
+    { path = "std::env::var_os", reason = "resolve configuration at the command boundary and pass it down" },
+]
+
+# Longest existing function (restore). Reduce toward 100 as it splits.
+too-many-lines-threshold = 241

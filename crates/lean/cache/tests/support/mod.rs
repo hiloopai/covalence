@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use hyper_util::{
@@ -17,7 +18,43 @@ use s3s::{auth::SimpleAuth, service::S3ServiceBuilder};
 use s3s_fs::FileSystem;
 use tokio::sync::oneshot;
 
+/// Object traffic, excluding HTTP headers and error documents.
+#[derive(Default)]
+pub struct Traffic {
+    pub gets: u64,
+    pub heads: u64,
+    pub puts: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+}
+
+#[derive(Default)]
+pub struct Meter {
+    pub traffic: Traffic,
+    pub delay: Duration,
+}
+
+fn object_bytes(headers: &hyper::HeaderMap) -> u64 {
+    headers["content-length"].to_str().unwrap().parse().unwrap()
+}
+
+impl Meter {
+    fn request(&mut self, request: &hyper::Request<hyper::body::Incoming>) -> Duration {
+        match request.method().as_str() {
+            "GET" => self.traffic.gets += 1,
+            "HEAD" => self.traffic.heads += 1,
+            "PUT" => {
+                self.traffic.puts += 1;
+                self.traffic.uploaded += object_bytes(request.headers());
+            }
+            _ => (),
+        }
+        self.delay
+    }
+}
+
 pub struct Server {
+    pub meter: Arc<Mutex<Meter>>,
     pub endpoint: String,
     pub writes: Arc<Mutex<Vec<String>>>,
     pub conditional_writes: Arc<Mutex<Vec<(String, u16)>>>,
@@ -36,12 +73,22 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let writes = Arc::new(Mutex::new(Vec::new()));
-        let reads = Arc::new(Mutex::new(Vec::new()));
-        let conditional_writes = Arc::new(Mutex::new(Vec::new()));
-        let conditional_log = conditional_writes.clone();
-        let deny = Arc::new(AtomicBool::new(false));
-        let (log, read_log, fail) = (writes.clone(), reads.clone(), deny.clone());
+        let (stop, stopped) = oneshot::channel();
+        let mut server = Self {
+            endpoint,
+            meter: Arc::default(),
+            writes: Arc::default(),
+            reads: Arc::default(),
+            conditional_writes: Arc::default(),
+            deny: Arc::default(),
+            stop: Some(stop),
+            thread: None,
+        };
+        let log = server.writes.clone();
+        let read_log = server.reads.clone();
+        let conditional_log = server.conditional_writes.clone();
+        let fail = server.deny.clone();
+        let metrics = server.meter.clone();
         let handle = move |request: hyper::Request<hyper::body::Incoming>| {
             let (service, log, read_log, fail, conditional_log) = (
                 service.clone(),
@@ -50,8 +97,14 @@ impl Server {
                 fail.clone(),
                 conditional_log.clone(),
             );
+            let metrics = metrics.clone();
             async move {
-                let write = request.method() == "PUT";
+                let delay = metrics.lock().unwrap().request(&request);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let method = request.method().clone();
+                let write = method == "PUT";
                 let conditional = write
                     && request
                         .headers()
@@ -59,12 +112,9 @@ impl Server {
                         .is_some_and(|value| value == "*");
                 let path = request.uri().path().to_owned();
                 if write {
-                    log.lock().unwrap().push(request.uri().path().to_owned());
-                } else if request.method() == "GET" {
-                    read_log
-                        .lock()
-                        .unwrap()
-                        .push(request.uri().path().to_owned());
+                    log.lock().unwrap().push(path.clone());
+                } else if method == "GET" {
+                    read_log.lock().unwrap().push(path.clone());
                 }
                 if write && fail.load(Ordering::SeqCst) {
                     return Ok(hyper::Response::builder()
@@ -73,6 +123,12 @@ impl Server {
                         .unwrap());
                 }
                 let response = service.call(request.map(s3s::Body::from)).await;
+                if method == "GET"
+                    && let Ok(reply) = &response
+                    && reply.status().is_success()
+                {
+                    metrics.lock().unwrap().traffic.downloaded += object_bytes(reply.headers());
+                }
                 if conditional && let Ok(response) = &response {
                     conditional_log
                         .lock()
@@ -82,8 +138,7 @@ impl Server {
                 response
             }
         };
-        let (stop, stopped) = oneshot::channel();
-        let thread = thread::spawn(move || {
+        server.thread = Some(thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -101,16 +156,8 @@ impl Server {
                 }
             });
             let _ = runtime.block_on(stopped);
-        });
-        Self {
-            endpoint,
-            writes,
-            conditional_writes,
-            reads,
-            deny,
-            stop: Some(stop),
-            thread: Some(thread),
-        }
+        }));
+        server
     }
 }
 

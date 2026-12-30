@@ -718,3 +718,24 @@ developers do not need to install Lean to run `glu ci`.
 
 Maintainer: Thomas. Retire this command when Lake natively provides bounded S3
 transfers and publication from a successful recorded build without rebuilding.
+
+## Changing and releasing the cache
+
+Keep flags, environment reads and terminal output at the command boundary.
+Pass the resolved pool into operations. Share private helpers for workers,
+transfer limits, file placement and record parsing before adding another
+implementation. Move a helper into a library when a second crate needs it.
+
+- For a new optimization, show at least **10% less end-to-end CLI time or
+  peak memory** on a representative workload, or fewer store requests.
+  Allocation counts alone do not qualify. For consolidation, do not increase
+  requests or object bytes. For either change, no other workload may regress
+  by more than **3%** in time or peak memory beyond measurement noise.
+  Use the [baseline and measurement instructions](guardrails/README.md).
+- Require one human review for changes to the Lake cache, the key-value
+  content store or the S3 client. Passing automation does not count.
+- Plan at most **one cache release and one `hiloop` pin bump per day**.
+  Urgent correctness fixes are exempt from the cadence, not the checks.
+  Include the change range, changelog entries, benchmark report and previous
+  pin SHA for rollback. Check the candidate on staging before production
+  and record the result with the pin change.

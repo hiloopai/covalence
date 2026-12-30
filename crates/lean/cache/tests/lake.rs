@@ -1,4 +1,7 @@
 mod support;
+#[cfg(unix)]
+#[path = "support/workloads.rs"]
+mod workloads;
 
 use std::{
     fs,
@@ -157,19 +160,25 @@ impl Fixture {
                 .current_dir(&self.root)
                 .args(["add", "."]),
         );
-        checked(Command::new("git").current_dir(&self.root).args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "test fixture",
-        ]));
+        checked(
+            Command::new("git")
+                .env("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+                .current_dir(&self.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    "test fixture",
+                ]),
+        );
     }
 
     fn build(&self) {
@@ -291,15 +300,10 @@ fn embedded_nul_strings_survive_publication_and_native_restore() {
 }
 
 #[cfg(unix)]
-#[test]
-fn changing_the_archive_tool_invalidates_receipts_and_remote_scope() {
+fn private_toolchain(fixture: &Fixture) -> PathBuf {
     use std::os::unix::fs::symlink;
 
-    let fixture = Fixture::new();
-    fixture.build();
-    fixture.publish();
-    let prefix = checked(fixture.lake().args(["env", "lean", "--print-prefix"]));
-    let prefix = PathBuf::from(String::from_utf8(prefix.stdout).unwrap().trim());
+    let prefix = path_toolchain();
     let overlay = fixture.temporary.path().join("toolchain");
     fs::create_dir_all(overlay.join("bin")).unwrap();
     for entry in fs::read_dir(&prefix).unwrap() {
@@ -311,19 +315,31 @@ fn changing_the_archive_tool_invalidates_receipts_and_remote_scope() {
     for entry in fs::read_dir(prefix.join("bin")).unwrap() {
         let entry = entry.unwrap();
         let destination = overlay.join("bin").join(entry.file_name());
-        if entry.file_name() == "leantar" {
-            fs::copy(entry.path(), &destination).unwrap();
-            // ELF permits trailing data: change identity without changing behavior.
-            let mut bytes = fs::read(&destination).unwrap();
-            bytes.extend_from_slice(b"archive-tool-identity-test");
-            fs::write(destination, bytes).unwrap();
-        } else if matches!(entry.file_name().to_str(), Some("lean" | "lake")) {
+        if matches!(
+            entry.file_name().to_str(),
+            Some("lean" | "lake" | "leantar")
+        ) {
             // Lake prefers the toolchain beside its resolved executable.
             fs::copy(entry.path(), destination).unwrap();
         } else {
             symlink(entry.path(), destination).unwrap();
         }
     }
+    overlay
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_the_archive_tool_invalidates_receipts_and_remote_scope() {
+    let fixture = Fixture::new();
+    fixture.build();
+    fixture.publish();
+    let overlay = private_toolchain(&fixture);
+    // ELF permits trailing data: change identity without changing behavior.
+    let destination = overlay.join("bin/leantar");
+    let mut bytes = fs::read(&destination).unwrap();
+    bytes.extend_from_slice(b"archive-tool-identity-test");
+    fs::write(destination, bytes).unwrap();
     let writes = fixture.server.writes.lock().unwrap().len();
     let result = fixture
         .cli("put")
