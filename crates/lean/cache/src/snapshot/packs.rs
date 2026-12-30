@@ -188,13 +188,16 @@ impl Size {
     }
 
     pub(super) fn worthwhile(&self, total: u64) -> bool {
-        // A byte-only threshold sends hundreds of individual GETs when
-        // small files fall just short of half a pack. Add 1 KiB per GET
-        // saved to the usual 2x byte budget, capped at 3x total.
-        // Keep this monotone in both file count and needed bytes: the
+        // Keep both budgets monotone in file count and needed bytes: the
         // streaming reader first tests a superset of the missing files.
         let saved = self.files.saturating_sub(1) as u64;
-        saved > 0 && total <= 2 * self.bytes + self.bytes.min(saved * 1024)
+        // Normally credit 1 KiB per saved GET above 2x, capped at 3x.
+        let normal = 2 * self.bytes + self.bytes.min(saved * 1024);
+        // A quarter-missing pack of small outputs can still cost 128 GETs.
+        // For at least 64 saved reads, also accept up to 5x if the *whole*
+        // decoded pack costs at most 8 KiB per saved GET.
+        saved > 0
+            && (total <= normal || (saved >= 64 && total <= (5 * self.bytes).min(saved * 8192)))
     }
 }
 
@@ -636,9 +639,9 @@ mod tests {
         assert!(needed.worthwhile(0));
         assert!(!needed.worthwhile(1));
 
-        // Even a full pack of tiny members cannot justify more than 3x.
+        // Below the high-fanout threshold even tiny members stop at 3x.
         let tiny = Size {
-            files: 200,
+            files: 64,
             bytes: 400,
         };
         assert!(tiny.worthwhile(1200));
@@ -653,6 +656,28 @@ mod tests {
         assert!(!larger.worthwhile(8192 + 1025));
         larger.push(0);
         assert!(larger.worthwhile(8192 + 1025));
+    }
+
+    #[test]
+    fn high_fanout_packs_bound_total_work_per_byte_and_per_saved_read() {
+        let mut missing = Size {
+            files: 64,
+            bytes: 100 * 1024,
+        };
+        assert!(!missing.worthwhile(500 * 1024));
+        missing.push(0);
+        assert!(missing.worthwhile(500 * 1024));
+        assert!(!missing.worthwhile(500 * 1024 + 1));
+
+        missing.bytes = 110 * 1024;
+        assert!(missing.worthwhile(512 * 1024));
+        assert!(!missing.worthwhile(512 * 1024 + 1));
+        missing.push(0);
+        assert!(missing.worthwhile(512 * 1024 + 1));
+
+        // The additional budget must not exclude an already worthwhile pack.
+        missing.bytes = MAX_BYTES / 2;
+        assert!(missing.worthwhile(MAX_BYTES));
     }
 
     #[test]
