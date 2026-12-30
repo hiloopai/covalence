@@ -976,6 +976,79 @@ impl InlineReader {
     }
 }
 
+/// Keep the directory order independently of the inode index. Unix names
+/// cannot contain NUL, so a single offset identifies a whole name.
+#[cfg(unix)]
+struct ArtifactNames {
+    names: String,
+    inodes: Vec<((u64, u64), usize)>,
+}
+
+#[cfg(unix)]
+impl ArtifactNames {
+    fn read(artifacts: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut names = String::new();
+        let mut inodes = Vec::new();
+        for entry in fs::read_dir(artifacts).operation("read Lake artifact cache")? {
+            let entry = entry.operation("read Lake artifact cache")?;
+            let metadata = entry.metadata().operation("read Lake artifact metadata")?;
+            if let Ok(name) = entry.file_name().into_string() {
+                inodes.push(((metadata.dev(), metadata.ino()), names.len()));
+                names.push_str(&name);
+                names.push('\0');
+            }
+        }
+        inodes.sort_unstable();
+        Ok(Self { names, inodes })
+    }
+
+    fn name(&self, offset: usize) -> &str {
+        self.names[offset..]
+            .split_once('\0')
+            .expect("terminated name")
+            .0
+    }
+
+    fn linked(&self, id: (u64, u64)) -> Option<&str> {
+        // The last alias in directory order wins, as with repeated inserts.
+        let end = self.inodes.partition_point(|&(key, _)| key <= id);
+        let &(key, offset) = self.inodes[..end].last()?;
+        (key == id).then(|| self.name(offset))
+    }
+
+    // Sort fixed-size keys instead of comparing strings across the whole
+    // cache. The offset breaks ties in directory order, including aliases.
+    fn copies(&self, key: impl Fn(&str) -> u64) -> Vec<(u64, usize)> {
+        let mut index = Vec::with_capacity(self.inodes.len());
+        let mut offset = 0;
+        for name in self.names.split_terminator('\0') {
+            if let Some((hash, _)) = name.split_once('.') {
+                index.push((key(hash), offset));
+            }
+            offset += name.len() + 1;
+        }
+        index.sort_unstable();
+        index
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        index: &'a [(u64, usize)],
+        key: u64,
+        hash: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        let start = index.partition_point(|&(k, _)| k < key);
+        index[start..]
+            .iter()
+            .take_while(move |&&(k, _)| k == key)
+            .map(|&(_, offset)| self.name(offset))
+            // A table key is only a hint. Compare the exact Lake hash too.
+            .filter(move |name| name.split_once('.').is_some_and(|(h, _)| h == hash))
+    }
+}
+
 impl Manifest {
     /// The build folders of `packages` under the project root, each output a
     /// hard link into `artifacts`, Lake's artifact cache, and every other file
@@ -989,7 +1062,10 @@ impl Manifest {
         tree: String,
         targets: &[String],
     ) -> Result<Option<Self>> {
-        use std::{cell::OnceCell, collections::HashMap, os::unix::fs::MetadataExt};
+        use std::{
+            cell::OnceCell,
+            hash::{BuildHasher, RandomState},
+        };
         if let Some(package) = packages.iter().find(|package| folder(package).is_none()) {
             println!(
                 "Lake cache: no build manifest: {} lies outside the workspace",
@@ -997,34 +1073,16 @@ impl Manifest {
             );
             return Ok(None);
         }
-        let mut cached = HashMap::new();
-        let mut names = Vec::new();
-        for entry in fs::read_dir(artifacts).operation("read Lake artifact cache")? {
-            let entry = entry.operation("read Lake artifact cache")?;
-            let metadata = entry.metadata().operation("read Lake artifact metadata")?;
-            if let Ok(name) = entry.file_name().into_string() {
-                cached.insert((metadata.dev(), metadata.ino()), names.len());
-                names.push(name);
-            }
-        }
+        let cached = ArtifactNames::read(artifacts)?;
         // Lake can leave a copy when an artifact already existed. Only
-        // index names by hash if a copy needs looking up. Keep directory
-        // order, including aliases of the same inode, for ties.
+        // index names by hash if a copy needs looking up.
         let by_hash = OnceCell::new();
+        let state = RandomState::new();
+        let key = |hash: &str| state.hash_one(hash);
         let same_artifact = |path: &Path, len: u64, hash: &str| -> Result<Option<String>> {
-            let candidates = by_hash.get_or_init(|| {
-                let mut index: HashMap<&str, Vec<&str>> = HashMap::new();
-                for name in &names {
-                    if let Some((hash, _)) = name.split_once('.') {
-                        index.entry(hash).or_default().push(name);
-                    }
-                }
-                index
-            });
-            let Some(matches) = candidates.get(hash.trim()) else {
-                return Ok(None);
-            };
-            for &name in matches {
+            let hash = hash.trim();
+            let index = by_hash.get_or_init(|| cached.copies(key));
+            for name in cached.candidates(index, key(hash), hash) {
                 let candidate = artifacts.join(name);
                 if fs::metadata(&candidate).is_ok_and(|metadata| metadata.len() == len)
                     && same_bytes(path, &candidate).operation(format!(
@@ -1082,8 +1140,8 @@ impl Manifest {
                     executables += 1;
                     continue;
                 }
-                let linked = if let Some(&i) = cached.get(&id) {
-                    Some(names[i].clone())
+                let linked = if let Some(name) = cached.linked(id) {
+                    Some(name.to_owned())
                 } else {
                     match files.get(&format!("{relative}.hash")) {
                         Some(Content::Text(hash)) => same_artifact(&path, len, hash)?,
@@ -2016,6 +2074,88 @@ mod tests {
             &[],
         );
         assert!(record.unwrap().is_none());
+    }
+
+    #[test]
+    fn artifact_indexes_resolve_aliases_in_directory_order_even_on_key_collisions() {
+        // Fix the read order rather than relying on a filesystem's enumeration.
+        let mut names = String::new();
+        let mut inodes = Vec::new();
+        for (id, name) in [
+            ((1, 8), "α.z.extra"),
+            ((1, 9), "αβ.other"),
+            ((1, 8), "α.a"),
+            ((2, 8), "no-dot"),
+            ((1, 7), ".hidden"),
+        ] {
+            inodes.push((id, names.len()));
+            names.push_str(name);
+            names.push('\0');
+        }
+        inodes.sort_unstable();
+        let cache = ArtifactNames { names, inodes };
+        assert_eq!(cache.linked((1, 8)), Some("α.a"));
+        assert_eq!(cache.linked((2, 8)), Some("no-dot"));
+        for id in [(0, 8), (1, 10), (3, 8)] {
+            assert_eq!(cache.linked(id), None);
+        }
+        let index = cache.copies(|_| 0);
+        let matches = |hash| cache.candidates(&index, 0, hash).collect::<Vec<_>>();
+        assert_eq!(matches("α"), ["α.z.extra", "α.a"]);
+        assert_eq!(matches("αβ"), ["αβ.other"]);
+        assert_eq!(matches(""), [".hidden"]);
+        assert!(matches("α.z").is_empty());
+        assert!(matches("no-dot").is_empty());
+    }
+
+    #[test]
+    fn recording_keeps_distinct_copy_hints_for_the_same_inode() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let build = dir.path().join(".lake/build");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        let original = cache.join("first.olean");
+        fs::write(&original, [0xff]).unwrap();
+        fs::hard_link(&original, cache.join("second.olean.private")).unwrap();
+        fs::hard_link(
+            &original,
+            cache.join(std::ffi::OsStr::from_bytes(b"third.\xff")),
+        )
+        .unwrap();
+        for stem in ["first", "second"] {
+            fs::copy(&original, build.join(stem)).unwrap();
+            fs::write(build.join(format!("{stem}.hash")), format!(" {stem}\n")).unwrap();
+        }
+        let packages = [Package {
+            name: "root".into(),
+            source: Source::Repository,
+            dir: "".into(),
+        }];
+        let record = || {
+            Manifest::record(
+                &project(dir.path()),
+                &packages,
+                &cache,
+                "l".into(),
+                "t".into(),
+                &[],
+            )
+            .unwrap()
+        };
+        let files = record().unwrap().files;
+        assert_eq!(
+            files[".lake/build/first"],
+            Content::Link("first.olean".into())
+        );
+        assert_eq!(
+            files[".lake/build/second"],
+            Content::Link("second.olean.private".into())
+        );
+        fs::write(build.join("second.hash"), "third").unwrap();
+        assert!(record().is_none());
     }
 
     #[test]
