@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     path::Path,
     sync::{
-        Mutex,
+        Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -31,18 +31,61 @@ use crate::{
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 512;
 
-// Each level-6 compression workspace costs several MiB. Share them across
-// one publication: only simultaneous compressions need separate contexts,
-// so there can never be more than one per transfer worker.
-#[derive(Default)]
-struct Encoders(Mutex<Vec<zstd::bulk::Compressor<'static>>>);
+// A level-6 workspace for a full pack costs several MiB. Keep all sixteen
+// workers for probes, reads, verification and uploads, but share a smaller
+// set of compression slots within each publication. Allocate on first use.
+const ENCODERS: usize = 8;
+type Compressor = zstd::bulk::Compressor<'static>;
+
+struct Encoders {
+    idle: Mutex<Vec<Option<Compressor>>>,
+    ready: Condvar,
+}
+
+impl Default for Encoders {
+    fn default() -> Self {
+        Self {
+            idle: Mutex::new([const { None }; ENCODERS].into()),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+// Always return the slot, even if initialization or compression fails.
+struct Slot<'a> {
+    pool: &'a Encoders,
+    compressor: Option<Compressor>,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.compressor.take());
+        self.pool.ready.notify_one();
+    }
+}
 
 impl Encoders {
+    fn acquire(&self) -> Result<Slot<'_>> {
+        let idle = self.idle.lock().map_err(|_| Error::Worker)?;
+        let mut idle = self
+            .ready
+            .wait_while(idle, |slots| slots.is_empty())
+            .map_err(|_| Error::Worker)?;
+        Ok(Slot {
+            pool: self,
+            compressor: idle.pop().ok_or(Error::Worker)?,
+        })
+    }
+
     // Each call writes an independent frame. Only scratch space survives,
     // and a failed compressor is discarded. Never lock across I/O or encoding.
     fn compress(&self, raw: &[u8]) -> Result<Vec<u8>> {
-        let idle = self.0.lock().map_err(|_| Error::Worker)?.pop();
-        let mut compressor = match idle {
+        let mut slot = self.acquire()?;
+        let mut compressor = match slot.compressor.take() {
             Some(compressor) => compressor,
             None => zstd::bulk::Compressor::new(ZSTD_LEVEL)
                 .operation("initialize snapshot pack compressor")?,
@@ -50,7 +93,7 @@ impl Encoders {
         let frame = compressor
             .compress(raw)
             .operation("compress snapshot pack")?;
-        self.0.lock().map_err(|_| Error::Worker)?.push(compressor);
+        slot.compressor = Some(compressor);
         Ok(frame)
     }
 }
@@ -742,6 +785,35 @@ mod tests {
         }
     }
 
+    fn initialized(encoders: &Encoders) -> usize {
+        let idle = encoders.idle.lock().unwrap();
+        assert_eq!(idle.len(), ENCODERS);
+        idle.iter().flatten().count()
+    }
+
+    #[test]
+    fn concurrent_compressions_share_slots_and_keep_independent_frames() {
+        let encoders = Encoders::default();
+        let mut slots: Vec<_> = (0..ENCODERS).map(|_| encoders.acquire().unwrap()).collect();
+        assert!(encoders.idle.lock().unwrap().is_empty());
+        // Returning a slot without a usable context must let another job proceed.
+        slots.pop();
+        encoders.compress(b"first").unwrap();
+        drop(slots);
+        assert_eq!(initialized(&encoders), 1);
+
+        let jobs = [(); storage::WORKERS * 3];
+        storage::parallel(&jobs, |i, ()| {
+            let raw = vec![i as u8; MAX_BYTES as usize - i];
+            let frame = encoders.compress(&raw)?;
+            assert_eq!(frame, zstd::bulk::compress(&raw, ZSTD_LEVEL).unwrap());
+            assert_eq!(zstd::bulk::decompress(&frame, raw.len()).unwrap(), raw);
+            Ok(())
+        })
+        .unwrap();
+        assert!((1..=ENCODERS).contains(&initialized(&encoders)));
+    }
+
     #[test]
     fn reused_encoder_produces_independent_packs_identical_to_fresh_frames() {
         let encoders = Encoders::default();
@@ -754,7 +826,7 @@ mod tests {
                 bytes
             );
         }
-        assert_eq!(encoders.0.lock().unwrap().len(), 1);
+        assert_eq!(initialized(&encoders), 1);
     }
 
     #[test]
@@ -774,12 +846,12 @@ mod tests {
         fs::write(dir.path().join(&b), b"bad").unwrap();
         assert!(pack.publish(&kv, "a/b", dir.path(), &encoders).is_err());
         assert!(!kv.exists(key.as_bytes()).unwrap());
-        assert!(encoders.0.lock().unwrap().is_empty());
+        assert_eq!(initialized(&encoders), 0);
         fs::write(dir.path().join(&b), b"two").unwrap();
         pack.publish(&kv, "a/b", dir.path(), &encoders).unwrap();
         let retry = Encoders::default();
         pack.publish(&kv, "a/b", dir.path(), &retry).unwrap();
-        assert!(retry.0.lock().unwrap().is_empty());
+        assert_eq!(initialized(&retry), 0);
         let mut scratch = Vec::new();
         let frame_bytes = pack.frame(&kv, &key).unwrap();
         assert_eq!(pack.decode(&frame_bytes, &mut scratch).unwrap(), b"onetwo");
