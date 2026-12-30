@@ -16,6 +16,7 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
@@ -850,6 +851,51 @@ impl Write for ArtifactFile<'_> {
     }
 }
 
+// Keep just the allocation between downloads on a worker. Take it out
+// before calling the store: a nested download needs its own buffer.
+thread_local! {
+    static TAIL: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+struct Download<'a> {
+    staging: ArtifactFile<'a>,
+    tail: Vec<u8>,
+    limit: usize,
+}
+
+impl Download<'_> {
+    fn spill(&mut self) -> std::io::Result<()> {
+        self.staging.write_all(&self.tail)?;
+        self.tail.clear();
+        Ok(())
+    }
+}
+
+impl Write for Download<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // Like BufWriter, pass large writes straight through. Keep the
+        // threshold independent of any previous download on this worker.
+        if bytes.len() > self.limit - self.tail.len() {
+            self.spill()?;
+        }
+        if bytes.len() >= self.limit {
+            return self.staging.write(bytes);
+        }
+        // Allocate only for buffered writes. A growing Vec could otherwise
+        // overshoot the per-reader limit on the last short chunk.
+        if bytes.len() > self.tail.capacity() - self.tail.len() {
+            self.tail.reserve_exact(self.limit - self.tail.len());
+        }
+        self.tail.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.spill()?;
+        self.staging.flush()
+    }
+}
+
 /// Stage one CAS-checked download and verify its Lake name before publication.
 /// Long-lived readers can share extra scratch; one-shot readers skip it.
 pub(crate) fn stage_download(
@@ -865,15 +911,27 @@ pub(crate) fn stage_download(
         scratch: None,
         file: None,
     };
-    let mut output = BufWriter::with_capacity(capacity, staging);
-    let read = read(&mut output);
-    // Don't flush an unchecked prefix on drop after a failed read.
-    let (staging, tail) = output.into_parts();
-    let Some(len) = read? else {
-        return Ok(None);
+    let mut output = Download {
+        staging,
+        tail: if reuse {
+            TAIL.try_with(Cell::take).unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        limit: capacity,
     };
-    let tail = tail.map_err(|_| Error::Worker)?;
-    staging.finish(name, len, &tail).map(Some)
+    // Never flush an unchecked prefix on error or absence. Only the bytes
+    // from this download can enter the final length and Lake hash check.
+    let result = match read(&mut output) {
+        Ok(Some(len)) => output.staging.finish(name, len, &output.tail).map(Some),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    if reuse {
+        output.tail.clear();
+        let _ = TAIL.try_with(|slot| slot.set(output.tail));
+    }
+    result
 }
 
 /// Immutable state shared by the readers of one output. Only the request
@@ -2101,6 +2159,55 @@ mod tests {
             stage.stage(&name, &cid.to_string(), None),
             Err(Error::Io { .. })
         ));
+    }
+
+    #[test]
+    fn download_tails_are_private_across_nested_reads_misses_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |bytes: &[u8]| format!("{:016x}.olean", crate::lake_hash::of(bytes));
+        let bytes = b"first second third last";
+        let staged = stage_download(dir.path(), &name(bytes), 8, true, |out| {
+            out.write_all(&bytes[..6]).unwrap();
+            let nested = stage_download(dir.path(), &name(b"nested"), 32, true, |inner| {
+                inner.write_all(b"nested").unwrap();
+                Ok(Some(6))
+            })?
+            .unwrap();
+            assert_eq!(fs::read(nested.path()).unwrap(), b"nested");
+            out.write_all(&bytes[6..8]).unwrap();
+            out.write_all(&bytes[8..11]).unwrap();
+            out.flush().unwrap();
+            out.write_all(&bytes[11..19]).unwrap();
+            out.write_all(&bytes[19..]).unwrap();
+            Ok(Some(bytes.len() as u64))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(staged.path()).unwrap(), bytes);
+        drop(staged);
+
+        // Reuse the allocation but not its previous limit or any bytes,
+        // including those left by a read that never returned a length.
+        for fail in [false, true] {
+            let result = stage_download(dir.path(), &name(bytes), 4, true, |out| {
+                out.write_all(b"bad").unwrap();
+                if fail {
+                    Err(invalid("interrupted download"))
+                } else {
+                    Ok(None)
+                }
+            });
+            if fail {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            let empty = stage_download(dir.path(), &name(b""), 4, true, |_| Ok(Some(0)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(empty.as_file().metadata().unwrap().len(), 0);
+        }
     }
 
     #[test]
