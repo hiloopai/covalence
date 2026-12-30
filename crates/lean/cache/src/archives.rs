@@ -44,6 +44,7 @@ const DIRECTORY_WORKERS: usize = 8;
 // Lake hash order, and amortize the barrier over at least 16 such samples.
 const FILE_WORKERS: usize = 128;
 const SAMPLE: usize = 2 * storage::ARCHIVE_WORKERS;
+const SAMPLE_MIN: usize = 16 * SAMPLE;
 
 fn file_workers(sample: &[(Duration, u64)]) -> usize {
     const MAX_MEAN: u64 = 256 * 1024;
@@ -115,7 +116,16 @@ impl Job<'_> {
 // across a few local workers. Recheck misses at transfer time: another writer
 // (including an archive in this batch) may have installed the file by then.
 fn transfer_jobs<'a>(directory: &Directory, mut jobs: Vec<Job<'a>>) -> Result<Vec<Job<'a>>> {
-    const BATCH: usize = 256;
+    // The plan puts archives first. For a sample-sized loose-file install,
+    // collect a full sample of misses before keeping an unprobed tail.
+    // Stopping after one wave lets local hits hide slow GETs in wave two.
+    // Keep the same 25% density cutoff and the shorter scan for other jobs.
+    let cutoff = if jobs.len() >= SAMPLE_MIN && matches!(jobs.first(), Some(Job::File(..))) {
+        SAMPLE
+    } else {
+        storage::ARCHIVE_WORKERS
+    };
+    let batch = 4 * cutoff;
     // Apply the cold cutoff per window, not per worker. Otherwise even a
     // sparse set of misses on a large install sends every hit back through
     // the transfer pool and hides slow reads from the latency sample.
@@ -123,14 +133,14 @@ fn transfer_jobs<'a>(directory: &Directory, mut jobs: Vec<Job<'a>>) -> Result<Ve
         let mut keep = 0;
         let mut misses = 0;
         for i in 0..slice.len() {
-            if i % BATCH == 0 {
+            if i % batch == 0 {
                 misses = 0;
             }
             if slice[i].needs_transfer(directory) {
                 slice[keep] = slice[i];
                 keep += 1;
                 misses += 1;
-                if misses == storage::ARCHIVE_WORKERS {
+                if misses == cutoff {
                     // Leave the unprobed tail to the transfer workers.
                     slice.copy_within(i + 1.., keep);
                     return keep + (slice.len() - i - 1);
@@ -139,16 +149,16 @@ fn transfer_jobs<'a>(directory: &Directory, mut jobs: Vec<Job<'a>>) -> Result<Ve
         }
         keep
     };
-    let head = jobs.len().min(BATCH);
+    let head = jobs.len().min(batch);
     let (first, rest) = jobs.split_at_mut(head);
     let mut keep = scan(first);
-    if keep >= storage::ARCHIVE_WORKERS || rest.is_empty() {
+    if keep >= cutoff || rest.is_empty() {
         jobs.drain(keep..head);
         return Ok(jobs);
     }
     // Compact each disjoint slice in place. Join the retained prefixes in
     // order, with only one length per worker even for very large installs.
-    let width = BATCH.max(rest.len().div_ceil(DIRECTORY_WORKERS));
+    let width = batch.max(rest.len().div_ceil(DIRECTORY_WORKERS));
     let batches = rest.chunks_mut(width).collect();
     let lengths = storage::parallel_owned(DIRECTORY_WORKERS, batches, |_, slice| Ok(scan(slice)))?;
     for (i, len) in lengths.into_iter().enumerate() {
@@ -241,7 +251,7 @@ pub(crate) fn install(
     // Reuse the first transfers as a latency and decoded-size sample. Hits
     // count against widening. No extra requests, even on a partial cache.
     let (workers, pending) =
-        if workers == storage::ARCHIVE_WORKERS && inputs.is_empty() && jobs.len() >= 16 * SAMPLE {
+        if workers == storage::ARCHIVE_WORKERS && inputs.is_empty() && jobs.len() >= SAMPLE_MIN {
             let (first, rest) = jobs.split_at(SAMPLE);
             let sample = storage::parallel_with(workers, first, |_, job| {
                 let Job::File(name, cid) = job else {
@@ -1008,6 +1018,36 @@ mod tests {
         let directory = Directory::new(artifacts.path().to_owned(), jobs.len());
         let pending = transfer_jobs(&directory, jobs).unwrap();
         assert!(pending == expected);
+    }
+
+    #[test]
+    fn dense_partial_cache_fills_both_sample_waves_before_the_unprobed_tail() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let warm = "0000000000000000.o";
+        fs::write(artifacts.path().join(warm), b"file").unwrap();
+        let cid = Sha256::of(b"file");
+        let names: Vec<_> = (1..=SAMPLE_MIN).map(|i| format!("{i:016x}.o")).collect();
+        let misses: Vec<_> = names.iter().map(|name| Job::File(name, &cid)).collect();
+        let mut jobs = vec![Job::File(warm, &cid); 4 * misses.len()];
+        for (slot, miss) in jobs.iter_mut().skip(3).step_by(4).zip(&misses) {
+            *slot = *miss;
+        }
+        let directory = Directory::new(artifacts.path().to_owned(), jobs.len());
+        // At exactly one miss per four files, the sample ends at the
+        // window boundary. Also exercise a warm prefix and a later cutoff.
+        for start in [0, 4 * SAMPLE] {
+            jobs[..start].fill(Job::File(warm, &cid));
+            let pending = transfer_jobs(&directory, jobs.clone()).unwrap();
+            assert!(pending.len() >= SAMPLE_MIN);
+            assert!(pending[..SAMPLE] == misses[start / 4..start / 4 + SAMPLE]);
+            let missing = |job: &&Job<'_>| job.needs_transfer(&directory);
+            assert!(
+                pending
+                    .iter()
+                    .filter(missing)
+                    .eq(misses[start / 4..].iter())
+            );
+        }
     }
 
     #[test]
