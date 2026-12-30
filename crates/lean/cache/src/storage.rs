@@ -806,19 +806,38 @@ struct NarrowParent<'a> {
     parent: &'a LexiconTree,
     candidates: BTreeMap<String, pool::Entry>,
     supplied: HashSet<Sha256>,
-    filter: Vec<u64>,
+    ranges: Vec<AliasRange>,
 }
 
-impl<'a> NarrowParent<'a> {
-    // Use disjoint triples of digest bytes as 24-bit positions in a 2 MiB
-    // Bloom filter. Even a saturated filter only costs a second scan.
+// Keep one Bloom filter per consecutive group of parent inputs. A possible
+// alias then needs an exact check only in the ranges that could contain it.
+#[derive(Debug)]
+struct AliasRange {
+    first: String,
+    bits: Box<[u64; 1024]>,
+}
+
+impl AliasRange {
+    // Each pair of digest bytes selects one of 65,536 bits.
     fn positions(cid: &Sha256) -> impl Iterator<Item = (usize, u64)> + '_ {
-        cid.digest().as_chunks::<3>().0.iter().map(|&[a, b, c]| {
-            let bit = usize::from(u16::from_be_bytes([a, b])) << 8 | usize::from(c);
+        cid.digest().as_chunks::<2>().0.iter().map(|&pair| {
+            let bit = usize::from(u16::from_be_bytes(pair));
             (bit / 64, 1 << (bit % 64))
         })
     }
 
+    fn insert(&mut self, cid: &Sha256) {
+        for (word, mask) in Self::positions(cid) {
+            self.bits[word] |= mask;
+        }
+    }
+
+    fn may_contain(&self, cid: &Sha256) -> bool {
+        Self::positions(cid).all(|(word, mask)| self.bits[word] & mask != 0)
+    }
+}
+
+impl<'a> NarrowParent<'a> {
     fn scan(
         parent: &'a LexiconTree,
         rows: &BTreeMap<String, mapping::Row>,
@@ -829,9 +848,22 @@ impl<'a> NarrowParent<'a> {
             .map(|name| (name, None))
             .collect();
         let mut candidates = BTreeMap::new();
-        let mut filter = vec![0; (1 << 24) / 64];
-        for row in pool::read_entries(parent.scan())? {
+        // A typical range covers at least 256 modules. Bound filter storage
+        // at 512 × 8 KiB even for much larger maps.
+        const MAX_RANGES: usize = 512;
+        let width = pool::output_count(parent)?
+            .div_ceil(MAX_RANGES as u64)
+            .max(256);
+        let mut ranges = Vec::new();
+        for (i, row) in pool::read_entries(parent.scan())?.enumerate() {
             let (input, old) = row?;
+            if (i as u64).is_multiple_of(width) && ranges.len() < MAX_RANGES {
+                ranges.push(AliasRange {
+                    first: input.clone(),
+                    bits: Box::new([0; 1024]),
+                });
+            }
+            let range = ranges.last_mut().expect("range starts at the first input");
             // Even a matching descriptor and file list can have different
             // CIDs once the last binding for each name has been resolved.
             let candidate = rows.get(&input).is_some_and(|row| {
@@ -843,9 +875,7 @@ impl<'a> NarrowParent<'a> {
                     *binding = Some((*cid, candidate));
                 }
                 if !candidate {
-                    for (word, mask) in Self::positions(cid) {
-                        filter[word] |= mask;
-                    }
+                    range.insert(cid);
                 }
             }
             if candidate {
@@ -868,7 +898,7 @@ impl<'a> NarrowParent<'a> {
                 parent,
                 candidates,
                 supplied,
-                filter,
+                ranges,
             },
         ))
     }
@@ -882,19 +912,29 @@ impl<'a> NarrowParent<'a> {
                 self.supplied.extend(old.artifacts.values().copied());
             }
         }
-        // A different name may have supplied the same bytes. Only scan
-        // again for unresolved CIDs that could occur in a removed row.
-        let mut uncertain: HashSet<_> = changed
+        let needed: HashSet<_> = changed
             .values()
-            .flat_map(|entry| entry.artifacts.values())
-            .filter(|cid| {
-                !self.supplied.contains(*cid)
-                    && Self::positions(cid).all(|(word, mask)| self.filter[word] & mask != 0)
-            })
-            .copied()
+            .flat_map(|entry| entry.artifacts.values().copied())
+            .filter(|cid| !self.supplied.contains(cid))
             .collect();
-        if !uncertain.is_empty() {
-            for row in pool::read_entries(self.parent.scan())? {
+        // Keep every possible range for each CID: an early hit may be
+        // false even when a later range really supplies the bytes.
+        let mut uncertain = HashSet::new();
+        let mut hits = Vec::new();
+        for (i, range) in self.ranges.iter().enumerate() {
+            let mut hit = false;
+            for cid in &needed {
+                if range.may_contain(cid) {
+                    hit = true;
+                    uncertain.insert(*cid);
+                }
+            }
+            if hit {
+                hits.push(i);
+            }
+        }
+        let mut check = |rows| -> Result<bool> {
+            for row in pool::read_entries(rows)? {
                 let (key, old) = row?;
                 if !self.candidates.contains_key(&key) {
                     for cid in old.artifacts.into_values() {
@@ -904,6 +944,23 @@ impl<'a> NarrowParent<'a> {
                     }
                 }
                 if uncertain.is_empty() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        // Range reads cache decoded leaves. For many hits, use the original
+        // streaming walk instead of caching much of the parent.
+        if hits.len() > 8 {
+            check(self.parent.scan())?;
+        } else {
+            use std::ops::Bound;
+            for i in hits {
+                let start = Bound::Included(self.ranges[i].first.as_bytes());
+                let end = self.ranges.get(i + 1).map_or(Bound::Unbounded, |next| {
+                    Bound::Excluded(next.first.as_bytes())
+                });
+                if check(self.parent.range((start, end)))? {
                     break;
                 }
             }
@@ -2052,7 +2109,9 @@ mod tests {
             if saturated {
                 // A filter hit must not hide a new CID or count a link
                 // supplied only by the unchanged input as replaced.
-                summary.filter.fill(u64::MAX);
+                for range in &mut summary.ranges {
+                    range.bits.fill(u64::MAX);
+                }
             }
             let plan = summary.upload(&target).unwrap();
             assert_eq!(plan.changed, expected.changed);
@@ -2063,6 +2122,43 @@ mod tests {
         let bad = pool::build(cas, &old).unwrap();
         assert!(narrow_summary(&bad, &target).is_err());
         assert!(narrow_summary(&parent, &bad).is_err());
+    }
+
+    #[test]
+    fn narrow_upload_confirms_aliases_across_range_boundaries() {
+        use covalence_cas_memory::MemoryCas;
+
+        let cas = MemoryCas::default().into_dyn();
+        let row = |i: u64, suffix: &str| {
+            let name = format!("{i:016x}.{suffix}");
+            (
+                format!("{i:016x}"),
+                Entry {
+                    output: format!("\"{name}\""),
+                    artifacts: BTreeMap::from([(name, Sha256::of(&i.to_le_bytes()))]),
+                },
+            )
+        };
+        let old = (0..4097).map(|i| row(i, "art")).collect();
+        let parent = pool::build(cas.clone(), &old).unwrap();
+        // Hit the end of one range, the start of the next, and the last
+        // partial range. Only the extra row has genuinely new content.
+        let new = [255, 256, 4096, 4097].map(|i| row(i, "ir"));
+        let target = pool::build(cas, &BTreeMap::from(new)).unwrap();
+        let expected = pool::upload_plan(Some(&parent), &target).unwrap();
+        assert_eq!(expected.artifacts.len(), 1);
+        for false_hits in [0, 1, 17] {
+            let mut summary = narrow_summary(&parent, &target).unwrap();
+            assert_eq!(summary.ranges.len(), 17);
+            // Force an unrelated hit before the last real alias, then
+            // force enough hits to fall back to the streaming walk.
+            for range in summary.ranges.iter_mut().take(false_hits) {
+                range.bits.fill(u64::MAX);
+            }
+            let plan = summary.upload(&target).unwrap();
+            assert_eq!(plan.changed, expected.changed);
+            assert_eq!(plan.artifacts, expected.artifacts);
+        }
     }
 
     #[test]
