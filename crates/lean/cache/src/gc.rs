@@ -22,7 +22,7 @@
 //! what a running command uses.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read},
@@ -165,12 +165,32 @@ struct Snapshot {
 #[derive(Default)]
 struct Reach {
     inputs: BTreeSet<(String, String)>,
-    names: BTreeSet<String>,
+    names: HashSet<Box<str>>,
     mappings: BTreeSet<PathBuf>,
 }
 
+/// All kept maps and snapshots are checked before the first expired one.
+/// Exclude protected files on the way in rather than indexing them twice.
+#[derive(Clone, Copy)]
+enum Track<'a> {
+    Validate,
+    Keep,
+    Expire(&'a HashSet<Box<str>>),
+}
+
+impl Track<'_> {
+    fn insert(self, names: &mut HashSet<Box<str>>, name: impl AsRef<str> + Into<Box<str>>) {
+        match self {
+            Self::Validate => return,
+            Self::Expire(keep) if keep.contains(name.as_ref()) => return,
+            _ => {}
+        }
+        names.insert(name.into());
+    }
+}
+
 impl Reach {
-    fn scope(&mut self, local: &Local, scope: &str, track: bool) -> Result<()> {
+    fn scope(&mut self, local: &Local, scope: &str, track: Track<'_>) -> Result<()> {
         let mut roots = BTreeSet::new();
         for level in LEVELS {
             let directory = local.directory().join("covalence").join(level).join(scope);
@@ -186,34 +206,36 @@ impl Reach {
             // Always validate every key and link. A failed walk aborts the
             // sweep before any of the partial reachability data is used.
             let map = LexiconTree::open(local.nodes(), root);
-            if track {
-                pool::scan(
-                    &map,
+            if matches!(track, Track::Validate) {
+                pool::scan(&map, |_| {}, |_, _| {})?;
+            } else {
+                // The reachability index outlives the walk, but we never
+                // revisit its leaves. Don't retain them alongside it.
+                pool::scan_rows(
+                    map.scan(),
                     |input| {
                         self.inputs.insert((package.clone(), input));
                     },
-                    |name, _| {
-                        self.names.insert(name.to_owned());
-                    },
+                    |name, _| track.insert(&mut self.names, name),
                 )?;
-            } else {
-                pool::scan(&map, |_| {}, |_, _| {})?;
             }
         }
         Ok(())
     }
 
-    fn snapshot(&mut self, snapshot: &Snapshot, track: bool) -> Result<()> {
+    fn snapshot(&mut self, snapshot: &Snapshot, track: Track<'_>) -> Result<()> {
         if !snapshot.mapping.is_file() {
             return Ok(());
         }
-        if !track {
+        if matches!(track, Track::Validate) {
             mapping::inputs(&snapshot.mapping)?;
             return Ok(());
         }
         for (input, names) in mapping::artifacts(&snapshot.mapping)? {
             self.inputs.insert((snapshot.package.clone(), input));
-            self.names.extend(names);
+            for name in names {
+                track.insert(&mut self.names, name);
+            }
         }
         self.mappings.insert(snapshot.mapping.clone());
         Ok(())
@@ -327,7 +349,7 @@ fn record_names(bytes: &[u8], path: &Path) -> Result<Vec<String>> {
 
 /// Protect artifacts named by any remaining record, including local builds.
 /// Even with no candidates, check every record before finishing the sweep.
-fn exclude_live(outputs: &Path, candidates: &mut BTreeSet<String>) -> Result<()> {
+fn exclude_live(outputs: &Path, candidates: &mut HashSet<Box<str>>) -> Result<()> {
     // Two readers overlap small file opens without multiplying contention
     // in the same directory. Keep small packages on the calling thread.
     const PARALLEL_RECORDS: usize = 1024;
@@ -349,7 +371,7 @@ fn exclude_live(outputs: &Path, candidates: &mut BTreeSet<String>) -> Result<()>
             }
             let mut candidates = candidates.lock().unwrap();
             for name in names {
-                candidates.remove(&name);
+                candidates.remove(name.as_str());
             }
         }
         Ok(())
@@ -461,20 +483,25 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
 
     // Low disk can trigger a sweep even when nothing has aged out. In
     // that case check the kept maps but don't index their contents.
-    let evicting = !deleted.is_empty() || !dead_snapshots.is_empty();
+    let track = if deleted.is_empty() && dead_snapshots.is_empty() {
+        Track::Validate
+    } else {
+        Track::Keep
+    };
     let mut keep = Reach::default();
     for scope in kept.keys() {
-        keep.scope(&local, scope, evicting)?;
+        keep.scope(&local, scope, track)?;
     }
     for snapshot in &kept_snapshots {
-        keep.snapshot(snapshot, evicting)?;
+        keep.snapshot(snapshot, track)?;
     }
     let mut lose = Reach::default();
+    let expire = Track::Expire(&keep.names);
     for scope in deleted.keys() {
-        lose.scope(&local, scope, true)?;
+        lose.scope(&local, scope, expire)?;
     }
     for snapshot in &dead_snapshots {
-        lose.snapshot(snapshot, true)?;
+        lose.snapshot(snapshot, expire)?;
     }
 
     // Records first, so an artifact goes only when no record names it.
@@ -493,16 +520,23 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
                 });
             }
         };
-        candidates.extend(record_names(&bytes, &path)?);
+        for name in record_names(&bytes, &path)? {
+            expire.insert(&mut candidates, name);
+        }
         if remove(&path)?.is_some() {
             records += 1;
         }
     }
+    drop((keep.inputs, keep.names, lose.inputs));
     exclude_live(&outputs, &mut candidates)?;
     let artifacts_directory = directory.join("artifacts");
     let (mut artifacts, mut bytes) = (0, 0);
-    for name in candidates.difference(&keep.names) {
-        if let Some(size) = remove(&artifacts_directory.join(name))? {
+    // Only deletions need ordering: preserve the first I/O error and the
+    // exact set of files already removed if one of the unlinks fails.
+    let mut names = Vec::from_iter(candidates);
+    names.sort_unstable();
+    for name in names {
+        if let Some(size) = remove(&artifacts_directory.join(name.as_ref()))? {
             artifacts += 1;
             bytes += size;
         }
@@ -777,6 +811,79 @@ mod tests {
     }
 
     #[test]
+    fn protection_uses_full_filenames_across_maps_snapshots_and_deleted_records() {
+        let cache = Cache::new();
+        let bare = "0000000000000001";
+        let mapped = "0000000000000001.olean.private";
+        let snapshot = "0000000000000002.custom-A_b";
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[("000000000000000a", &[mapped])]);
+        cache.snapshot("dep", NEW_TOOLCHAIN, 1, "000000000000000b", snapshot);
+        // Neither kept reference has an output record to rescue its file.
+        fs::remove_dir_all(cache.path.join("outputs")).unwrap();
+        cache.scope(OLD, OLD_TOOLCHAIN, 30, &[("000000000000000c", &[bare])]);
+        cache.snapshot("dep", OLD_TOOLCHAIN, 30, "000000000000000d", mapped);
+        // A deleted record can add a name absent from the expired map.
+        cache.record("pkg", "000000000000000c", &[snapshot]);
+
+        let report = sweep(&cache.path, cutoff()).unwrap().unwrap();
+        assert_eq!((report.records, report.artifacts, report.bytes), (2, 1, 16));
+        assert!(!cache.path.join("artifacts").join(bare).exists());
+        for name in [mapped, snapshot] {
+            assert_eq!(
+                fs::read(cache.path.join("artifacts").join(name)).unwrap(),
+                name.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_late_link_aborts_eviction_before_removing_records() {
+        let cache = Cache::new();
+        let shared = "0000000000000001.ir";
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[("000000000000000a", &[shared])]);
+        cache.scope(
+            OLD,
+            OLD_TOOLCHAIN,
+            30,
+            &[
+                ("000000000000000b", &["0000000000000002.ir"]),
+                ("000000000000000c", &[shared, "invalid"]),
+            ],
+        );
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert_eq!(error.to_string(), "malformed revision map entry");
+        assert!(cache.has("outputs/pkg/000000000000000b.json"));
+        assert!(cache.has("artifacts/0000000000000002.ir"));
+        assert!(cache.has(&format!("covalence/scopes/{OLD}")));
+    }
+
+    #[test]
+    fn artifact_unlinks_stop_at_the_first_error_in_filename_order() {
+        let cache = Cache::new();
+        let first = "0000000000000001.ir";
+        let bad = "0000000000000002.ir";
+        let last = "0000000000000003.ir";
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        cache.scope(
+            OLD,
+            OLD_TOOLCHAIN,
+            30,
+            &[("000000000000000a", &[last, bad, first])],
+        );
+        let files = cache.path.join("artifacts");
+        fs::remove_file(files.join(bad)).unwrap();
+        fs::create_dir(files.join(bad)).unwrap();
+
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert!(
+            matches!(error, Error::Io { operation, .. } if operation == format!("delete {}", files.join(bad).display()))
+        );
+        assert!(!files.join(first).exists());
+        assert!(files.join(last).is_file());
+        assert!(cache.has(&format!("covalence/scopes/{OLD}")));
+    }
+
+    #[test]
     fn no_eviction_still_checks_map_links_and_snapshot_descriptors() {
         let cache = Cache::new();
         cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
@@ -832,7 +939,9 @@ mod tests {
             )
             .unwrap();
         }
-        let mut candidates = (0..1024).map(|i| format!("{i:016x}.ir")).collect();
+        let mut candidates = (0..1024)
+            .map(|i| format!("{i:016x}.ir").into_boxed_str())
+            .collect();
         exclude_live(&outputs, &mut candidates).unwrap();
         assert!(candidates.is_empty());
 
