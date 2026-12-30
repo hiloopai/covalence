@@ -54,6 +54,9 @@ const SMALL_FILE_STREAMS: usize = 4;
 /// Only share readers for long runs of small artifact opens on disk.
 const SMALL_ARTIFACT: u64 = 8 * 1024;
 const MIN_SMALL_FILES: usize = 256;
+/// Bound how many additional rows seed planning can keep in worker indexes.
+const PLAN_BATCH: usize = 256;
+const PLAN_BATCHES: usize = 16;
 /// At least this many files in one range means at most 4 KiB of compressed
 /// data per file on average, and thousands of creates per unpacker.
 const DENSE_CHUNK_FILES: usize = 2048;
@@ -228,15 +231,78 @@ impl<'a> Contents<'a> {
         package: &str,
         rows: impl ExactSizeIterator<Item = (String, Option<String>)>,
     ) -> Result<bool> {
+        // Concurrent opens in one disk directory contend. Split large scans
+        // only when both the records and their artifacts are on tmpfs.
         let prefix = format!("outputs/{package}");
-        let outputs = Directory::new(self.cache.join(&prefix), rows.len());
+        let workers = if rows.len() >= 2 * PLAN_BATCH
+            && storage::on_tmpfs(&self.cache.join(&prefix))
+            && storage::on_tmpfs(&self.cache.join("artifacts"))
+        {
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+        } else {
+            1
+        };
+        self.add_package_with(&prefix, rows, workers)
+    }
+
+    fn add_package_with(
+        &mut self,
+        prefix: &str,
+        mut rows: impl ExactSizeIterator<Item = (String, Option<String>)>,
+        workers: usize,
+    ) -> Result<bool> {
+        let outputs = Directory::new(self.cache.join(prefix), rows.len());
         let artifacts = Directory::new(self.cache.join("artifacts"), rows.len());
+        let mut complete = true;
+        if workers <= 1 {
+            complete = self.add_rows(prefix, &outputs, &artifacts, rows, &BTreeSet::new())?;
+        } else {
+            // Each mapping supplies unique inputs. Earlier packages and
+            // snapshots still win; merge in input order for shared artifacts
+            // and diagnostics. Bound the extra indexes to one window.
+            while rows.len() != 0 {
+                let count = rows.len().div_ceil(PLAN_BATCH).min(PLAN_BATCHES);
+                let batches: Vec<_> = (0..count)
+                    .map(|_| rows.by_ref().take(PLAN_BATCH).collect::<Vec<_>>())
+                    .collect();
+                let plans = storage::parallel_owned(workers, batches, |_, batch| {
+                    let mut part = Self::new(self.cache);
+                    let found = part.add_rows(prefix, &outputs, &artifacts, batch, &self.outputs);
+                    // Return read errors as data, not the fastest worker's error.
+                    Ok((part, found))
+                })?;
+                for (part, found) in plans {
+                    complete &= found?;
+                    self.outputs.extend(part.outputs);
+                    self.artifacts.extend(part.artifacts);
+                    self.members.extend(part.members);
+                    self.archived.extend(part.archived);
+                    self.replaced += part.replaced;
+                }
+            }
+        }
+        if !outputs.current() || !artifacts.current() {
+            return Err(invalid("cache directory changed during seed planning"));
+        }
+        Ok(complete)
+    }
+
+    fn add_rows(
+        &mut self,
+        prefix: &str,
+        outputs: &Directory,
+        artifacts: &Directory,
+        rows: impl IntoIterator<Item = (String, Option<String>)>,
+        prior: &BTreeSet<String>,
+    ) -> Result<bool> {
         let mut bytes = Vec::with_capacity(4096);
         let mut complete = true;
         for (input, recorded) in rows {
             let file = format!("{input}.json");
             let name = format!("{prefix}/{file}");
-            if self.outputs.contains(&name) {
+            if prior.contains(&name) || self.outputs.contains(&name) {
                 continue;
             }
             match outputs.read(&file, &mut bytes) {
@@ -256,10 +322,7 @@ impl<'a> Contents<'a> {
             if bytes.capacity() > BLOCK_BYTES {
                 bytes = Vec::with_capacity(4096);
             }
-            complete &= self.add_output(name, output, recorded.as_deref(), &artifacts)?;
-        }
-        if !outputs.current() || !artifacts.current() {
-            return Err(invalid("cache directory changed during seed planning"));
+            complete &= self.add_output(name, output, recorded.as_deref(), artifacts)?;
         }
         Ok(complete)
     }
@@ -1254,18 +1317,79 @@ mod tests {
     }
 
     #[test]
+    fn batched_planning_preserves_errors_coverage_and_recorded_outputs() {
+        let (dir, _, _) = publisher();
+        let cache = dir.path().join("cache");
+        let end = PLAN_BATCH * PLAN_BATCHES;
+        let output = |i: usize| format!("outputs/q/{i:016x}.json");
+        let rows = || (0..end + 1).map(|i| (format!("{i:016x}"), None));
+        fs::create_dir(cache.join("outputs/q")).unwrap();
+        let early = cache.join(output(PLAN_BATCH - 1));
+        let late = cache.join(output(PLAN_BATCH));
+        fs::write(&early, r#"{"data":"../bad"}"#).unwrap();
+        fs::write(&late, "{").unwrap();
+        for workers in [1, 4] {
+            // Missing inputs don't hide errors, and the earlier batch wins.
+            let error = Contents::new(&cache)
+                .add_package_with("outputs/q", rows(), workers)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "invalid artifact filename");
+        }
+        for workers in [1, 4] {
+            for i in [0, PLAN_BATCH, end] {
+                fs::write(cache.join(output(i)), r#"{"data":"e6f0e8e9581aa794.o"}"#).unwrap();
+            }
+            fs::write(&early, r#"{"data":"0000000000000003.ltar"}"#).unwrap();
+            let mut seed = Contents::new(&cache);
+            let recorded = rows().enumerate().map(|(i, (input, _))| {
+                let data = (i == end).then(|| r#"["e6f0e8e9581aa794.o"]"#.into());
+                (input, data)
+            });
+            assert!(
+                !seed
+                    .add_package_with("outputs/q", recorded, workers)
+                    .unwrap()
+            );
+            // Already selected records must not be reopened for a later snapshot.
+            fs::write(&late, "{").unwrap();
+            assert!(!seed.add_package_with("outputs/q", rows(), workers).unwrap());
+            assert_eq!(seed.outputs.len(), 4);
+            assert_eq!(seed.archived.len(), 1);
+            assert!(seed.archived.contains_key(&output(PLAN_BATCH - 1)));
+            assert_eq!(seed.artifacts.len(), 1);
+            assert_eq!(seed.artifacts["artifacts/e6f0e8e9581aa794.o"], 6);
+            assert_eq!(seed.replaced, 1);
+            assert_eq!(seed.members.len(), 3);
+            for (member, i) in seed.members.iter().zip([0, PLAN_BATCH, end]) {
+                assert_eq!(member.name.as_ref(), output(i));
+            }
+            assert_eq!(
+                seed.members[2].inline.as_deref().unwrap(),
+                br#"{"data":["e6f0e8e9581aa794.o"]}"#
+            );
+        }
+    }
+
+    #[test]
     fn detached_directories_cannot_supply_seed_members() {
-        for relative in ["outputs/p", "artifacts"] {
+        for (relative, workers) in [
+            ("outputs/p", 1),
+            ("artifacts", 1),
+            ("outputs/p", 4),
+            ("artifacts", 4),
+        ] {
             let (dir, _, _) = publisher();
             let cache = dir.path().join("cache");
-            let rows = (0..64).map(|i| {
+            let rows = (0..2 * PLAN_BATCH).map(|i| {
                 if i == 32 {
                     fs::rename(cache.join(relative), cache.join("old")).unwrap();
                     fs::create_dir(cache.join(relative)).unwrap();
                 }
                 (format!("{i:016x}"), None)
             });
-            let error = Contents::new(&cache).add_package("p", rows).unwrap_err();
+            let error = Contents::new(&cache)
+                .add_package_with("outputs/p", rows, workers)
+                .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "cache directory changed during seed planning"
