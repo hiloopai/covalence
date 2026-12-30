@@ -442,7 +442,7 @@ fn materialize<S: Borrow<str>>(
     let cid = artifact.id()?;
     let mut file = fs::File::open(&path);
     if matches!(&file, Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        let Some(staged) = staging.stage(name, artifact.cid.borrow(), None)? else {
+        let Some(staged) = staging.stage_snapshot(name, &cid, artifact.bytes)? else {
             return Ok(Placement::Missing);
         };
         if staged
@@ -1615,6 +1615,44 @@ mod tests {
             bucket_readers(&pending, &entries, &hints),
             prefetch::WORKERS
         );
+    }
+
+    #[test]
+    fn loose_snapshot_downloads_verify_empty_files_and_partial_hash_blocks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = pool::blobs(kv.clone(), "a/b").unwrap();
+        let staging =
+            outputs::Staging::plain(tmp.path().to_owned(), pool::blobs(kv, "a/b").unwrap());
+        let src = tmp.path().join("src");
+        for size in [0, 7, 16_384, 32_769, 131_075] {
+            let mut bytes = vec![0; size];
+            blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+            let name = format!("{:016x}.art", lake_hash::of(&bytes));
+            let cid = Sha256::of(&bytes);
+            fs::write(&src, &bytes).unwrap();
+            blobs.put_file(&cid, &src).unwrap();
+            let path = tmp.path().join(&name);
+            let mut artifact = Artifact {
+                cid: cid.to_string(),
+                bytes: u64::MAX,
+            };
+            let place = |a: &Artifact<String>| materialize(&staging, tmp.path(), &name, a);
+            assert!(place(&artifact).is_err());
+            assert!(!path.exists());
+            artifact.bytes = size as u64;
+            assert!(matches!(place(&artifact), Ok(Placement::Downloaded)));
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_file(src).unwrap();
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -788,7 +788,16 @@ struct ArtifactFile<'a> {
     file: Option<tempfile::NamedTempFile>,
 }
 
-impl ArtifactFile<'_> {
+impl<'a> ArtifactFile<'a> {
+    fn new(dir: &'a Path, pool: Option<&'a Buffers>) -> Self {
+        Self {
+            dir,
+            pool,
+            scratch: None,
+            file: None,
+        }
+    }
+
     fn create(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         // Only the creating descriptor can write. No stat/chmod pair.
         tempfile::Builder::new()
@@ -924,12 +933,7 @@ pub(crate) fn stage_download(
     reuse: bool,
     read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>>,
 ) -> Result<Option<tempfile::NamedTempFile>> {
-    let staging = ArtifactFile {
-        dir,
-        pool: if reuse { Some(&SCRATCH) } else { None },
-        scratch: None,
-        file: None,
-    };
+    let staging = ArtifactFile::new(dir, if reuse { Some(&SCRATCH) } else { None });
     let mut output = Download {
         staging,
         tail: if reuse {
@@ -953,6 +957,26 @@ pub(crate) fn stage_download(
     result
 }
 
+// Unlike demand reads, snapshots give us the decoded length up front.
+// Large artifacts can be hashed as the decoder writes to disk, without
+// having to rewind and read the entire spilled prefix back.
+struct SnapshotDownload<'a> {
+    staging: ArtifactFile<'a>,
+    hash: crate::lake_hash::Hasher,
+}
+
+impl Write for SnapshotDownload<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.staging.file()?.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.staging.flush()
+    }
+}
+
 /// Immutable state shared by the readers of one output. Only the request
 /// thread installs the staged files, in order.
 pub(crate) struct Staging {
@@ -970,6 +994,37 @@ impl Staging {
             blobs,
             archives: BTreeMap::new(),
         }
+    }
+
+    /// Stage a loose snapshot artifact, checking its CID, length and Lake name.
+    pub fn stage_snapshot(
+        &self,
+        name: &str,
+        cid: &Sha256,
+        len: u64,
+    ) -> Result<Option<tempfile::NamedTempFile>> {
+        let read = |output: &mut dyn Write| {
+            let actual = crate::demand::body(|| self.blobs.read_to(cid, output, None))?;
+            if actual.is_some_and(|n| n != len) {
+                return Err(invalid("wrong-length snapshot artifact"));
+            }
+            Ok(actual)
+        };
+        // Keep small artifacts in the worker's reusable tail. This returns
+        // decoder scratch to the shared pool before creating the file.
+        const TAIL_BYTES: usize = 16 * 1024;
+        if len < TAIL_BYTES as u64 {
+            return stage_download(&self.artifacts, name, TAIL_BYTES, true, read);
+        }
+        let mut output = SnapshotDownload {
+            staging: ArtifactFile::new(&self.artifacts, None),
+            hash: crate::lake_hash::Hasher::new(len),
+        };
+        if read(&mut output)?.is_none() {
+            return Ok(None);
+        }
+        crate::lake_hash::expect(name, output.hash.finish())?;
+        Ok(output.staging.file)
     }
 
     pub fn stage(
@@ -2247,9 +2302,14 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(stage.stage_snapshot(&name, &cid, 0).unwrap().is_none());
         // A successful zero-byte read also writes nothing to the buffer,
         // but it must try to stage the file and report the I/O error.
         stage.blobs.put_file(&cid, &path).unwrap();
+        assert!(matches!(
+            stage.stage_snapshot(&name, &cid, 0),
+            Err(Error::Io { .. })
+        ));
         assert!(matches!(
             stage.stage(&name, &cid.to_string(), None),
             Err(Error::Io { .. })
@@ -2310,12 +2370,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Concurrent eager installs can occupy all the process-wide slots.
         let pool = buffers();
-        let start = || ArtifactFile {
-            dir: dir.path(),
-            pool: Some(&pool),
-            scratch: None,
-            file: None,
-        };
+        let start = || ArtifactFile::new(dir.path(), Some(&pool));
         let bytes = vec![17; SCRATCH_BYTES + 13];
         let name = format!("{:016x}.olean", crate::lake_hash::of(&bytes));
         let len = bytes.len() as u64;
