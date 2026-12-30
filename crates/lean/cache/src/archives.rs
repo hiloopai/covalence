@@ -46,19 +46,30 @@ const FILE_WORKERS: usize = 128;
 const SAMPLE: usize = 2 * storage::ARCHIVE_WORKERS;
 
 fn file_workers(sample: &[(Duration, u64)]) -> usize {
-    let slow = sample
-        .iter()
-        .filter(|(elapsed, _)| *elapsed >= Duration::from_millis(8))
-        .count();
+    const MAX_MEAN: u64 = 256 * 1024;
+    let slow = |ms| {
+        let count = sample
+            .iter()
+            .filter(|(elapsed, _)| *elapsed >= Duration::from_millis(ms))
+            .count();
+        count * 10 >= SAMPLE * 9
+    };
     let bytes = sample
         .iter()
         .map(|(_, bytes)| *bytes)
         .fold(0u64, u64::saturating_add);
-    if slow * 10 >= SAMPLE * 9 && bytes <= SAMPLE as u64 * 256 * 1024 {
-        FILE_WORKERS
-    } else {
-        storage::ARCHIVE_WORKERS
+    if bytes > SAMPLE as u64 * MAX_MEAN || !slow(8) {
+        return storage::ARCHIVE_WORKERS;
     }
+    if !slow(32) {
+        return FILE_WORKERS;
+    }
+    // At high latency, spend the same estimated decoded bytes per wave
+    // on more small files. The sample isn't a bound on later file sizes:
+    // keep streaming, and never more than double the loose-file pool.
+    let mean = bytes.div_ceil(SAMPLE as u64).max(1);
+    let budget = FILE_WORKERS as u64 * MAX_MEAN;
+    (budget / mean).min(2 * FILE_WORKERS as u64) as usize
 }
 
 /// The archive an entry's output is, if it is only one: its name in Lake's
@@ -849,6 +860,31 @@ mod tests {
         sample[..SAMPLE / 10].fill((Duration::ZERO, 0));
         assert_eq!(file_workers(&sample), FILE_WORKERS);
         sample[SAMPLE / 10].0 = Duration::from_millis(1);
+        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+    }
+
+    #[test]
+    fn high_latency_width_respects_the_sampled_byte_budget() {
+        let delay = Duration::from_millis(32);
+        let mut sample = [(delay, 128 * 1024); SAMPLE];
+        assert_eq!(file_workers(&sample), 256);
+        sample[0].1 += 1;
+        assert_eq!(file_workers(&sample), 255);
+        for (bytes, width) in [
+            (0, 256),
+            (192 * 1024, 170),
+            (256 * 1024, 128),
+            (256 * 1024 + 1, storage::ARCHIVE_WORKERS),
+        ] {
+            sample.fill((delay, bytes));
+            assert_eq!(file_workers(&sample), width);
+        }
+        sample.fill((delay, 1));
+        sample[..SAMPLE / 10].fill((Duration::ZERO, 0));
+        assert_eq!(file_workers(&sample), 256);
+        sample[SAMPLE / 10].0 = Duration::from_millis(31);
+        assert_eq!(file_workers(&sample), FILE_WORKERS);
+        sample[SAMPLE / 10].0 = Duration::ZERO;
         assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
     }
 
