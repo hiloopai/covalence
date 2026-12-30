@@ -208,12 +208,76 @@ fn compact(line: &str) -> Option<(&str, &str, Names<'_>)> {
     Some((input, output, names))
 }
 
-/// Each row of a Lake mapping: its input hash, its output descriptor as JSON,
-/// and the file names of the artifacts the descriptor names.
-pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, (String, Vec<String>)>> {
-    read(mapping, |output, names| {
-        Ok((output.encode()?, names.into_owned()))
-    })
+/// A checked output descriptor with its first file per hash in hash order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    output: String,
+    files: Files,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Files {
+    // Compact descriptors already contain every file name verbatim. Keep
+    // byte ranges into the owned JSON, not seven more strings per module.
+    Inline { spans: [Range<u16>; 7], len: u8 },
+    Owned(Vec<String>),
+}
+
+impl Files {
+    fn inline(output: &Descriptor<'_>, names: &Names<'_>) -> Option<Self> {
+        let Descriptor::Compact(text) = output else {
+            return None;
+        };
+        // Only compact outputs retain the exact bytes we checked. Parsed
+        // names may be unescaped strings or generated from numbers.
+        let mut spans = std::array::from_fn(|_| 0..0);
+        if !names.tree.is_empty() || names.len > spans.len() || text.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        for (span, name) in spans.iter_mut().zip(&names.files[..names.len]) {
+            let range = text.substr_range(name)?;
+            *span = range.start as u16..range.end as u16;
+        }
+        Some(Self::Inline {
+            spans,
+            len: names.len as u8,
+        })
+    }
+}
+
+impl Row {
+    fn new(output: Descriptor<'_>, names: Names<'_>) -> Result<Self> {
+        let files =
+            Files::inline(&output, &names).unwrap_or_else(|| Files::Owned(names.into_owned()));
+        Ok(Self {
+            output: output.encode()?,
+            files,
+        })
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = &str> {
+        let (spans, owned): (&[Range<u16>], &[String]) = match &self.files {
+            Files::Inline { spans, len } => (&spans[..usize::from(*len)], &[]),
+            Files::Owned(files) => (&[], files),
+        };
+        spans
+            .iter()
+            .map(|r| &self.output[usize::from(r.start)..usize::from(r.end)])
+            .chain(owned.iter().map(String::as_str))
+    }
+
+    pub(crate) fn output(&self) -> &str {
+        &self.output
+    }
+
+    pub(crate) fn into_output(self) -> String {
+        self.output
+    }
+}
+
+/// The descriptor and artifact names of each input in a checked mapping.
+pub(crate) fn rows(mapping: &Path) -> Result<BTreeMap<String, Row>> {
+    read(mapping, Row::new)
 }
 
 /// Checked output descriptors by input hash, without retaining artifact lists.
@@ -412,7 +476,9 @@ mod tests {
                 assert!(hex(input, 16));
                 assert_eq!(input, key);
                 assert_eq!(output, value.to_string());
-                assert_eq!(files.into_owned(), names(&value).unwrap());
+                let row = Row::new(Descriptor::Compact(output), files).unwrap();
+                assert_eq!(row.output(), output);
+                assert_eq!(row.files().collect::<Vec<_>>(), names(&value).unwrap());
             }
         };
         for line in [module, single] {
@@ -441,6 +507,37 @@ mod tests {
     }
 
     #[test]
+    fn publication_rows_keep_checked_names_across_inline_and_owned_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapping");
+        let single = |len: usize| format!(r#""0000000000000001.{}""#, "x".repeat(len - 19));
+        let module = r#"{"c":"0000000000000007.c","i":"0000000000000001.ilean","m":true,"o":["ffffffffffffffff.olean","0000000000000002.olean.server","0000000000000003.olean.private"],"r":"0000000000000004.ir","rs":"0000000000000005.ir.sig"}"#;
+        let outputs = [
+            module.to_owned(),
+            module.replace("ffffffffffffffff", "0000000000000007"),
+            single(usize::from(u16::MAX)),
+            single(usize::from(u16::MAX) + 1),
+            r#""0000000000000001.\u0063""#.to_owned(),
+            r#"[0,"0000000000000000.alias",18446744073709551615]"#.to_owned(),
+            "null".to_owned(),
+        ];
+        let mut text = format!("\"{SCHEMA}\"\n");
+        for (i, data) in outputs.iter().enumerate().rev() {
+            text.push_str(&format!("[\"{i:016x}\",{data}]\n"));
+        }
+        fs::write(&path, text).unwrap();
+        let records = rows(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(records.len(), outputs.len());
+        for (i, row) in records.into_values().enumerate() {
+            let data: Value = json(outputs[i].as_bytes()).unwrap();
+            assert_eq!(matches!(row.files, Files::Inline { .. }), i < 3);
+            assert_eq!(row.files().collect::<Vec<_>>(), names(&data).unwrap());
+            assert_eq!(row.into_output(), data.to_string());
+        }
+    }
+
+    #[test]
     fn buffered_mapping_round_trip_keeps_fallback_semantics_and_the_last_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("map");
@@ -455,7 +552,7 @@ mod tests {
         fs::write(&path, format!("\"{SCHEMA}\"\r\n{}", lines.join("\r\n"))).unwrap();
         let parsed = rows(&path).unwrap();
         assert_eq!(
-            parsed["0000000000000003"].1,
+            parsed["0000000000000003"].files().collect::<Vec<_>>(),
             ["0000000000000001.art", "0000000000000002.c"]
         );
         let mut expected = format!("\"{SCHEMA}\"\n");
@@ -516,17 +613,13 @@ mod tests {
         check_artifacts(&mapping, dir.path()).unwrap();
         let rows = rows(&mapping).unwrap();
         assert_eq!(
-            rows["0000000000000000"].1,
+            rows["0000000000000000"].files().collect::<Vec<_>>(),
             ["0000000000000001.art", "0000000000000002.ltar"]
         );
         fs::remove_file(dir.path().join("0000000000000002.ltar")).unwrap();
         assert!(check_artifacts(&mapping, dir.path()).is_err());
         let copy = dir.path().join("copy");
-        write(
-            &copy,
-            rows.iter().map(|(input, (output, _))| (input, output)),
-        )
-        .unwrap();
+        write(&copy, rows.iter().map(|(input, row)| (input, &row.output))).unwrap();
         assert_eq!(super::rows(&copy).unwrap(), rows);
     }
 

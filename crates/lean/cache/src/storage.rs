@@ -467,7 +467,7 @@ fn hash_files<'a>(
 /// rows whose artifacts are present.
 struct Mapping<'a> {
     directory: &'a Path,
-    rows: BTreeMap<String, (String, Vec<String>)>,
+    rows: BTreeMap<String, mapping::Row>,
     /// Keep the handle until the parent scan has also finished.
     checked: Option<crate::local::Directory>,
 }
@@ -486,8 +486,8 @@ impl<'a> Mapping<'a> {
         let rows = mapping::rows(path)?;
         let folder = crate::local::Directory::new(directory.to_owned(), rows.len());
         let workers = mapping::check_workers(directory, rows.len());
-        mapping::check_rows(rows.values(), workers, |(_, names)| {
-            for name in names {
+        mapping::check_rows(rows.values(), workers, |row| {
+            for name in row.files() {
                 if !folder.is_file(name) {
                     let path = directory.join(name);
                     return Err(invalid(format!("artifact {} is missing", path.display())));
@@ -519,9 +519,8 @@ impl<'a> Mapping<'a> {
         let files = self
             .rows
             .values()
-            .flat_map(|(_, names)| names)
+            .flat_map(mapping::Row::files)
             .filter(|name| links.get(name).is_none())
-            .map(String::as_str)
             .collect();
         for (name, cid) in hash_files(self.directory, files)? {
             links.insert(name, cid);
@@ -540,7 +539,7 @@ impl<'a> Mapping<'a> {
     // Git pins can borrow both names and CIDs from the retained parent.
     fn resolved<K, V>(self, known: &HashMap<K, V>) -> Result<impl Iterator<Item = (String, Entry)>>
     where
-        K: Borrow<String> + Eq + Hash,
+        K: Borrow<str> + Eq + Hash,
         V: Borrow<Sha256>,
     {
         self.check_directory()?;
@@ -550,41 +549,56 @@ impl<'a> Mapping<'a> {
         } = self;
         // Only a partial mapping still needs presence checks. Check even
         // the files of incomplete rows: other rows may name them too.
-        let mut present: HashSet<&String> = HashSet::new();
+        let mut present = HashSet::new();
         let mut files = Vec::new();
-        for (_, names) in rows.values() {
-            for name in names {
+        for row in rows.values() {
+            for name in row.files() {
                 if !complete && !directory.join(name).is_file() {
                     continue;
                 }
                 if let Some((key, _)) = known.get_key_value(name) {
                     if !complete {
-                        present.insert(key.borrow());
+                        present.insert(key);
                     }
                 } else {
-                    files.push(name.as_str());
+                    files.push(name);
                 }
             }
         }
         let hashes: HashMap<_, _> = hash_files(directory, files)?
             .map(|(name, cid)| (name.to_owned(), cid))
             .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(move |(input, (output, names))| {
-                let artifacts = names
-                    .into_iter()
-                    .map(|name| {
-                        let cid = known
-                            .get(&name)
-                            .map(Borrow::borrow)
-                            .filter(|_| complete || present.contains(&name))
-                            .or_else(|| hashes.get(&name))?;
-                        Some((name, *cid))
-                    })
-                    .collect::<Option<BTreeMap<_, _>>>()?;
-                Some((input, Entry { output, artifacts }))
-            }))
+        Ok(rows.into_iter().filter_map(move |(input, row)| {
+            let artifacts = row
+                .files()
+                .map(|name| {
+                    let cid = known
+                        .get_key_value(name)
+                        .filter(|(key, _)| complete || present.contains(*key))
+                        .map(|(_, cid)| cid.borrow())
+                        .or_else(|| hashes.get(name))?;
+                    Some((name.to_owned(), *cid))
+                })
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            Some((
+                input,
+                Entry {
+                    output: row.into_output(),
+                    artifacts,
+                },
+            ))
+        }))
+    }
+}
+
+// Allow lookups by a descriptor slice while retaining only a thin pointer
+// per parent link, including for pins with very few recorded inputs.
+#[derive(PartialEq, Eq, Hash)]
+struct ParentName<'a>(&'a String);
+
+impl Borrow<str> for ParentName<'_> {
+    fn borrow(&self) -> &str {
+        self.0
     }
 }
 
@@ -596,7 +610,11 @@ fn pinned_entries(
     recording: &Path,
     directory: &Path,
 ) -> Result<BTreeMap<String, Entry>> {
-    let known: HashMap<_, _> = parent.values().flat_map(|e| &e.artifacts).collect();
+    let known: HashMap<_, _> = parent
+        .values()
+        .flat_map(|e| &e.artifacts)
+        .map(|(name, cid)| (ParentName(name), cid))
+        .collect();
     let mut changes = BTreeMap::new();
     let mut apply = |mapping: Mapping<'_>| -> Result<()> {
         for (input, entry) in mapping.resolved(&known)? {
@@ -627,7 +645,7 @@ fn pinned_entries(
 // up the checked CIDs as Prolly pulls each row, not in a second full map.
 #[derive(Debug)]
 struct RepositoryEntries {
-    rows: BTreeMap<String, (String, Vec<String>)>,
+    rows: BTreeMap<String, mapping::Row>,
     links: RepositoryLinks,
 }
 

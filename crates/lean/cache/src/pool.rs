@@ -111,13 +111,15 @@ impl Entry {
     fn to_value(&self) -> Value {
         Self::value(
             &self.output,
-            self.artifacts.iter().map(|(name, &cid)| (name, cid)),
+            self.artifacts
+                .iter()
+                .map(|(name, &cid)| (name.as_str(), cid)),
         )
     }
 
-    fn value<'a>(output: &str, links: impl Iterator<Item = (&'a String, Sha256)>) -> Value {
+    fn value<'a>(output: &str, links: impl Iterator<Item = (&'a str, Sha256)>) -> Value {
         let artifacts = links
-            .map(|(name, cid)| (name.clone(), Value::Link(cid.into())))
+            .map(|(name, cid)| (name.to_owned(), Value::Link(cid.into())))
             .collect();
         Value::Map(BTreeMap::from([
             ("output".into(), Value::String(output.to_owned())),
@@ -172,11 +174,11 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
 /// Build directly from checked recording rows and their resolved links.
 pub(crate) fn build_recording(
     cas: Arc<dyn Cas>,
-    rows: &BTreeMap<String, (String, Vec<String>)>,
+    rows: &BTreeMap<String, mapping::Row>,
     cid: impl Fn(&str) -> Sha256,
 ) -> Result<LexiconTree> {
-    build_with(cas, rows, |(output, names)| {
-        Entry::value(output, names.iter().map(|name| (name, cid(name))))
+    build_with(cas, rows, |row| {
+        Entry::value(row.output(), row.files().map(|name| (name, cid(name))))
     })
 }
 

@@ -974,8 +974,9 @@ mod tests {
             Index::record(&build, &mapping).unwrap().modules
         );
         let rows = mapping::rows(&mapping).unwrap();
-        let output =
-            |input: &str| -> serde_json::Value { serde_json::from_str(&rows[input].0).unwrap() };
+        let output = |input: &str| -> serde_json::Value {
+            serde_json::from_str(rows[input].output()).unwrap()
+        };
         assert_eq!(output("00000000000000aa"), traced);
         // An archive that holds what its trace names stays.
         assert_eq!(output("00000000000000bb"), serde_json::json!(archive));
@@ -1269,13 +1270,9 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(!rows.contains_key("000000000000000a"));
         assert_eq!(index.modules["M.A:c.o.export"], "000000000000000c");
-        assert_eq!(
-            rows["000000000000000c"],
-            (
-                "\"00000000000000c1.o\"".to_owned(),
-                vec!["00000000000000c1.o".to_owned()]
-            )
-        );
+        let row = &rows["000000000000000c"];
+        assert_eq!(row.output(), r#""00000000000000c1.o""#);
+        assert_eq!(row.files().collect::<Vec<_>>(), ["00000000000000c1.o"]);
         let again = record_outputs(&mapping, &build, &artifacts).unwrap();
         assert_eq!(again.modules, index.modules);
         assert!(
