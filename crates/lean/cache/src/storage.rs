@@ -995,6 +995,40 @@ fn narrow_entries<'a>(
     Ok((rows?.repository(known)?, summary))
 }
 
+// A typical seven-file recording uses about 240 bytes per input. Scale
+// the serial check with the parent, up to a 1 MiB recording. File size
+// is only a hint, not a validation limit.
+fn repository_plan<'a>(
+    path: &Path,
+    directory: &Path,
+    parent: Option<&'a LexiconTree>,
+) -> Result<(RepositoryEntries, Option<NarrowParent<'a>>)> {
+    const MAX_ROWS: u64 = 4096;
+    const BYTES_PER_ROW: u64 = 256;
+    if let Some(parent) = parent
+        && let Ok(meta) = path.metadata()
+        && meta.len() <= MAX_ROWS * BYTES_PER_ROW
+    {
+        let parent_rows = pool::output_count(parent)?;
+        let budget = (parent_rows / 8).min(MAX_ROWS);
+        if parent_rows >= 4096 && meta.len() <= budget * BYTES_PER_ROW {
+            let (entries, scanned) = narrow_entries(path, directory, parent)?;
+            // Compact descriptors can fit more inputs or links than the
+            // size suggests. Use the ordinary diff above one eighth of the
+            // parent or beyond 32K links × at most 512 range filters.
+            let sparse = entries.rows.len() as u64 <= budget
+                && entries
+                    .rows
+                    .values()
+                    .flat_map(mapping::Row::files)
+                    .nth(32 * 1024)
+                    .is_none();
+            return Ok((entries, sparse.then_some(scanned)));
+        }
+    }
+    Ok((repository_entries(path, directory, parent)?, None))
+}
+
 #[derive(Serialize)]
 #[serde(crate = "covalence_lib_serde::serde")]
 struct Publication {
@@ -1269,18 +1303,6 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
         None => None,
     };
     let path = project.mapping(&package.name);
-    // A targeted repository build can replace thousands of rows with a
-    // short recording. Use its size only as a hint; read and check it all.
-    // Git pins merge with their parent rather than replacing it.
-    let narrow = if let Some(parent) = &parent_map
-        && matches!(package.source, Source::Repository)
-        && path.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024)
-        && pool::output_count(parent)? >= 4096
-    {
-        Some(parent)
-    } else {
-        None
-    };
     // Only the published parent supplies known CIDs. A repository replaces
     // its rows, while publishers of a Git pin contribute to the same map.
     // Publish the module index before the revision pointer. A reader that
@@ -1289,16 +1311,8 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
     let mut summary = None;
     let (map, entry_count) = match &package.source {
         Source::Repository => {
-            let entries = match narrow {
-                Some(parent) => {
-                    let (entries, scanned) = narrow_entries(&path, artifacts, parent)?;
-                    if entries.rows.len() <= 512 {
-                        summary = Some(scanned);
-                    }
-                    entries
-                }
-                None => repository_entries(&path, artifacts, parent_map.as_ref())?,
-            };
+            let (entries, scanned) = repository_plan(&path, artifacts, parent_map.as_ref())?;
+            summary = scanned;
             if entries.rows.is_empty() {
                 return Ok(None);
             }
@@ -2158,6 +2172,56 @@ mod tests {
             let plan = summary.upload(&target).unwrap();
             assert_eq!(plan.changed, expected.changed);
             assert_eq!(plan.artifacts, expected.artifacts);
+        }
+    }
+
+    #[test]
+    fn repository_plans_check_the_actual_target_before_reusing_a_large_parent_scan() {
+        use covalence_cas_memory::MemoryCas;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.jsonl");
+        let name = "0000000000000001.art";
+        fs::write(dir.path().join(name), "known").unwrap();
+        let cas = MemoryCas::default().into_dyn();
+        let old = (0_u64..8192)
+            .map(|i| {
+                (
+                    format!("{i:016x}"),
+                    Entry {
+                        output: "1".into(),
+                        artifacts: BTreeMap::from([(
+                            name.to_owned(),
+                            Sha256::of(&i.to_le_bytes()),
+                        )]),
+                    },
+                )
+            })
+            .collect();
+        let parent = pool::build(cas.clone(), &old).unwrap();
+        // Numeric descriptors use the last binding, in the final input.
+        // A recording above 64 KiB can still replace most of this parent.
+        for count in [1024, 1025] {
+            let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+            for i in 8192 - count..8192 {
+                text.push_str(&format!("[\"{i:016x}\",{:>48}]\n", 1));
+            }
+            assert!(text.len() > 64 * 1024);
+            fs::write(&path, text).unwrap();
+            let (entries, summary) = repository_plan(&path, dir.path(), Some(&parent)).unwrap();
+            assert_eq!(summary.is_some(), count == 1024);
+            let target = entries.build(cas.clone()).unwrap();
+            let expected = pool::upload_plan(Some(&parent), &target).unwrap();
+            assert_eq!(expected.changed, count - 1);
+            assert_eq!(
+                expected.artifacts,
+                vec![(name.to_owned(), Sha256::of(&8191_u64.to_le_bytes()))]
+            );
+            if let Some(summary) = summary {
+                let plan = summary.upload(&target).unwrap();
+                assert_eq!(plan.changed, expected.changed);
+                assert_eq!(plan.artifacts, expected.artifacts);
+            }
         }
     }
 
