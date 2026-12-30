@@ -389,23 +389,23 @@ pub struct Transfer {
 // Visit changed rows in input order. Finish the walk before selecting
 // artifacts: a later removal may supply an earlier addition's CID, or a
 // later node may fail checks.
-fn visit_diff<T>(
-    from: &LexiconTree,
-    to: &LexiconTree,
-    decode: fn(Value) -> Result<T>,
-    mut visit: impl FnMut(String, T),
+fn visit_diff(
+    diff: std::result::Result<covalence_cas_prolly::Diff, covalence_cas_prolly::Error>,
+    mut visit: impl FnMut(String, Value) -> Result<()>,
 ) -> Result<HashSet<Sha256>> {
     let mut replaced = HashSet::new();
-    let diff = from
-        .diff_iter(to)
-        .map_err(map_error("diff revision maps"))?;
+    let diff = diff.map_err(map_error("diff revision maps"))?;
     for change in diff {
         let change = change.map_err(map_error("diff revision maps"))?;
         if let Some(old) = change.old {
-            replaced.extend(Entry::from_value(old)?.artifacts.into_values());
+            let (_, links) = Entry::decode(old)?;
+            for link in links {
+                let (_, cid) = link?;
+                replaced.insert(cid);
+            }
         }
         if let Some(new) = change.new {
-            visit(input(&change.key)?, decode(new)?);
+            visit(input(&change.key)?, new)?;
         }
     }
     Ok(replaced)
@@ -424,8 +424,9 @@ impl<T> Changes<T> {
     ) -> Result<Self> {
         let mut changed = BTreeMap::new();
         let replaced = if let Some(from) = from {
-            visit_diff(from, to, decode, |key, entry| {
-                changed.insert(key, entry);
+            visit_diff(from.diff_iter(to), |key, value| {
+                changed.insert(key, decode(value)?);
+                Ok(())
             })?
         } else {
             // With no base, the transfer itself keeps the entire target.
@@ -606,22 +607,23 @@ pub(crate) struct UploadPlan {
 /// Count changed rows and move their links straight into the probe queue.
 pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<UploadPlan> {
     let mut plan = UploadPlan::default();
+    let mut queue = |_, value| -> Result<()> {
+        let (_, links) = Entry::decode(value)?;
+        plan.changed += 1;
+        for link in links {
+            plan.artifacts.push(link?);
+        }
+        Ok(())
+    };
     if let Some(from) = from {
-        let replaced = visit_diff(from, to, Entry::from_value, |_, entry| {
-            plan.changed += 1;
-            plan.artifacts.extend(entry.artifacts);
-        })?;
+        // Publication consumes the diff once. Unlike a lazy install it
+        // won't revisit the target leaves to build a session index.
+        let replaced = visit_diff(from.scan_diff(to), queue)?;
         plan.artifacts.retain(|(_, cid)| !replaced.contains(cid));
     } else {
-        // The checked links can go straight into the queue without building
-        // another name-keyed tree for each output.
         for row in read_rows(to.scan())? {
-            let (_, value) = row?;
-            let (_, links) = Entry::decode(value)?;
-            plan.changed += 1;
-            for link in links {
-                plan.artifacts.push(link?);
-            }
+            let (key, value) = row?;
+            queue(key, value)?;
         }
     }
     let artifacts = &mut plan.artifacts;

@@ -276,9 +276,11 @@ proptest! {
         ];
         for (old_model, old) in &maps {
             for (new_model, new) in &maps {
+                let scanned = old.scan_diff(new).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
                 let mut diff = old.diff_iter(new).unwrap();
                 let got: Vec<Change> = diff.by_ref().map(Result::unwrap).collect();
                 prop_assert!(diff.next().is_none());
+                prop_assert_eq!(&got, &scanned);
                 prop_assert_eq!(&got, &old.diff(new).unwrap());
                 prop_assert_eq!(got, changes(old_model, new_model));
             }
@@ -1189,13 +1191,57 @@ fn scanning_moves_fresh_leaves_without_disturbing_cached_ones() {
 }
 
 #[test]
+fn diff_scans_reuse_cached_leaves_but_do_not_keep_new_ones() {
+    let cas = Arc::new(Counting::default());
+    let [a, b, c, d] = abcd();
+    let ab = leaf(&cas.cas, &[&a, &b]);
+    let cd = leaf(&cas.cas, &[&c, &d]);
+    let root = branch(&cas.cas, &[(&a, 2, ab), (&c, 2, cd)]);
+    let old = Map::open(cas.clone(), root);
+    let new = Map::open(cas.clone(), leaf(&cas.cas, &["z"]));
+    let expected = Map::open(cas.clone(), root).diff(&new).unwrap();
+    // A live reader holds the first leaf. The second and the opposite
+    // root leaf should be read afresh in each one-pass diff.
+    let reader = old.range(..).unwrap();
+    let new = Map::open(cas.clone(), new.root());
+    cas.take();
+    for _ in 0..2 {
+        let got = old
+            .scan_diff(&new)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(cas.take(), (2, 0));
+    }
+    assert_eq!(
+        reader.map(|row| row.unwrap().0).collect::<Vec<_>>(),
+        [a, b, c, d]
+    );
+    assert_eq!(cas.take(), (1, 0));
+    assert_eq!(old.diff(&new).unwrap(), expected);
+    assert_eq!(cas.take(), (1, 0));
+    assert!(
+        old.scan_diff(&new)
+            .unwrap()
+            .map(Result::unwrap)
+            .eq(expected)
+    );
+    assert_eq!(cas.take(), (0, 0));
+}
+
+#[test]
 fn a_scan_checks_read_through_access_even_on_a_cached_leaf() {
     let cas = Arc::new(Counting::default());
     let root = leaf(&cas.cas, &["a"]);
     let tree = Map::open_read_through(cas.clone(), root);
     assert_eq!(tree.get(b"a").unwrap(), Some(Value::Null));
+    let other = Map::open(cas.clone(), leaf(&cas.cas, &["b"]));
+    assert_eq!(other.get(b"b").unwrap(), Some(Value::Null));
     cas.fail_reads.store(true, Relaxed);
     assert!(matches!(tree.scan(), Err(Error::Cas { .. })));
+    assert!(matches!(tree.scan_diff(&other), Err(Error::Cas { .. })));
+    assert!(matches!(other.scan_diff(&tree), Err(Error::Cas { .. })));
 }
 
 #[test]
@@ -1450,6 +1496,12 @@ fn failing_diff(old: &Map, new: &Map) -> (Vec<Change>, String) {
     assert!(diff.next().is_none());
     assert!(diff.next().is_none());
     assert_eq!(format!("{:?}", old.diff(new).unwrap_err()), error);
+    let mut scan = old.scan_diff(new).unwrap();
+    for change in &changes {
+        assert_eq!(&scan.next().unwrap().unwrap(), change);
+    }
+    assert_eq!(format!("{:?}", scan.next().unwrap().unwrap_err()), error);
+    assert!(scan.next().is_none());
     (changes, error)
 }
 
@@ -1556,6 +1608,7 @@ fn diff_iter_of_equal_roots_reads_nothing() {
     assert!(diff.next().is_none());
     assert!(diff.next().is_none());
     assert!(map.diff(&same).unwrap().is_empty());
+    assert!(map.scan_diff(&same).unwrap().next().is_none());
     assert_eq!(cas.take().0, 0);
     // Not even roots that are not stored.
     let missing = Cid::<Bdasl>::of(Codec::Drisl, HashFn::Blake3, b"missing");

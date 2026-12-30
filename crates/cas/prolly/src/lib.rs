@@ -671,8 +671,24 @@ impl<L: Layout> Tree<L> {
     /// # Ok::<(), Error>(())
     /// ```
     pub fn diff_iter(&self, other: &Self) -> Result<Diff<L>, Error> {
+        self.diff_with(other, [self.loader(), other.loader()])
+    }
+
+    /// Iterate over changes in key order without caching new leaves on either side.
+    ///
+    /// Like [`Self::diff_iter`], but for a single pass. Existing cache hits are
+    /// still usable, and [read-through trees](Self::open_read_through) still
+    /// check every read. Consume the iterator to the end for all level checks.
+    pub fn scan_diff(&self, other: &Self) -> Result<Diff<L>, Error> {
+        self.diff_with(
+            other,
+            [self.loader().streaming(), other.loader().streaming()],
+        )
+    }
+
+    fn diff_with(&self, other: &Self, trees: [Loader<L>; 2]) -> Result<Diff<L>, Error> {
         let mut diff = Diff {
-            trees: [self.loader(), other.loader()],
+            trees,
             sides: [Vec::new(), Vec::new()],
             scratch: Default::default(),
             shared: None,
@@ -946,8 +962,8 @@ impl<L: Layout> Iterator for Range<L> {
     }
 }
 
-/// An iterator over the changes from one map to another; see
-/// [`Map::diff_iter`].
+/// An iterator over the changes from one map to another; see [`Tree::diff_iter`]
+/// and [`Tree::scan_diff`].
 ///
 /// It yields an error, then stops, if a node it loads fails, or if it finds
 /// a subtree it skips at different levels in the two trees.
@@ -1126,13 +1142,21 @@ fn advance<L: Layout>(items: &mut Vec<Item<L>>) -> Option<Item<L>> {
     Some(item)
 }
 
-fn expand<L: Layout>(items: &mut Vec<Item<L>>, node: Arc<Decoded<L>>, depth: usize) {
+fn expand<L: Layout>(items: &mut Vec<Item<L>>, mut node: Arc<Decoded<L>>, depth: usize) {
     if node.branch().is_some() {
         items.push(Item::Child {
             node,
             index: 0,
             depth: depth + 1,
         });
+    } else if let Some(Decoded::Leaf(rows)) = Arc::get_mut(&mut node) {
+        // The loader checked this private leaf. Move its values into the
+        // pending stack instead of cloning them just before dropping it.
+        items.extend(
+            rows.drain(..)
+                .rev()
+                .map(|(key, value)| Item::Entry(key, value)),
+        );
     } else {
         items.extend(
             node.entries()
