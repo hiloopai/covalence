@@ -11,9 +11,8 @@ use std::{
 
 use ::zstd::{
     stream::{
-        raw::{Decoder, InBuffer, Operation, OutBuffer, WriteBuf},
+        raw::{Decoder, InBuffer, Operation, OutBuffer},
         write::Encoder,
-        zio::Writer,
     },
     zstd_safe::{CCtx, CParameter, DCtx, ResetDirective},
 };
@@ -87,62 +86,104 @@ pub(super) fn encode(
 // readers. Never wait for scratch or hold a lock across a codec call or I/O.
 const MAX_DECODER_BYTES: usize = 1024 * 1024;
 const MAX_IDLE_DECODERS: usize = 8;
-type IdleDecoders = Mutex<Vec<DCtx<'static>>>;
+// Keep the same output chunk size as zstd's streaming writer, but return
+// the allocation with the context. At most eight idle buffers (256 KiB).
+const OUTPUT_CHUNK: usize = 32 * 1024;
 
-// Reserve scratch on first use, not while waiting on a GET. Delegate all
-// frame handling, including resets between concatenated frames, to zstd.
-struct LazyDecoder<'a> {
-    idle: &'a IdleDecoders,
-    context: Option<DCtx<'static>>,
+struct Scratch {
+    context: DCtx<'static>,
+    output: Vec<u8>,
+    complete: bool,
 }
 
-impl LazyDecoder<'_> {
-    fn decoder(&mut self) -> Decoder<'_> {
-        let context = self.context.get_or_insert_with(|| {
+type IdleDecoders = Mutex<Vec<Scratch>>;
+
+struct Decoding<'a> {
+    idle: &'a IdleDecoders,
+    writer: &'a mut dyn Write,
+    scratch: Option<Scratch>,
+    offset: usize,
+}
+
+impl Decoding<'_> {
+    // Check out scratch only when the GET produces data. Drain the previous
+    // chunk before consuming more input, keeping the offset across retries.
+    fn ready(&mut self) -> io::Result<&mut Scratch> {
+        let scratch = self.scratch.get_or_insert_with(|| {
             self.idle
                 .try_lock()
                 .ok()
                 .and_then(|mut idle| idle.pop())
-                .unwrap_or_default()
+                .unwrap_or_else(|| Scratch {
+                    context: DCtx::default(),
+                    output: Vec::with_capacity(OUTPUT_CHUNK),
+                    complete: false,
+                })
         });
-        Decoder::with_context(context)
+        while self.offset < scratch.output.len() {
+            match self.writer.write(&scratch.output[self.offset..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.offset += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.offset = 0;
+        scratch.output.clear();
+        Ok(scratch)
     }
 
-    fn recycle(self) {
-        if let Some(mut context) = self.context
-            && context.sizeof() <= MAX_DECODER_BYTES
-            && context.reset(ResetDirective::SessionAndParameters).is_ok()
+    fn finish(mut self) -> io::Result<()> {
+        let scratch = self.ready()?;
+        Decoder::with_context(&mut scratch.context).finish(
+            &mut OutBuffer::around(&mut scratch.output),
+            scratch.complete,
+        )?;
+        scratch.complete = false;
+        if let Some(mut scratch) = self.scratch
+            && scratch.context.sizeof() <= MAX_DECODER_BYTES
+            && scratch
+                .context
+                .reset(ResetDirective::SessionAndParameters)
+                .is_ok()
             && let Ok(mut idle) = self.idle.try_lock()
             && idle.len() < MAX_IDLE_DECODERS
         {
-            idle.push(context);
+            idle.push(scratch);
         }
+        Ok(())
     }
 }
 
-impl Operation for LazyDecoder<'_> {
-    fn run<C: WriteBuf + ?Sized>(
-        &mut self,
-        input: &mut InBuffer<'_>,
-        output: &mut OutBuffer<'_, C>,
-    ) -> io::Result<usize> {
-        self.decoder().run(input, output)
+impl Write for Decoding<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut input = InBuffer::around(bytes);
+        loop {
+            let scratch = self.ready()?;
+            let mut decoder = Decoder::with_context(&mut scratch.context);
+            if std::mem::take(&mut scratch.complete) {
+                decoder.reinit()?;
+            }
+            scratch.complete =
+                decoder.run(&mut input, &mut OutBuffer::around(&mut scratch.output))? == 0;
+            // Report consumed bytes before any fallible downstream write.
+            // A full chunk may need draining without consuming any input.
+            if input.pos() > 0 || bytes.is_empty() {
+                return Ok(input.pos());
+            }
+        }
     }
 
-    fn flush<C: WriteBuf + ?Sized>(&mut self, output: &mut OutBuffer<'_, C>) -> io::Result<usize> {
-        self.decoder().flush(output)
-    }
-
-    fn reinit(&mut self) -> io::Result<()> {
-        self.decoder().reinit()
-    }
-
-    fn finish<C: WriteBuf + ?Sized>(
-        &mut self,
-        output: &mut OutBuffer<'_, C>,
-        finished: bool,
-    ) -> io::Result<usize> {
-        self.decoder().finish(output, finished)
+    fn flush(&mut self) -> io::Result<()> {
+        let mut scratch = self.ready()?;
+        loop {
+            let remaining = Decoder::with_context(&mut scratch.context)
+                .flush(&mut OutBuffer::around(&mut scratch.output))?;
+            scratch = self.ready()?;
+            if remaining == 0 {
+                return self.writer.flush();
+            }
+        }
     }
 }
 
@@ -160,16 +201,16 @@ fn decode_with(
     writer: &mut dyn Write,
     read: impl FnOnce(&mut dyn Write) -> Result<Option<u64>, Error>,
 ) -> Result<Option<()>, Error> {
-    let decoder = LazyDecoder {
+    let mut decoding = Decoding {
         idle,
-        context: None,
+        writer,
+        scratch: None,
+        offset: 0,
     };
-    let mut decoding = Writer::new(writer, decoder);
     let Some(_) = read(&mut decoding)? else {
         return Ok(None);
     };
     decoding.finish().map_err(io_error)?;
-    decoding.into_inner().1.recycle();
     Ok(Some(()))
 }
 
@@ -229,6 +270,88 @@ mod tests {
         assert!(idle.lock().unwrap().is_empty());
         frame[5] = 0x58; // A valid 2 MiB window, too large to retain.
         assert_eq!(decode(&frame).unwrap(), b"hello");
+        assert!(idle.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reused_output_handles_split_frames_and_rejects_incomplete_streams() {
+        let idle = IdleDecoders::default();
+        let payload = b"0123456789".repeat(20_000);
+        let frame = ::zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+        let stream = [frame.as_slice(), &frame].concat();
+        let mut decoded = Vec::new();
+        for split in 0..=stream.len() {
+            decoded.clear();
+            decode_with(&idle, &mut decoded, |sink| {
+                sink.write_all(&stream[..split]).map_err(io_error)?;
+                sink.flush().map_err(io_error)?;
+                sink.write_all(&stream[split..]).map_err(io_error)?;
+                Ok(Some(stream.len() as u64))
+            })
+            .unwrap();
+            assert_eq!(decoded.len(), 2 * payload.len());
+            assert!(decoded.chunks(payload.len()).all(|chunk| chunk == payload));
+            let pool = idle.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert!(pool[0].output.is_empty());
+            assert_eq!(pool[0].output.capacity(), OUTPUT_CHUNK);
+        }
+        // No bytes in a present object must not inherit the last frame's
+        // completion. A partial second frame must not count as EOF either.
+        for invalid in [&[][..], &stream[..stream.len() - 1]] {
+            let error = decode_with(&idle, &mut io::sink(), |sink| {
+                sink.write_all(invalid).map_err(io_error)?;
+                Ok(Some(invalid.len() as u64))
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::Io { source } if source.kind() == io::ErrorKind::UnexpectedEof)
+            );
+            assert!(idle.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn retry_after_a_partial_drain_does_not_repeat_the_prefix() {
+        #[derive(Default)]
+        struct Sink {
+            calls: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => self.bytes.write(&bytes[..2]),
+                    3 => Err(io::ErrorKind::WouldBlock.into()),
+                    _ => self.bytes.write(bytes),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let idle = IdleDecoders::default();
+        let frame = ::zstd::stream::encode_all(&b"hello"[..], 1).unwrap();
+        let mut output = Sink::default();
+        decode_with(&idle, &mut output, |sink| {
+            sink.write_all(&frame).map_err(io_error)?;
+            assert_eq!(
+                sink.write(&frame).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            sink.write_all(&frame).map_err(io_error)?;
+            Ok(Some(2 * frame.len() as u64))
+        })
+        .unwrap();
+        assert_eq!(output.bytes, b"hellohello");
+        let error = decode_with(&idle, &mut &mut [][..], |sink| {
+            sink.write_all(&frame).map_err(io_error)?;
+            Ok(Some(frame.len() as u64))
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::Io { source } if source.kind() == io::ErrorKind::WriteZero));
         assert!(idle.lock().unwrap().is_empty());
     }
 
