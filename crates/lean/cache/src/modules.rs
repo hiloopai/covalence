@@ -93,7 +93,7 @@ impl Index {
                 }
                 Ok(rows)
             };
-            if paths.len() < 256 {
+            if paths.len() < PARALLEL_TRACES {
                 modules.extend(scan(&paths)?);
                 continue;
             }
@@ -1029,16 +1029,62 @@ pub(crate) fn pooled_mapping(
     };
     let nodes = local.nodes();
     crate::pool::download_nodes(&remote, &*nodes, root)?;
-    let outputs = crate::pool::outputs(&covalence_cas_prolly::LexiconTree::open(nodes, root))?;
+    let map = covalence_cas_prolly::LexiconTree::open(nodes, root);
     let build = project.root.join(&package.dir).join(".lake/build");
-    traced_outputs(&build, outputs)
+    traced_outputs(&build, crate::pool::output_count(&map)?, |wanted| {
+        crate::pool::outputs(&map, wanted)
+    })
 }
 
-fn traced_outputs(build: &Path, outputs: BTreeMap<String, String>) -> Result<Option<PinRecording>> {
-    let (paths, regular) = crate::project::files_with_kind(build, "trace")?;
-    // Never read ahead into a special file (or a link to one) that a
-    // missing input might have let us skip altogether.
-    covered_outputs(build, paths, outputs, regular)
+const PARALLEL_TRACES: usize = 256;
+// After an early gap, parsing traces with long dependency lists can cost
+// more than filtering saves. Keep small pins on the lazy path and budget
+// at most one speculative trace per 128 map rows on larger pins.
+const LARGE_PIN: u64 = 4096;
+const ROWS_PER_TRACE: u64 = 128;
+
+fn traced_outputs(
+    build: &Path,
+    pin_rows: u64,
+    load: impl FnOnce(Option<&HashSet<&str>>) -> Result<BTreeMap<String, String>>,
+) -> Result<Option<PinRecording>> {
+    let walk = crate::project::files_with_kind(build, "trace");
+    // Small dependencies can name their inputs before the pin scan, so a
+    // narrow build need not hold an entire package's output descriptors.
+    // Never read ahead through links or special files. Keep large walks
+    // on the batched path, which can stop at the first coverage gap.
+    let mut reads = Vec::new();
+    let outputs = if pin_rows >= LARGE_PIN
+        && let Ok((paths, true)) = &walk
+        && paths.len() < PARALLEL_TRACES
+        && paths.len() as u64 <= pin_rows / ROWS_PER_TRACE
+    {
+        for path in paths {
+            let input = trace::input(path);
+            // Stop at a definite gap too. A checked map key is always
+            // 16 bytes, but a trace can contain an arbitrary string.
+            let stop = match &input {
+                Ok(Some(key)) => key.len() != 16,
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            reads.push(input);
+            if stop {
+                break;
+            }
+        }
+        let wanted = reads
+            .iter()
+            .filter_map(|r| r.as_ref().ok()?.as_deref())
+            .collect();
+        load(Some(&wanted))?
+    } else {
+        load(None)?
+    };
+    // Map errors precede walk errors. Consume buffered results in order:
+    // a missing input still takes precedence over a later read failure.
+    let (paths, regular) = walk?;
+    covered_outputs(build, paths, outputs, regular, reads)
 }
 
 fn covered_outputs(
@@ -1046,6 +1092,7 @@ fn covered_outputs(
     paths: Vec<PathBuf>,
     mut outputs: BTreeMap<String, String>,
     regular: bool,
+    reads: Vec<Result<Option<String>>>,
 ) -> Result<Option<PinRecording>> {
     let mut rows = BTreeMap::new();
     let mut index = (regular && !Index::linked_root(build)).then(Index::default);
@@ -1072,15 +1119,16 @@ fn covered_outputs(
     };
     // Don't start workers for a small dependency or a pin missing even
     // the first few inputs. Release processed paths as the mapping grows.
-    let workers = if regular && paths.len() >= 256 {
+    let workers = if regular && paths.len() >= PARALLEL_TRACES {
         trace_workers()
     } else {
         1
     };
     let first = if workers == 1 { paths.len() } else { 32 };
     let mut paths = paths.into_iter();
+    let mut reads = reads.into_iter();
     for path in paths.by_ref().take(first) {
-        if let Some(input) = trace::input(&path)?
+        if let Some(input) = reads.next().unwrap_or_else(|| trace::input(&path))?
             && !include(&path, input)
         {
             return Ok(None);
@@ -1324,9 +1372,12 @@ mod tests {
         let used = ("0000000000000001".to_owned(), "null".to_owned());
         let outputs = BTreeMap::from([used.clone(), ("0000000000000002".into(), "true".into())]);
         assert_eq!(
-            traced_outputs(dir.path(), outputs.clone())
-                .unwrap()
-                .map(|pin| pin.rows),
+            traced_outputs(dir.path(), LARGE_PIN - 1, |wanted| {
+                assert!(wanted.is_none());
+                Ok(outputs.clone())
+            })
+            .unwrap()
+            .map(|pin| pin.rows),
             Some(BTreeMap::from([used]))
         );
         fs::write(
@@ -1334,7 +1385,60 @@ mod tests {
             r#"{"depHash":"0000000000000003"}"#,
         )
         .unwrap();
-        assert!(traced_outputs(dir.path(), outputs).unwrap().is_none());
+        assert!(
+            traced_outputs(dir.path(), LARGE_PIN, |_| Ok(outputs))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_wider_walk_on_a_midsize_pin_stays_lazy_at_the_first_gap() {
+        let dir = workspace(&[]);
+        let build = dir.path();
+        let limit = LARGE_PIN / ROWS_PER_TRACE;
+        for i in 0..=limit {
+            fs::write(
+                build.join(format!("{i}.trace")),
+                r#"{"depHash":"0000000000000001"}"#,
+            )
+            .unwrap();
+        }
+        for (rows, filtered) in [(LARGE_PIN, false), ((limit + 1) * ROWS_PER_TRACE, true)] {
+            let pin = traced_outputs(build, rows, |wanted| {
+                assert_eq!(wanted.is_some(), filtered);
+                Ok(BTreeMap::new())
+            })
+            .unwrap();
+            assert!(pin.is_none());
+        }
+    }
+
+    #[test]
+    fn narrow_pin_selects_distinct_inputs_and_uses_the_same_trace_reads() {
+        let input = "0000000000000001";
+        let trace = r#"{"depHash":"0000000000000001"}"#;
+        let dir = workspace(&[
+            ("lib/lean/A.trace", trace),
+            ("lib/lean/B.trace", trace),
+            ("old.trace", "{}"),
+        ]);
+        let build = dir.path();
+        let pin = traced_outputs(build, LARGE_PIN, |wanted| {
+            assert_eq!(wanted, Some(&HashSet::from([input])));
+            fs::remove_dir_all(build.join("lib/lean")).unwrap();
+            Ok(BTreeMap::from([(input.into(), "null".into())]))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(pin.rows.len(), 1);
+        assert_eq!(
+            pin.index.unwrap().modules,
+            BTreeMap::from([
+                ("A".to_owned(), input.to_owned()),
+                ("B".to_owned(), input.to_owned()),
+            ])
+        );
     }
 
     #[test]
@@ -1355,7 +1459,9 @@ mod tests {
                 (input.to_owned(), "null".to_owned()),
                 ("0000000000000002".to_owned(), extra.to_owned()),
             ]);
-            traced_outputs(build, outputs).unwrap().unwrap()
+            traced_outputs(build, LARGE_PIN, |_| Ok(outputs))
+                .unwrap()
+                .unwrap()
         };
         let valid = pin("true");
         assert!(valid.index.is_some());
@@ -1386,7 +1492,9 @@ mod tests {
                 ("0000000000000001".to_owned(), "null".to_owned()),
                 ("0000000000000002".to_owned(), "true".to_owned()),
             ]);
-            let pin = traced_outputs(&build, outputs).unwrap().unwrap();
+            let pin = traced_outputs(&build, LARGE_PIN, |_| Ok(outputs))
+                .unwrap()
+                .unwrap();
             assert!(pin.index.is_none());
             let index = pin.write(&build, &mapping).unwrap();
             assert_eq!(index.modules["X:c"], "0000000000000002");
@@ -1409,9 +1517,17 @@ mod tests {
         let used = ("hit".to_owned(), "null".to_owned());
         let outputs = BTreeMap::from([used.clone(), ("unused".into(), "[]".into())]);
         let check = |paths: &[PathBuf]| {
-            covered_outputs(root, paths.to_vec(), outputs.clone(), true)
+            covered_outputs(root, paths.to_vec(), outputs.clone(), true, Vec::new())
                 .map(|pin| pin.map(|p| p.rows))
         };
+        let buffered = |paths: Vec<PathBuf>| {
+            let reads = paths.iter().map(|p| trace::input(p)).collect();
+            covered_outputs(root, paths, outputs.clone(), true, reads)
+        };
+        let gap = root.join("gap.trace");
+        let gone = root.join("gone.trace");
+        assert!(buffered(vec![gap.clone(), gone.clone()]).unwrap().is_none());
+        assert!(matches!(buffered(vec![gone, gap]), Err(Error::Io { .. })));
         let mut paths = vec![root.join("hit.trace"); 1200];
         paths[1030] = root.join("bad.trace");
         assert_eq!(check(&paths).unwrap(), Some(BTreeMap::from([used])));
@@ -1437,9 +1553,12 @@ mod tests {
         assert_eq!(paths.len(), 2);
         let outputs = BTreeMap::from([("hit".to_owned(), "null".to_owned())]);
         assert_eq!(
-            traced_outputs(root, outputs.clone())
-                .unwrap()
-                .map(|pin| pin.rows),
+            traced_outputs(root, LARGE_PIN, |wanted| {
+                assert!(wanted.is_none());
+                Ok(outputs.clone())
+            })
+            .unwrap()
+            .map(|pin| pin.rows),
             Some(outputs)
         );
     }

@@ -324,9 +324,28 @@ pub(crate) fn scan_rows(
     Ok(())
 }
 
-/// Keep Lake's descriptors for replay without retaining the artifact links.
-pub(crate) fn outputs(map: &LexiconTree) -> Result<BTreeMap<String, String>> {
-    checked_outputs(map.scan(), |_, _| {})?.collect()
+/// Read the pin size as a planning hint. The scan can reuse the cached left spine.
+pub(crate) fn output_count(map: &LexiconTree) -> Result<u64> {
+    map.len().map_err(map_error("read revision map"))
+}
+
+/// Keep the requested descriptors for replay, checking every input and link.
+pub(crate) fn outputs(
+    map: &LexiconTree,
+    wanted: Option<&HashSet<&str>>,
+) -> Result<BTreeMap<String, String>> {
+    let rows = checked_outputs(map.scan(), |_, _| {})?;
+    let Some(wanted) = wanted else {
+        return rows.collect();
+    };
+    let mut selected = BTreeMap::new();
+    for row in rows {
+        let (input, output) = row?;
+        if wanted.contains(input.as_str()) {
+            selected.insert(input, output);
+        }
+    }
+    Ok(selected)
 }
 
 fn checked_outputs(
@@ -962,7 +981,13 @@ mod tests {
             r#"{ "o": ["000000000000012b.ltar"] }"#.into();
         let map = build(cas, &rows).unwrap();
         let expected: BTreeMap<_, _> = rows.into_iter().map(|(k, v)| (k, v.output)).collect();
-        assert_eq!(outputs(&map).unwrap(), expected);
+        assert_eq!(outputs(&map, None).unwrap(), expected);
+        let wanted = HashSet::from(["0000000000000000", "000000000000012b"]);
+        let selected = outputs(&map, Some(&wanted)).unwrap();
+        assert_eq!(selected.len(), 2);
+        for input in wanted.iter().copied() {
+            assert_eq!(selected[input], expected[input]);
+        }
 
         // A valid link after a SHA-256 artifact, but not itself SHA-256.
         let links = BTreeMap::from([
@@ -977,7 +1002,8 @@ mod tests {
             ("artifacts".into(), Value::Map(links)),
         ]));
         let bad = map.insert("ffffffffffffffff".into(), value).unwrap();
-        assert!(outputs(&bad).is_err());
+        assert!(outputs(&bad, None).is_err());
+        assert!(outputs(&bad, Some(&wanted)).is_err());
         assert!(pin_entries(&bad).is_err());
         assert!(scan_rows(bad.scan(), |_| {}, |_, _| {}).is_err());
     }
@@ -1148,7 +1174,7 @@ mod tests {
         let empty = build(cas.clone(), &BTreeMap::new()).unwrap();
         let value = entry("0000000000000001.ir", b"valid").to_value();
         let bad = LexiconTree::build(cas, [(Bytes::from_static(b"not-a-key"), value)]).unwrap();
-        assert!(outputs(&bad).is_err());
+        assert!(outputs(&bad, None).is_err());
         assert!(pin_entries(&bad).is_err());
         assert!(seeded_plan(&bad, &BTreeSet::new(), |_, _| {}).is_err());
         for base in [None, Some(&empty)] {
@@ -1164,7 +1190,7 @@ mod tests {
         let mut rows = inputs(300);
         rows.insert("ffffffffffffffff".into(), entry("bad.art", b"bad"));
         let bad = build(cas, &rows).unwrap();
-        assert!(outputs(&bad).is_err());
+        assert!(outputs(&bad, None).is_err());
         assert!(pin_entries(&bad).is_err());
         assert!(upload_plan(None, &bad).is_err());
         for (from, to) in [(&empty, &bad), (&bad, &empty)] {
@@ -1193,7 +1219,7 @@ mod tests {
         }
         let empty = build(partial.clone(), &BTreeMap::new()).unwrap();
         let broken = LexiconTree::open(partial, root);
-        assert!(matches!(outputs(&broken), Err(Error::Map { .. })));
+        assert!(matches!(outputs(&broken, None), Err(Error::Map { .. })));
         let mut visited = 0;
         assert!(matches!(
             scan_rows(broken.scan(), |_| visited += 1, |_, _| {}),
