@@ -19,7 +19,7 @@ use std::{
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
-use covalence_lib_serde::Deserialize;
+use covalence_lib_serde::{Deserialize, Serialize};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, open, openat, statat};
 use sha2::{Digest, Sha256};
 
@@ -53,6 +53,36 @@ pub(crate) struct Local {
     nodes: Arc<dyn Cas>,
 }
 
+/// Lake's seven-file module descriptor, in sorted JSON key order.
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+pub(crate) struct Module<'a> {
+    c: &'a str,
+    i: &'a str,
+    m: bool,
+    #[serde(borrow)]
+    o: [&'a str; 3],
+    r: &'a str,
+    rs: &'a str,
+}
+
+impl<'a> Module<'a> {
+    pub(crate) fn names(&self) -> Option<mapping::Names<'a>> {
+        let mut names = mapping::Names::default();
+        let [olean, server, private] = self.o;
+        let files = [self.c, self.i, olean, server, private, self.r, self.rs];
+        for (index, file) in files.iter().enumerate() {
+            names.file(file).ok()?;
+            // Value's traversal order can depend on preserve_order.
+            // Leave the first-alias decision to that reader on any tie.
+            if files[..index].iter().any(|prev| prev[..16] == file[..16]) {
+                return None;
+            }
+        }
+        Some(names)
+    }
+}
+
 /// Read common Lake output records without building a JSON tree.
 ///
 /// On `None`, use the general decoder for other shapes and diagnostics.
@@ -69,19 +99,6 @@ pub(crate) fn borrowed_names(bytes: &[u8]) -> Option<mapping::Names<'_>> {
         _schema: Option<&'a str>,
     }
 
-    #[derive(Deserialize)]
-    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-    struct Module<'a> {
-        c: &'a str,
-        i: &'a str,
-        #[serde(rename = "m")]
-        _module: bool,
-        #[serde(borrow)]
-        o: [&'a str; 3],
-        r: &'a str,
-        rs: &'a str,
-    }
-
     // Derived structs also accept positional arrays, unlike record.get.
     // A second brace is just a hint to try the module shape. Both readers
     // must consume the entire record and validate every artifact name.
@@ -89,18 +106,7 @@ pub(crate) fn borrowed_names(bytes: &[u8]) -> Option<mapping::Names<'_>> {
     let mut names = mapping::Names::default();
     if rest.contains(&b'{') {
         let module = serde_json::from_slice::<Record<Module>>(bytes).ok()?.data;
-        let [olean, server, private] = module.o;
-        let files = [
-            module.c, module.i, olean, server, private, module.r, module.rs,
-        ];
-        for (index, file) in files.iter().enumerate() {
-            names.file(file).ok()?;
-            // Value's traversal order can depend on preserve_order.
-            // Leave the first-alias decision to that reader on any tie.
-            if files[..index].iter().any(|prev| prev[..16] == file[..16]) {
-                return None;
-            }
-        }
+        return module.names();
     } else if rest.contains(&b'[') {
         return None;
     } else if rest.contains(&b'.') {

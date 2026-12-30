@@ -37,7 +37,7 @@ use crate::{
     blobs::Hashing,
     dependencies::{self, Snapshot},
     error::{Error, IoResult, Result, encode, invalid, json},
-    local::Directory,
+    local::{Directory, Module},
     mapping,
     project::{Identity, Project, Receipt, package_name},
     storage::{self, parallel},
@@ -289,6 +289,46 @@ impl Artifacts {
     }
 }
 
+// The common local record has no service and no archive field. Borrow
+// the seven names through the presence checks and serialize only once.
+#[derive(Deserialize, Serialize)]
+#[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+struct ModuleRecord<'a> {
+    #[serde(borrow)]
+    data: Module<'a>,
+    #[serde(rename = "schemaVersion")]
+    schema: &'a str,
+    service: (),
+}
+
+impl<'a> ModuleRecord<'a> {
+    fn matching(bytes: &'a [u8], recorded: Option<&str>) -> Option<Self> {
+        // Feature unification can enable preserve_order. Only emit sorted
+        // fields if that is how the general Value encoder writes them too.
+        static SORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            serde_json::json!({"b": 0, "a": 0})
+                .as_object()
+                .is_some_and(|map| map.keys().eq(["a", "b"]))
+        });
+        // Only try records with nested objects. Serde structs also accept
+        // positional arrays, but the olean list already needs the only '['.
+        let rest = bytes.strip_prefix(b"{")?;
+        if !*SORTED || !rest.contains(&b'{') || rest.split(|&b| b == b'[').nth(2).is_some() {
+            return None;
+        }
+        let record: Self = serde_json::from_slice(bytes).ok()?;
+        // Recorded strings can stand for already expanded archives. For
+        // any other difference let add_output handle replacement as usual.
+        if let Some(text) = recorded
+            && !text.starts_with('"')
+            && (!text.starts_with('{') || serde_json::from_str::<Module>(text).ok()? != record.data)
+        {
+            return None;
+        }
+        Some(record)
+    }
+}
+
 /// A seed's members as [`contents`] collects them.
 struct Contents<'a> {
     cache: &'a Path,
@@ -390,10 +430,12 @@ impl<'a> Contents<'a> {
         prior: &BTreeSet<String>,
     ) -> Result<bool> {
         let mut bytes = Vec::with_capacity(4096);
+        let mut file = String::new();
         let mut complete = true;
         for (input, recorded) in rows {
-            let file = format!("{input}.json");
-            let name = format!("{prefix}/{file}");
+            input.clone_into(&mut file);
+            file.push_str(".json");
+            let name = [prefix, "/", &file].concat();
             if prior.contains(&name) || self.outputs.contains(&name) {
                 continue;
             }
@@ -410,11 +452,18 @@ impl<'a> Contents<'a> {
                     });
                 }
             }
-            let output: Value = json(&bytes)?;
+            let recorded = recorded.as_deref();
+            if let Some(record) = ModuleRecord::matching(&bytes, recorded)
+                && let Some(names) = record.data.names()
+            {
+                let files = Self::local_artifacts(artifacts, names.into_files());
+                complete &= self.add_files(name, &record, recorded.is_some(), files)?;
+            } else {
+                complete &= self.add_output(name, json(&bytes)?, recorded, artifacts)?;
+            }
             if bytes.capacity() > BLOCK_BYTES {
                 bytes = Vec::with_capacity(4096);
             }
-            complete &= self.add_output(name, output, recorded.as_deref(), artifacts)?;
         }
         Ok(complete)
     }
@@ -440,41 +489,54 @@ impl<'a> Contents<'a> {
             data.remove("l");
         }
         let names = mapping::names(&output["data"])?;
-        if let Some(files) = Self::local_artifacts(artifacts, names) {
-            if output["data"]
+        let files = Self::local_artifacts(artifacts, names);
+        if files.is_some()
+            && output["data"]
                 .as_str()
                 .is_some_and(|data| data.ends_with(".ltar"))
-            {
-                self.outputs.insert(name.clone());
-                self.archived.insert(name, output);
-                return Ok(true);
-            }
+        {
+            self.outputs.insert(name.clone());
+            self.archived.insert(name, output);
+            return Ok(true);
+        }
+        self.add_files(name, &output, recorded.is_some(), files)
+    }
+
+    fn add_files(
+        &mut self,
+        name: String,
+        output: &impl Serialize,
+        required: bool,
+        files: Option<Vec<(impl AsRef<str>, u64)>>,
+    ) -> Result<bool> {
+        if let Some(files) = files {
             for (name, len) in files {
                 // Later rows replace the length just as in the batch merge.
-                self.artifacts.entry(&name).insert_entry(len);
+                self.artifacts.entry(name.as_ref()).insert_entry(len);
             }
-        } else if recorded.is_some() {
+        } else if required {
             return Ok(false);
         }
-        self.push(name, &output)?;
+        self.push(name, output)?;
         Ok(true)
     }
 
     /// Keep the lengths from the presence checks only for complete outputs.
-    fn local_artifacts(artifacts: &Directory, names: Vec<String>) -> Option<Vec<(String, u64)>> {
-        if names.iter().any(|name| executable(name)) {
+    fn local_artifacts<T: AsRef<str>>(
+        artifacts: &Directory,
+        names: impl IntoIterator<Item = T>,
+    ) -> Option<Vec<(T, u64)>> {
+        let mut files: Vec<_> = names.into_iter().map(|name| (name, 0)).collect();
+        if files.iter().any(|(name, _)| executable(name.as_ref())) {
             return None;
         }
-        names
-            .into_iter()
-            .map(|artifact| {
-                let len = artifacts.file_len(&artifact).ok()??;
-                Some((artifact, len))
-            })
-            .collect()
+        for (name, len) in &mut files {
+            *len = artifacts.file_len(name.as_ref()).ok()??;
+        }
+        Some(files)
     }
 
-    fn push(&mut self, name: String, output: &Value) -> Result<()> {
+    fn push(&mut self, name: String, output: &impl Serialize) -> Result<()> {
         let bytes = encode(output)?;
         self.outputs.insert(name.clone());
         self.members.push(Member::Output {
@@ -1531,6 +1593,74 @@ mod tests {
             pooled: BTreeSet::new(),
         };
         (dir, project, receipt)
+    }
+
+    #[test]
+    fn seed_modules_keep_record_bytes_and_require_all_seven_files() {
+        let (dir, _, _) = publisher();
+        let cache = dir.path().join("cache");
+        let input = "0123456789abcdef";
+        let path = cache.join(format!("outputs/p/{input}.json"));
+        let data = r#"{
+            "rs":"0000000000000007.ir.sig", "r":"0000000000000006.ir",
+            "o":["0000000000000003.olean", "0000000000000004.olean.server",
+                 "0000000000000005.olean.private"],
+            "m":true, "i":"0000000000000002.ilean", "c":"0000000000000001.c"
+        }"#;
+        let text = format!(r#"{{"service":null, "schemaVersion":"2026-02-25", "data":{data}}}"#);
+        fs::write(&path, &text).unwrap();
+        let output: Value = json(text.as_bytes()).unwrap();
+        let descriptor = output["data"].to_string();
+        let names = mapping::names(&output["data"]).unwrap();
+        let plan = |recorded: Option<&str>| {
+            let mut seed = Contents::new(&cache);
+            let complete = seed
+                .add_package(
+                    "p",
+                    std::iter::once((input.into(), recorded.map(str::to_owned))),
+                )
+                .unwrap();
+            (complete, seed.replaced, seed.finish().unwrap())
+        };
+        for name in &names[..6] {
+            fs::write(cache.join("artifacts").join(name), b"module").unwrap();
+        }
+        let (complete, _, members) = plan(Some(&descriptor));
+        assert!(!complete && members.is_empty());
+        let (complete, _, members) = plan(None);
+        assert!(complete);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].inline().unwrap(), encode(&output).unwrap());
+        fs::write(cache.join("artifacts").join(&names[6]), b"module").unwrap();
+        for recorded in [
+            None,
+            Some(descriptor.as_str()),
+            Some(r#""0000000000000000.ltar""#),
+        ] {
+            let (complete, replaced, members) = plan(recorded);
+            assert!(complete);
+            assert_eq!(replaced, 0);
+            assert_eq!(members.len(), 8);
+            assert_eq!(members[0].inline().unwrap(), encode(&output).unwrap());
+        }
+        let changed = descriptor.replace("true", "false");
+        let (_, replaced, members) = plan(Some(&changed));
+        assert_eq!(replaced, 1);
+        assert_eq!(
+            members[0].inline().unwrap(),
+            output.to_string().replace("true", "false").as_bytes()
+        );
+
+        // The same seven names in a positional array must stay an array.
+        let data = &output["data"];
+        let array = serde_json::json!({
+            "service": null, "schemaVersion": "2026-02-25",
+            "data": [data["c"], data["i"], true, data["o"], data["r"], data["rs"]]
+        });
+        let bytes = encode(&array).unwrap();
+        fs::write(path, &bytes).unwrap();
+        let (_, _, members) = plan(None);
+        assert_eq!(members[0].inline().unwrap(), bytes);
     }
 
     #[test]
