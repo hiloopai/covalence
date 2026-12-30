@@ -726,6 +726,17 @@ class ThisWorkspace(unittest.TestCase):
         for value in (storage, kernel):
             plan.check_plan(value)
 
+    def test_wheel_paths_cover_python_dependencies(self) -> None:
+        # The wheel workflow shares its directory filters between pushes and
+        # pull requests. Check all local dependencies from cargo metadata.
+        workflow = (ROOT / ".github/workflows/python-wheels.yml").read_text()
+        paths = workflow.split("paths: &wheel-paths", 1)[1].split("    tags:", 1)[0]
+        self.assertIn("pull_request:\n    paths: *wheel-paths", workflow)
+        prefixes = tuple(re.findall(r"^      - '([^'*]+/)\*\*'$", paths, re.M))
+        for path in self.workspace.dependency_paths(["covalence-python"]):
+            directory = Path(path).relative_to(ROOT).as_posix() + "/"
+            self.assertTrue(directory.startswith(prefixes), directory)
+
     def test_the_workflow_waits_for_every_job(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         verdict = workflow[workflow.index("\n  check:"):]
@@ -736,15 +747,18 @@ class ThisWorkspace(unittest.TestCase):
             {need.strip() for need in needs.split(",")}, set(plan.JOBS) | {"rust", "plan"}
         )
         self.assertIn('--event "$EVENT"', verdict)
-        # Lake runs after a planner failure, and the verdict still fails.
+        # Only an intentional skip bypasses Lake and the verdict. A planner
+        # failure still runs Lake and fails the verdict.
+        self.assertIn("if: always() && needs.plan.result != 'skipped'", verdict)
         jobs = workflow_jobs(".github/workflows/ci.yml")
         for job in plan.JOBS:
             with self.subTest(job=job):
                 self.assertRegex(jobs[job], r"\n    needs: plan\n")
                 if job == "lake":
                     self.assertIn(
-                        "if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.lake != 'false') }}",
-                        jobs[job],
+                        "!cancelled() && needs.plan.result != 'skipped' && "
+                        "(needs.plan.result != 'success' || needs.plan.outputs.lake != 'false') }}",
+                        " ".join(jobs[job].split()),
                     )
                 else:
                     self.assertIn(f"\n    if: needs.plan.outputs.{job} == 'true'\n", jobs[job])

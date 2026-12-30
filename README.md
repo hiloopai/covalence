@@ -94,8 +94,11 @@ when the change reaches a package they build or a file their steps read.
 A change to a manifest, `Cargo.lock`, the toolchain or Nix pins, CI, `glu`,
 `vendor/`, or to any path the planner does not know runs everything, as do
 deletions, renames, mode changes, and changes to symlinks or submodules.
-Pushes and other runs always run everything. Lint, documentation, packaging
-and the build always cover the whole workspace. Each Rust test shard builds
+Public `main` pushes and manual runs always run everything. The private
+mirror syncs the same commit to the public repository and runs CI and the
+wheel builds daily on `main` to refresh its pull request caches.
+Lint, documentation, packaging and the build always cover the whole
+workspace. Each Rust test shard builds
 with `glu ci`'s workspace package selection and features, so it compiles the same test binaries, and
 runs only its own. The `check` job passes only when every planned job passed.
 The comments in [`tools/glu/plan.py`](tools/glu/plan.py) list the rules and

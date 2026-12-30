@@ -5,8 +5,8 @@ on:
     inputs:
       cache:
         description: >-
-          Restore the dependency builds and the archive codec that the last
-          push to main saved. Releases build without them.
+          Restore dependency builds and the archive codec from main.
+          Releases build without them.
         type: boolean
         default: true
 
@@ -34,10 +34,11 @@ jobs:
       # The Git tree of the archive codec's pinned sources. The build checks
       # the fetched sources against it and keys the codec cache by it.
       LEANTAR_TREE: df689da9d52269452b562ef19b25bdcb7de7b47d
-      # The only cache writer: the packaging leg of a push to main, after every
-      # step passed. It restores only an exact key, so each saved cache is one
-      # clean build for one key. Pull requests read; releases use no cache.
-      SAVE_CACHE: ${{ inputs.cache && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.lean.package }}
+      # Only the packaging leg on trusted main runs saves after tests pass.
+      # Writers restore exact keys only. PRs read and releases use no cache.
+      SAVE_CACHE: >-
+        ${{ inputs.cache && matrix.lean.package && github.ref == 'refs/heads/main' &&
+            (github.event_name == 'push' || (github.event_name == 'schedule' && github.repository_id == '1382624821')) }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

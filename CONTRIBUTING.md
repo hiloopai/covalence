@@ -13,8 +13,9 @@ Covalence is pre-alpha: APIs may change without notice.
   see where a run spent its time. For one Cargo step, run it with
   `--timings` (for example `glu cargo test --workspace --no-run --timings`)
   and open the report in `target/cargo-timings`. Pull requests reuse the
-  dependency builds that the last push to `main` cached, so the first run
-  after a `Cargo.lock`, `flake.lock` or toolchain change compiles cold.
+  dependency builds cached on `main`. After a `Cargo.lock` change, a run can
+  reuse compatible builds until the next cache refresh. A new toolchain or
+  Nix pin can require a cold build.
 - **Security issues**: see [SECURITY.md](SECURITY.md); do not open a public
   issue.
 

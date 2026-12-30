@@ -2,8 +2,8 @@ name: Rust toolchain and trusted dependency cache
 description: >-
   Install the toolchain and components from rust-toolchain.toml and any targets
   requested by the action input into a job-local rustup home. When caching is
-  enabled, restore compiled crates.io dependencies. Only pushes to main can
-  save the cache.
+  enabled, restore compiled crates.io dependencies. Only main pushes and the
+  private mirror's scheduled main runs can save the cache.
 
 inputs:
   targets:
@@ -26,7 +26,7 @@ inputs:
     default: "true"
   save:
     description: >-
-      Whether this job may save on a push to main. Set "false" on all but one
+      Whether this job may save on main. Set "false" on all but one
       job that shares a key, so one job writes it.
     required: false
     default: "true"
@@ -62,4 +62,6 @@ runs:
         prefix-key: v0-rust-nix-${{ hashFiles('flake.lock') }}
         shared-key: ${{ inputs.shared-key }}
         workspaces: ${{ inputs.workspaces }}
-        save-if: ${{ inputs.save == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        save-if: >-
+          ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' &&
+              (github.event_name == 'push' || (github.event_name == 'schedule' && github.repository_id == '1382624821')) }}

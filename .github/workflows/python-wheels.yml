@@ -3,16 +3,23 @@ name: Python wheels
 on:
   push:
     branches: [main]
-    paths:
+    paths: &wheel-paths
       - '*'
       - '.cargo/**'
       - '.github/workflows/python-wheels.yml'
       - 'crates/python/**'
-      - 'crates/lib/**'
+      - 'crates/app/sandbox/**'
+      - 'crates/app/tasks/**'
       - 'crates/blob/**'
       - 'crates/cas/**'
       - 'crates/kv/**'
-      - 'crates/lean/**'
+      # The extension uses these Lean crates, including four under graph.
+      - 'crates/lean/check/**'
+      - 'crates/lean/export/**'
+      - 'crates/lean/graph/**'
+      - 'crates/lean/olean/**'
+      - 'crates/lib/**'
+      - 'crates/oci/**'
       - 'crates/sqlite/**'
       - 'vendor/**'
       # Fixtures the Python tests read.
@@ -21,21 +28,10 @@ on:
     # python-v<version> only attaches the wheels to a GitHub release.
     tags: ["v*", "python-v*"]
   pull_request:
-    paths:
-      - '*'
-      - '.cargo/**'
-      - '.github/workflows/python-wheels.yml'
-      - 'crates/python/**'
-      - 'crates/lib/**'
-      - 'crates/blob/**'
-      - 'crates/cas/**'
-      - 'crates/kv/**'
-      - 'crates/lean/**'
-      - 'crates/sqlite/**'
-      - 'vendor/**'
-      # Fixtures the Python tests read.
-      - 'prototypes/cas-provider-laws/vectors/**'
+    paths: *wheel-paths
   workflow_dispatch:
+  schedule:
+    - cron: '43 4 * * *'
 
 permissions:
   contents: read
@@ -49,6 +45,11 @@ jobs:
   # and the sdist must carry. about.toml lists the accepted licenses; a new one
   # fails here.
   third-party-licenses:
+    # Sync main sends the same commit to the public repository for push
+    # validation. The private mirror warms its own PR caches once a day.
+    if: >-
+      (github.event_name != 'push' || github.ref != 'refs/heads/main' || github.repository_id != '1382624821') &&
+      (github.event_name != 'schedule' || (github.repository_id == '1382624821' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -78,10 +79,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || 50 }}
     env:
-      # The only cache writer: a push to main, after the wheel passed its
-      # tests. It restores only an exact key, so each saved cache is one clean
-      # build for one key. Pull requests read; release tags use no cache.
-      SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Trusted main runs restore exact keys only and save after tests pass.
+      # Pull requests read and release tags use no cache.
+      SAVE_CACHE: &save-cache >-
+        ${{ github.ref == 'refs/heads/main' &&
+            (github.event_name == 'push' || (github.event_name == 'schedule' && github.repository_id == '1382624821')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -111,19 +113,23 @@ jobs:
           (pin,) = tomllib.load(open(sys.argv[1], "rb"))["build-system"]["requires"];
           print("version=v" + pin.removeprefix("maturin=="))'
           crates/python/pyproject.toml >> "$GITHUB_OUTPUT"
-      # The container's compilers build the C dependencies, so its digest is
-      # part of the dependency cache key.
+      # The C compiler comes from the manylinux image or the macOS runner.
       - name: Name the build image
         id: image
-        if: matrix.container
         env:
           CONTAINER: ${{ matrix.container }}
-        run: echo "key=$(printf %s "$CONTAINER" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          RUNNER_IMAGE: ${{ matrix.runner }}
+        run: |
+          if [[ -n "$CONTAINER" ]]; then
+            echo "key=$(printf %s "$CONTAINER" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          else
+            echo "key=$RUNNER_IMAGE-${ImageOS:-unknown-image}" >> "$GITHUB_OUTPUT"
+          fi
       # A pull request whose Cargo.lock differs falls back to the newest build
       # for the same image and toolchain, and Cargo rebuilds what changed.
       - name: Restore dependency builds
         id: deps
-        if: matrix.container && !startsWith(github.ref, 'refs/tags/')
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/
@@ -280,8 +286,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # The only cache writer, as in the wheel jobs.
-      SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      SAVE_CACHE: *save-cache
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
 
 permissions:
   contents: read
@@ -16,7 +18,10 @@ concurrency:
 jobs:
   lake:
     needs: plan
-    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.lake != 'false') }}
+    # Run after a planner failure, but not when the whole run was skipped.
+    if: >-
+      ${{ !cancelled() && needs.plan.result != 'skipped' &&
+          (needs.plan.result != 'success' || needs.plan.outputs.lake != 'false') }}
     uses: ./.github/workflows/ci-lake.yml
   kernel-checker:
     needs: plan
@@ -35,6 +40,11 @@ jobs:
   # Pull requests to main run the jobs and Rust test shards that
   # tools/glu/plan.py selects for the change; other runs plan every job.
   plan:
+    # Sync main sends the same commit to the public repository for push
+    # validation. The private mirror warms its own PR caches once a day.
+    if: >-
+      (github.event_name != 'push' || github.ref != 'refs/heads/main' || github.repository_id != '1382624821') &&
+      (github.event_name != 'schedule' || (github.repository_id == '1382624821' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -275,7 +285,7 @@ jobs:
   check:
     needs: [plan, lake, lint, doc, build, rust, python, js, milawa, replay, independent-client,
       kernel-checker, mounted-replay, mounted-overlayfs, mounted-lookup-scale]
-    if: always()
+    if: always() && needs.plan.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -417,9 +427,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # Restore the crates.io dependencies, for both builds, that the last push
-      # to main saved. Workspace crates, vendored fuser and the fixture always
-      # build from this checkout.
+      # Both builds reuse crates.io dependencies from main. Workspace crates,
+      # vendored fuser and the fixture always build from this checkout.
       - uses: ./.github/actions/rust-cache
       - run: cargo build --locked --release -p covalence-cas-mount --example casfs-fixture-source
       - name: Scan 100,000 distinct names on an immutable mount

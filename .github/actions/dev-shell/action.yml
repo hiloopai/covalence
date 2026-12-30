@@ -2,8 +2,7 @@ name: Install the development shell
 description: >-
   Free disk, install the pinned Nix, install the pinned Rust toolchain with the
   targets that the proof components and the JavaScript package build for, and
-  restore the dependency builds that the last push to main saved, for
-  `nix develop` steps.
+  restore dependency builds from main for `nix develop` steps.
 
 inputs:
   shared-key:
@@ -14,7 +13,7 @@ inputs:
     default: ""
   save:
     description: >-
-      Whether this job may save its cache on a push to main. Set "false" on
+      Whether this job may save its cache on main. Set "false" on
       all but one job that shares a key.
     required: false
     default: "true"
