@@ -24,6 +24,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env,
+    fmt::Write as _,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -161,28 +162,28 @@ struct Snapshot {
     mapping: PathBuf,
 }
 
-/// Kept maps and snapshots share a handful of suffixes across many files.
+/// Lake maps and snapshots share a handful of suffixes across many files.
 /// The full suffix (including an empty one) and the 16 lowercase hex digits
 /// together identify the file. Only validated names reach this index.
 #[derive(Default)]
-struct Protected {
+struct ArtifactNames {
     groups: BTreeMap<Box<str>, HashSet<u64>>,
     other: HashSet<Box<str>>,
 }
 
-impl Protected {
-    fn key(name: &str) -> (&str, u64) {
+impl ArtifactNames {
+    fn key(name: &str) -> (u64, &str) {
         let (hash, suffix) = name.split_at(16);
         (
-            suffix,
             u64::from_str_radix(hash, 16).expect("validated Lake hash"),
+            suffix,
         )
     }
 
     fn insert(&mut self, name: &str) {
-        let (suffix, hash) = Self::key(name);
+        let (hash, suffix) = Self::key(name);
         // A valid mapping can have a different extension for every file.
-        // Bound the number of sets; groups never move or lose entries.
+        // Bound the number of sets; a suffix always keeps its group.
         if let Some(group) = self.groups.get_mut(suffix) {
             group.insert(hash);
         } else if self.groups.len() < 32 {
@@ -193,11 +194,56 @@ impl Protected {
     }
 
     fn contains(&self, name: &str) -> bool {
-        let (suffix, hash) = Self::key(name);
+        let (hash, suffix) = Self::key(name);
         match self.groups.get(suffix) {
             Some(group) => group.contains(&hash),
             None => self.other.contains(name),
         }
+    }
+
+    fn remove(&mut self, name: &str) {
+        let (hash, suffix) = Self::key(name);
+        if let Some(group) = self.groups.get_mut(suffix) {
+            group.remove(&hash);
+        } else {
+            self.other.remove(name);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.other.is_empty() && self.groups.values().all(HashSet::is_empty)
+    }
+
+    // Fixed-width lowercase hex sorts in numeric order. Break ties by the
+    // complete suffix, including names beyond the group limit. Release each
+    // hash table as we copy its keys into the sort buffer.
+    fn remove_files(mut self, mut path: PathBuf) -> Result<(usize, u64)> {
+        let count = self.groups.values().map(HashSet::len).sum::<usize>() + self.other.len();
+        let mut names = Vec::with_capacity(count);
+        for (suffix, group) in &mut self.groups {
+            names.extend(
+                std::mem::take(group)
+                    .into_iter()
+                    .map(|hash| (hash, suffix.as_ref())),
+            );
+        }
+        names.extend(self.other.iter().map(|name| Self::key(name)));
+        names.sort_unstable();
+
+        // Stop at the first unlink error in the original filename order.
+        let (mut artifacts, mut bytes) = (0, 0);
+        let mut name = String::new();
+        for (hash, suffix) in names {
+            name.clear();
+            write!(name, "{hash:016x}{suffix}").expect("write to String");
+            path.push(&name);
+            if let Some(size) = remove(&path)? {
+                artifacts += 1;
+                bytes += size;
+            }
+            path.pop();
+        }
+        Ok((artifacts, bytes))
     }
 }
 
@@ -209,20 +255,17 @@ struct Reach {
 }
 
 /// All kept maps and snapshots are checked before the first expired one.
-/// Only deletion candidates need to retain the original path for unlinking.
 enum Track<'a> {
     Validate,
-    Keep(&'a mut Protected),
-    Expire(&'a Protected, &'a mut HashSet<Box<str>>),
+    Keep(&'a mut ArtifactNames),
+    Expire(&'a ArtifactNames, &'a mut ArtifactNames),
 }
 
 impl Track<'_> {
     fn insert(&mut self, name: &str) {
         match self {
             Self::Keep(keep) => keep.insert(name),
-            Self::Expire(keep, names) if !keep.contains(name) => {
-                names.insert(name.into());
-            }
+            Self::Expire(keep, names) if !keep.contains(name) => names.insert(name),
             _ => {}
         }
     }
@@ -396,7 +439,7 @@ fn record_names(bytes: &[u8], path: &Path) -> Result<Vec<String>> {
 
 /// Protect artifacts named by any remaining record, including local builds.
 /// Even with no candidates, check every record before finishing the sweep.
-fn exclude_live(outputs: &Path, candidates: &mut HashSet<Box<str>>) -> Result<()> {
+fn exclude_live(outputs: &Path, candidates: &mut ArtifactNames) -> Result<()> {
     // Two readers overlap small file opens without multiplying contention
     // in the same directory. Keep small packages on the calling thread.
     const PARALLEL_RECORDS: usize = 1024;
@@ -555,7 +598,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
 
     // Low disk can trigger a sweep even when nothing has aged out. In
     // that case check the kept maps but don't index their contents.
-    let mut protected = Protected::default();
+    let mut protected = ArtifactNames::default();
     let mut track = if deleted.is_empty() && dead_snapshots.is_empty() {
         Track::Validate
     } else {
@@ -569,7 +612,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
         keep.snapshot(snapshot, &mut track)?;
     }
     let mut lose = Reach::default();
-    let mut candidates = HashSet::new();
+    let mut candidates = ArtifactNames::default();
     let mut expire = Track::Expire(&protected, &mut candidates);
     for scope in deleted.keys() {
         lose.scope(&local, scope, &mut expire)?;
@@ -608,18 +651,7 @@ fn sweep(directory: &Path, cutoff: SystemTime) -> Result<Option<Report>> {
     }
     drop((keep.inputs, protected, lose.inputs));
     exclude_live(&outputs, &mut candidates)?;
-    let artifacts_directory = directory.join("artifacts");
-    let (mut artifacts, mut bytes) = (0, 0);
-    // Only deletions need ordering: preserve the first I/O error and the
-    // exact set of files already removed if one of the unlinks fails.
-    let mut names = Vec::from_iter(candidates);
-    names.sort_unstable();
-    for name in names {
-        if let Some(size) = remove(&artifacts_directory.join(name.as_ref()))? {
-            artifacts += 1;
-            bytes += size;
-        }
-    }
+    let (artifacts, bytes) = candidates.remove_files(directory.join("artifacts"))?;
     for snapshot in &dead_snapshots {
         if !keep.mappings.contains(&snapshot.mapping) {
             remove(&snapshot.mapping)?;
@@ -917,7 +949,7 @@ mod tests {
 
     #[test]
     fn protection_keeps_exact_names_across_many_suffixes() {
-        let mut protected = Protected::default();
+        let mut protected = ArtifactNames::default();
         for i in 0..80 {
             protected.insert(&format!("ffffffffffffffff.ext{i}"));
         }
@@ -997,6 +1029,37 @@ mod tests {
     }
 
     #[test]
+    fn eviction_orders_aliases_and_protects_live_names_across_the_group_limit() {
+        let cache = Cache::new();
+        let mut names = vec!["00000000000000ff".to_owned()];
+        names.extend((0..64).map(|i| format!("00000000000000ff.ext{i:02}")));
+        // This later hash uses a grouped suffix, but must follow every
+        // overflow suffix of the earlier hash.
+        names.push("0000000000000100.ext00".to_owned());
+        let files: Vec<_> = names.iter().map(String::as_str).collect();
+        cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
+        cache.scope(OLD, OLD_TOOLCHAIN, 30, &[("000000000000000a", &files)]);
+        for i in [1, 40] {
+            cache.record("local", &format!("{i:016x}"), &[files[i]]);
+        }
+        let dir = cache.path.join("artifacts");
+        let bad = dir.join(files[50]);
+        fs::remove_file(&bad).unwrap();
+        fs::create_dir(&bad).unwrap();
+        let error = sweep(&cache.path, cutoff()).unwrap_err();
+        assert!(
+            matches!(error, Error::Io { operation, .. } if operation == format!("delete {}", bad.display()))
+        );
+        for (i, name) in files.iter().enumerate() {
+            assert_eq!(
+                dir.join(name).exists(),
+                i >= 50 || i == 1 || i == 40,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn no_eviction_still_checks_map_links_and_snapshot_descriptors() {
         let cache = Cache::new();
         cache.scope(NEW, NEW_TOOLCHAIN, 1, &[]);
@@ -1052,9 +1115,10 @@ mod tests {
             )
             .unwrap();
         }
-        let mut candidates = (0..1024)
-            .map(|i| format!("{i:016x}.ir").into_boxed_str())
-            .collect();
+        let mut candidates = ArtifactNames::default();
+        for i in 0..1024 {
+            candidates.insert(&format!("{i:016x}.ir"));
+        }
         exclude_live(&outputs, &mut candidates).unwrap();
         assert!(candidates.is_empty());
 
@@ -1075,12 +1139,12 @@ mod tests {
         let package = outputs.join("pkg");
         fs::create_dir_all(&package).unwrap();
         // Include an odd final record and nonstandard filenames in both runs.
-        let mut candidates = HashSet::new();
+        let mut candidates = ArtifactNames::default();
         for i in 0..1025 {
             let name = format!("{i:016x}.ir");
             let path = package.join(format!("trace {i}\nα.{}", "x".repeat(i % 17)));
             fs::write(path, format!(r#"{{"data":"{name}"}}"#)).unwrap();
-            candidates.insert(name.into_boxed_str());
+            candidates.insert(&name);
         }
         exclude_live(&outputs, &mut candidates).unwrap();
         assert!(candidates.is_empty());
