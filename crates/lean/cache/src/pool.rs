@@ -18,7 +18,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -28,13 +28,13 @@ use covalence_cas_kv::{Compression, KvCas};
 use covalence_cas_prolly::{LexiconLayout, LexiconTree};
 use covalence_cas_trait::{Cas, GetExt};
 use covalence_kv_trait::Kv;
-use covalence_lib_cid::{Bdasl, Cid, Fact, Format, Packed32, Sha256, storage};
+use covalence_lib_cid::{Bdasl, Cid, Claim, Fact, Format, Packed32, Sha256, storage};
 use covalence_lib_dasl::Value;
-use covalence_lib_data::Bytes;
+use covalence_lib_data::{Bytes, BytesMut};
 
 use crate::{
     blobs::Blobs,
-    error::{Error, Result, invalid},
+    error::{Error, IoResult, Result, invalid},
     mapping,
     storage::{ARCHIVE_WORKERS, POOL_DIR, WORKERS, parallel, parallel_with},
 };
@@ -677,6 +677,140 @@ fn map_upload_width(slow: bool, level: &[Fact]) -> usize {
     }
 }
 
+// We must finish checking the missing subtree before the first local
+// write. For wide levels pack checked payloads into shared slabs:
+// otherwise each decoded node keeps its growable buffer until commit.
+const NODE_BATCH: usize = 32;
+const PACK_LEVEL: usize = 8 * NODE_BATCH;
+
+#[derive(Default)]
+struct Packer {
+    encoder: Option<zstd::bulk::Compressor<'static>>,
+    buffer: Vec<u8>,
+    slab: BytesMut,
+}
+
+impl Packer {
+    fn pack(&mut self, fact: Fact) -> Result<Payload> {
+        let len = fact.bytes().len();
+        self.buffer.clear();
+        self.buffer.reserve(zstd::zstd_safe::compress_bound(len));
+        let encoder = match &mut self.encoder {
+            Some(encoder) => encoder,
+            None => self
+                .encoder
+                .insert(zstd::bulk::Compressor::new(-1).operation("prepare map encoder")?),
+        };
+        encoder
+            .compress_to_buffer(fact.bytes(), &mut self.buffer)
+            .operation("pack staged map node")?;
+        if self.buffer.len() >= len {
+            return Ok(Payload::Resident(fact));
+        }
+        // Split off immutable views. A slab is at least twice the maximum
+        // packed size so a large node cannot strand most of a new slab.
+        if self.slab.capacity() < self.buffer.len() {
+            self.slab = BytesMut::with_capacity(1 << 20);
+        }
+        self.slab.extend_from_slice(&self.buffer);
+        Ok(Payload::Packed {
+            cid: *fact.claim(),
+            bytes: self.slab.split().freeze(),
+            len,
+        })
+    }
+}
+
+enum Payload {
+    Resident(Fact),
+    Packed { cid: Cid, bytes: Bytes, len: usize },
+}
+
+impl Payload {
+    fn cid(&self) -> &Cid {
+        match self {
+            Self::Resident(fact) => fact.claim(),
+            Self::Packed { cid, .. } => cid,
+        }
+    }
+
+    fn bytes(&self, decoder: &mut Option<zstd::bulk::Decompressor<'static>>) -> Result<Bytes> {
+        match self {
+            Self::Resident(fact) => Ok(fact.bytes().clone()),
+            Self::Packed { cid, bytes, len } => {
+                let decoder = match decoder {
+                    Some(d) => d,
+                    None => decoder
+                        .insert(zstd::bulk::Decompressor::new().operation("prepare map decoder")?),
+                };
+                let decoded = decoder
+                    .decompress(bytes, *len)
+                    .operation("unpack staged map node")?;
+                // Recheck before the local store sees any reconstructed bytes.
+                cid.check(&decoded)
+                    .map_err(cid_error("verify staged map node"))?;
+                Ok(decoded.into())
+            }
+        }
+    }
+}
+
+fn commit_level(local: &dyn Cas, level: &[Payload]) -> Result<()> {
+    let write = |batch: &[Payload], values| {
+        let keys = local
+            .put_many(values)
+            .map_err(cas_error("store map node"))?;
+        if keys.len() != batch.len()
+            || keys
+                .iter()
+                .zip(batch)
+                .any(|(key, payload)| !key.same_multihash(payload.cid()))
+        {
+            return Err(invalid("local store returned unexpected map node CIDs"));
+        }
+        Ok(())
+    };
+    let mut decoder = None;
+    // Never combine children and parents in a single transaction.
+    let batches = level.chunks(NODE_BATCH).map(|batch| {
+        let values = batch
+            .iter()
+            .map(|p| p.bytes(&mut decoder))
+            .collect::<Result<_>>()?;
+        Ok::<_, Error>((batch, values))
+    });
+    if !level
+        .iter()
+        .any(|node| matches!(node, Payload::Packed { .. }))
+    {
+        for batch in batches {
+            let (batch, values) = batch?;
+            write(batch, values)?;
+        }
+        return Ok(());
+    }
+    // Unpack and check at most one batch ahead of SQLite. Dropping the
+    // receiver on a write failure also releases a blocked producer.
+    std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::sync_channel(0);
+        let reader = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for batch in batches {
+                    if send.send(batch?).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .operation("start map decoder")?;
+        let result = recv
+            .into_iter()
+            .try_for_each(|(batch, values)| write(batch, values));
+        let read = reader.join().unwrap_or(Err(Error::Worker));
+        result.and(read)
+    })
+}
+
 /// Pull a revision into the host's SQLite store. Probe each level in bulk
 /// and schedule remote reads only for misses. Unlike a bucket, SQLite has
 /// one writer, so commit siblings together rather than racing to write them.
@@ -688,8 +822,24 @@ pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) 
             .missing(frontier)
             .map_err(cas_error("inspect map node"))?;
         let workers = map_read_width(directory, wave);
+        // Limit scratch even with 64 simultaneous bucket GETs. Never hold
+        // a lock during I/O. Small levels and outsize nodes stay as-is.
+        let packers: [Mutex<Packer>; 4] = Default::default();
         let start = Instant::now();
-        let nodes = parallel_with(workers, &missing, |_, cid| read_node(from, cid))?;
+        let nodes = parallel_with(workers, &missing, |i, cid| {
+            let MapNode { fact, children } = read_node(from, cid)?;
+            let fact = if missing.len() >= PACK_LEVEL
+                && (4096..=512 * 1024).contains(&fact.bytes().len())
+            {
+                packers[i % packers.len()]
+                    .lock()
+                    .map_err(|_| Error::Worker)?
+                    .pack(fact)?
+            } else {
+                Payload::Resident(fact)
+            };
+            Ok(MapNode { fact, children })
+        })?;
         // Sample only levels that fit in one ordinary wave, not SQLite
         // probes or the accumulated time of several rounds of GETs.
         if missing.len() <= WORKERS {
@@ -699,22 +849,8 @@ pub(crate) fn download_nodes(from: &dyn Cas, local: &dyn Cas, root: Cid<Bdasl>) 
     })?;
     let mut copied = 0;
     for level in levels.into_iter().rev() {
-        // Bound each transaction without ever grouping parents with children.
-        for batch in level.chunks(32) {
-            let values = batch.iter().map(|fact| fact.bytes().clone()).collect();
-            let keys = local
-                .put_many(values)
-                .map_err(cas_error("store map node"))?;
-            if keys.len() != batch.len()
-                || keys
-                    .iter()
-                    .zip(batch)
-                    .any(|(key, fact)| !key.same_multihash(fact.claim()))
-            {
-                return Err(invalid("local store returned unexpected map node CIDs"));
-            }
-            copied += batch.len();
-        }
+        commit_level(local, &level)?;
+        copied += level.len();
     }
     Ok(copied)
 }
@@ -733,8 +869,8 @@ fn map_read_width(directory: bool, wave: Option<Duration>) -> usize {
     }
 }
 
-struct MapNode {
-    fact: Fact,
+struct MapNode<T = Fact> {
+    fact: T,
     children: Vec<Cid<Bdasl>>,
 }
 
@@ -758,10 +894,10 @@ fn read_node(from: &dyn Cas, cid: &Cid) -> Result<MapNode> {
 }
 
 // Finish checking the whole missing subtree before writing any nodes.
-fn node_levels<I: IntoIterator<Item = MapNode>>(
+fn node_levels<T, I: IntoIterator<Item = MapNode<T>>>(
     root: Cid<Bdasl>,
     mut fetch: impl FnMut(&[Cid]) -> Result<I>,
-) -> Result<Vec<Vec<Fact>>> {
+) -> Result<Vec<Vec<T>>> {
     let node = |link: Cid<Bdasl>| {
         if link.format() != Format::DRISL_BLAKE3 {
             return Err(invalid(format!("invalid revision map node CID {link}")));
@@ -1387,6 +1523,60 @@ mod tests {
             source.len() - count
         );
         assert_eq!(entries(&LexiconTree::open(db, next)).unwrap(), rows);
+    }
+
+    #[test]
+    fn wide_download_round_trips_checked_nodes_and_reuses_the_cached_tree() {
+        let source = Arc::new(MemoryCas::default());
+        let mut rows = inputs(24_000);
+        for entry in rows.values_mut() {
+            entry.output = format!(r#"{{"o":{},"extra":"{}"}}"#, entry.output, "x".repeat(128));
+        }
+        let root = build(source.clone(), &rows).unwrap().root();
+        let db = Arc::new(covalence_cas_sqlite::SqliteCas::open_in_memory().unwrap());
+        assert!(source.len() > PACK_LEVEL);
+        assert_eq!(download_nodes(&*source, &*db, root).unwrap(), source.len());
+        assert_eq!(
+            download_nodes(&MemoryCas::default(), &*db, root).unwrap(),
+            0
+        );
+        assert_eq!(entries(&LexiconTree::open(db, root)).unwrap(), rows);
+    }
+
+    #[test]
+    fn staged_batches_check_reconstructed_bytes_and_stop_on_either_failure() {
+        let source = MemoryCas::default().into_dyn();
+        let mut packer = Packer::default();
+        let mut level: Vec<_> = (0..3 * NODE_BATCH)
+            .map(|i| {
+                let key = source.put(vec![i as u8; 8192].into()).unwrap();
+                packer
+                    .pack(source.get_fact(&key).unwrap().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.db");
+        drop(covalence_cas_sqlite::SqliteCas::open(&path).unwrap());
+        let read_only = covalence_cas_sqlite::SqliteCas::open_read_only(&path).unwrap();
+        assert!(matches!(
+            commit_level(&read_only, &level),
+            Err(Error::Cas { .. })
+        ));
+
+        // A valid frame for the wrong CID must fail before its batch reaches the CAS.
+        let wrong = *level[0].cid();
+        let Payload::Packed { cid, .. } = &mut level[NODE_BATCH + 1] else {
+            panic!("expected packed node")
+        };
+        *cid = wrong;
+        let target = MemoryCas::default();
+        assert!(matches!(
+            commit_level(&target, &level),
+            Err(Error::Cid { .. })
+        ));
+        assert_eq!(target.len(), NODE_BATCH);
+        assert!(!target.has(level[NODE_BATCH].cid()).unwrap());
     }
 
     #[test]
