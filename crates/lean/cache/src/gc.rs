@@ -22,6 +22,7 @@
 //! what a running command uses.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashSet},
     env,
     fmt::Write as _,
@@ -34,7 +35,7 @@ use std::{
 
 use covalence_cas_prolly::LexiconTree;
 use covalence_lib_cid::{Bdasl, Cid};
-use covalence_lib_serde::Serialize;
+use covalence_lib_serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -566,13 +567,82 @@ fn snapshots(directory: &Path) -> Result<Vec<Snapshot>> {
     Ok(snapshots)
 }
 
+// Borrow the common single-file and module records from the read buffer.
+// Accept only known fields: skipping arbitrary metadata could bypass
+// Value's UTF-8 and nesting checks. All other shapes use the full reader.
+fn borrowed_names(bytes: &[u8]) -> Option<mapping::Names<'_>> {
+    #[derive(Deserialize)]
+    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+    struct Record<'a, T> {
+        data: T,
+        #[serde(rename = "service")]
+        _service: Option<&'a str>,
+        #[serde(rename = "schemaVersion")]
+        _schema: Option<&'a str>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+    struct Module<'a> {
+        c: &'a str,
+        i: &'a str,
+        #[serde(rename = "m")]
+        _module: bool,
+        #[serde(borrow)]
+        o: [&'a str; 3],
+        r: &'a str,
+        rs: &'a str,
+    }
+
+    // Derived structs also accept positional arrays, unlike record.get.
+    // A second brace is just a hint to try the module shape. Both readers
+    // must consume the entire record and validate every artifact name.
+    let rest = bytes.strip_prefix(b"{")?;
+    let mut names = mapping::Names::default();
+    if rest.contains(&b'{') {
+        let module = serde_json::from_slice::<Record<Module>>(bytes).ok()?.data;
+        let [olean, server, private] = module.o;
+        let files = [
+            module.c, module.i, olean, server, private, module.r, module.rs,
+        ];
+        for (index, file) in files.iter().enumerate() {
+            names.file(file).ok()?;
+            // Value's traversal order can depend on preserve_order.
+            // Leave the first-alias decision to that reader on any tie.
+            if files[..index].iter().any(|prev| prev[..16] == file[..16]) {
+                return None;
+            }
+        }
+    } else if rest.contains(&b'[') {
+        return None;
+    } else if rest.contains(&b'.') {
+        let file = serde_json::from_slice::<Record<&str>>(bytes).ok()?.data;
+        names.file(file).ok()?;
+    } else {
+        // A numeric hash needs an owned .art name but not a JSON tree.
+        // Extensionless filenames still go through the full reader.
+        let hash = serde_json::from_slice::<Record<serde_json::Number>>(bytes)
+            .ok()?
+            .data;
+        names.number(&hash).ok()?;
+    }
+    Some(names)
+}
+
 /// The artifact names an output record names.
-fn record_names(bytes: &[u8], path: &Path) -> Result<Vec<String>> {
-    let record: Value = json(bytes)?;
-    let data = record
-        .get("data")
-        .ok_or_else(|| invalid(format!("Lake output record {} has no data", path.display())))?;
-    mapping::names(data)
+fn record_names<'a>(bytes: &'a [u8], path: &Path) -> Result<impl Iterator<Item = Cow<'a, str>>> {
+    let (borrowed, owned) = if let Some(names) = borrowed_names(bytes) {
+        (names, Vec::new())
+    } else {
+        let record: Value = json(bytes)?;
+        let data = record
+            .get("data")
+            .ok_or_else(|| invalid(format!("Lake output record {} has no data", path.display())))?;
+        (mapping::Names::default(), mapping::names(data)?)
+    };
+    Ok(borrowed
+        .into_files()
+        .chain(owned.into_iter().map(Cow::Owned)))
 }
 
 /// Include any additional artifacts from the on-disk record before unlinking it.
@@ -613,20 +683,22 @@ fn exclude_live(outputs: &Path, candidates: &mut ArtifactNames) -> Result<()> {
             File::open(&path)
                 .and_then(|file| file.take(u64::MAX).read_to_end(&mut bytes))
                 .operation("read Lake output record")?;
-            let names = record_names(&bytes, &path)?;
+            {
+                let names = record_names(&bytes, &path)?;
+                // The set can only shrink. Once empty, keep validating every
+                // record but stop taking the shared lock for each file.
+                if protecting {
+                    let mut candidates = candidates.lock().unwrap();
+                    for name in names {
+                        candidates.remove(&name);
+                    }
+                    protecting = !candidates.is_empty();
+                }
+            }
             path.pop();
             // Don't pin an unusually large record for the rest of the scan.
             if bytes.capacity() > 64 * 1024 {
                 bytes = Vec::with_capacity(4096);
-            }
-            // The set can only shrink. Once empty, keep validating every
-            // record but stop taking the shared lock for each file.
-            if protecting {
-                let mut candidates = candidates.lock().unwrap();
-                for name in names {
-                    candidates.remove(name.as_str());
-                }
-                protecting = !candidates.is_empty();
             }
         }
         Ok(())
@@ -1456,6 +1528,71 @@ mod tests {
         .unwrap();
         let error = sweep(&cache.path, cutoff()).unwrap_err();
         assert_eq!(error.to_string(), "invalid artifact filename");
+    }
+
+    #[test]
+    fn borrowed_records_match_value_order_and_leave_aliases_to_the_full_reader() {
+        let module = r#"{"service":null,"schemaVersion":"2026-02-25","data":{
+            "rs":"0000000000000007.ir.sig","r":"0000000000000006.ir",
+            "o":["0000000000000001.olean","0000000000000002.olean.server",
+                 "0000000000000003.olean.private"],"m":true,
+            "i":"0000000000000005.ilean","c":"0000000000000004.c"}}"#;
+        let check = |text: &str, fast: bool| {
+            let bytes = text.as_bytes();
+            let record: Value = json(bytes).unwrap();
+            let expected = mapping::names(&record["data"]).unwrap();
+            let names = record_names(bytes, Path::new("record"))
+                .unwrap()
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected);
+            assert!(
+                names
+                    .iter()
+                    .all(|name| matches!(name, Cow::Borrowed(_)) == fast)
+            );
+        };
+        check(module, true);
+        check(r#"{"data":"0123456789abcdef.ltar"}"#, true);
+        check(r#"{"data":18446744073709551615}"#, false);
+        check(r#"{"data":"0123456789abcdef"}"#, false);
+        // `rs` precedes `c` on the wire but follows it in a sorted map.
+        check(&module.replace("7.ir.sig", "4.ir.sig"), false);
+        check(
+            &module.replace("\"m\":true", "\"m\":true,\"extra\":8"),
+            false,
+        );
+        check(
+            r#"{"data":"../overwritten","data":"0123456789abcdef.c"}"#,
+            false,
+        );
+        check(r#"{"data":"0123456789abcde\u0066.c"}"#, false);
+    }
+
+    #[test]
+    fn malformed_record_or_metadata_still_blocks_artifact_eviction() {
+        let cache = Cache::new();
+        let name = "0000000000000001.c";
+        cache.snapshot("dep", "old", 40, "000000000000000b", name);
+        let file = cache.path.join("outputs/local/record");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let artifact = cache.path.join("artifacts").join(name);
+        for bytes in [
+            br#"["0000000000000002.c"]"#.as_slice(),
+            br#"{"data":"0000000000000002.c"}{}"#,
+            br#"{"data":"0000000000000002.c","other":"\ud800"}"#,
+            br#"{"data":"0000000000000002.c","data":"../bad"}"#,
+            br#"{"data":"0000000000000002.c","service":1e999}"#,
+            br#"{"data":18446744073709551616}"#,
+            br#"{"data":-1}"#,
+            b"{\"data\":\"0000000000000002.c\",\"schemaVersion\":\"\xff\"}",
+        ] {
+            fs::write(&file, bytes).unwrap();
+            assert!(sweep(&cache.path, cutoff()).is_err());
+            assert!(artifact.exists());
+        }
+        fs::write(file, r#"{"data":"0000000000000002.c"}"#).unwrap();
+        assert_eq!(sweep(&cache.path, cutoff()).unwrap().unwrap().artifacts, 1);
+        assert!(!artifact.exists());
     }
 
     #[test]
