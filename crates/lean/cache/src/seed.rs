@@ -646,16 +646,13 @@ pub(crate) fn publish(
     cache: &Path,
     level: i32,
 ) -> Result<Value> {
-    let snapshots = dependencies::snapshots(project)?;
-    let (files, upstream) = contents(project, receipt, snapshots, cache)?;
     put(
         kv,
         &receipt.identity,
         &project.namespace(),
-        files,
-        &upstream,
         cache,
         level,
+        || contents(project, receipt, dependencies::snapshots(project)?, cache),
     )
 }
 
@@ -752,10 +749,9 @@ fn put(
     kv: &dyn Kv,
     identity: &Identity,
     repository: &str,
-    mut members: Vec<Member>,
-    upstream: &[Snapshot],
     cache: &Path,
     level: i32,
+    plan: impl FnOnce() -> Result<(Vec<Member>, Vec<Snapshot>)>,
 ) -> Result<Value> {
     let scope = &identity.scope;
     let commit = identity.revision.as_str();
@@ -768,11 +764,18 @@ fn put(
         return Ok(serde_json::json!({ "skipped": "already seeded" }));
     }
     let slot = slots
-        .iter()
+        .into_iter()
         .min_by_key(|(_, manifest)| manifest.as_ref().map(|m| m.published))
-        .map(|(slot, _)| *slot)
+        .map(|(slot, _)| slot)
         .ok_or_else(|| invalid("no seed slots"))?;
     let prefix = prefix(scope, repository, slot)?;
+    // Slot selection is optimistic: another publisher can take the slot
+    // during planning or packing. Readers still check the chunk hashes.
+    // A retry needs neither the local outputs nor their archives. Only plan
+    // on a miss, keeping that work outside the seed transfer timer as before.
+    let lookup = started.elapsed();
+    let (mut members, upstream) = plan()?;
+    let started = Instant::now();
     let bins = chunks(&mut members);
     // Sixteen simultaneous opens in one disk directory can spend more
     // CPU contending than packing. Stripe just the small-file tails across
@@ -795,12 +798,12 @@ fn put(
     drop(members);
     kv.put(
         format!("{prefix}/revisions.json.zst").as_bytes(),
-        compress_revisions(cache, commit, upstream)?,
+        compress_revisions(cache, commit, &upstream)?,
     )
     .map_err(store_error("publish seed upstream mapping lists"))?;
     let record = Upstream {
         commit: commit.to_owned(),
-        snapshots: upstream.to_vec(),
+        snapshots: upstream,
     };
     kv.put(
         format!("{prefix}/upstream.json").as_bytes(),
@@ -824,8 +827,8 @@ fn put(
         "slot": slot,
         "files": manifest.chunks.iter().map(|c| c.files).sum::<usize>(),
         "bytes": manifest.chunks.iter().map(|c| c.bytes).sum::<u64>(),
-        "upstream": upstream.len(),
-        "seconds": started.elapsed().as_secs_f64(),
+        "upstream": record.snapshots.len(),
+        "seconds": (lookup + started.elapsed()).as_secs_f64(),
     }))
 }
 
@@ -1807,8 +1810,10 @@ mod tests {
             let original = fs::read(&path).unwrap();
             let (members, _) = contents(&project, &receipt, Vec::new(), &cache).unwrap();
             fs::write(&path, bytes).unwrap();
-            let error =
-                put(&kv, &receipt.identity, REPOSITORY, members, &[], &cache, 6).unwrap_err();
+            let error = put(&kv, &receipt.identity, REPOSITORY, &cache, 6, || {
+                Ok((members, vec![]))
+            })
+            .unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
             fs::write(&path, original).unwrap();
         }
@@ -1965,15 +1970,9 @@ mod tests {
             let mut bytes = vec![b' '; BLOCK_BYTES];
             bytes.push(tail);
             fs::write(&path, bytes).unwrap();
-            let err = put(
-                &kv,
-                &receipt.identity,
-                REPOSITORY,
-                vec![],
-                std::slice::from_ref(&snapshot),
-                &cache,
-                3,
-            )
+            let err = put(&kv, &receipt.identity, REPOSITORY, &cache, 3, || {
+                Ok((vec![], vec![snapshot.clone()]))
+            })
             .unwrap_err();
             assert!(
                 matches!(err, Error::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData)
@@ -2045,15 +2044,9 @@ mod tests {
         }
         assert!(!names.contains("artifacts/00000000000000f1.ltar"));
         let kv = MemoryKv::default().into_dyn();
-        put(
-            &*kv,
-            &receipt.identity,
-            REPOSITORY,
-            members,
-            &covered,
-            &cache,
-            3,
-        )
+        put(&*kv, &receipt.identity, REPOSITORY, &cache, 3, || {
+            Ok((members, covered.clone()))
+        })
         .unwrap();
         let remote = find(&*kv, SCOPE, REPOSITORY, Some(&commit(1)), &[commit(1)])
             .unwrap()
@@ -2566,7 +2559,10 @@ mod tests {
             scope: SCOPE.into(),
             revision: commit(1),
         };
-        put(&kv, &identity, REPOSITORY, members, &[], host.path(), 1).unwrap();
+        put(&kv, &identity, REPOSITORY, host.path(), 1, || {
+            Ok((members, vec![]))
+        })
+        .unwrap();
         let mut remote = find(&kv, SCOPE, REPOSITORY, Some(&commit(1)), &[])
             .unwrap()
             .unwrap();
@@ -2635,6 +2631,37 @@ mod tests {
             let name = format!("{:016x}.o", crate::lake_hash::of(&bytes));
             assert_eq!(fs::read(artifacts.join(name)).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn either_seed_slot_skips_planning_but_a_miss_still_checks_local_outputs() {
+        let kv = MemoryKv::default();
+        publish_at(&kv, 1);
+        publish_at(&kv, 2);
+        let (dir, project, mut receipt) = publisher();
+        let cache = dir.path().join("cache");
+        fs::write(cache.join(OUTPUT), b"not JSON").unwrap();
+        for n in [1, 2] {
+            receipt.identity.revision = commit(n);
+            let report = publish(&project, &kv, &receipt, &cache, 6).unwrap();
+            assert_eq!(report, serde_json::json!({"skipped": "already seeded"}));
+        }
+        receipt.identity.revision = commit(3);
+        assert!(publish(&project, &kv, &receipt, &cache, 6).is_err());
+        let slots = manifests(&kv, SCOPE, REPOSITORY).unwrap();
+        let commits: Vec<_> = slots.into_iter().map(|(_, m)| m.unwrap().commit).collect();
+        assert_eq!(commits, [commit(1), commit(2)]);
+    }
+
+    #[test]
+    fn a_hit_does_not_hide_a_broken_second_manifest() {
+        let kv = MemoryKv::default();
+        publish_at(&kv, 1);
+        let key = format!("{}/manifest.json", prefix(SCOPE, REPOSITORY, "b").unwrap());
+        kv.put(key.as_bytes(), Bytes::from_static(b"not JSON"))
+            .unwrap();
+        let (dir, project, receipt) = publisher();
+        assert!(publish(&project, &kv, &receipt, &dir.path().join("cache"), 6).is_err());
     }
 
     #[test]
