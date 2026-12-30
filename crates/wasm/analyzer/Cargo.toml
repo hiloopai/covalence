@@ -19,6 +19,7 @@ covalence-lib-cid.workspace = true
 covalence-lib-dasl.workspace = true
 covalence-lib-data.workspace = true
 covalence-lib-error.workspace = true
+covalence-lib-wasm = { workspace = true, features = ["native"] }
 salsa = "=0.28.7"
 wasmtime = { version = "=51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "pooling-allocator", "threads"] }
 wat = "=1.263.0"

@@ -17,26 +17,36 @@ pub const TARGET: &str = "covalence";
 #[macro_export]
 macro_rules! operation {
     ($name:expr, $provider:expr) => {
-        $crate::Operation::from($crate::tracing::info_span!(
-            target: $crate::TARGET,
-            $name,
-            covalence.provider = $provider,
-            covalence.outcome = $crate::tracing::field::Empty,
-            covalence.hit = $crate::tracing::field::Empty,
-            covalence.bytes = $crate::tracing::field::Empty,
-            covalence.batch.count = $crate::tracing::field::Empty,
-            covalence.batch.hits = $crate::tracing::field::Empty,
-            covalence.batch.misses = $crate::tracing::field::Empty,
-            covalence.sandbox.id = $crate::tracing::field::Empty,
-            covalence.sandbox.health = $crate::tracing::field::Empty,
-            covalence.image = $crate::tracing::field::Empty,
-            covalence.resources.cpu = $crate::tracing::field::Empty,
-            covalence.resources.memory = $crate::tracing::field::Empty,
-            covalence.resources.gpu = $crate::tracing::field::Empty,
-            covalence.resources.gpu_model = $crate::tracing::field::Empty,
-            error.type = $crate::tracing::field::Empty,
-            otel.status_code = $crate::tracing::field::Empty,
-        ))
+        // Interest is cached across dispatchers. A scoped subscriber on
+        // another thread can make info_span! evaluate fields even when
+        // the current thread has no subscriber.
+        if $crate::tracing::Level::INFO > $crate::tracing::level_filters::LevelFilter::current()
+            || $crate::tracing::dispatcher::get_default(|d| d.is::<$crate::tracing::subscriber::NoSubscriber>())
+        {
+            $crate::Operation::from($crate::tracing::Span::none())
+        } else {
+            $crate::Operation::from($crate::tracing::info_span!(
+                target: $crate::TARGET,
+                $name,
+                covalence.provider = $provider,
+                covalence.outcome = $crate::tracing::field::Empty,
+                covalence.hit = $crate::tracing::field::Empty,
+                covalence.bytes = $crate::tracing::field::Empty,
+                covalence.wasm.fuel = $crate::tracing::field::Empty,
+                covalence.batch.count = $crate::tracing::field::Empty,
+                covalence.batch.hits = $crate::tracing::field::Empty,
+                covalence.batch.misses = $crate::tracing::field::Empty,
+                covalence.sandbox.id = $crate::tracing::field::Empty,
+                covalence.sandbox.health = $crate::tracing::field::Empty,
+                covalence.image = $crate::tracing::field::Empty,
+                covalence.resources.cpu = $crate::tracing::field::Empty,
+                covalence.resources.memory = $crate::tracing::field::Empty,
+                covalence.resources.gpu = $crate::tracing::field::Empty,
+                covalence.resources.gpu_model = $crate::tracing::field::Empty,
+                error.type = $crate::tracing::field::Empty,
+                otel.status_code = $crate::tracing::field::Empty,
+            ))
+        }
     };
 }
 
@@ -74,7 +84,17 @@ impl Operation {
         ok: impl FnOnce(&Self, &T),
         failure: impl FnOnce(&E) -> Failure,
     ) -> Result<T, E> {
-        let result = self.span.in_scope(call);
+        self.run_with(|_| call(), ok, failure)
+    }
+
+    /// Run a blocking call that records measurements even when it fails.
+    pub fn run_with<T, E>(
+        self,
+        call: impl FnOnce(&Self) -> Result<T, E>,
+        ok: impl FnOnce(&Self, &T),
+        failure: impl FnOnce(&E) -> Failure,
+    ) -> Result<T, E> {
+        let result = self.span.in_scope(|| call(&self));
         self.end(&result, ok, failure);
         result
     }
@@ -123,6 +143,11 @@ impl Operation {
                 self.span.record("covalence.outcome", "cancelled");
             }
         }
+    }
+
+    /// Record instruction fuel consumed by a WebAssembly invocation.
+    pub fn wasm_fuel(&self, fuel: u64) {
+        self.span.record("covalence.wasm.fuel", fuel);
     }
 
     /// Record the payload size.

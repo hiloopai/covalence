@@ -143,3 +143,13 @@ fn nothing_is_evaluated_unless_a_subscriber_records_it() {
     );
     assert_eq!(result, Ok(1));
 }
+
+#[test]
+fn registered_subscribers_do_not_enable_spans_on_an_unsubscribed_thread() {
+    // With multiple dispatchers tracing caches their combined interest, even
+    // on a thread where neither of them is installed.
+    let _first = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let provider = || -> &'static str { panic!("provider evaluated") };
+    assert!(!operation!("wasm.run", provider()).is_recording());
+}

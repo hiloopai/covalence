@@ -3,6 +3,7 @@ members = [
     "crates/lib/webtransport",
     "crates/lib/process",
     "crates/lib/telemetry",
+    "crates/lib/wasm",
     "crates/app/sandbox",
     "crates/app/tasks",
     "crates/app/relay",
@@ -192,6 +193,7 @@ covalence-lib-sqlite = { path = "crates/lib/sqlite", version = "=0.1.0-dev.24" }
 covalence-sqlite-cas = { path = "crates/sqlite/cas", version = "=0.1.0-dev.24" }
 
 # Unpublished crates.
+covalence-lib-wasm = { path = "crates/lib/wasm" }
 covalence-cas-search = { path = "crates/cas/search" }
 covalence-app-lit = { path = "crates/app/lit" }
 covalence-cas-car = { path = "crates/cas/car" }

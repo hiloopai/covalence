@@ -191,6 +191,7 @@ Formats:
 
 Agent infrastructure
 
+- [`crates/lib/wasm`](crates/lib/wasm/README.md) runs import-free WebAssembly modules with per-call budgets.
 - [`crates/lib/webtransport`](crates/lib/webtransport/README.md) frames bounded text streams and selects WebTransport or WebSocket before data is sent.
 - [`crates/lib/process`](crates/lib/process/README.md) supervises process groups and provides portable commands and pipes.
 - [`crates/lib/telemetry`](crates/lib/telemetry/README.md) gives store and sandbox operations the same `tracing` spans in Rust and Python.

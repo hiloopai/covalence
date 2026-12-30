@@ -2999,6 +2999,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "covalence-lib-wasm"
+version = "0.1.0-dev.24"
+dependencies = [
+ "covalence-lib-cache",
+ "covalence-lib-cid",
+ "covalence-lib-data",
+ "covalence-lib-error",
+ "covalence-lib-telemetry",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tracing-subscriber",
+ "wasm-encoder 0.258.3",
+ "wasmparser 0.258.3",
+ "wasmtime 49.0.1",
+ "wasmtime 51.0.0",
+ "wat",
+ "wit-component 0.258.3",
+ "wit-parser 0.258.3",
+]
+
+[[package]]
 name = "covalence-lib-webtransport"
 version = "0.1.0-dev.24"
 dependencies = [
@@ -3278,6 +3300,7 @@ dependencies = [
  "covalence-lib-dasl",
  "covalence-lib-data",
  "covalence-lib-error",
+ "covalence-lib-wasm",
  "salsa",
  "wasmtime 51.0.0",
  "wat",

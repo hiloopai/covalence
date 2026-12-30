@@ -27,6 +27,7 @@ assert_eq!(block, Ok(&b"hello"));
 | `error.type` | The kind of error, never its message |
 | `covalence.hit` | Whether a read found what it asked for |
 | `covalence.bytes` | Payload bytes read or offered for writing |
+| `covalence.wasm.fuel` | Instruction fuel consumed by a WebAssembly invocation |
 | `covalence.batch.count` | Blocks asked for or written together |
 | `covalence.batch.hits`, `covalence.batch.misses` | Blocks found and not found |
 | `covalence.sandbox.id` | The sandbox name |

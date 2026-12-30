@@ -5,7 +5,7 @@ use std::{
 };
 
 use wasmtime::{
-    Caller, Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
+    Caller, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
     PoolingAllocationConfig, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap,
 };
 
@@ -99,16 +99,7 @@ impl WasmRuntime {
     }
 
     fn new(pool: PoolConfig, aot: Arc<AotCache>, pooled: bool) -> wasmtime::Result<Self> {
-        let mut config = Config::new();
-        config
-            .consume_fuel(true)
-            .cranelift_nan_canonicalization(true)
-            .wasm_relaxed_simd(false)
-            .wasm_threads(false)
-            .wasm_shared_everything_threads(false)
-            .wasm_multi_memory(false)
-            .wasm_memory64(false)
-            .wasm_custom_page_sizes(false);
+        let mut config = covalence_lib_wasm::engine_config();
         if pooled {
             let mut slots = PoolingAllocationConfig::new();
             slots
