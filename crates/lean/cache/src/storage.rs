@@ -648,12 +648,14 @@ impl<'a> Mapping<'a> {
 
 // The last parent input naming an artifact supplies its CID to *every*
 // mapping. Earlier pins must not make new files look published to later ones.
+// Report whether the final overlay differs, not whether any snapshot
+// supplied a temporary change that a later mapping undid.
 fn pinned_entries(
     mut parent: BTreeMap<String, PinEntry>,
     snapshots: impl Iterator<Item = PathBuf>,
     recording: &Path,
     directory: &Path,
-) -> Result<BTreeMap<String, PinEntry>> {
+) -> Result<(BTreeMap<String, PinEntry>, bool)> {
     // Most names occur once. Reserve the link count so rehashing doesn't
     // keep two large tables live alongside the checked parent.
     let mut known = HashMap::with_capacity(parent.values().map(PinEntry::link_count).sum());
@@ -677,11 +679,12 @@ fn pinned_entries(
     }
     apply(Mapping::recorded(recording, directory)?)?;
     drop(known);
+    let changed = !changes.is_empty();
     if parent.is_empty() {
-        return Ok(changes);
+        return Ok((changes, changed));
     }
     parent.extend(changes);
-    Ok(parent)
+    Ok((parent, changed))
 }
 
 // A repository replaces all rows. Keep their original name lists and look
@@ -1036,12 +1039,20 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             let snapshots = pins
                 .iter()
                 .map(|pin| revisions.join(format!("{pin}.jsonl")));
-            let entries = pinned_entries(parent, snapshots, &path, artifacts)?;
+            let (entries, changed) = pinned_entries(parent, snapshots, &path, artifacts)?;
             if entries.is_empty() {
                 return Ok(None);
             }
-            let map = pool::build_pin(local.nodes(), &entries)?;
+            // The full parent scan checked every leaf. Identical rows
+            // would rebuild the same canonical tree and send every node
+            // back to SQLite. The module index can still have new names.
+            let map = changed
+                .then(|| pool::build_pin(local.nodes(), &entries))
+                .transpose()?;
             modules::publish(project, kv, scope, package, &commit, &entries)?;
+            let Some(map) = map else {
+                return Ok(None);
+            };
             if parent_map
                 .as_ref()
                 .is_some_and(|parent| parent.root() == map.root())
@@ -1494,8 +1505,14 @@ mod tests {
         let record = write("record", &[(1, "1"), (4, "null"), (6, "true")]);
         let cas = covalence_cas_memory::MemoryCas::default().into_dyn();
         let base = pool::build(cas.clone(), &parent).unwrap();
+        let temporary = write("temporary", &[(3, "1")]);
+        let undo = write("undo", &[(3, "null")]);
         let parent = pool::pin_entries(&base).unwrap();
-        let rows = pinned_entries(parent, [a, b].into_iter(), &record, root).unwrap();
+        let (parent, changed) =
+            pinned_entries(parent, [temporary].into_iter(), &undo, root).unwrap();
+        assert!(!changed);
+        let (rows, changed) = pinned_entries(parent, [a, b].into_iter(), &record, root).unwrap();
+        assert!(changed);
         let rows = pool::entries(&pool::build_pin(cas, &rows).unwrap()).unwrap();
         assert_eq!(
             rows,
@@ -1510,6 +1527,65 @@ mod tests {
                 (input(6), scalar("true")),
             ])
         );
+    }
+
+    #[test]
+    fn an_unchanged_pin_still_publishes_modules_and_checks_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = Project {
+            root: root.into(),
+            record: root.join("record"),
+            repository: "example/demo".into(),
+            workspace: String::new(),
+            lean: Default::default(),
+        };
+        let package = Package {
+            name: "dep".into(),
+            dir: PathBuf::new(),
+            source: Source::Git {
+                repository: "example/dep".into(),
+                commit: "a".repeat(40),
+            },
+        };
+        let kv = covalence_kv_memory::MemoryKv::default().into_dyn();
+        let local = Local::at(root.into()).unwrap();
+        let publisher = Publisher {
+            project: &project,
+            kv: &*kv,
+            remote: &pool::store(kv.clone(), "t").unwrap(),
+            blobs: &pool::blobs(kv.clone(), "t").unwrap(),
+            probe_workers: 1,
+            bucket: false,
+            local: &local,
+            scope: "t",
+            pins: BTreeSet::new(),
+            artifacts: root,
+        };
+        let name = format!("{:016x}.art", crate::lake_hash::of(b"body"));
+        fs::write(root.join(&name), b"body").unwrap();
+        let file = project.mapping("dep");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            file,
+            format!(
+                "\"{}\"\n[\"0000000000000001\",\"{name}\"]\n",
+                mapping::SCHEMA
+            ),
+        )
+        .unwrap();
+        let publish = || publish_package(&publisher, &package);
+        let first = publish().unwrap().unwrap();
+        let modules = project.modules("dep");
+        fs::create_dir_all(modules.parent().unwrap()).unwrap();
+        let index = br#"{"modules":{"Dep":"0000000000000001"}}"#;
+        fs::write(modules, index).unwrap();
+        assert!(publish().unwrap().is_none());
+        let key = project.modules_key("t", &package, &first.commit).unwrap();
+        let bytes = kv.get(key.as_bytes()).unwrap().unwrap();
+        assert_eq!(zstd::decode_all(&bytes[..]).unwrap(), index);
+        fs::remove_file(root.join(name)).unwrap();
+        assert!(publish().err().unwrap().to_string().contains("is missing"));
     }
 
     #[test]
