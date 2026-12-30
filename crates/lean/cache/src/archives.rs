@@ -108,33 +108,51 @@ impl Job<'_> {
 // enough work. For a large, mostly warm install, share the remaining lookups
 // across a few local workers. Recheck misses at transfer time: another writer
 // (including an archive in this batch) may have installed the file by then.
-fn transfer_jobs<'a>(directory: &Directory, jobs: Vec<Job<'a>>) -> Result<Vec<Job<'a>>> {
+fn transfer_jobs<'a>(directory: &Directory, mut jobs: Vec<Job<'a>>) -> Result<Vec<Job<'a>>> {
     const BATCH: usize = 256;
-    let scan = |batch: &[Job<'a>]| {
-        batch
-            .iter()
-            .copied()
-            .filter(|job| job.needs_transfer(directory))
-            .take(storage::ARCHIVE_WORKERS)
-            .collect::<Vec<_>>()
+    // Apply the cold cutoff per window, not per worker. Otherwise even a
+    // sparse set of misses on a large install sends every hit back through
+    // the transfer pool and hides slow reads from the latency sample.
+    let scan = |slice: &mut [Job<'a>]| {
+        let mut keep = 0;
+        let mut misses = 0;
+        for i in 0..slice.len() {
+            if i % BATCH == 0 {
+                misses = 0;
+            }
+            if slice[i].needs_transfer(directory) {
+                slice[keep] = slice[i];
+                keep += 1;
+                misses += 1;
+                if misses == storage::ARCHIVE_WORKERS {
+                    // Leave the unprobed tail to the transfer workers.
+                    slice.copy_within(i + 1.., keep);
+                    return keep + (slice.len() - i - 1);
+                }
+            }
+        }
+        keep
     };
-    let (first, rest) = jobs.split_at(jobs.len().min(BATCH));
-    let mut pending = scan(first);
-    if pending.len() == storage::ARCHIVE_WORKERS {
+    let head = jobs.len().min(BATCH);
+    let (first, rest) = jobs.split_at_mut(head);
+    let mut keep = scan(first);
+    if keep >= storage::ARCHIVE_WORKERS || rest.is_empty() {
+        jobs.drain(keep..head);
         return Ok(jobs);
     }
-    // Bound both scratch space and repeated misses even if only the prefix
-    // was warm. A full scan buffer means that slice may have unprobed jobs.
+    // Compact each disjoint slice in place. Join the retained prefixes in
+    // order, with only one length per worker even for very large installs.
     let width = BATCH.max(rest.len().div_ceil(DIRECTORY_WORKERS));
-    let batches: Vec<_> = rest.chunks(width).collect();
-    for missing in storage::parallel_with(DIRECTORY_WORKERS, &batches, |_, batch| Ok(scan(batch)))?
-    {
-        if missing.len() == storage::ARCHIVE_WORKERS {
-            return Ok(jobs);
-        }
-        pending.extend(missing);
+    let batches = rest.chunks_mut(width).collect();
+    let lengths = storage::parallel_owned(DIRECTORY_WORKERS, batches, |_, slice| Ok(scan(slice)))?;
+    for (i, len) in lengths.into_iter().enumerate() {
+        let start = head + i * width;
+        jobs.copy_within(start..start + len, keep);
+        keep += len;
     }
-    Ok(pending)
+    jobs.truncate(keep);
+    jobs.shrink_to_fit();
+    Ok(jobs)
 }
 
 type ArchiveInputs<'a> = BTreeMap<&'a Sha256, Vec<&'a str>>;
@@ -932,6 +950,45 @@ mod tests {
         let before = listing(artifacts.path());
         run(&entry).unwrap();
         assert_eq!(listing(artifacts.path()), before);
+    }
+
+    #[test]
+    fn scattered_misses_reach_the_transfer_sample_without_warm_files() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let warm = "0000000000000000.o";
+        fs::write(artifacts.path().join(warm), b"file").unwrap();
+        let cid = Sha256::of(b"file");
+        // More than a transfer wave per worker, but sparse in each window.
+        // Include a short last slice and distinct names to check ordering.
+        let names: Vec<_> = (1..=16 * SAMPLE + 1)
+            .map(|i| format!("{i:016x}.o"))
+            .collect();
+        let expected: Vec<_> = names.iter().map(|name| Job::File(name, &cid)).collect();
+        let mut jobs = vec![Job::File(warm, &cid); 10 * names.len()];
+        for (slot, job) in jobs.iter_mut().rev().step_by(10).zip(expected.iter().rev()) {
+            *slot = *job;
+        }
+        let directory = Directory::new(artifacts.path().to_owned(), jobs.len());
+        let pending = transfer_jobs(&directory, jobs).unwrap();
+        assert!(pending == expected);
+    }
+
+    #[test]
+    fn cold_prefix_retains_the_unprobed_tail_in_order() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let warm = "0000000000000000.o";
+        fs::write(artifacts.path().join(warm), b"file").unwrap();
+        let cid = Sha256::of(b"file");
+        let hit = Job::File(warm, &cid);
+        let miss = Job::File("1111111111111111.o", &cid);
+        let mut jobs = vec![hit; 600];
+        jobs[1..=storage::ARCHIVE_WORKERS].fill(miss);
+        jobs[255] = Job::Archive(&cid);
+        jobs[256] = miss;
+        jobs[599] = miss;
+        let directory = Directory::new(artifacts.path().to_owned(), jobs.len());
+        let pending = transfer_jobs(&directory, jobs.clone()).unwrap();
+        assert!(pending == jobs[1..]);
     }
 
     #[test]
