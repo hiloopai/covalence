@@ -389,22 +389,36 @@ fn listed(entries: Listing, limit: usize, mut mark: impl FnMut(&str)) {
     }
 }
 
-// Consecutive Lake outputs often differ only in artifact names. Remember
-// one fully checked canonical record and the exact spans of its data strings.
-// No knowledge of module roles, metadata or a particular Lake version needed.
+// Inputs are ordered by hash, so module outputs and native objects can
+// interleave. Keep a few fully checked records and the exact spans of their
+// data strings, without assuming any particular Lake version or schema.
+#[derive(Default)]
+struct RecordPatterns {
+    patterns: [RecordPattern; 4],
+    next: usize,
+}
+
 #[derive(Default)]
 struct RecordPattern {
     wire: Vec<u8>,
     slots: Vec<Range<usize>>,
 }
 
-impl RecordPattern {
+impl RecordPatterns {
+    fn matching<'a>(&self, bytes: &'a [u8]) -> Option<(mapping::Names<'a>, usize)> {
+        self.patterns.iter().find_map(|pattern| {
+            pattern
+                .matching(bytes)
+                .map(|names| (names, pattern.wire.len()))
+        })
+    }
+
     fn validate(&mut self, bytes: &[u8], mut push: impl FnMut(&str)) -> Result<usize> {
-        if let Some(names) = self.matching(bytes) {
+        if let Some((names, len)) = self.matching(bytes) {
             for file in names.into_files() {
                 push(&file);
             }
-            return Ok(self.wire.len());
+            return Ok(len);
         }
         let (record, len) = canonical::<Record>(bytes)?;
         if !record.local() || !record.within_depth() {
@@ -415,14 +429,22 @@ impl RecordPattern {
         }
         // Bound scratch space independently of the largest record. Numeric
         // references and non-borrowed values use the ordinary decoder.
-        self.wire.clear();
-        self.slots.clear();
-        if len <= 4096 && record.file_slots(&bytes[..len], &mut self.slots) {
-            self.wire.extend_from_slice(&bytes[..len]);
+        if len <= 4096 {
+            // Invalidate the old wire before reusing its slots: collecting
+            // them can fail after recording only a prefix of the new row.
+            let pattern = &mut self.patterns[self.next];
+            pattern.wire.clear();
+            pattern.slots.clear();
+            if record.file_slots(&bytes[..len], &mut pattern.slots) {
+                pattern.wire.extend_from_slice(&bytes[..len]);
+                self.next = (self.next + 1) % self.patterns.len();
+            }
         }
         Ok(len)
     }
+}
 
+impl RecordPattern {
     fn matching<'a>(&self, bytes: &'a [u8]) -> Option<mapping::Names<'a>> {
         let len = self.wire.len();
         if len == 0 || bytes.len() < len {
@@ -649,7 +671,7 @@ impl Names {
         let mut unindexed = Vec::new();
         let mut entries = None;
         let mut lookup = cache.filter(|_| keep && closure.is_none());
-        let mut pattern = RecordPattern::default();
+        let mut pattern = RecordPatterns::default();
         let count = input.rows(|key, input| {
             let key = Input::parse(key)?;
             let indexed = required.remove(&key.0);
@@ -707,7 +729,7 @@ impl Names {
         // Only misses need another look at the verified spool. Leave the
         // cursor at the next package (or artifact table) even for sparse hits.
         let end = input.position();
-        let mut pattern = RecordPattern::default();
+        let mut pattern = RecordPatterns::default();
         for row in unindexed {
             let Some(span) = records[row].1 else { continue };
             let bytes = input.bytes(span)?;
@@ -891,6 +913,63 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_records_recheck_slots_and_metadata_across_refills() {
+        let module =
+            br#"{"data":{"c":"0000000000000001.c","o":["0000000000000002.o"]},"service":null}"#;
+        let object = br#"{"data":"0000000000000003.o"}"#;
+        let alias =
+            br#"{"data":{"c":"0000000000000004.c","o":["0000000000000004.o"]},"service":null}"#;
+        for split in 0..=alias.len() {
+            let mut patterns = RecordPatterns::default();
+            patterns.validate(module, |_| {}).unwrap();
+            patterns.validate(object, |_| {}).unwrap();
+            assert!(patterns.matching(alias).is_some());
+            let mut input = window(&[alias.as_slice(), b","].concat(), split);
+            let mut files = Vec::new();
+            input
+                .value(|bytes| {
+                    let len = patterns.validate(bytes, |file| files.push(file.to_owned()))?;
+                    Ok(((), len))
+                })
+                .unwrap();
+            input.eat(b",").unwrap();
+            assert_eq!(files, ["0000000000000004.c"]);
+            assert!(patterns.matching(object).is_some());
+            let text = str::from_utf8(alias).unwrap();
+            for bad in [text.replace("4.o", "4./"), text.replace("null", "true")] {
+                assert!(
+                    patterns
+                        .validate(bad.as_bytes(), |_| panic!("partial match"))
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_slot_collection_cannot_reuse_an_evicted_record() {
+        let mut patterns = RecordPatterns::default();
+        let row = br#"{"data":["0000000000000001.c","0000000000000002.o"]}"#;
+        patterns.validate(row, |_| {}).unwrap();
+        for i in 1..patterns.patterns.len() {
+            let other = format!(r#"{{"data":null,"meta":{i}}}"#);
+            patterns.validate(other.as_bytes(), |_| {}).unwrap();
+        }
+        // The first slot matches `row`, but the number stops slot collection.
+        let mixed = br#"{"data":["0000000000000001.c",3]}"#;
+        let mut files = Vec::new();
+        patterns
+            .validate(mixed, |file| files.push(file.to_owned()))
+            .unwrap();
+        assert_eq!(files, ["0000000000000001.c", "0000000000000003.art"]);
+        files.clear();
+        patterns
+            .validate(row, |file| files.push(file.to_owned()))
+            .unwrap();
+        assert_eq!(files, ["0000000000000001.c", "0000000000000002.o"]);
+    }
+
+    #[test]
     fn record_pattern_rechecks_each_name_and_rebuilds_aliases_in_wire_order() {
         let one = "0000000000000001.one";
         let alias = "0000000000000001.two";
@@ -901,7 +980,7 @@ mod tests {
             )
         };
         for (first, next, expected) in [(alias, two, vec![one, two]), (two, alias, vec![one])] {
-            let mut pattern = RecordPattern::default();
+            let mut pattern = RecordPatterns::default();
             pattern.validate(row(first).as_bytes(), |_| {}).unwrap();
             let wire = row(next);
             assert!(pattern.matching(wire.as_bytes()).is_some());
@@ -923,7 +1002,7 @@ mod tests {
     #[test]
     fn record_pattern_never_accepts_a_changed_envelope_or_an_unsafe_alias() {
         let wire = r#"{"data":["0123456789abcdef.a","0123456789abcdef.b"],"service":null}"#;
-        let mut pattern = RecordPattern::default();
+        let mut pattern = RecordPatterns::default();
         pattern.validate(wire.as_bytes(), |_| {}).unwrap();
         for bad in [
             wire.replace(".b", "./"),
