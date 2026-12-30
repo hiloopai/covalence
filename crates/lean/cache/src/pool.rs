@@ -171,6 +171,87 @@ pub fn build(cas: Arc<dyn Cas>, entries: &BTreeMap<String, Entry>) -> Result<Lex
     build_with(cas, entries, Entry::to_value)
 }
 
+/// A retained Git pin row. Links are sorted and unique by full name; the
+/// merge replaces whole rows and never needs a per-row search tree.
+#[derive(Debug)]
+pub(crate) struct PinEntry {
+    row: mapping::Row,
+    cids: Box<[Sha256]>,
+}
+
+impl PinEntry {
+    /// Resolve a checked mapping in file order, skipping incomplete rows.
+    pub(crate) fn resolve(
+        row: mapping::Row,
+        cid: impl FnMut(&str) -> Option<Sha256>,
+    ) -> Option<Self> {
+        let cids = row.files().map(cid).collect::<Option<_>>()?;
+        Some(Self { row, cids })
+    }
+
+    /// Number of checked links, including distinct suffixes of one hash.
+    pub(crate) fn link_count(&self) -> usize {
+        self.cids.len()
+    }
+
+    /// The checked names and corresponding CIDs in full name order.
+    pub(crate) fn links(&self) -> impl Iterator<Item = (&str, &Sha256)> {
+        self.row.files().zip(&self.cids)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_entry(self) -> Entry {
+        let artifacts = self
+            .links()
+            .map(|(name, cid)| (name.to_owned(), *cid))
+            .collect();
+        Entry {
+            output: self.row.into_output(),
+            artifacts,
+        }
+    }
+}
+
+impl PartialEq for PinEntry {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare names, not their inline/owned representation.
+        self.row.output() == other.row.output()
+            && self.cids == other.cids
+            && self.row.files().eq(other.row.files())
+    }
+}
+
+/// Read the entire checked parent without retaining decoded leaves.
+pub(crate) fn pin_entries(map: &LexiconTree) -> Result<BTreeMap<String, PinEntry>> {
+    read_rows(map.scan())?
+        .map(|row| {
+            let (input, value) = row?;
+            let (output, links) = Entry::decode(value)?;
+            let (names, cids): (Vec<_>, Vec<_>) = links.collect::<Result<_>>()?;
+            Ok((
+                input,
+                PinEntry {
+                    row: mapping::Row::with_files(output, names),
+                    cids: cids.into_boxed_slice(),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Store the merged Git pin using the same encoding as ordinary entries.
+pub(crate) fn build_pin(
+    cas: Arc<dyn Cas>,
+    rows: &BTreeMap<String, PinEntry>,
+) -> Result<LexiconTree> {
+    build_with(cas, rows, |entry| {
+        Entry::value(
+            entry.row.output(),
+            entry.links().map(|(name, cid)| (name, *cid)),
+        )
+    })
+}
+
 /// Build directly from checked recording rows and their resolved links.
 pub(crate) fn build_recording(
     cas: Arc<dyn Cas>,
@@ -729,6 +810,49 @@ mod tests {
     }
 
     #[test]
+    fn pin_comparisons_use_full_link_names_not_storage_or_hash_alone() {
+        let name = "0000000000000001.olean";
+        let output = format!(r#""{name}""#);
+        let pin = |file: &str| {
+            let row = mapping::Row::with_files(output.clone(), vec![file.to_owned()]);
+            PinEntry::resolve(row, |_| Some(Sha256::of(b"same"))).unwrap()
+        };
+        // Whitespace forces the general decoder and owned names, but
+        // serialization produces exactly the same descriptor.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapping");
+        let text = format!(
+            "\"{}\"\n[\"0000000000000000\", {output}]\n",
+            mapping::SCHEMA
+        );
+        std::fs::write(&path, text).unwrap();
+        let row = mapping::rows(&path).unwrap().pop_first().unwrap().1;
+        let recorded = PinEntry::resolve(row, |_| Some(Sha256::of(b"same"))).unwrap();
+        assert_eq!(pin(name), recorded);
+        assert_ne!(pin(name), pin("0000000000000001"));
+        assert_ne!(pin(name), pin("0000000000000001.ilean"));
+    }
+
+    #[test]
+    fn pin_rows_preserve_opaque_outputs_and_all_links_across_leaves() {
+        let cas = MemoryCas::default().into_dyn();
+        let mut rows = inputs(1024);
+        rows.first_entry().unwrap().get_mut().artifacts.clear();
+        let last = rows.last_entry().unwrap().into_mut();
+        last.output = "opaque descriptor".into();
+        for i in 0..32 {
+            let name = format!("0000000000000001.olean.part{i}");
+            last.artifacts
+                .insert(name.clone(), Sha256::of(name.as_bytes()));
+        }
+        let map = build(cas.clone(), &rows).unwrap();
+        let pins = pin_entries(&map).unwrap();
+        let rebuilt = build_pin(cas, &pins).unwrap();
+        assert_eq!(rebuilt.root(), map.root());
+        assert_eq!(entries(&rebuilt).unwrap(), rows);
+    }
+
+    #[test]
     fn replay_preserves_descriptors_and_checks_even_the_last_link() {
         let cas = MemoryCas::default().into_dyn();
         let mut rows = inputs(300);
@@ -752,6 +876,7 @@ mod tests {
         ]));
         let bad = map.insert("ffffffffffffffff".into(), value).unwrap();
         assert!(outputs(&bad).is_err());
+        assert!(pin_entries(&bad).is_err());
         assert!(scan_rows(bad.scan(), |_| {}, |_, _| {}).is_err());
     }
 
@@ -894,6 +1019,7 @@ mod tests {
         let value = entry("0000000000000001.ir", b"valid").to_value();
         let bad = LexiconTree::build(cas, [(Bytes::from_static(b"not-a-key"), value)]).unwrap();
         assert!(outputs(&bad).is_err());
+        assert!(pin_entries(&bad).is_err());
         assert!(seeded_plan(&bad, &BTreeSet::new(), |_, _| {}).is_err());
         for base in [None, Some(&empty)] {
             assert!(install_plan(base, &bad).is_err());
@@ -909,6 +1035,7 @@ mod tests {
         rows.insert("ffffffffffffffff".into(), entry("bad.art", b"bad"));
         let bad = build(cas, &rows).unwrap();
         assert!(outputs(&bad).is_err());
+        assert!(pin_entries(&bad).is_err());
         assert!(upload_plan(None, &bad).is_err());
         for (from, to) in [(&empty, &bad), (&bad, &empty)] {
             assert!(install_plan(Some(from), to).is_err());

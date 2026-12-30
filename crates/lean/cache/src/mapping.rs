@@ -208,7 +208,8 @@ fn compact(line: &str) -> Option<(&str, &str, Names<'_>)> {
     Some((input, output, names))
 }
 
-/// A checked output descriptor with its first file per hash in hash order.
+/// An output descriptor and its checked file names in order.
+/// Mappings keep the first name per hash. Published rows keep every link.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     output: String,
@@ -217,8 +218,8 @@ pub(crate) struct Row {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Files {
-    // Compact descriptors already contain every file name verbatim. Keep
-    // byte ranges into the owned JSON, not seven more strings per module.
+    // When every name occurs verbatim, keep byte ranges into the output,
+    // not seven more strings per module.
     Inline { spans: [Range<u16>; 7], len: u8 },
     Owned(Vec<String>),
 }
@@ -255,6 +256,29 @@ impl Row {
         })
     }
 
+    /// Pair an opaque published descriptor with its checked links. Reuse
+    /// matching bytes only as storage: never infer a link from the output,
+    /// drop aliases or reorder the supplied names.
+    pub(crate) fn with_files(output: String, names: Vec<String>) -> Self {
+        let inline = || {
+            let mut spans = std::array::from_fn(|_| 0..0);
+            // Bound the search to seven passes over a short descriptor.
+            if names.len() > spans.len() || output.len() > usize::from(u16::MAX) {
+                return None;
+            }
+            for (span, name) in spans.iter_mut().zip(&names) {
+                let start = output.find(name)?;
+                *span = start as u16..(start + name.len()) as u16;
+            }
+            Some(Files::Inline {
+                spans,
+                len: names.len() as u8,
+            })
+        };
+        let files = inline().unwrap_or(Files::Owned(names));
+        Self { output, files }
+    }
+
     pub(crate) fn files(&self) -> impl Iterator<Item = &str> {
         let (spans, owned): (&[Range<u16>], &[String]) = match &self.files {
             Files::Inline { spans, len } => (&spans[..usize::from(*len)], &[]),
@@ -270,6 +294,7 @@ impl Row {
         &self.output
     }
 
+    #[cfg(test)]
     pub(crate) fn into_output(self) -> String {
         self.output
     }
@@ -534,6 +559,25 @@ mod tests {
             assert_eq!(matches!(row.files, Files::Inline { .. }), i < 3);
             assert_eq!(row.files().collect::<Vec<_>>(), names(&data).unwrap());
             assert_eq!(row.into_output(), data.to_string());
+        }
+    }
+
+    #[test]
+    fn published_files_keep_full_names_even_when_the_descriptor_is_not_a_mapping() {
+        let hash = "0000000000000001";
+        let alias = format!("{hash}.olean.private");
+        let names = vec![hash.to_owned(), format!("{hash}.olean"), alias.clone()];
+        // All three names can borrow overlapping bytes, even after UTF-8.
+        let text = format!("λ{alias}");
+        for (output, inline) in [
+            (text.clone(), true),
+            (hash.to_owned(), false),
+            (format!("{text}{}", " ".repeat(65536)), false),
+        ] {
+            let row = Row::with_files(output.clone(), names.clone());
+            assert_eq!(matches!(row.files, Files::Inline { .. }), inline);
+            assert_eq!(row.files().collect::<Vec<_>>(), names);
+            assert_eq!(row.output(), output);
         }
     }
 

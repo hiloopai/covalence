@@ -27,7 +27,7 @@ use crate::{
     error::{Error, IoResult, Result, encode, invalid},
     local::Local,
     mapping, modules,
-    pool::{self, Entry},
+    pool::{self, PinEntry},
     project::{Package, Project, Source},
     seed, sources, sources_tree,
 };
@@ -532,12 +532,18 @@ impl<'a> Mapping<'a> {
     }
 
     #[cfg(test)]
-    fn entries(self, known: &HashMap<String, Sha256>) -> Result<BTreeMap<String, Entry>> {
-        Ok(self.resolved(known)?.collect())
+    fn entries(self, known: &HashMap<String, Sha256>) -> Result<BTreeMap<String, pool::Entry>> {
+        Ok(self
+            .resolved(known)?
+            .map(|(input, row)| (input, row.into_entry()))
+            .collect())
     }
 
     // Git pins can borrow both names and CIDs from the retained parent.
-    fn resolved<K, V>(self, known: &HashMap<K, V>) -> Result<impl Iterator<Item = (String, Entry)>>
+    fn resolved<K, V>(
+        self,
+        known: &HashMap<K, V>,
+    ) -> Result<impl Iterator<Item = (String, PinEntry)>>
     where
         K: Borrow<str> + Eq + Hash,
         V: Borrow<Sha256>,
@@ -569,52 +575,31 @@ impl<'a> Mapping<'a> {
             .map(|(name, cid)| (name.to_owned(), cid))
             .collect();
         Ok(rows.into_iter().filter_map(move |(input, row)| {
-            let artifacts = row
-                .files()
-                .map(|name| {
-                    let cid = known
-                        .get_key_value(name)
-                        .filter(|(key, _)| complete || present.contains(*key))
-                        .map(|(_, cid)| cid.borrow())
-                        .or_else(|| hashes.get(name))?;
-                    Some((name.to_owned(), *cid))
-                })
-                .collect::<Option<BTreeMap<_, _>>>()?;
-            Some((
-                input,
-                Entry {
-                    output: row.into_output(),
-                    artifacts,
-                },
-            ))
+            let entry = PinEntry::resolve(row, |name| {
+                known
+                    .get_key_value(name)
+                    .filter(|(key, _)| complete || present.contains(*key))
+                    .map(|(_, cid)| cid.borrow())
+                    .or_else(|| hashes.get(name))
+                    .copied()
+            })?;
+            Some((input, entry))
         }))
-    }
-}
-
-// Allow lookups by a descriptor slice while retaining only a thin pointer
-// per parent link, including for pins with very few recorded inputs.
-#[derive(PartialEq, Eq, Hash)]
-struct ParentName<'a>(&'a String);
-
-impl Borrow<str> for ParentName<'_> {
-    fn borrow(&self) -> &str {
-        self.0
     }
 }
 
 // The last parent input naming an artifact supplies its CID to *every*
 // mapping. Earlier pins must not make new files look published to later ones.
 fn pinned_entries(
-    mut parent: BTreeMap<String, Entry>,
+    mut parent: BTreeMap<String, PinEntry>,
     snapshots: impl Iterator<Item = PathBuf>,
     recording: &Path,
     directory: &Path,
-) -> Result<BTreeMap<String, Entry>> {
-    let known: HashMap<_, _> = parent
-        .values()
-        .flat_map(|e| &e.artifacts)
-        .map(|(name, cid)| (ParentName(name), cid))
-        .collect();
+) -> Result<BTreeMap<String, PinEntry>> {
+    // Most names occur once. Reserve the link count so rehashing doesn't
+    // keep two large tables live alongside the checked parent.
+    let mut known = HashMap::with_capacity(parent.values().map(PinEntry::link_count).sum());
+    known.extend(parent.values().flat_map(PinEntry::links));
     let mut changes = BTreeMap::new();
     let mut apply = |mapping: Mapping<'_>| -> Result<()> {
         for (input, entry) in mapping.resolved(&known)? {
@@ -926,7 +911,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             // Don't cache decoded leaves alongside the full parent. A diff
             // can reload changed leaves from the local node store.
             let parent = match &parent_map {
-                Some(map) => pool::read_entries(map.scan())?.collect::<Result<_>>()?,
+                Some(map) => pool::pin_entries(map)?,
                 None => BTreeMap::new(),
             };
             // Upstream services name snapshots by a pinned commit, not
@@ -939,7 +924,7 @@ fn publish_package(publisher: &Publisher, package: &Package) -> Result<Option<Pu
             if entries.is_empty() {
                 return Ok(None);
             }
-            let map = pool::build(local.nodes(), &entries)?;
+            let map = pool::build_pin(local.nodes(), &entries)?;
             modules::publish(project, kv, scope, package, &commit, &entries)?;
             if parent_map
                 .as_ref()
@@ -1102,6 +1087,7 @@ pub(crate) fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool::Entry;
 
     #[test]
     fn small_uploads_fit_alongside_the_multipart_slots() {
@@ -1305,7 +1291,11 @@ mod tests {
         let a = write("a", &[(2, "null"), (3, "1"), (4, "1"), (5, "1"), (6, "1")]);
         let b = write("b", &[(3, "null"), (5, "[1,2]"), (6, "false")]);
         let record = write("record", &[(1, "1"), (4, "null"), (6, "true")]);
+        let cas = covalence_cas_memory::MemoryCas::default().into_dyn();
+        let base = pool::build(cas.clone(), &parent).unwrap();
+        let parent = pool::pin_entries(&base).unwrap();
         let rows = pinned_entries(parent, [a, b].into_iter(), &record, root).unwrap();
+        let rows = pool::entries(&pool::build_pin(cas, &rows).unwrap()).unwrap();
         assert_eq!(
             rows,
             BTreeMap::from([
