@@ -548,11 +548,11 @@ impl Project {
             // The root build checked every package; a dependency's replay
             // only records its outputs, which the pool may hold already.
             if index > 0
-                && let Some(rows) =
+                && let Some(pin) =
                     crate::modules::pooled_mapping(self, kv, &identity.scope, package)?
             {
-                mapping::write(&mapping, &rows)?;
-                Index::record(&build, &mapping)?.save(&self.modules(&package.name))?;
+                pin.write(&build, &mapping)?
+                    .save(&self.modules(&package.name))?;
                 recorded.insert(package.name.clone(), digest(&mapping)?);
                 pooled.insert(package.name.clone());
                 continue;
@@ -820,15 +820,7 @@ fn record_outputs(mapping: &Path, build: &Path, artifacts: &Path) -> Result<Inde
     let original = rows.len();
     let mut traced = BTreeMap::new();
     let mut index = Index::default();
-    // Index::record starts inside these roots, while the full walk never
-    // descends through symlinks. Keep that behavior for linked roots.
-    let mut reindex =
-        ["lib", "lib/lean", "ir"]
-            .iter()
-            .any(|dir| match build.join(dir).symlink_metadata() {
-                Ok(meta) => !meta.is_dir(),
-                Err(error) => error.kind() != io::ErrorKind::NotFound,
-            });
+    let mut reindex = Index::linked_root(build);
     let apply = |rows: &mut BTreeMap<String, String>, trace: Trace| {
         let input = trace.input;
         if let Some(name) = trace.name {

@@ -57,6 +57,17 @@ fn trace_workers() -> usize {
 }
 
 impl Index {
+    /// A full build walk skips links, but the indexer starts inside these
+    /// roots. Use its separate traversal for linked or inaccessible roots.
+    pub(crate) fn linked_root(build: &Path) -> bool {
+        ["lib", "lib/lean", "ir"]
+            .iter()
+            .any(|dir| match build.join(dir).symlink_metadata() {
+                Ok(meta) => !meta.is_dir(),
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            })
+    }
+
     /// The modules whose traces under a package's `build` folder name an
     /// input of its recorded `mapping`. A module's trace is
     /// `lib/lean/<A>/<B>.trace` for module `A.B`.
@@ -974,6 +985,28 @@ pub(crate) fn prefetch(
     })
 }
 
+/// A fully covered pin and, when unambiguous, its index from the same traces.
+pub(crate) struct PinRecording {
+    rows: BTreeMap<String, String>,
+    index: Option<Index>,
+}
+
+impl PinRecording {
+    /// Write and validate the mapping before advertising any of its inputs.
+    pub(crate) fn write(self, build: &Path, mapping: &Path) -> Result<Index> {
+        mapping::write(mapping, &self.rows)?;
+        // Pool descriptors are not trusted. Check the entire file just as
+        // Index::record does, even if no trace supplied an index key.
+        let inputs = mapping::inputs(mapping)?;
+        if let Some(index) = self.index
+            && inputs.iter().eq(self.rows.keys())
+        {
+            return Ok(index);
+        }
+        Index::traced(build, |input| inputs.contains(input))
+    }
+}
+
 /// The mapping a replay of Git dependency `package` would record, when the
 /// pool's map of its pin already holds every output this build used: the
 /// input of each trace in its build folder, which the root build just
@@ -984,7 +1017,7 @@ pub(crate) fn pooled_mapping(
     kv: &Arc<dyn Kv>,
     scope: &str,
     package: &Package,
-) -> Result<Option<BTreeMap<String, String>>> {
+) -> Result<Option<PinRecording>> {
     let Source::Git { commit, .. } = &package.source else {
         return Ok(None);
     };
@@ -1001,28 +1034,39 @@ pub(crate) fn pooled_mapping(
     traced_outputs(&build, outputs)
 }
 
-fn traced_outputs(
-    build: &Path,
-    outputs: BTreeMap<String, String>,
-) -> Result<Option<BTreeMap<String, String>>> {
+fn traced_outputs(build: &Path, outputs: BTreeMap<String, String>) -> Result<Option<PinRecording>> {
     let (paths, regular) = crate::project::files_with_kind(build, "trace")?;
     // Never read ahead into a special file (or a link to one) that a
     // missing input might have let us skip altogether.
-    covered_outputs(paths, outputs, regular)
+    covered_outputs(build, paths, outputs, regular)
 }
 
 fn covered_outputs(
+    build: &Path,
     paths: Vec<PathBuf>,
     mut outputs: BTreeMap<String, String>,
     regular: bool,
-) -> Result<Option<BTreeMap<String, String>>> {
+) -> Result<Option<PinRecording>> {
     let mut rows = BTreeMap::new();
-    let mut include = |input| {
-        if let std::collections::btree_map::Entry::Vacant(row) = rows.entry(input) {
-            let Some(output) = outputs.remove(row.key()) else {
-                return false;
-            };
-            row.insert(output);
+    let mut index = (regular && !Index::linked_root(build)).then(Index::default);
+    let mut include = |path: &Path, input: String| {
+        use std::collections::btree_map::Entry;
+        let row = match rows.entry(input) {
+            Entry::Occupied(row) => row,
+            Entry::Vacant(row) => {
+                let Some(output) = outputs.remove(row.key()) else {
+                    return false;
+                };
+                row.insert_entry(output)
+            }
+        };
+        // Several names can share an input. A name collision, however,
+        // needs the indexer's lib/lean then ir ordering.
+        if let Some(candidate) = &mut index
+            && let Some(name) = Index::trace_name(build, path)
+            && candidate.modules.insert(name, row.key().clone()).is_some()
+        {
+            index = None;
         }
         true
     };
@@ -1037,7 +1081,7 @@ fn covered_outputs(
     let mut paths = paths.into_iter();
     for path in paths.by_ref().take(first) {
         if let Some(input) = trace::input(&path)?
-            && !include(input)
+            && !include(&path, input)
         {
             return Ok(None);
         }
@@ -1054,15 +1098,15 @@ fn covered_outputs(
                 .map(|path| trace::input(path))
                 .collect::<Vec<_>>())
         })?;
-        for result in reads.into_iter().flatten() {
+        for (path, result) in window.iter().zip(reads.into_iter().flatten()) {
             if let Some(input) = result?
-                && !include(input)
+                && !include(path, input)
             {
                 return Ok(None);
             }
         }
     }
-    Ok(Some(rows))
+    Ok(Some(PinRecording { rows, index }))
 }
 
 /// The quoted strings in `text`.
@@ -1280,7 +1324,9 @@ mod tests {
         let used = ("0000000000000001".to_owned(), "null".to_owned());
         let outputs = BTreeMap::from([used.clone(), ("0000000000000002".into(), "true".into())]);
         assert_eq!(
-            traced_outputs(dir.path(), outputs.clone()).unwrap(),
+            traced_outputs(dir.path(), outputs.clone())
+                .unwrap()
+                .map(|pin| pin.rows),
             Some(BTreeMap::from([used]))
         );
         fs::write(
@@ -1288,7 +1334,68 @@ mod tests {
             r#"{"depHash":"0000000000000003"}"#,
         )
         .unwrap();
-        assert_eq!(traced_outputs(dir.path(), outputs).unwrap(), None);
+        assert!(traced_outputs(dir.path(), outputs).unwrap().is_none());
+    }
+
+    #[test]
+    fn pin_records_each_module_and_facet_but_checks_every_mapping_row() {
+        let trace = r#"{"depHash":"0000000000000001"}"#;
+        let dir = workspace(&[
+            ("lib/lean/A/B.trace", trace),
+            ("lib/lean/A/C.trace", trace),
+            ("ir/A/B.c.o.trace", trace),
+            ("lib/lean/Bad.trace", r#"{"depHash":"other"}x"#),
+            ("extra.trace", r#"{"depHash":"0000000000000002"}"#),
+        ]);
+        let build = dir.path();
+        let mapping = build.join("pin.jsonl");
+        let input = "0000000000000001";
+        let pin = |extra: &str| {
+            let outputs = BTreeMap::from([
+                (input.to_owned(), "null".to_owned()),
+                ("0000000000000002".to_owned(), extra.to_owned()),
+            ]);
+            traced_outputs(build, outputs).unwrap().unwrap()
+        };
+        let valid = pin("true");
+        assert!(valid.index.is_some());
+        let index = valid.write(build, &mapping).unwrap();
+        assert_eq!(
+            index.modules,
+            Index::record(build, &mapping).unwrap().modules
+        );
+        assert_eq!(index.modules.len(), 3);
+        assert_eq!(index.modules["A.B:c.o"], input);
+        let error = pin(r#""../bad""#).write(build, &mapping).err().unwrap();
+        assert_eq!(error.to_string(), "invalid artifact filename");
+    }
+
+    #[test]
+    fn pin_reindexes_collisions_and_linked_roots_in_index_order() {
+        let first = r#"{"depHash":"0000000000000001"}"#;
+        let last = r#"{"depHash":"0000000000000002"}"#;
+        let dir = workspace(&[
+            ("build/lib/lean/X:c.trace", first),
+            ("build/ir/X.c.trace", last),
+            ("build/other.trace", last),
+        ]);
+        let build = dir.path().join("build");
+        let mapping = dir.path().join("pin.jsonl");
+        let check = || {
+            let outputs = BTreeMap::from([
+                ("0000000000000001".to_owned(), "null".to_owned()),
+                ("0000000000000002".to_owned(), "true".to_owned()),
+            ]);
+            let pin = traced_outputs(&build, outputs).unwrap().unwrap();
+            assert!(pin.index.is_none());
+            let index = pin.write(&build, &mapping).unwrap();
+            assert_eq!(index.modules["X:c"], "0000000000000002");
+        };
+        check();
+        let external = dir.path().join("external");
+        fs::rename(build.join("ir"), &external).unwrap();
+        std::os::unix::fs::symlink(external, build.join("ir")).unwrap();
+        check();
     }
 
     #[test]
@@ -1301,7 +1408,10 @@ mod tests {
         let root = dir.path();
         let used = ("hit".to_owned(), "null".to_owned());
         let outputs = BTreeMap::from([used.clone(), ("unused".into(), "[]".into())]);
-        let check = |paths: &[PathBuf]| covered_outputs(paths.to_vec(), outputs.clone(), true);
+        let check = |paths: &[PathBuf]| {
+            covered_outputs(root, paths.to_vec(), outputs.clone(), true)
+                .map(|pin| pin.map(|p| p.rows))
+        };
         let mut paths = vec![root.join("hit.trace"); 1200];
         paths[1030] = root.join("bad.trace");
         assert_eq!(check(&paths).unwrap(), Some(BTreeMap::from([used])));
@@ -1327,7 +1437,9 @@ mod tests {
         assert_eq!(paths.len(), 2);
         let outputs = BTreeMap::from([("hit".to_owned(), "null".to_owned())]);
         assert_eq!(
-            traced_outputs(root, outputs.clone()).unwrap(),
+            traced_outputs(root, outputs.clone())
+                .unwrap()
+                .map(|pin| pin.rows),
             Some(outputs)
         );
     }
