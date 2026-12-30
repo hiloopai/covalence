@@ -50,6 +50,12 @@ fn store_error(operation: impl Into<String>) -> impl FnOnce(covalence_kv_trait::
     }
 }
 
+fn trace_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+}
+
 impl Index {
     /// The modules whose traces under a package's `build` folder name an
     /// input of its recorded `mapping`. A module's trace is
@@ -82,9 +88,7 @@ impl Index {
             }
             // Bound both concurrent trace reads and the rows waiting for
             // insertion. Consume paths as we go, releasing their storage.
-            let workers = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4);
+            let workers = trace_workers();
             let mut paths = paths.into_iter();
             while !paths.as_slice().is_empty() {
                 let window: Vec<_> = paths.by_ref().take(8192).collect();
@@ -978,18 +982,63 @@ pub(crate) fn pooled_mapping(
 
 fn traced_outputs(
     build: &Path,
+    outputs: BTreeMap<String, String>,
+) -> Result<Option<BTreeMap<String, String>>> {
+    let (paths, regular) = crate::project::files_with_kind(build, "trace")?;
+    // Never read ahead into a special file (or a link to one) that a
+    // missing input might have let us skip altogether.
+    covered_outputs(paths, outputs, regular)
+}
+
+fn covered_outputs(
+    paths: Vec<PathBuf>,
     mut outputs: BTreeMap<String, String>,
+    regular: bool,
 ) -> Result<Option<BTreeMap<String, String>>> {
     let mut rows = BTreeMap::new();
-    for trace in crate::project::files(build, "trace")? {
-        let Some(input) = trace::input(&trace)? else {
-            continue;
-        };
+    let mut include = |input| {
         if let std::collections::btree_map::Entry::Vacant(row) = rows.entry(input) {
             let Some(output) = outputs.remove(row.key()) else {
-                return Ok(None);
+                return false;
             };
             row.insert(output);
+        }
+        true
+    };
+    // Don't start workers for a small dependency or a pin missing even
+    // the first few inputs. Release processed paths as the mapping grows.
+    let workers = if regular && paths.len() >= 256 {
+        trace_workers()
+    } else {
+        1
+    };
+    let first = if workers == 1 { paths.len() } else { 32 };
+    let mut paths = paths.into_iter();
+    for path in paths.by_ref().take(first) {
+        if let Some(input) = trace::input(&path)?
+            && !include(input)
+        {
+            return Ok(None);
+        }
+    }
+    while !paths.as_slice().is_empty() {
+        // Bound speculative reads on a partially covered pin. Keep errors
+        // as ordered results: an earlier gap must still trigger a replay
+        // even if another worker encounters a later unreadable file.
+        let window: Vec<_> = paths.by_ref().take(1024).collect();
+        let batches: Vec<_> = window.chunks(32).collect();
+        let reads = crate::storage::parallel_with(workers, &batches, |_, batch| {
+            Ok(batch
+                .iter()
+                .map(|path| trace::input(path))
+                .collect::<Vec<_>>())
+        })?;
+        for result in reads.into_iter().flatten() {
+            if let Some(input) = result?
+                && !include(input)
+            {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(rows))
@@ -1153,6 +1202,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(traced_outputs(dir.path(), outputs).unwrap(), None);
+    }
+
+    #[test]
+    fn pin_coverage_keeps_gaps_and_read_errors_in_walk_order() {
+        let dir = workspace(&[
+            ("hit.trace", r#"{"depHash":"old","depHash":"hit"}"#),
+            ("gap.trace", r#"{"depHash":"gap"}"#),
+            ("bad.trace", r#"{"depHash":"gap"}[]"#),
+        ]);
+        let root = dir.path();
+        let used = ("hit".to_owned(), "null".to_owned());
+        let outputs = BTreeMap::from([used.clone(), ("unused".into(), "[]".into())]);
+        let check = |paths: &[PathBuf]| covered_outputs(paths.to_vec(), outputs.clone(), true);
+        let mut paths = vec![root.join("hit.trace"); 1200];
+        paths[1030] = root.join("bad.trace");
+        assert_eq!(check(&paths).unwrap(), Some(BTreeMap::from([used])));
+        paths[1090] = root.join("gap.trace");
+        paths[1170] = root.join("gone.trace");
+        assert_eq!(check(&paths).unwrap(), None);
+        paths.swap(1090, 1170);
+        let Error::Io { operation, .. } = check(&paths).unwrap_err() else {
+            panic!("expected read error")
+        };
+        assert_eq!(operation, format!("read {}", paths[1090].display()));
+    }
+
+    #[test]
+    fn pin_walk_does_not_speculate_through_links() {
+        let dir = workspace(&[("hit.trace", r#"{"depHash":"hit"}"#)]);
+        let root = dir.path();
+        std::os::unix::fs::symlink("missing", root.join("other.txt")).unwrap();
+        assert!(crate::project::files_with_kind(root, "trace").unwrap().1);
+        std::os::unix::fs::symlink("hit.trace", root.join("link.trace")).unwrap();
+        let (paths, regular) = crate::project::files_with_kind(root, "trace").unwrap();
+        assert!(!regular);
+        assert_eq!(paths.len(), 2);
+        let outputs = BTreeMap::from([("hit".to_owned(), "null".to_owned())]);
+        assert_eq!(
+            traced_outputs(root, outputs.clone()).unwrap(),
+            Some(outputs)
+        );
     }
 
     fn check(dir: &tempfile::TempDir) -> Result<()> {

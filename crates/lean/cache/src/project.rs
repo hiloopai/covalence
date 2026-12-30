@@ -823,6 +823,12 @@ fn check_archive_rows(
 
 /// The files with `extension` under `directory`, if it exists.
 pub(crate) fn files(directory: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+    Ok(files_with_kind(directory, extension)?.0)
+}
+
+/// Report whether every match is a regular file, without following links.
+pub(crate) fn files_with_kind(directory: &Path, extension: &str) -> Result<(Vec<PathBuf>, bool)> {
+    let mut regular = true;
     let mut found = Vec::new();
     let mut pending = vec![directory.to_owned()];
     while let Some(directory) = pending.pop() {
@@ -838,21 +844,19 @@ pub(crate) fn files(directory: &Path, extension: &str) -> Result<Vec<PathBuf>> {
         };
         for entry in entries {
             let entry = entry.operation("read build folder")?;
-            if entry
-                .file_type()
-                .operation("read build entry type")?
-                .is_dir()
-            {
+            let kind = entry.file_type().operation("read build entry type")?;
+            if kind.is_dir() {
                 pending.push(entry.path());
             } else if Path::new(&entry.file_name())
                 .extension()
                 .is_some_and(|found| found == extension)
             {
+                regular &= kind.is_file();
                 found.push(entry.path());
             }
         }
     }
-    Ok(found)
+    Ok((found, regular))
 }
 
 /// How many commits a restore searches for a published build.
