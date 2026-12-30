@@ -430,15 +430,27 @@ pub(crate) fn install_plan(
     to: &LexiconTree,
 ) -> Result<(BTreeMap<String, Entry>, usize)> {
     let changes = Changes::between(from, to)?;
-    let count = changes
-        .new_links()
-        .map(|(name, _)| name)
-        .collect::<HashSet<_>>()
-        .len();
+    // A small set of borrowed names is cheaper than grouping and sorting.
+    // For large installs keep only the decoded hashes per suffix, as in
+    // seeded_plan. The changed entries already own every suffix we need.
+    let count = if changes.entries.len() < 1024 {
+        changes
+            .new_links()
+            .map(|(name, _)| name)
+            .collect::<HashSet<_>>()
+            .len()
+    } else {
+        let mut names = BTreeMap::<&str, NameHashes>::new();
+        for (name, _) in changes.new_links() {
+            let (hash, suffix) = name.split_at(16);
+            names.entry(suffix).or_default().insert(hash);
+        }
+        names.values_mut().map(NameHashes::compact).sum()
+    };
     Ok((changes.entries, count))
 }
 
-// A seed can cover a million links. Keep just the eight bytes of each
+// A map can contain a million links. Keep just the eight bytes of each
 // validated hash per suffix, rather than a hash table of hex strings.
 // Only equality matters here, not the order of the decoded numbers.
 #[derive(Default)]
@@ -1016,6 +1028,34 @@ mod tests {
             delta.artifacts.keys().collect::<Vec<_>>(),
             ["0000000000000003.c", "0000000000000003.ir"]
         );
+    }
+
+    #[test]
+    fn large_install_counts_match_transfers_after_late_removals() {
+        let cas = MemoryCas::default().into_dyn();
+        let base = BTreeMap::from([(
+            "ffffffffffffffff".into(),
+            entry("1111111111111111.ir", b"reused"),
+        )]);
+        let old = build(cas.clone(), &base).unwrap();
+        let mut rows = inputs(4096);
+        for (key, row) in &mut rows {
+            // Repeat full names across compactions. A later removal supplies
+            // every bare hash, but not the alias with a different CID.
+            let hash = u64::MAX - u64::from_str_radix(key, 16).unwrap() % 2048;
+            row.artifacts
+                .insert(format!("{hash:016x}"), Sha256::of(b"reused"));
+            row.artifacts
+                .insert(format!("{hash:016x}.o.export"), Sha256::of(key.as_bytes()));
+        }
+        let new = build(cas, &rows).unwrap();
+        for from in [None, Some(&old)] {
+            let expected = transfer(from, &new).unwrap();
+            assert_eq!(
+                install_plan(from, &new).unwrap(),
+                (expected.entries, expected.artifacts.len())
+            );
+        }
     }
 
     #[test]
