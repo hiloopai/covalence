@@ -30,7 +30,7 @@ use crate::{
     error::{Error, IoResult, Result, invalid, json},
     local::Directory,
     mapping,
-    pool::Entry,
+    pool::InstallEntry as Entry,
     storage,
 };
 
@@ -81,8 +81,14 @@ fn archive(entry: &Entry) -> Option<(String, &Sha256)> {
         return None;
     }
     let name: String = serde_json::from_str(&entry.output).ok()?;
-    let cid = entry.artifacts.get(&name)?;
-    name.ends_with(".ltar").then_some((name, cid))
+    if !name.ends_with(".ltar") {
+        return None;
+    }
+    let i = entry
+        .artifacts
+        .binary_search_by(|(key, _)| key.cmp(&name))
+        .ok()?;
+    Some((name, &entry.artifacts[i].1))
 }
 
 /// What an eager restore puts in the artifact directory: an archive's files,
@@ -168,7 +174,14 @@ fn plan(entries: &BTreeMap<String, Entry>) -> (Vec<Job<'_>>, ArchiveInputs<'_>) 
             // Several inputs can produce the same set of files. Collapse
             // runs before sorting, but never skip an archive input.
             previous = Some(&entry.artifacts);
-            files.extend(&entry.artifacts);
+            files.extend(entry.artifacts.iter().map(|link| {
+                let prefix = link
+                    .0
+                    .as_bytes()
+                    .first_chunk()
+                    .expect("validated Lake hash");
+                (u64::from_be_bytes(*prefix), link)
+            }));
         }
     }
 
@@ -176,16 +189,7 @@ fn plan(entries: &BTreeMap<String, Entry>) -> (Vec<Job<'_>>, ArchiveInputs<'_>) 
     // order. Sort compact prefixes instead of probing a tree of scattered
     // names for every link. Resolve ties by the full (name, CID) pair:
     // only exact repeats may be dropped.
-    let prefix = |(name, _): &(&String, &Sha256)| {
-        let mut bytes = [0; 8];
-        let len = name.len().min(bytes.len());
-        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
-        u64::from_be_bytes(bytes)
-    };
-    files.sort_by_cached_key(prefix);
-    for run in files.chunk_by_mut(|a, b| prefix(a) == prefix(b)) {
-        run.sort_unstable();
-    }
+    files.sort_unstable();
     files.dedup();
 
     // Each archive needs one job but must check all of its inputs. Keep
@@ -194,7 +198,11 @@ fn plan(entries: &BTreeMap<String, Entry>) -> (Vec<Job<'_>>, ArchiveInputs<'_>) 
         .keys()
         .copied()
         .map(Job::Archive)
-        .chain(files.into_iter().map(|(name, cid)| Job::File(name, cid)))
+        .chain(
+            files
+                .into_iter()
+                .map(|(_, (name, cid))| Job::File(name, cid)),
+        )
         .collect();
     (jobs, inputs)
 }
@@ -232,7 +240,7 @@ pub(crate) fn install(
     };
     // Reuse the first transfers as a latency and decoded-size sample. Hits
     // count against widening. No extra requests, even on a partial cache.
-    let (workers, jobs) =
+    let (workers, pending) =
         if workers == storage::ARCHIVE_WORKERS && inputs.is_empty() && jobs.len() >= 16 * SAMPLE {
             let (first, rest) = jobs.split_at(SAMPLE);
             let sample = storage::parallel_with(workers, first, |_, job| {
@@ -249,30 +257,29 @@ pub(crate) fn install(
             (workers, jobs.as_slice())
         };
     let split = workers > DIRECTORY_WORKERS && inputs.len() > DIRECTORY_WORKERS;
+    // Only archive jobs produce descriptors. Keep those per worker, not a
+    // sorted vector of empty results for every loose file in the install.
     let done = with_unpackers(artifacts, split, |unpackers| {
-        storage::parallel_with(workers, jobs, |_, job| match job {
-            Job::Archive(cid) => {
-                unpack_one(blobs, artifacts, cid, &inputs[cid], unpackers).map(Some)
-            }
-            Job::File(name, cid) => {
-                if job.needs_transfer(&directory) {
-                    fetch(blobs, artifacts, name, cid)?;
+        storage::parallel_fold(workers, pending, |out: &mut Vec<_>, job| {
+            match job {
+                Job::Archive(cid) => {
+                    let descriptor = unpack_one(blobs, artifacts, cid, &inputs[cid], unpackers)?;
+                    out.push((*cid, descriptor));
                 }
-                Ok(None)
+                Job::File(name, cid) => {
+                    if job.needs_transfer(&directory) {
+                        fetch(blobs, artifacts, name, cid)?;
+                    }
+                }
             }
+            Ok(())
         })
     })?;
+    drop(jobs);
     if !directory.current() {
         return Err(invalid("artifact directory changed during installation"));
     }
-    let descriptors: BTreeMap<_, _> = jobs
-        .iter()
-        .zip(done)
-        .filter_map(|(job, descriptor)| match job {
-            Job::Archive(cid) => Some((*cid, descriptor?)),
-            Job::File(..) => None,
-        })
-        .collect();
+    let descriptors: BTreeMap<_, _> = done.into_iter().flatten().collect();
     if files > 0 || !descriptors.is_empty() {
         println!(
             "Lake cache: placed {} archives and {} artifacts in {:.1} s",
@@ -632,7 +639,7 @@ mod tests {
         blobs.put_file(&cid, &path).unwrap();
         let entry = Entry {
             output: "\"89abcdef01234567.ltar\"".to_owned(),
-            artifacts: BTreeMap::from([("89abcdef01234567.ltar".to_owned(), cid)]),
+            artifacts: Box::new([("89abcdef01234567.ltar".to_owned(), cid)]),
         };
         let mut entries = BTreeMap::from([("0123456789abcdef".to_owned(), entry.clone())]);
         let artifacts = tempfile::tempdir().unwrap();
@@ -716,7 +723,7 @@ mod tests {
         // Two inputs per output, as a union of publishers' maps has them.
         let entry = |name: &String, cid| Entry {
             output: format!("\"{name}\""),
-            artifacts: BTreeMap::from([(name.clone(), cid)]),
+            artifacts: Box::new([(name.clone(), cid)]),
         };
         let entries = BTreeMap::from([
             ("0123456789abcdef".to_owned(), entry(&ltar, archive)),
@@ -764,7 +771,7 @@ mod tests {
             blobs.put_file(&cid, &path).unwrap();
             Entry {
                 output: format!("\"{name}\""),
-                artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+                artifacts: Box::new([(name.to_owned(), cid)]),
             }
         };
         let mut entries = BTreeMap::new();
@@ -815,7 +822,7 @@ mod tests {
                     format!("{i:016x}"),
                     Entry {
                         output: format!("\"{name}\""),
-                        artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+                        artifacts: Box::new([(name.to_owned(), cid)]),
                     },
                 )
             })
@@ -837,12 +844,40 @@ mod tests {
     }
 
     #[test]
+    fn install_rows_find_the_exact_archive_among_similar_links() {
+        use crate::pool;
+        use covalence_cas_memory::MemoryCas;
+        use covalence_cas_trait::Cas;
+
+        let name = "0123456789abcdef.ltar";
+        let cid = Sha256::of(b"archive");
+        let other = Sha256::of(b"other");
+        let row = pool::Entry {
+            output: format!(r#""{name}""#),
+            artifacts: BTreeMap::from([
+                (format!("{name}.sig"), other),
+                ("0123456789abcdef.ilean".into(), other),
+                ("1123456789abcdef.o".into(), other),
+                (name.into(), cid),
+            ]),
+        };
+        let rows = BTreeMap::from([("0000000000000000".into(), row)]);
+        let tree = pool::build(MemoryCas::default().into_dyn(), &rows).unwrap();
+        let (mut plan, count) = pool::install_plan(None, &tree).unwrap();
+        assert_eq!(count, 4);
+        let (_, mut entry) = plan.pop_first().unwrap();
+        assert_eq!(archive(&entry), Some((name.into(), &cid)));
+        entry.output = r#""1123456789abcdef.ltar""#.into();
+        assert_eq!(archive(&entry), None);
+    }
+
+    #[test]
     fn only_a_lone_json_string_selects_an_archive() {
         let name = "0123456789abcdef.ltar";
         let cid = Sha256::of(b"archive");
         let mut entry = Entry {
             output: r#"  "0123456789abcdef\u002eltar" "#.into(),
-            artifacts: BTreeMap::from([(name.to_owned(), cid)]),
+            artifacts: Box::new([(name.to_owned(), cid)]),
         };
         assert_eq!(archive(&entry), Some((name.to_owned(), &cid)));
         for output in [format!(r#"["{name}"]"#), format!(r#""{name}" null"#)] {
@@ -938,13 +973,13 @@ mod tests {
         };
         for index in [0, 16 * SAMPLE - 1] {
             let name = format!("{hash:016x}.o{index:04}");
-            entry.artifacts.insert(name.clone(), wrong);
+            entry.artifacts[index].1 = wrong;
             assert!(run(&entry).unwrap_err().to_string().contains("Lake hash"));
             assert!(!artifacts.path().join(&name).exists());
-            entry.artifacts.insert(name, good);
+            entry.artifacts[index].1 = good;
         }
         run(&entry).unwrap();
-        for name in entry.artifacts.keys() {
+        for (name, _) in &entry.artifacts {
             let path = artifacts.path().join(name);
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert!(path.metadata().unwrap().permissions().readonly());
@@ -1097,7 +1132,7 @@ mod tests {
                 format!("{index:016x}"),
                 Entry {
                     output: format!("\"{name}\""),
-                    artifacts: BTreeMap::from([(name.clone(), cid)]),
+                    artifacts: Box::new([(name.clone(), cid)]),
                 },
             );
             files.push((name, cid, bytes));
@@ -1109,7 +1144,7 @@ mod tests {
             let mut bad = entries.clone();
             let entry = bad.get_mut(&format!("{index:016x}")).unwrap();
             let name = &files[index].0;
-            entry.artifacts.insert(name.clone(), files[1 - index].1);
+            entry.artifacts[0].1 = files[1 - index].1;
             let error = install(&blobs, artifacts.path(), &bad).unwrap_err();
             assert!(error.to_string().contains("Lake hash"));
             assert!(!artifacts.path().join(name).exists());

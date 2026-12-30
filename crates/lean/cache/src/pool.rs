@@ -136,7 +136,7 @@ impl Entry {
     }
 
     // All consumers must exhaust the iterator to check every artifact.
-    fn decode(value: Value) -> Result<(String, impl Iterator<Item = Result<Artifact>>)> {
+    fn decode(value: Value) -> Result<(String, impl ExactSizeIterator<Item = Result<Artifact>>)> {
         let malformed = || invalid("malformed revision map entry");
         let Value::Map(mut fields) = value else {
             return Err(malformed());
@@ -389,10 +389,11 @@ pub struct Transfer {
 // Visit changed rows in input order. Finish the walk before selecting
 // artifacts: a later removal may supply an earlier addition's CID, or a
 // later node may fail checks.
-fn visit_diff(
+fn visit_diff<T>(
     from: &LexiconTree,
     to: &LexiconTree,
-    mut visit: impl FnMut(String, Entry),
+    decode: fn(Value) -> Result<T>,
+    mut visit: impl FnMut(String, T),
 ) -> Result<HashSet<Sha256>> {
     let mut replaced = HashSet::new();
     let diff = from
@@ -404,27 +405,36 @@ fn visit_diff(
             replaced.extend(Entry::from_value(old)?.artifacts.into_values());
         }
         if let Some(new) = change.new {
-            visit(input(&change.key)?, Entry::from_value(new)?);
+            visit(input(&change.key)?, decode(new)?);
         }
     }
     Ok(replaced)
 }
 
-struct Changes {
-    entries: BTreeMap<String, Entry>,
+struct Changes<T> {
+    entries: BTreeMap<String, T>,
     replaced: HashSet<Sha256>,
 }
 
-impl Changes {
-    fn between(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Self> {
+impl<T> Changes<T> {
+    fn between(
+        from: Option<&LexiconTree>,
+        to: &LexiconTree,
+        decode: fn(Value) -> Result<T>,
+    ) -> Result<Self> {
         let mut changed = BTreeMap::new();
         let replaced = if let Some(from) = from {
-            visit_diff(from, to, |key, entry| {
+            visit_diff(from, to, decode, |key, entry| {
                 changed.insert(key, entry);
             })?
         } else {
             // With no base, the transfer itself keeps the entire target.
-            changed = read_entries(to.scan())?.collect::<Result<_>>()?;
+            changed = read_rows(to.scan())?
+                .map(|row| {
+                    let (key, value) = row?;
+                    Ok((key, decode(value)?))
+                })
+                .collect::<Result<_>>()?;
             HashSet::new()
         };
         Ok(Self {
@@ -432,22 +442,17 @@ impl Changes {
             replaced,
         })
     }
-
-    fn new_links(&self) -> impl Iterator<Item = (&String, &Sha256)> {
-        self.entries
-            .values()
-            .flat_map(|entry| &entry.artifacts)
-            .filter(|(_, cid)| !self.replaced.contains(*cid))
-    }
 }
 
 /// The minimal transfer from the map at `from`, if any, to `to`: Prolly's
 /// root-to-root diff, which skips the subtrees both maps share unread.
 pub fn transfer(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Transfer> {
-    let changes = Changes::between(from, to)?;
+    let changes = Changes::between(from, to, Entry::from_value)?;
     let mut artifacts = BTreeMap::new();
-    for (name, cid) in changes.new_links() {
-        artifacts.insert(name.clone(), *cid);
+    for (name, cid) in changes.entries.values().flat_map(|entry| &entry.artifacts) {
+        if !changes.replaced.contains(cid) {
+            artifacts.insert(name.clone(), *cid);
+        }
     }
     Ok(Transfer {
         entries: changes.entries,
@@ -455,25 +460,48 @@ pub fn transfer(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<Transfer
     })
 }
 
+/// A checked row held until Lake installs its mappings. Keep links in the
+/// full name order supplied by the map, without a search tree per input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstallEntry {
+    pub(crate) output: String,
+    pub(crate) artifacts: Box<[Artifact]>,
+}
+
+impl InstallEntry {
+    fn from_value(value: Value) -> Result<Self> {
+        let (output, links) = Entry::decode(value)?;
+        let mut artifacts = Vec::with_capacity(links.len());
+        for link in links {
+            artifacts.push(link?);
+        }
+        Ok(Self {
+            output,
+            artifacts: artifacts.into_boxed_slice(),
+        })
+    }
+}
+
 /// Return changed entries and the number of distinct new artifact names.
 /// Installation needs only the count for reporting, not a second owned map.
 pub(crate) fn install_plan(
     from: Option<&LexiconTree>,
     to: &LexiconTree,
-) -> Result<(BTreeMap<String, Entry>, usize)> {
-    let changes = Changes::between(from, to)?;
+) -> Result<(BTreeMap<String, InstallEntry>, usize)> {
+    let changes = Changes::between(from, to, InstallEntry::from_value)?;
+    let links = changes
+        .entries
+        .values()
+        .flat_map(|entry| &entry.artifacts)
+        .filter(|(_, cid)| !changes.replaced.contains(cid));
     // A small set of borrowed names is cheaper than grouping and sorting.
     // For large installs keep only the decoded hashes per suffix, as in
     // seeded_plan. The changed entries already own every suffix we need.
     let count = if changes.entries.len() < 1024 {
-        changes
-            .new_links()
-            .map(|(name, _)| name)
-            .collect::<HashSet<_>>()
-            .len()
+        links.map(|(name, _)| name).collect::<HashSet<_>>().len()
     } else {
         let mut names = BTreeMap::<&str, NameHashes>::new();
-        for (name, _) in changes.new_links() {
+        for (name, _) in links {
             let (hash, suffix) = name.split_at(16);
             names.entry(suffix).or_default().insert(hash);
         }
@@ -518,7 +546,7 @@ pub(crate) fn seeded_plan(
     to: &LexiconTree,
     seeded: &BTreeSet<String>,
     mut on_link: impl FnMut(&str, Sha256),
-) -> Result<(BTreeMap<String, Entry>, usize, usize)> {
+) -> Result<(BTreeMap<String, InstallEntry>, usize, usize)> {
     let mut entries = BTreeMap::new();
     let mut changed = 0;
     // Count distinct full names, not just the hashes used for downloads.
@@ -534,7 +562,7 @@ pub(crate) fn seeded_plan(
             seeds = seeded.range::<String, _>(&input..).peekable();
         }
         let covered = seeds.next_if(|&key| key == &input).is_some();
-        let mut artifacts = BTreeMap::new();
+        let mut artifacts = Vec::with_capacity(if covered { 0 } else { links.len() });
         for link in links {
             let (name, cid) = link?;
             on_link(&name, cid);
@@ -545,11 +573,17 @@ pub(crate) fn seeded_plan(
             };
             hashes.insert(hash);
             if !covered {
-                artifacts.insert(name, cid);
+                artifacts.push((name, cid));
             }
         }
         if !covered {
-            entries.insert(input, Entry { output, artifacts });
+            entries.insert(
+                input,
+                InstallEntry {
+                    output,
+                    artifacts: artifacts.into_boxed_slice(),
+                },
+            );
         }
         changed += 1;
     }
@@ -573,7 +607,7 @@ pub(crate) struct UploadPlan {
 pub(crate) fn upload_plan(from: Option<&LexiconTree>, to: &LexiconTree) -> Result<UploadPlan> {
     let mut plan = UploadPlan::default();
     if let Some(from) = from {
-        let replaced = visit_diff(from, to, |_, entry| {
+        let replaced = visit_diff(from, to, Entry::from_value, |_, entry| {
             plan.changed += 1;
             plan.artifacts.extend(entry.artifacts);
         })?;
@@ -988,6 +1022,30 @@ mod tests {
         );
     }
 
+    fn expanded(rows: BTreeMap<String, InstallEntry>) -> BTreeMap<String, Entry> {
+        rows.into_iter()
+            .map(|(key, row)| {
+                assert!(row.artifacts.windows(2).all(|pair| pair[0].0 < pair[1].0));
+                let artifacts = row.artifacts.into_vec().into_iter().collect();
+                (
+                    key,
+                    Entry {
+                        output: row.output,
+                        artifacts,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn full_plan(
+        base: Option<&LexiconTree>,
+        target: &LexiconTree,
+    ) -> (BTreeMap<String, Entry>, usize) {
+        let (entries, count) = install_plan(base, target).unwrap();
+        (expanded(entries), count)
+    }
+
     #[test]
     fn seeded_plans_filter_only_placement_not_link_order_or_counts() {
         let cas = MemoryCas::default().into_dyn();
@@ -1019,12 +1077,7 @@ mod tests {
                     .iter()
                     .eq(all.iter().filter(|(key, _)| !seeded.contains(*key)))
             );
-            assert!(
-                links
-                    .iter()
-                    .map(|(k, v)| (k, v))
-                    .eq(all.values().flat_map(|row| &row.artifacts))
-            );
+            assert!(links.iter().eq(all.values().flat_map(|row| &row.artifacts)));
         }
     }
 
@@ -1060,7 +1113,7 @@ mod tests {
         assert!(links.next().is_none());
         assert_eq!((changed, names), (rows.len(), expected.len()));
         assert!(
-            pending
+            expanded(pending)
                 .iter()
                 .eq(rows.iter().filter(|(key, _)| !seeded.contains(*key)))
         );
@@ -1195,8 +1248,8 @@ mod tests {
         .collect();
         let new = build(cas, &rows).unwrap();
         assert_eq!(transfer(None, &new).unwrap().artifacts.len(), 3);
-        assert_eq!(install_plan(None, &new).unwrap(), (rows.clone(), 3));
-        assert_eq!(install_plan(Some(&old), &new).unwrap(), (rows.clone(), 2));
+        assert_eq!(full_plan(None, &new), (rows.clone(), 3));
+        assert_eq!(full_plan(Some(&old), &new), (rows.clone(), 2));
         let delta = transfer(Some(&old), &new).unwrap();
         assert_eq!(delta.entries, rows);
         assert_eq!(
@@ -1227,7 +1280,7 @@ mod tests {
         for from in [None, Some(&old)] {
             let expected = transfer(from, &new).unwrap();
             assert_eq!(
-                install_plan(from, &new).unwrap(),
+                full_plan(from, &new),
                 (expected.entries, expected.artifacts.len())
             );
         }
@@ -1255,7 +1308,7 @@ mod tests {
         .collect();
         let new = build(cas, &rows).unwrap();
         for (base, expected) in [(None, b"reused".as_slice()), (Some(&old), b"last")] {
-            assert_eq!(install_plan(base, &new).unwrap(), (rows.clone(), 2));
+            assert_eq!(full_plan(base, &new), (rows.clone(), 2));
             let plan = upload_plan(base, &new).unwrap();
             assert_eq!(plan.changed, 4);
             assert_eq!(

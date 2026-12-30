@@ -293,15 +293,29 @@ pub(crate) fn parallel_with<T: Sync, R: Send>(
     items: &[T],
     work: impl Fn(usize, &T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
+    run_workers(width.min(items.len()), indexed(items), work)
+}
+
+fn indexed<'a, T>(items: &'a [T]) -> impl Fn(usize) -> Option<(usize, &'a T)> {
     let next = AtomicUsize::new(0);
-    run_workers(
-        width.min(items.len()),
-        |_| {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            items.get(index).map(|item| (index, item))
-        },
-        work,
-    )
+    move |_| {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        items.get(index).map(|item| (index, item))
+    }
+}
+
+/// Accumulate results per worker when the item order does not matter.
+pub(crate) fn parallel_fold<'a, T: Sync, A: Default + Send>(
+    width: usize,
+    items: &'a [T],
+    work: impl Fn(&mut A, &'a T) -> Result<()> + Sync,
+) -> Result<Vec<A>> {
+    if width == 0 {
+        return Err(invalid("cache transfer needs at least one worker"));
+    }
+    fold_workers(width.min(items.len()), indexed(items), |out, _, item| {
+        work(out, item)
+    })
 }
 
 /// Like [`parallel_with`], but give each worker ownership of its item.
@@ -2202,6 +2216,29 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "failed transfer");
         assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    #[test]
+    fn parallel_fold_keeps_only_selected_results_and_propagates_errors() {
+        let items: Vec<_> = (0..1024).collect();
+        let select = |out: &mut Vec<_>, item: &usize| {
+            if item.is_multiple_of(11) {
+                out.push(*item);
+            }
+            Ok(())
+        };
+        assert!(parallel_fold(0, &items, select).is_err());
+        let mut selected = parallel_fold(4, &items, select).unwrap().concat();
+        selected.sort_unstable();
+        assert!(selected.into_iter().eq((0..1024).step_by(11)));
+        let error = parallel_fold(4, &items, |out, item| {
+            if *item == 1023 {
+                return Err(invalid("late failure"));
+            }
+            select(out, item)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "late failure");
     }
 
     #[test]
