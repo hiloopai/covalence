@@ -26,6 +26,7 @@ use crate::{
     error::{Error, IoResult, Result, invalid},
     mapping,
     project::Project,
+    storage,
 };
 
 /// What a restore installed from a root.
@@ -147,6 +148,116 @@ impl Directory {
         Ok(())
     }
 
+    fn has_artifacts(&self, bytes: &[u8]) -> Result<bool> {
+        let record: serde_json::Value = crate::error::json(bytes)?;
+        Ok(mapping::names(&record["data"])?
+            .iter()
+            .all(|name| self.is_file(name)))
+    }
+
+    fn check_serial<'a>(
+        &self,
+        artifacts: &Self,
+        inputs: impl Iterator<Item = &'a str>,
+    ) -> Result<bool> {
+        let mut bytes = Vec::new();
+        for input in inputs {
+            let name = format!("{input}.json");
+            match self.read(&name, &mut bytes) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(source) => {
+                    return Err(Error::Io {
+                        operation: format!("read {}", self.path.join(name).display()),
+                        source,
+                    });
+                }
+            }
+            if !artifacts.has_artifacts(&bytes)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // Never follow an output link or wait on a pipe ahead of an earlier miss.
+    // Leave unusual files, long paths and read errors to the serial reader.
+    fn read_ahead(&self, name: &OsStr, bytes: &mut Vec<u8>) -> Option<()> {
+        const LIMIT: u64 = 64 * 1024;
+        let dir = self.relative(name)?;
+        let stat = self.stat(name).ok()??;
+        if !FileType::from_raw_mode(stat.st_mode).is_file() || stat.st_size as u64 > LIMIT {
+            return None;
+        }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let fd = openat(dir, name, flags, Mode::empty()).ok()?;
+        bytes.clear();
+        let size = fs::File::from(fd).take(LIMIT + 1).read_to_end(bytes).ok()?;
+        (size as u64 <= LIMIT).then_some(())
+    }
+
+    fn check_parallel<'a>(
+        &self,
+        artifacts: &Self,
+        mut inputs: impl Iterator<Item = &'a str>,
+        workers: usize,
+    ) -> Result<bool> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        enum Batch {
+            Checked(Result<bool>),
+            SerialFrom(usize),
+        }
+
+        // A cleared cache should miss before we start any workers.
+        if !self.check_serial(artifacts, inputs.by_ref().take(32))? {
+            return Ok(false);
+        }
+        // Bound read-ahead and scratch space even for very large installs.
+        let mut window = Vec::new();
+        loop {
+            window.clear();
+            window.extend(inputs.by_ref().take(4096));
+            if window.is_empty() {
+                return Ok(true);
+            }
+            let batches: Vec<_> = window.chunks(64).collect();
+            let stop = AtomicUsize::new(batches.len());
+            let results = storage::parallel_with(workers, &batches, |i, batch| {
+                if i > stop.load(Ordering::Relaxed) {
+                    return Ok(Batch::SerialFrom(0));
+                }
+                let mut bytes = Vec::new();
+                for (j, input) in batch.iter().enumerate() {
+                    let name = format!("{input}.json");
+                    if self.read_ahead(name.as_ref(), &mut bytes).is_none() {
+                        stop.fetch_min(i, Ordering::Relaxed);
+                        return Ok(Batch::SerialFrom(j));
+                    }
+                    let result = artifacts.has_artifacts(&bytes);
+                    if !matches!(result, Ok(true)) {
+                        stop.fetch_min(i, Ordering::Relaxed);
+                        return Ok(Batch::Checked(result));
+                    }
+                }
+                Ok(Batch::Checked(Ok(true)))
+            })?;
+            // Resolve in input order: an earlier miss wins over a later
+            // error and vice versa, even across serial fallbacks.
+            for (batch, result) in batches.into_iter().zip(results) {
+                let intact = match result {
+                    Batch::Checked(result) => result?,
+                    Batch::SerialFrom(j) => {
+                        self.check_serial(artifacts, batch[j..].iter().copied())?
+                    }
+                };
+                if !intact {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
     /// Reject files found in a directory detached during the scan.
     pub(crate) fn current(&self) -> bool {
         let Some(dir) = &self.handle else {
@@ -257,27 +368,13 @@ impl Local {
             return Ok(outputs.current());
         }
         let artifacts = Directory::new(self.directory.join("artifacts"), count);
-        let mut bytes = Vec::new();
-        for input in inputs {
-            let name = format!("{input}.json");
-            match outputs.read(&name, &mut bytes) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(source) => {
-                    return Err(Error::Io {
-                        operation: format!("read {}", outputs.path.join(name).display()),
-                        source,
-                    });
-                }
-            }
-            let record: serde_json::Value = crate::error::json(&bytes)?;
-            for name in mapping::names(&record["data"])? {
-                if !artifacts.is_file(&name) {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(outputs.current() && artifacts.current())
+        let workers = mapping::check_workers(&outputs.path, count);
+        let intact = if workers > 1 && storage::on_tmpfs(&artifacts.path) {
+            outputs.check_parallel(&artifacts, inputs, workers)?
+        } else {
+            outputs.check_serial(&artifacts, inputs)?
+        };
+        Ok(intact && outputs.current() && artifacts.current())
     }
 
     /// The root whose `level` was last installed for `package` in `scope`.
@@ -420,6 +517,50 @@ mod tests {
         assert!(check().unwrap());
         fs::write(outputs.join("record"), long + "!").unwrap();
         assert!(matches!(check(), Err(Error::Json { .. })));
+    }
+
+    #[test]
+    fn eager_batches_preserve_the_first_miss_or_error_and_read_through_eof() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let outputs = Directory::new(path.to_owned(), 512);
+        let artifacts = Directory::new(path.to_owned(), 512);
+        let good = "0000000000000000";
+        let bad = "1111111111111111";
+        let missing = "2222222222222222";
+        let link = "3333333333333333";
+        let record = r#"{"data":"0000000000000000.ir"}"#;
+        fs::write(path.join("0000000000000000.ir"), "ok").unwrap();
+        fs::write(path.join(format!("{good}.json")), record).unwrap();
+        fs::write(path.join(format!("{bad}.json")), "{").unwrap();
+        symlink("large", path.join(format!("{link}.json"))).unwrap();
+        let long = format!("{record}{}", " ".repeat(65536));
+        fs::write(path.join("large"), &long).unwrap();
+        let check = |first, second| {
+            let mut inputs = [good; 512];
+            inputs[95] = first;
+            inputs[96] = second;
+            outputs.check_parallel(&artifacts, inputs.into_iter(), 4)
+        };
+        assert!(check(link, good).unwrap());
+        assert!(!check(missing, bad).unwrap());
+        assert!(matches!(check(bad, missing), Err(Error::Json { .. })));
+        fs::write(
+            path.join(format!("{missing}.json")),
+            r#"{"data":"2222222222222222.ir"}"#,
+        )
+        .unwrap();
+        assert!(!check(missing, bad).unwrap());
+        fs::write(path.join("large"), format!("{long}!")).unwrap();
+        assert!(matches!(check(link, missing), Err(Error::Json { .. })));
+        fs::write(path.join(format!("{bad}.json")), format!("{long}!")).unwrap();
+        let inputs = std::iter::repeat_n(good, 4128).chain([bad]);
+        assert!(matches!(
+            outputs.check_parallel(&artifacts, inputs, 4),
+            Err(Error::Json { .. })
+        ));
     }
 
     #[cfg(target_os = "linux")]
