@@ -266,6 +266,15 @@ impl<'de> FileTable<'de> for RecordedFiles<'de> {
     }
 }
 
+impl<'a> RecordedFiles<'a> {
+    fn build(raw: &'a [u8]) -> Result<Build<Self>> {
+        serde_json::from_slice(raw).map_err(|source| Error::Json {
+            operation: "read cache metadata".into(),
+            source,
+        })
+    }
+}
+
 impl Serialize for RecordedFiles<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.collect_map(self.0.iter().map(|(path, content)| (path, content)))
@@ -317,10 +326,14 @@ struct CheckedFiles {
     // caller needs the full decoder to report the distinct file count.
     // Leave it unset when checking only the published targets in batches.
     ordered_count: Option<usize>,
+    // Only the two endpoints are needed to validate order across batches.
+    first: Option<String>,
+    last: Option<String>,
 }
 
 impl<'de> FileTable<'de> for CheckedFiles {
     fn read<M: de::MapAccess<'de>>(mut map: M) -> std::result::Result<Self, M::Error> {
+        let mut first = None;
         let mut previous = None;
         let mut count = 0;
         let mut ordered = true;
@@ -330,11 +343,16 @@ impl<'de> FileTable<'de> for CheckedFiles {
             if previous.as_ref().is_some_and(|last| last >= &path) {
                 ordered = false;
             }
+            if first.is_none() {
+                first = Some(path.0.to_string());
+            }
             previous = Some(path);
             count += 1;
         }
         Ok(Self {
             ordered_count: ordered.then_some(count),
+            first,
+            last: previous.map(|p| p.0.into_owned()),
         })
     }
 }
@@ -366,25 +384,29 @@ impl<'a> Recording<'a> {
     // single-key link/text objects. Compare the header in serializer order;
     // the map then needs only compact separators and canonical escapes.
     // Leave alternate JSON spellings to the existing normalizing writer.
-    fn compact(self) -> Result<bool> {
+    fn compact(&self) -> Result<bool> {
+        Ok(self.after_header()?.is_some_and(Self::compact_files))
+    }
+
+    fn after_header(&self) -> Result<Option<&[u8]>> {
         let Build {
             lake,
             tree,
             targets,
             ..
-        } = self.manifest;
+        } = &self.manifest;
         let header = crate::error::encode(&Manifest {
-            lake,
-            tree,
-            targets,
+            lake: lake.clone(),
+            tree: tree.clone(),
+            targets: targets.clone(),
             files: BTreeMap::new(),
         })?;
-        let Some(files) = header
+        Ok(header
             .strip_suffix(b"}}")
-            .and_then(|prefix| self.raw.strip_prefix(prefix))
-        else {
-            return Ok(false);
-        };
+            .and_then(|prefix| self.raw.strip_prefix(prefix)))
+    }
+
+    fn compact_files(files: &[u8]) -> bool {
         let mut quoted = false;
         let mut bytes = files.iter();
         while let Some(&byte) = bytes.next() {
@@ -392,12 +414,12 @@ impl<'a> Recording<'a> {
                 b'"' => quoted = !quoted,
                 // JSON already validated the escape. The writer never
                 // escapes slashes and may shorten or lowercase Unicode escapes.
-                b'\\' if matches!(bytes.next(), Some(b'/' | b'u')) => return Ok(false),
-                b' ' | b'\n' | b'\r' | b'\t' if !quoted => return Ok(false),
+                b'\\' if matches!(bytes.next(), Some(b'/' | b'u')) => return false,
+                b' ' | b'\n' | b'\r' | b'\t' if !quoted => return false,
                 _ => {}
             }
         }
-        Ok(true)
+        true
     }
 
     fn covered(&self, kv: &dyn Kv, key: &str) -> Result<bool> {
@@ -454,11 +476,7 @@ impl<'a> Recording<'a> {
         }
         // Decode from the same bytes we checked, not a second read that
         // could race another recording. Keep last-key-wins and canonical order.
-        let manifest: Build<RecordedFiles<'_>> =
-            serde_json::from_slice(raw).map_err(|source| Error::Json {
-                operation: "read cache metadata".into(),
-                source,
-            })?;
+        let manifest = RecordedFiles::build(raw)?;
         if !covered {
             manifest.put(kv, key)?;
         }
@@ -755,11 +773,209 @@ pub(crate) fn key(project: &Project, scope: &str, lake: &str, tree: &str) -> Res
     ))
 }
 
+// Read complete file ranges. Only the parser sees split_files' synthetic
+// braces: hash and optionally compress each original byte exactly once.
+const RECORDING_BATCH: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct Batches {
+    rest: Vec<u8>,
+    hash: blake3::Hasher,
+}
+
+impl Batches {
+    // False means the proposed cut failed. An empty remainder means EOF.
+    fn read(
+        &mut self,
+        file: &mut fs::File,
+        path: &Path,
+        raw: &mut Vec<u8>,
+        output: &mut impl io::Write,
+    ) -> Result<bool> {
+        use io::Read;
+        raw.clear();
+        raw.append(&mut self.rest);
+        let offset = raw.len();
+        let space = RECORDING_BATCH - offset;
+        let n = file
+            .by_ref()
+            .take(space as u64)
+            .read_to_end(raw)
+            .operation(format!("read {}", path.display()))?;
+        self.hash.update(&raw[offset..]);
+        output
+            .write_all(&raw[offset..])
+            .operation("encode build manifest")?;
+        if n < space {
+            if offset == 0 || raw.pop() != Some(b'}') {
+                return Ok(false);
+            }
+        } else if let Some(next) = split_files(raw, offset == 0) {
+            self.rest = next;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+struct CheckedRecording {
+    lake: String,
+    tree: String,
+    targets: Vec<String>,
+    count: usize,
+    digest: blake3::Hash,
+}
+
+impl CheckedRecording {
+    // Check disjoint path ranges in file order, with at most four batches
+    // in flight. Recycle the oldest buffer before reading another range.
+    fn read(file: &mut fs::File, path: &Path) -> Result<Option<Self>> {
+        let mut batches = Batches::default();
+        let mut raw = Vec::with_capacity(RECORDING_BATCH + 2);
+        if !batches.read(file, path, &mut raw, &mut io::sink())? {
+            return Ok(None);
+        }
+        let Ok(first) = Recording::parse(&raw) else {
+            return Ok(None);
+        };
+        if first.after_header()?.is_none() {
+            return Ok(None);
+        }
+        let build = first.manifest;
+        let (Some(mut count), Some(mut last)) = (build.files.ordered_count, build.files.last)
+        else {
+            return Ok(None);
+        };
+        // Sparse tables of near-limit strings spend most of their time
+        // scanning and copying partial rows. Keep the direct reader there.
+        if count < 4 {
+            return Ok(None);
+        }
+        let ordered = std::thread::scope(|threads| -> Result<bool> {
+            let mut jobs = std::collections::VecDeque::new();
+            loop {
+                if !batches.read(file, path, &mut raw, &mut io::sink())? {
+                    return Ok(false);
+                }
+                jobs.push_back(
+                    std::thread::Builder::new()
+                        .spawn_scoped(threads, move || (CheckedFiles::parse(&raw), raw))
+                        .operation("start build recording validator")?,
+                );
+                let end = batches.rest.is_empty();
+                if !end && jobs.len() < 4 {
+                    raw = Vec::with_capacity(RECORDING_BATCH + 2);
+                    continue;
+                }
+                loop {
+                    let Some(job) = jobs.pop_front() else {
+                        return Ok(true);
+                    };
+                    let (files, buffer) = job.join().map_err(|_| Error::Worker)?;
+                    let Some(CheckedFiles {
+                        ordered_count: Some(n),
+                        first: Some(first),
+                        last: Some(tail),
+                    }) = files
+                    else {
+                        return Ok(false);
+                    };
+                    if last >= first {
+                        return Ok(false);
+                    }
+                    last = tail;
+                    count += n;
+                    if !end {
+                        raw = buffer;
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(ordered.then(|| Self {
+            lake: build.lake,
+            tree: build.tree,
+            targets: build.targets,
+            count,
+            digest: batches.hash.finalize(),
+        }))
+    }
+
+    // Equal digests through decoder EOF prove the same validated bytes,
+    // even when the publisher used another compression level or framing.
+    fn covered(&self, frame: &[u8]) -> Result<bool> {
+        let mut hash = blake3::Hasher::new();
+        decompress(frame, &mut hash)?;
+        if hash.finalize() == self.digest {
+            return Ok(true);
+        }
+        let published = Build::<CheckedFiles>::restore::<CheckedString>(frame, |_, _, _| {})?;
+        Ok(published.covers(&self.targets))
+    }
+
+    fn publish(&self, mut file: fs::File, path: &Path, kv: &dyn Kv, key: &str) -> Result<usize> {
+        use io::Seek;
+        if let Some(frame) = published(kv, key)?
+            && self.covered(&frame)?
+        {
+            return Ok(self.count);
+        }
+        // A save atomically replaces the path. Reuse the open descriptor on
+        // a miss and reject even an in-place edit before sending the frame.
+        file.rewind()
+            .operation(format!("rewind {}", path.display()))?;
+        const ENCODE: &str = "encode build manifest";
+        let mut encoder = zstd::Encoder::new(Vec::new(), 9).operation(ENCODE)?;
+        let mut batches = Batches::default();
+        // Only a miss needs to check the writer's canonical JSON spelling.
+        let compact = std::thread::scope(|threads| -> Result<bool> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(0);
+            let check =
+                threads.spawn(move || rx.into_iter().all(|bytes| Recording::compact_files(&bytes)));
+            loop {
+                let mut raw = Vec::with_capacity(RECORDING_BATCH + 2);
+                if !batches.read(&mut file, path, &mut raw, &mut encoder)? {
+                    return Err(invalid("build recording changed during publication"));
+                }
+                // The checker exits early on a noncanonical spelling.
+                let _ = tx.send(raw);
+                if batches.rest.is_empty() {
+                    break;
+                }
+            }
+            drop(tx);
+            check.join().map_err(|_| Error::Worker)
+        })?;
+        if batches.hash.finalize() != self.digest {
+            return Err(invalid("build recording changed during publication"));
+        }
+        let frame = encoder.finish().operation(ENCODE)?;
+        if compact {
+            publish_frame(kv, key, frame)?;
+        } else {
+            let mut raw = Vec::new();
+            decompress(&frame, &mut raw)?;
+            RecordedFiles::build(&raw)?.put(kv, key)?;
+        }
+        Ok(self.count)
+    }
+}
+
+impl CheckedFiles {
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let mut de = serde_json::Deserializer::from_slice(raw);
+        let files = read_files(&mut de).ok()?;
+        de.end().ok()?;
+        Some(files)
+    }
+}
+
 /// Publish the recorded build of this clean tree and report its file count.
 pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Option<usize>> {
     let path = project.build_manifest();
-    let raw = match fs::read(&path) {
-        Ok(bytes) => bytes,
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(Error::Io {
@@ -768,9 +984,52 @@ pub(crate) fn publish(project: &Project, kv: &dyn Kv, scope: &str) -> Result<Opt
             });
         }
     };
+    use io::Read;
+    let size = file
+        .metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    // Keep small recordings on the direct path: their raw bytes cost
+    // less than the scanner, Zstandard windows and concurrent buffers.
+    let mut raw = Vec::new();
+    let read_all = |file: &mut fs::File, raw: &mut Vec<u8>| -> Result<()> {
+        raw.reserve_exact(size as usize);
+        file.read_to_end(raw)
+            .operation(format!("read {}", path.display()))?;
+        Ok(())
+    };
+    let tree_id = if size >= 40 * 1024 * 1024 {
+        // Overlap Git with validation, but report local errors first. Do
+        // not probe the store until the whole recording has been checked.
+        let (checked, tree_id) = std::thread::scope(|scope| -> Result<_> {
+            let git = scope.spawn(|| tree(project));
+            let checked = CheckedRecording::read(&mut file, &path)?;
+            if checked.is_none() {
+                // Failed cut, sparse table or unordered paths: preserve
+                // last-key-wins and diagnostics with the original reader.
+                use io::Seek;
+                file.rewind()
+                    .operation(format!("rewind {}", path.display()))?;
+                read_all(&mut file, &mut raw)?;
+            }
+            Ok((checked, git.join().unwrap_or(Err(Error::Worker))))
+        })?;
+        if let Some(build) = checked {
+            if tree_id?.as_ref() != Some(&build.tree) {
+                return Ok(None);
+            }
+            let key = key(project, scope, &build.lake, &build.tree)?;
+            return build.publish(file, &path, kv, &key).map(Some);
+        }
+        Some(tree_id)
+    } else {
+        read_all(&mut file, &mut raw)?;
+        None
+    };
     let recording = Recording::parse(&raw)?;
     let manifest = &recording.manifest;
-    if tree(project)?.as_ref() != Some(&manifest.tree) {
+    if tree_id.unwrap_or_else(|| tree(project))?.as_ref() != Some(&manifest.tree) {
         return Ok(None);
     }
     let key = key(project, scope, &manifest.lake, &manifest.tree)?;
@@ -1446,6 +1705,89 @@ mod tests {
             assert_eq!(&frame[..], zstd::encode_all(&json[..], 9).unwrap());
             assert_eq!(Manifest::decode(&frame).unwrap(), manifest);
         }
+    }
+
+    #[test]
+    fn covered_recordings_skip_encoding_and_misses_require_the_validated_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.json");
+        let mut manifest = Manifest {
+            lake: "l".into(),
+            tree: "t".into(),
+            targets: vec!["A".into()],
+            files: BTreeMap::new(),
+        };
+        for i in 0..12 {
+            manifest.files.insert(
+                format!("file{i:02}"),
+                Content::Text("λ\n\"".repeat(128 * 1024)),
+            );
+        }
+        let mut raw = crate::error::encode(&manifest).unwrap();
+        let check = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            let mut file = fs::File::open(&path).unwrap();
+            let checked = CheckedRecording::read(&mut file, &path).unwrap();
+            (file, checked)
+        };
+        let kv = covalence_kv_memory::MemoryKv::default();
+        let (file, checked) = check(&raw);
+        let build = checked.unwrap();
+        assert_eq!(build.targets, manifest.targets);
+        assert_eq!(build.count, manifest.files.len());
+        assert_eq!(
+            build.publish(file, &path, &kv, "build").unwrap(),
+            build.count
+        );
+        let frame = kv.get(b"build").unwrap().unwrap();
+        assert_eq!(&frame[..], zstd::encode_all(&raw[..], 9).unwrap());
+
+        // A hit must not even rewind the input. A miss cannot send bytes
+        // that changed in place between validation and compression.
+        use io::Seek;
+        let mut file = fs::File::open(&path).unwrap();
+        file.seek(io::SeekFrom::Start(17)).unwrap();
+        let mut changed = raw.clone();
+        let i = changed.iter().position(|b| *b == b'A').unwrap();
+        changed[i] = b'B';
+        fs::write(&path, changed).unwrap();
+        assert_eq!(
+            build
+                .publish(file.try_clone().unwrap(), &path, &kv, "build")
+                .unwrap(),
+            build.count
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+        assert!(build.publish(file, &path, &kv, "missing").is_err());
+        assert!(kv.get(b"missing").unwrap().is_none());
+
+        // The complete remote frame must be valid even on an exact prefix.
+        let mut broken = frame.to_vec();
+        broken.extend_from_slice(&frame[..4]);
+        assert!(build.covered(&broken).is_err());
+
+        raw.truncate(raw.len() - 2);
+        let prefix = raw.len();
+        for tail in [
+            r#","file00":{"link":"z"}}}"#,
+            r#","z":{"text":false}}}"#,
+            "}}null",
+        ] {
+            raw.truncate(prefix);
+            raw.extend_from_slice(tail.as_bytes());
+            assert!(check(&raw).1.is_none());
+        }
+        // A valid noncanonical tail must be normalized on a miss.
+        raw.truncate(prefix);
+        raw.extend_from_slice(br#","z":{"text":"\u03bb"}}}"#);
+        let (file, checked) = check(&raw);
+        checked
+            .unwrap()
+            .publish(file, &path, &kv, "alternate")
+            .unwrap();
+        manifest.files.insert("z".into(), Content::Text("λ".into()));
+        manifest.put(&kv, "canonical").unwrap();
+        assert_eq!(kv.get(b"alternate").unwrap(), kv.get(b"canonical").unwrap());
     }
 
     #[test]
