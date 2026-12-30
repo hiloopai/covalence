@@ -21,7 +21,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Instant, SystemTime},
 };
@@ -136,13 +136,66 @@ fn output_name(file: &str) -> bool {
         .is_some_and(|input| mapping::hex(input, 16))
 }
 
-/// One file of a seed, by its path in Lake's cache: an artifact to copy, or
-/// an output file's new bytes. Neither grows after planning. Keep the
-/// exact slices, not the spare capacity of a million strings and records.
-struct Member {
-    name: Box<str>,
-    bytes: u64,
-    inline: Option<Box<[u8]>>,
+/// One planned seed file. All artifacts of the same kind share a suffix;
+/// form the full name only when writing the tar entry.
+enum Member {
+    Artifact {
+        hash: u64,
+        suffix: Arc<str>,
+        bytes: u64,
+    },
+    Output {
+        name: Box<str>,
+        data: Box<[u8]>,
+    },
+}
+
+// Match the wire path order: artifacts/ before outputs/, fixed-width
+// lowercase hexadecimal in numeric order, then the entire suffix.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortName<'a> {
+    Artifact(u64, &'a str),
+    Output(&'a str),
+}
+
+impl Member {
+    fn sort_name(&self) -> SortName<'_> {
+        match self {
+            Self::Artifact { hash, suffix, .. } => SortName::Artifact(*hash, suffix),
+            Self::Output { name, .. } => SortName::Output(name),
+        }
+    }
+
+    fn path<'a>(&'a self, buffer: &'a mut String) -> &'a str {
+        use std::fmt::Write as _;
+        match self {
+            Self::Artifact { hash, suffix, .. } => {
+                buffer.clear();
+                write!(buffer, "artifacts/{hash:016x}{suffix}").expect("write to String");
+                buffer
+            }
+            Self::Output { name, .. } => name,
+        }
+    }
+
+    #[cfg(test)]
+    fn name(&self) -> String {
+        self.path(&mut String::new()).to_owned()
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Artifact { bytes, .. } => *bytes,
+            Self::Output { data, .. } => data.len() as u64,
+        }
+    }
+
+    fn inline(&self) -> Option<&[u8]> {
+        match self {
+            Self::Artifact { .. } => None,
+            Self::Output { data, .. } => Some(data),
+        }
+    }
 }
 
 /// What a seed of `receipt` holds: each recorded input's local output, with
@@ -197,6 +250,43 @@ fn contents(
     Ok((seed.finish()?, covered))
 }
 
+// Both mapping readers validate the 16 lowercase hex digits and the suffix.
+// Keep one copy of the suffix per group, not a full path per artifact.
+#[derive(Default)]
+struct Artifacts {
+    by_suffix: BTreeMap<Box<str>, HashMap<u64, u64>>,
+}
+
+impl Artifacts {
+    fn entry(&mut self, name: &str) -> Entry<'_, u64, u64> {
+        let (hash, suffix) = name.split_at(16);
+        let group = if self.by_suffix.contains_key(suffix) {
+            self.by_suffix.get_mut(suffix).expect("present group")
+        } else {
+            self.by_suffix.entry(suffix.into()).or_default()
+        };
+        group.entry(u64::from_str_radix(hash, 16).expect("validated Lake hash"))
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (suffix, group) in other.by_suffix {
+            self.by_suffix.entry(suffix).or_default().extend(group);
+        }
+    }
+
+    fn append_to(self, members: &mut Vec<Member>) {
+        members.reserve(self.by_suffix.values().map(HashMap::len).sum());
+        for (suffix, group) in self.by_suffix {
+            let suffix: Arc<str> = suffix.into();
+            members.extend(group.into_iter().map(|(hash, bytes)| Member::Artifact {
+                hash,
+                suffix: suffix.clone(),
+                bytes,
+            }));
+        }
+    }
+}
+
 /// A seed's members as [`contents`] collects them.
 struct Contents<'a> {
     cache: &'a Path,
@@ -204,7 +294,7 @@ struct Contents<'a> {
     /// The output files added or awaiting their archive's files.
     outputs: BTreeSet<String>,
     /// Artifact lengths for binning. `write_chunk` checks the actual bytes.
-    artifacts: HashMap<Box<str>, u64>,
+    artifacts: Artifacts,
     /// Outputs that are only an archive in the cache, by output file.
     archived: BTreeMap<String, Value>,
     /// Local output files that named other outputs than the recording.
@@ -217,7 +307,7 @@ impl<'a> Contents<'a> {
             cache,
             members: Vec::new(),
             outputs: BTreeSet::new(),
-            artifacts: HashMap::new(),
+            artifacts: Artifacts::default(),
             archived: BTreeMap::new(),
             replaced: 0,
         }
@@ -276,7 +366,7 @@ impl<'a> Contents<'a> {
                 for (part, found) in plans {
                     complete &= found?;
                     self.outputs.extend(part.outputs);
-                    self.artifacts.extend(part.artifacts);
+                    self.artifacts.merge(part.artifacts);
                     self.members.extend(part.members);
                     self.archived.extend(part.archived);
                     self.replaced += part.replaced;
@@ -357,7 +447,10 @@ impl<'a> Contents<'a> {
                 self.archived.insert(name, output);
                 return Ok(true);
             }
-            self.artifacts.extend(files);
+            for (name, len) in files {
+                // Later rows replace the length just as in the batch merge.
+                self.artifacts.entry(&name).insert_entry(len);
+            }
         } else if recorded.is_some() {
             return Ok(false);
         }
@@ -366,7 +459,7 @@ impl<'a> Contents<'a> {
     }
 
     /// Keep the lengths from the presence checks only for complete outputs.
-    fn local_artifacts(artifacts: &Directory, names: Vec<String>) -> Option<Vec<(Box<str>, u64)>> {
+    fn local_artifacts(artifacts: &Directory, names: Vec<String>) -> Option<Vec<(String, u64)>> {
         if names.iter().any(|name| executable(name)) {
             return None;
         }
@@ -374,7 +467,7 @@ impl<'a> Contents<'a> {
             .into_iter()
             .map(|artifact| {
                 let len = artifacts.file_len(&artifact).ok()??;
-                Some((["artifacts/", &artifact].concat().into_boxed_str(), len))
+                Some((artifact, len))
             })
             .collect()
     }
@@ -382,10 +475,9 @@ impl<'a> Contents<'a> {
     fn push(&mut self, name: String, output: &Value) -> Result<()> {
         let bytes = encode(output)?;
         self.outputs.insert(name.clone());
-        self.members.push(Member {
+        self.members.push(Member::Output {
             name: name.into_boxed_str(),
-            bytes: bytes.len() as u64,
-            inline: Some(bytes.into_boxed_slice()),
+            data: bytes.into_boxed_slice(),
         });
         Ok(())
     }
@@ -405,12 +497,11 @@ impl<'a> Contents<'a> {
                 .ok_or_else(|| invalid(format!("{name} names an archive that did not unpack")))?;
             output["data"] = json(descriptor.as_bytes())?;
             for artifact in mapping::names(&output["data"])? {
-                let path = ["artifacts/", &artifact].concat().into_boxed_str();
-                if let Entry::Vacant(entry) = self.artifacts.entry(path) {
-                    let name = entry.key().as_ref();
+                if let Entry::Vacant(entry) = self.artifacts.entry(&artifact) {
+                    let name = format!("artifacts/{artifact}");
                     let metadata = self
                         .cache
-                        .join(name)
+                        .join(&name)
                         .metadata()
                         .operation(format!("read {name}"))?;
                     entry.insert(metadata.len());
@@ -421,12 +512,7 @@ impl<'a> Contents<'a> {
         // Release the planning indexes before allocating the full member list.
         drop(unpacked);
         drop(self.outputs);
-        self.members
-            .extend(self.artifacts.into_iter().map(|(name, bytes)| Member {
-                name,
-                bytes,
-                inline: None,
-            }));
+        self.artifacts.append_to(&mut self.members);
         Ok(self.members)
     }
 }
@@ -448,13 +534,17 @@ fn utf8(bytes: Vec<u8>) -> Result<String> {
 /// Keep the sorted members in place. Each bin needs only references, not
 /// another allocation large enough to hold all the member records.
 fn chunks(members: &mut [Member]) -> Vec<Vec<&Member>> {
-    members.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    members.sort_unstable_by(|a, b| {
+        b.bytes()
+            .cmp(&a.bytes())
+            .then_with(|| a.sort_name().cmp(&b.sort_name()))
+    });
     let mut bins: Vec<(u64, Vec<&Member>)> = (0..CHUNKS.min(members.len()).max(1))
         .map(|_| (0, Vec::new()))
         .collect();
     for member in members.iter() {
         if let Some(bin) = bins.iter_mut().min_by_key(|(total, _)| *total) {
-            bin.0 += member.bytes;
+            bin.0 += member.bytes();
             bin.1.push(member);
         }
     }
@@ -466,8 +556,8 @@ fn chunks(members: &mut [Member]) -> Vec<Vec<&Member>> {
 fn long_tail<'a>(members: impl DoubleEndedIterator<Item = &'a Member>) -> bool {
     members
         .rev()
-        .take_while(|m| m.bytes <= SMALL_ARTIFACT)
-        .filter(|m| m.inline.is_none())
+        .take_while(|m| m.bytes() <= SMALL_ARTIFACT)
+        .filter(|m| m.inline().is_none())
         .nth(MIN_SMALL_FILES - 1)
         .is_some()
 }
@@ -484,31 +574,35 @@ fn write_chunk<'a>(
     let encoder = zstd::stream::write::Encoder::new(hashing, level).operation("start Zstandard")?;
     let mut tar = tar::Builder::new(encoder);
     let mut reading = None;
+    let mut path = String::new();
     for member in members {
         let mut header = tar::Header::new_ustar();
         header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(member.bytes);
+        header.set_size(member.bytes());
         header.set_mode(0o444);
         header.set_mtime(0);
-        let name = member.name.as_ref();
-        match member.inline.as_deref() {
+        let name = member.path(&mut path);
+        match member.inline() {
             Some(bytes) => tar
                 .append_data(&mut header, name, bytes)
                 .operation("write seed chunk")?,
             None => {
                 // Acquire once at the first small artifact. Larger bodies
                 // still have all chunk encoders available.
-                if member.bytes <= SMALL_ARTIFACT
+                if member.bytes() <= SMALL_ARTIFACT
                     && let Some(lane) = lane.take()
                 {
                     reading = Some(lane.lock().map_err(|_| Error::Worker)?);
                 }
-                let file = File::open(cache.join(name)).operation(format!("open {name}"))?;
-                let mut checking = crate::lake_hash::Checking::new(file, member.bytes);
+                let file = File::open(cache.join(name)).map_err(|source| Error::Io {
+                    operation: format!("open {name}"),
+                    source,
+                })?;
+                let mut checking = crate::lake_hash::Checking::new(file, member.bytes());
                 // Tar pulls small reads. Batch large artifacts, but never
                 // limit the reader to the planned size: the hash check
                 // must see any extra bytes too.
-                if member.bytes >= BLOCK_BYTES as u64 {
+                if member.bytes() >= BLOCK_BYTES as u64 {
                     let reader = io::BufReader::with_capacity(BLOCK_BYTES, &mut checking);
                     tar.append_data(&mut header, name, reader)
                 } else {
@@ -1190,8 +1284,6 @@ mod tests {
     use super::*;
     use covalence_kv_memory::MemoryKv;
 
-    use std::sync::Arc;
-
     const SCOPE: &str = "linux-x86_64/t";
 
     fn fetch(
@@ -1274,12 +1366,12 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(path).unwrap();
         let (members, _) = contents(&project, &receipt, Vec::new(), &cache).unwrap();
-        let names: BTreeSet<_> = members.iter().map(|m| m.name.as_ref()).collect();
+        let names: BTreeSet<_> = members.iter().map(|m| m.name()).collect();
         assert_eq!(
             names,
             BTreeSet::from([
-                "outputs/p/00000000000000bb.json",
-                "artifacts/e6f0e8e9581aa794.o",
+                "outputs/p/00000000000000bb.json".into(),
+                "artifacts/e6f0e8e9581aa794.o".into(),
             ])
         );
     }
@@ -1303,7 +1395,7 @@ mod tests {
         fs::write(&record, &text).unwrap();
         let mut seed = Contents::new(&cache);
         assert!(!seed.add_package("p", rows()).unwrap());
-        assert_eq!(seed.artifacts[format!("artifacts/{link}").as_str()], 8);
+        assert_eq!(seed.artifacts.by_suffix[".ir"][&7], 8);
         assert_eq!(seed.members.len(), 1);
 
         let mut bad = text.into_bytes();
@@ -1356,15 +1448,22 @@ mod tests {
             assert_eq!(seed.outputs.len(), 4);
             assert_eq!(seed.archived.len(), 1);
             assert!(seed.archived.contains_key(&output(PLAN_BATCH - 1)));
-            assert_eq!(seed.artifacts.len(), 1);
-            assert_eq!(seed.artifacts["artifacts/e6f0e8e9581aa794.o"], 6);
+            assert_eq!(
+                seed.artifacts
+                    .by_suffix
+                    .values()
+                    .map(HashMap::len)
+                    .sum::<usize>(),
+                1
+            );
+            assert_eq!(seed.artifacts.by_suffix[".o"][&0xe6f0e8e9581aa794], 6);
             assert_eq!(seed.replaced, 1);
             assert_eq!(seed.members.len(), 3);
             for (member, i) in seed.members.iter().zip([0, PLAN_BATCH, end]) {
-                assert_eq!(member.name.as_ref(), output(i));
+                assert_eq!(member.name(), output(i));
             }
             assert_eq!(
-                seed.members[2].inline.as_deref().unwrap(),
+                seed.members[2].inline().unwrap(),
                 br#"{"data":["e6f0e8e9581aa794.o"]}"#
             );
         }
@@ -1398,6 +1497,39 @@ mod tests {
     }
 
     #[test]
+    fn grouped_artifacts_preserve_full_names_lengths_and_tar_order() {
+        let mut first = Artifacts::default();
+        let mut later = Artifacts::default();
+        let mut expected = BTreeMap::new();
+        // Same hash across different outputs can name several distinct files.
+        for hash in [0, 1, 0xf, 0x10, u64::MAX] {
+            for suffix in ["", ".o", ".olean.private", ".O-1_..private"] {
+                let name = format!("{hash:016x}{suffix}");
+                first.entry(&name).insert_entry(7);
+                expected.insert(format!("artifacts/{name}"), 7);
+            }
+        }
+        let changed = "0000000000000001.o";
+        later.entry(changed).insert_entry(10);
+        expected.insert(format!("artifacts/{changed}"), 10);
+        first.merge(later);
+        // Expanding an archive fills only missing names.
+        first.entry(changed).or_insert(9);
+        let output = "outputs/p/0000000000000000.json";
+        expected.insert(output.to_owned(), 7);
+        let mut members = vec![Member::Output {
+            name: output.into(),
+            data: Box::new([0; 7]),
+        }];
+        first.append_to(&mut members);
+        chunks(&mut members);
+        let mut expected: Vec<_> = expected.into_iter().collect();
+        expected.sort_by_key(|(_, len)| Reverse(*len));
+        let actual: Vec<_> = members.iter().map(|m| (m.name(), m.bytes())).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn seed_bins_preserve_order_and_payloads_on_ties() {
         assert_eq!(chunks(&mut []).len(), 1);
         // Equal totals choose the first bin, equal sizes sort by name.
@@ -1410,10 +1542,9 @@ mod tests {
                     1 => 9,
                     _ => 0,
                 };
-                Member {
+                Member::Output {
                     name: format!("outputs/p/{i:016x}.json").into_boxed_str(),
-                    bytes: len,
-                    inline: Some(vec![i as u8; len as usize].into_boxed_slice()),
+                    data: vec![i as u8; len as usize].into_boxed_slice(),
                 }
             })
             .collect();
@@ -1426,9 +1557,9 @@ mod tests {
             }
             assert_eq!(bin.len(), expected.len());
             for (member, index) in bin.iter().zip(expected) {
-                assert_eq!(member.name.as_ref(), format!("outputs/p/{index:016x}.json"));
-                let body = member.inline.as_deref().unwrap();
-                assert_eq!(body.len() as u64, member.bytes);
+                assert_eq!(member.name(), format!("outputs/p/{index:016x}.json"));
+                let body = member.inline().unwrap();
+                assert_eq!(body.len() as u64, member.bytes());
                 assert!(body.iter().all(|&byte| byte == index as u8));
             }
         }
@@ -1442,19 +1573,18 @@ mod tests {
         let artifact = |bytes: &[u8]| {
             let name = format!("artifacts/{:016x}.ir", crate::lake_hash::of(bytes));
             fs::write(cache.join(&name), bytes).unwrap();
-            Member {
-                name: name.into_boxed_str(),
+            Member::Artifact {
+                hash: crate::lake_hash::of(bytes),
+                suffix: ".ir".into(),
                 bytes: bytes.len() as u64,
-                inline: None,
             }
         };
         let mut members = vec![
             artifact(&vec![1; SMALL_ARTIFACT as usize + 1]),
             artifact(&vec![2; SMALL_ARTIFACT as usize]),
-            Member {
+            Member::Output {
                 name: "outputs/p/0000000000000001.json".into(),
-                bytes: 16,
-                inline: Some(Box::new([0; 16])),
+                data: Box::new([0; 16]),
             },
         ];
         members.extend((0..MIN_SMALL_FILES - 2).map(|i| artifact(&i.to_le_bytes())));
@@ -1471,7 +1601,7 @@ mod tests {
         };
         let expected = pack(None).unwrap();
         assert_eq!(pack(Some(&lane)).unwrap(), expected);
-        let last = cache.join(members.last().unwrap().name.as_ref());
+        let last = cache.join(members.last().unwrap().name());
         for bad in [b"lost".as_slice(), b"las", b"last!"] {
             fs::write(&last, bad).unwrap();
             assert!(pack(Some(&lane)).is_err());
@@ -1544,12 +1674,12 @@ mod tests {
         let (members, _) = contents(&project, &receipt, Vec::new(), &cache).unwrap();
         let output = members
             .iter()
-            .find(|member| member.name.as_ref() == "outputs/p/00000000000000ee.json")
-            .and_then(|member| member.inline.as_deref())
+            .find(|member| member.name() == "outputs/p/00000000000000ee.json")
+            .and_then(|member| member.inline())
             .map(|bytes| json::<Value>(bytes).unwrap())
             .unwrap();
         assert_eq!(output["data"]["o"][0], recorded.as_str());
-        let names: BTreeSet<_> = members.iter().map(|member| member.name.as_ref()).collect();
+        let names: BTreeSet<_> = members.iter().map(|member| member.name()).collect();
         assert!(names.contains(format!("artifacts/{recorded}").as_str()));
         assert!(!names.contains(format!("artifacts/{other}").as_str()));
     }
@@ -1601,10 +1731,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(covered, [snapshot("mathlib")]);
-        let names = members
-            .iter()
-            .map(|m| m.name.as_ref())
-            .collect::<BTreeSet<_>>();
+        let names = members.iter().map(|m| m.name()).collect::<BTreeSet<_>>();
         for name in [
             "outputs/mathlib/00000000000000e1.json",
             "outputs/mathlib/00000000000000e2.json",
@@ -1903,10 +2030,9 @@ mod tests {
         fs::write(&warm, b"first").unwrap();
 
         // Inline bytes let us build a valid chunk with one misnamed member.
-        let member = |name: &str, bytes: Vec<u8>| Member {
+        let member = |name: &str, bytes: Vec<u8>| Member::Output {
             name: format!("artifacts/{name}").into_boxed_str(),
-            bytes: bytes.len() as u64,
-            inline: Some(bytes.into_boxed_slice()),
+            data: bytes.into_boxed_slice(),
         };
         let members = [
             member("6de4304e616908fa.olean", b"first".to_vec()),
@@ -1958,10 +2084,9 @@ mod tests {
             if i == 128 {
                 fs::write(artifacts.join(&name), bytes).unwrap();
             }
-            members.push(Member {
+            members.push(Member::Output {
                 name: format!("artifacts/{name}").into_boxed_str(),
-                bytes: bytes.len() as u64,
-                inline: Some(Box::new(bytes)),
+                data: Box::new(bytes),
             });
         }
         let (mut file, mut chunk) = write_chunk(members.iter(), cache.path(), 1, None).unwrap();
@@ -1972,7 +2097,7 @@ mod tests {
         assert!(error.to_string().contains("wrong number of files"));
         assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
         assert_eq!(
-            fs::read(cache.path().join(members[128].name.as_ref())).unwrap(),
+            fs::read(cache.path().join(members[128].name())).unwrap(),
             128_u32.to_le_bytes()
         );
         chunk.files -= 1;
@@ -1995,10 +2120,9 @@ mod tests {
             tmpfs: false,
         };
         let name = "6de4304e616908fa.olean";
-        let member = Member {
+        let member = Member::Output {
             name: format!("artifacts/{name}").into_boxed_str(),
-            bytes: 5,
-            inline: Some(Box::new(*b"first")),
+            data: Box::new(*b"first"),
         };
         let (mut file, _) = write_chunk(std::iter::once(&member), host.path(), 1, None).unwrap();
         let mut bytes = Vec::new();
@@ -2112,11 +2236,10 @@ mod tests {
         let members = (0..CHUNKS)
             .map(|i| {
                 let bytes = i.to_le_bytes();
-                Member {
+                Member::Output {
                     name: format!("artifacts/{:016x}.o", crate::lake_hash::of(&bytes))
                         .into_boxed_str(),
-                    bytes: bytes.len() as u64,
-                    inline: Some(Box::new(bytes)),
+                    data: Box::new(bytes),
                 }
             })
             .collect();
