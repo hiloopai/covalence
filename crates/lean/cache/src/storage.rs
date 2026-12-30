@@ -539,6 +539,44 @@ impl<'a> Mapping<'a> {
             .collect())
     }
 
+    // A snapshot can be partial. Probe every occurrence in row/file order,
+    // including files in incomplete rows. Keep only a flag per link, not
+    // a path or worker result per file. A recording was already checked.
+    fn snapshot_presence(&self) -> Result<Vec<bool>> {
+        if self.checked.is_some() {
+            return Ok(Vec::new());
+        }
+        let folder = crate::local::Directory::new(self.directory.to_owned(), self.rows.len());
+        let workers = mapping::check_workers(self.directory, self.rows.len());
+        let probe = |name: &str| folder.is_file(name);
+        let hits = if workers == 1 {
+            self.rows
+                .values()
+                .flat_map(mapping::Row::files)
+                .map(probe)
+                .collect()
+        } else {
+            let rows: Vec<_> = self.rows.values().collect();
+            let batches: Vec<_> = rows.chunks(64).collect();
+            parallel_with(workers, &batches, |_, batch| {
+                Ok(batch
+                    .iter()
+                    .flat_map(|row| row.files())
+                    .map(probe)
+                    .collect::<Vec<_>>())
+            })?
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        if !folder.current() {
+            return Err(invalid(
+                "Lake artifact directory changed during publication",
+            ));
+        }
+        Ok(hits)
+    }
+
     // Git pins can borrow both names and CIDs from the retained parent.
     fn resolved<K, V>(
         self,
@@ -549,17 +587,20 @@ impl<'a> Mapping<'a> {
         V: Borrow<Sha256>,
     {
         self.check_directory()?;
-        let complete = self.checked.is_some();
+        let hits = self.snapshot_presence()?;
+        // A fully present snapshot needs no second set of known names.
+        let complete = !hits.contains(&false);
+        let mut hits = hits.into_iter();
         let Self {
             directory, rows, ..
         } = self;
-        // Only a partial mapping still needs presence checks. Check even
-        // the files of incomplete rows: other rows may name them too.
+        // A hit anywhere makes a shared name available. Hash unknown hits
+        // even if every row naming them is missing another file.
         let mut present = HashSet::new();
         let mut files = Vec::new();
         for row in rows.values() {
             for name in row.files() {
-                if !complete && !directory.join(name).is_file() {
+                if !complete && !hits.next().expect("one probe per snapshot link") {
                     continue;
                 }
                 if let Some((key, _)) = known.get_key_value(name) {
@@ -571,6 +612,7 @@ impl<'a> Mapping<'a> {
                 }
             }
         }
+        drop(hits);
         let hashes: HashMap<_, _> = hash_files(directory, files)?
             .map(|(name, cid)| (name.to_owned(), cid))
             .collect();
@@ -1505,6 +1547,56 @@ mod tests {
                 .to_string()
                 .contains("directory changed")
         );
+    }
+
+    #[test]
+    fn snapshot_probes_follow_full_names_across_uneven_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("snapshot.jsonl");
+        let mut text = format!("\"{}\"\n", mapping::SCHEMA);
+        for i in 0..513 {
+            let output = match i {
+                63 => "[1,2]",
+                64 => r#"[1,"0000000000000002.olean"]"#,
+                127 => "3",
+                128 => "2",
+                512 => "[2,4]",
+                _ => "null",
+            };
+            text.push_str(&format!("[\"{i:016x}\",{output}]\n"));
+        }
+        fs::write(&path, text).unwrap();
+        let cid = Sha256::of(b"parent");
+        let known = HashMap::from([
+            ("0000000000000001.art".to_owned(), cid),
+            ("0000000000000002.art".to_owned(), cid),
+            ("0000000000000002.olean".to_owned(), cid),
+            ("0000000000000003.art".to_owned(), cid),
+        ]);
+        fs::write(root.join("0000000000000001.art"), b"known").unwrap();
+        let target = root.join("target");
+        std::os::unix::fs::symlink("target", root.join("0000000000000002.art")).unwrap();
+        fs::create_dir(root.join("0000000000000003.art")).unwrap();
+        fs::write(root.join("0000000000000002.olean"), b"alias").unwrap();
+        let read = || Mapping::upstream(&path, root).unwrap().entries(&known);
+        let partial = read().unwrap();
+        assert_eq!(partial.len(), 509);
+        assert_eq!(partial["0000000000000040"].artifacts.len(), 2);
+        fs::write(root.join("0000000000000004.art"), b"corrupt").unwrap();
+        assert!(
+            read()
+                .unwrap_err()
+                .to_string()
+                .contains("0000000000000004.art holds other bytes")
+        );
+        fs::remove_file(root.join("0000000000000004.art")).unwrap();
+        fs::write(target, b"present").unwrap();
+        let refreshed = read().unwrap();
+        assert_eq!(refreshed.len(), 511);
+        for input in ["000000000000003f", "0000000000000080"] {
+            assert_eq!(refreshed[input].artifacts["0000000000000002.art"], cid);
+        }
     }
 
     #[test]
