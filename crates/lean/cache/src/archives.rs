@@ -41,12 +41,14 @@ const DIRECTORY_WORKERS: usize = 8;
 
 // Only stream loose files this wide. An archive can hold a whole module
 // in memory until it reaches an unpacker. Sample two ordinary waves in
-// Lake hash order, and amortize the barrier over at least 16 such samples.
+// Lake hash order. Leave at least five waves of 128 jobs after the sample
+// before paying for a barrier and a second worker pool.
 const FILE_WORKERS: usize = 128;
 const SAMPLE: usize = 2 * storage::ARCHIVE_WORKERS;
-const SAMPLE_MIN: usize = 16 * SAMPLE;
+const SAMPLE_MIN: usize = SAMPLE + 5 * FILE_WORKERS;
+const LARGE_BATCH: usize = 16 * SAMPLE;
 
-fn file_workers(sample: &[(Duration, u64)]) -> usize {
+fn file_workers(sample: &[(Duration, u64)], jobs: usize) -> usize {
     const MAX_MEAN: u64 = 256 * 1024;
     let slow = |ms| {
         let count = sample
@@ -59,10 +61,13 @@ fn file_workers(sample: &[(Duration, u64)]) -> usize {
         .iter()
         .map(|(_, bytes)| *bytes)
         .fold(0u64, u64::saturating_add);
-    if bytes > SAMPLE as u64 * MAX_MEAN || !slow(8) {
+    // Shorter batches have fewer waves to recover the startup cost. Only
+    // widen on high latency, and stop at 128 readers even for tiny files.
+    let large = jobs >= LARGE_BATCH;
+    if bytes > SAMPLE as u64 * MAX_MEAN || !slow(if large { 8 } else { 32 }) {
         return storage::ARCHIVE_WORKERS;
     }
-    if !slow(32) {
+    if !large || !slow(32) {
         return FILE_WORKERS;
     }
     // At high latency, spend the same estimated decoded bytes per wave
@@ -262,7 +267,7 @@ pub(crate) fn install(
                 }
                 fetch(blobs, artifacts, name, cid)
             })?;
-            (file_workers(&sample), rest)
+            (file_workers(&sample, jobs.len()), rest)
         } else {
             (workers, jobs.as_slice())
         };
@@ -917,24 +922,24 @@ mod tests {
     fn only_slow_small_reads_widen_the_file_batch() {
         let slow = (Duration::from_millis(8), 256 * 1024);
         let mut sample = [slow; SAMPLE];
-        assert_eq!(file_workers(&sample), FILE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), FILE_WORKERS);
         sample[0].1 += 1;
-        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), storage::ARCHIVE_WORKERS);
         sample[0].1 = u64::MAX;
-        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), storage::ARCHIVE_WORKERS);
         sample[..SAMPLE / 10].fill((Duration::ZERO, 0));
-        assert_eq!(file_workers(&sample), FILE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), FILE_WORKERS);
         sample[SAMPLE / 10].0 = Duration::from_millis(1);
-        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), storage::ARCHIVE_WORKERS);
     }
 
     #[test]
     fn high_latency_width_respects_the_sampled_byte_budget() {
         let delay = Duration::from_millis(32);
         let mut sample = [(delay, 128 * 1024); SAMPLE];
-        assert_eq!(file_workers(&sample), 256);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), 256);
         sample[0].1 += 1;
-        assert_eq!(file_workers(&sample), 255);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), 255);
         for (bytes, width) in [
             (0, 256),
             (192 * 1024, 170),
@@ -942,15 +947,29 @@ mod tests {
             (256 * 1024 + 1, storage::ARCHIVE_WORKERS),
         ] {
             sample.fill((delay, bytes));
-            assert_eq!(file_workers(&sample), width);
+            assert_eq!(file_workers(&sample, LARGE_BATCH), width);
         }
         sample.fill((delay, 1));
         sample[..SAMPLE / 10].fill((Duration::ZERO, 0));
-        assert_eq!(file_workers(&sample), 256);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), 256);
         sample[SAMPLE / 10].0 = Duration::from_millis(31);
-        assert_eq!(file_workers(&sample), FILE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), FILE_WORKERS);
         sample[SAMPLE / 10].0 = Duration::ZERO;
-        assert_eq!(file_workers(&sample), storage::ARCHIVE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), storage::ARCHIVE_WORKERS);
+    }
+
+    #[test]
+    fn shorter_batches_require_high_latency_and_stop_at_one_doubling() {
+        let mut sample = [(Duration::from_millis(32), 1); SAMPLE];
+        assert_eq!(file_workers(&sample, SAMPLE_MIN), FILE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH - 1), FILE_WORKERS);
+        assert_eq!(file_workers(&sample, LARGE_BATCH), 2 * FILE_WORKERS);
+        sample[..SAMPLE / 10].fill((Duration::ZERO, 0));
+        assert_eq!(file_workers(&sample, SAMPLE_MIN), FILE_WORKERS);
+        sample[SAMPLE / 10].0 = Duration::from_millis(31);
+        assert_eq!(file_workers(&sample, SAMPLE_MIN), storage::ARCHIVE_WORKERS);
+        sample.fill((Duration::from_millis(70), 256 * 1024 + 1));
+        assert_eq!(file_workers(&sample, SAMPLE_MIN), storage::ARCHIVE_WORKERS);
     }
 
     #[test]
@@ -1026,7 +1045,7 @@ mod tests {
         let warm = "0000000000000000.o";
         fs::write(artifacts.path().join(warm), b"file").unwrap();
         let cid = Sha256::of(b"file");
-        let names: Vec<_> = (1..=SAMPLE_MIN).map(|i| format!("{i:016x}.o")).collect();
+        let names: Vec<_> = (1..=LARGE_BATCH).map(|i| format!("{i:016x}.o")).collect();
         let misses: Vec<_> = names.iter().map(|name| Job::File(name, &cid)).collect();
         let mut jobs = vec![Job::File(warm, &cid); 4 * misses.len()];
         for (slot, miss) in jobs.iter_mut().skip(3).step_by(4).zip(&misses) {
@@ -1038,7 +1057,7 @@ mod tests {
         for start in [0, 4 * SAMPLE] {
             jobs[..start].fill(Job::File(warm, &cid));
             let pending = transfer_jobs(&directory, jobs.clone()).unwrap();
-            assert!(pending.len() >= SAMPLE_MIN);
+            assert!(pending.len() >= LARGE_BATCH);
             assert!(pending[..SAMPLE] == misses[start / 4..start / 4 + SAMPLE]);
             let missing = |job: &&Job<'_>| job.needs_transfer(&directory);
             assert!(
@@ -1048,6 +1067,25 @@ mod tests {
                     .eq(misses[start / 4..].iter())
             );
         }
+    }
+
+    #[test]
+    fn medium_partial_batch_samples_misses_after_compaction() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let warm = "0000000000000000.o";
+        fs::write(artifacts.path().join(warm), b"file").unwrap();
+        let cid = Sha256::of(b"file");
+        let hit = Job::File(warm, &cid);
+        let miss = Job::File("1111111111111111.o", &cid);
+        // An alternating prefix followed by cold files leaves exactly
+        // enough jobs to sample, with no warm hits in either wave.
+        let mut jobs = vec![miss; SAMPLE_MIN + SAMPLE];
+        for job in jobs[..2 * SAMPLE].iter_mut().step_by(2) {
+            *job = hit;
+        }
+        let directory = Directory::new(artifacts.path().to_owned(), jobs.len());
+        let pending = transfer_jobs(&directory, jobs).unwrap();
+        assert!(pending == vec![miss; SAMPLE_MIN]);
     }
 
     #[test]
