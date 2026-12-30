@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
 };
 
 use covalence_cas_kv::{Compression, KvCas};
@@ -17,6 +17,69 @@ use crate::error::{Error, IoResult, Result, invalid};
 pub(crate) struct Blobs {
     kv: Arc<dyn Kv>,
     store: KvCas<storage::Sha256>,
+    decodes: Decodes,
+}
+
+// A snapshot can have 128 GETs outstanding. Only a few large responses
+// need to expand into decoder windows and staged writes at the same time.
+// Share the limit within one Blobs instance, not across unrelated restores.
+// Match the eight reusable CAS decoder workspaces. Skip chunks smaller
+// than the staging writer's 16 KiB buffer (sizes here are compressed).
+const DECODERS: usize = 8;
+const LARGE_RESPONSE: usize = 16 * 1024;
+
+#[derive(Default)]
+struct Decodes {
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+struct Permit<'a>(&'a Decodes);
+
+impl Decodes {
+    fn acquire(&self, len: usize) -> Option<Permit<'_>> {
+        if len < LARGE_RESPONSE {
+            return None;
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .ready
+            .wait_while(active, |n| *n >= DECODERS)
+            .unwrap_or_else(|e| e.into_inner());
+        *active += 1;
+        Some(Permit(self))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.ready.notify_one();
+    }
+}
+
+struct Body<'a> {
+    decodes: &'a Decodes,
+    stored: &'a mut dyn Write,
+}
+
+impl Write for Body<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _permit = self.decodes.acquire(bytes.len());
+        self.stored.write(bytes)
+    }
+
+    // S3 hands off one complete range per write_all. Wait only once the
+    // bytes arrive and release before the next GET. A multipart decoder
+    // can still retain its window between ranges. Small writes pass through.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let _permit = self.decodes.acquire(bytes.len());
+        self.stored.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stored.flush()
+    }
 }
 
 /// Bridge a download pushing bytes and an unpacker pulling small reads.
@@ -211,7 +274,11 @@ impl Blobs {
             .expect("valid Lake pool prefix")
             .with_hash()
             .with_compression(Compression::zstd(1));
-        Self { kv, store }
+        Self {
+            kv,
+            store,
+            decodes: Decodes::default(),
+        }
     }
 
     pub fn has(&self, cid: &Sha256) -> Result<bool> {
@@ -293,8 +360,9 @@ impl Blobs {
             .map_err(artifact_error(cid))
     }
 
-    /// Use one range per reader in a batch. Only the last reader can
-    /// use the socket's normal multipart parallelism.
+    /// Stream into a staging file, limiting large deliveries on shared restores.
+    /// Socket batches use one range per reader instead. Only the last reader
+    /// can use the socket's normal multipart parallelism.
     pub fn read_to(
         &self,
         cid: &Sha256,
@@ -302,17 +370,24 @@ impl Blobs {
         batch: Option<(&covalence_kv_s3::S3Kv, &std::sync::atomic::AtomicUsize)>,
     ) -> Result<Option<u64>> {
         use std::sync::atomic::Ordering;
-        let Some((kv, readers)) = batch else {
-            return self.get_to(cid, writer);
-        };
         let key = self.store.key(cid);
         let result = Compression::zstd(1).decode_checked(cid, writer, |stored| {
-            kv.get_to_serial_while(key.as_bytes(), stored, || {
-                readers.load(Ordering::Relaxed) > 1
-            })
-            .map_err(Into::into)
+            if let Some((kv, readers)) = batch {
+                kv.get_to_serial_while(key.as_bytes(), stored, || {
+                    readers.load(Ordering::Relaxed) > 1
+                })
+                .map_err(Into::into)
+            } else {
+                let mut body = Body {
+                    decodes: &self.decodes,
+                    stored,
+                };
+                self.kv.get_to(key.as_bytes(), &mut body)
+            }
         });
-        readers.fetch_sub(1, Ordering::Relaxed);
+        if let Some((_, readers)) = batch {
+            readers.fetch_sub(1, Ordering::Relaxed);
+        }
         result.map_err(artifact_error(cid))
     }
 
@@ -366,6 +441,73 @@ pub(crate) fn decode_file(
 mod tests {
     use super::*;
     use covalence_kv_memory::MemoryKv;
+
+    #[test]
+    fn only_large_deliveries_hold_a_slot_and_errors_return_it() {
+        struct Check<'a>(&'a Decodes);
+
+        impl Write for Check<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let active = *self.0.active.try_lock().unwrap();
+                if bytes.len() < LARGE_RESPONSE {
+                    assert_eq!(active, 0);
+                    Ok(bytes.len())
+                } else {
+                    assert_eq!(active, 1);
+                    Err(io::ErrorKind::StorageFull.into())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                assert_eq!(*self.0.active.try_lock().unwrap(), 0);
+                Ok(())
+            }
+        }
+
+        let decodes = Decodes::default();
+        let mut body = Body {
+            decodes: &decodes,
+            stored: &mut Check(&decodes),
+        };
+        let range = [0; LARGE_RESPONSE];
+        body.write_all(&range[1..]).unwrap();
+        assert_eq!(
+            body.write_all(&range).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        body.flush().unwrap();
+    }
+
+    #[test]
+    fn shared_staging_checks_full_frames_and_recovers_after_failures() {
+        let kv = MemoryKv::default().into_dyn();
+        let blobs = Blobs::new(kv.clone(), "test");
+        let bytes: Vec<_> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
+        let cid = Sha256::of(&bytes);
+        let key = blobs.store.key(&cid);
+        let frame = zstd::encode_all(bytes.as_slice(), 1).unwrap();
+        assert!(frame.len() > LARGE_RESPONSE);
+        let read = |out: &mut dyn Write| blobs.read_to(&cid, out, None);
+        assert_eq!(read(&mut io::sink()).unwrap(), None);
+        for invalid in [frame[..frame.len() - 1].to_vec(), frame.repeat(2)] {
+            kv.put(key.as_bytes(), invalid.into()).unwrap();
+            assert!(read(&mut io::sink()).is_err());
+            assert_eq!(*blobs.decodes.active.lock().unwrap(), 0);
+        }
+        kv.put(key.as_bytes(), frame.into()).unwrap();
+        assert!(read(&mut &mut [0u8; 8][..]).is_err());
+        assert_eq!(*blobs.decodes.active.lock().unwrap(), 0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 * DECODERS {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    assert_eq!(read(&mut out).unwrap(), Some(bytes.len() as u64));
+                    assert_eq!(out, bytes);
+                });
+            }
+        });
+        assert_eq!(*blobs.decodes.active.lock().unwrap(), 0);
+    }
 
     #[test]
     fn reused_archive_blocks_only_deliver_the_flushed_bytes() {
