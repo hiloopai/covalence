@@ -7,7 +7,7 @@
 //! offline: there they miss, and upstream's snapshots are not fetched.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -45,23 +45,77 @@ const FORMAT: &str = "%{stderr}%{json}\n";
 
 const INDEX_ROW: usize = 81;
 
-// Keep the validated Lake hash and CID inline. Only format the final CID
-// for each hash, in hash order, when publishing the download index.
+// Partition by the first hex digit so only one part needs sort scratch
+// at a time, and the sorted parts concatenate in byte order.
+type IndexPart = Vec<([u8; 16], Sha256)>;
+
 #[derive(Default)]
-struct SessionIndex(HashMap<[u8; 16], Sha256>);
+struct SessionIndex([IndexPart; 16]);
 
 impl SessionIndex {
     fn insert(&mut self, name: &str, cid: Sha256) {
         let hash = name.as_bytes().first_chunk().expect("validated Lake hash");
-        self.0.insert(*hash, cid);
+        let prefix = (hash[0] as char).to_digit(16).expect("validated Lake hash");
+        Self::push(&mut self.0[prefix as usize], (*hash, cid));
+    }
+
+    fn push(part: &mut IndexPart, row: ([u8; 16], Sha256)) {
+        // Allow a small batch before sorting. At capacity, keep only the
+        // distinct hashes and make room for at least that many new links.
+        // This bounds both repeated links and the cost of sorting again.
+        if part.len() == part.capacity() && part.len() >= 512 {
+            Self::compact(part);
+            part.reserve(part.len());
+        }
+        part.push(row);
+    }
+
+    fn compact(part: &mut IndexPart) {
+        // Stable order makes the last CID for each hash win, even across
+        // earlier compactions and package boundaries.
+        part.sort_by_key(|&(hash, _)| u128::from_be_bytes(hash));
+        part.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            earlier.1 = later.1;
+            true
+        });
+    }
+
+    // Commit only a fully checked walk. Later packages win on collisions.
+    fn merge(&mut self, other: Self) {
+        for (part, incoming) in self.0.iter_mut().zip(other.0) {
+            if part.is_empty() {
+                *part = incoming;
+            } else {
+                for row in incoming {
+                    Self::push(part, row);
+                }
+            }
+        }
+    }
+
+    fn ordered(&mut self) -> OrderedIndex<'_> {
+        for part in &mut self.0 {
+            Self::compact(part);
+        }
+        OrderedIndex(&self.0)
+    }
+}
+
+struct OrderedIndex<'a>(&'a [IndexPart]);
+
+impl OrderedIndex<'_> {
+    fn len(&self) -> usize {
+        self.0.iter().map(Vec::len).sum()
     }
 
     // Compact JSON has 16 hash digits, a 59-byte raw SHA-256 CID, four
     // quotes, a colon and a separator per row. The last brace replaces
     // the final comma. This hint only selects the output buffer.
     fn encoded_size(&self) -> usize {
-        self.0
-            .len()
+        self.len()
             .saturating_mul(INDEX_ROW)
             .saturating_add(1)
             .max(2)
@@ -73,27 +127,13 @@ impl SessionIndex {
         serde_json::to_writer(&mut out, self)?;
         out.flush()
     }
-
-    // Commit only a fully checked walk. Later packages win on collisions.
-    fn merge(&mut self, other: Self) {
-        if self.0.is_empty() {
-            *self = other;
-        } else {
-            self.0.extend(other.0);
-        }
-    }
 }
 
-impl Serialize for SessionIndex {
+impl Serialize for OrderedIndex<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        // Duplicate hashes have already taken the last CID in install order.
-        // Keep comparisons and the subsequent CID reads local to the sort
-        // buffer. Big-endian integer order is byte order for fixed-width keys.
-        let mut rows: Vec<_> = self.0.iter().map(|(&hash, &cid)| (hash, cid)).collect();
-        rows.sort_unstable_by_key(|&(hash, _)| u128::from_be_bytes(hash));
-        let mut map = serializer.serialize_map(Some(rows.len()))?;
-        for (hash, cid) in rows {
-            let hash = str::from_utf8(&hash).expect("validated Lake hash");
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (hash, cid) in self.0.iter().flatten() {
+            let hash = str::from_utf8(hash).expect("validated Lake hash");
             map.serialize_entry(hash, &format_args!("{cid}"))?;
         }
         map.end()
@@ -192,17 +232,18 @@ impl Session {
     fn save_index(&mut self, lazy: bool) -> Result<()> {
         const SAVE: &str = "save artifact index";
         let path = self.directory.path().join("index.json");
+        let index = self.index.ordered();
         // Only materialize the JSON when the build can lend it to the service.
         // Check the actual bytes again before retaining them.
         self.published = if lazy
-            && LargeIndex::lendable(self.index.encoded_size())
+            && LargeIndex::lendable(index.encoded_size())
             && env::var_os("LAKE_CI_BUCKET").is_some()
         {
-            let bytes = encode(&self.index)?;
+            let bytes = encode(&index)?;
             crate::atomic::write(&path, &bytes, SAVE)?;
             LargeIndex::published(bytes)
         } else {
-            crate::atomic::write_with(&path, SAVE, |file| self.index.write_json(file))?;
+            crate::atomic::write_with(&path, SAVE, |file| index.write_json(file))?;
             None
         };
         Ok(())
@@ -1679,7 +1720,7 @@ mod tests {
         session
             .index
             .insert("0123456789abcdef.c", Sha256::of(b"previous"));
-        let previous = encode(&session.index).unwrap();
+        let previous = encode(&session.index.ordered()).unwrap();
         // A seed covering even the bad row cannot hide a malformed target
         // or publish the first row's CID before the walk finishes.
         let seeded = Seeded::from([(package.name.clone(), rows.keys().cloned().collect())]);
@@ -1694,7 +1735,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), "malformed revision map entry");
-            assert_eq!(encode(&session.index).unwrap(), previous);
+            assert_eq!(encode(&session.index.ordered()).unwrap(), previous);
             assert_eq!(
                 fs::read(session.directory.path().join("index.json")).unwrap(),
                 b"{}"
@@ -1722,7 +1763,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), "malformed revision map entry");
-            assert_eq!(encode(&session.index).unwrap(), previous);
+            assert_eq!(encode(&session.index.ordered()).unwrap(), previous);
             assert_eq!(
                 session
                     .local
@@ -1737,8 +1778,8 @@ mod tests {
     fn session_index_keeps_the_last_cid_per_hash_in_order() {
         let mut index = SessionIndex::default();
         let mut expected = BTreeMap::new();
-        assert_eq!(encode(&index).unwrap(), b"{}");
-        assert_eq!(index.encoded_size(), 2);
+        assert_eq!(encode(&index.ordered()).unwrap(), b"{}");
+        assert_eq!(index.ordered().encoded_size(), 2);
         for (name, byte) in [
             ("ffffffffffffffff.olean.private", b'a'),
             ("0000000000000001", b'b'),
@@ -1749,7 +1790,7 @@ mod tests {
             let cid = Sha256::of(&[byte]);
             index.insert(name, cid);
             expected.insert(&name[..16], cid.to_string());
-            let actual = encode(&index).unwrap();
+            let actual = encode(&index.ordered()).unwrap();
             assert_eq!(actual, encode(&expected).unwrap());
             assert_eq!(ordered_index(&actual).unwrap().get(&name[..16]), Some(&cid));
         }
@@ -1769,11 +1810,56 @@ mod tests {
             }
             index.merge(incoming);
             let mut bytes = Vec::new();
-            index.write_json(&mut bytes).unwrap();
-            assert_eq!(bytes.len(), index.encoded_size());
+            let ordered = index.ordered();
+            ordered.write_json(&mut bytes).unwrap();
+            assert_eq!(bytes.len(), ordered.encoded_size());
             assert_eq!(bytes, encode(&expected).unwrap());
             assert!(ordered_index(&bytes).is_ok());
         }
+    }
+
+    #[test]
+    fn compacted_links_keep_install_order_across_overlapping_packages() {
+        let mut index = SessionIndex::default();
+        let mut expected = BTreeMap::new();
+        for package in 0..3u64 {
+            let mut incoming = SessionIndex::default();
+            // Force several growths within one prefix, with both repeated
+            // and new keys. Many suffixes can name the same download hash.
+            for i in 0..12_000u64 {
+                let key = format!("{:016x}", (i * 733) % 3001 + package * 1000);
+                let cid = Sha256::of(&(package * 12_000 + i).to_le_bytes());
+                incoming.insert(&format!("{key}.part{i}"), cid);
+                expected.insert(key, cid.to_string());
+            }
+            index.merge(incoming);
+            // A later direct insert must also win over a compacted run.
+            let cid = Sha256::of(&package.to_le_bytes());
+            index.insert("0000000000000abc", cid);
+            expected.insert("0000000000000abc".to_owned(), cid.to_string());
+            let ordered = index.ordered();
+            let mut actual = Vec::new();
+            ordered.write_json(&mut actual).unwrap();
+            assert_eq!(actual.len(), ordered.encoded_size());
+            assert_eq!(actual, encode(&expected).unwrap());
+            assert_eq!(actual, encode(&index.ordered()).unwrap());
+        }
+    }
+
+    #[test]
+    fn repeated_links_do_not_accumulate_one_row_per_occurrence() {
+        let mut index = SessionIndex::default();
+        let first = Sha256::of(b"first");
+        let last = Sha256::of(b"last");
+        for _ in 0..100_000 {
+            index.insert("ffffffffffffffff.ir", first);
+        }
+        index.insert("ffffffffffffffff.olean", last);
+        assert!(index.0.iter().map(Vec::len).sum::<usize>() <= 512);
+        assert_eq!(
+            encode(&index.ordered()).unwrap(),
+            encode(&BTreeMap::from([("ffffffffffffffff", last.to_string())])).unwrap()
+        );
     }
 
     #[test]
@@ -1788,7 +1874,10 @@ mod tests {
                 Err(io::Error::other("flush failed"))
             }
         }
-        let error = SessionIndex::default().write_json(Fails).unwrap_err();
+        let error = SessionIndex::default()
+            .ordered()
+            .write_json(Fails)
+            .unwrap_err();
         assert_eq!(error.to_string(), "flush failed");
     }
 
@@ -1900,7 +1989,7 @@ mod tests {
         for i in 0..8193u64 {
             source.insert(&format!("{i:016x}"), Sha256::of(&i.to_le_bytes()));
         }
-        let bytes = encode(&source).unwrap();
+        let bytes = encode(&source.ordered()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index");
         let first = "0000000000000000";
