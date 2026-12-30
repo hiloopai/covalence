@@ -17,7 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
-- Rust callers can run import-free WebAssembly modules with bounded memory,
+- JavaScript callers can run import-free WebAssembly from bytes or a
+  precompiled module with byte transfer limits through the `/wasm` export.
+- Rust and Python callers can run import-free WebAssembly modules with bounded memory,
   byte transfers, fuel, CPU time, deadlines and cancellation.
 - Rust callers can inspect DRISL with `Value::visit_with_profile` without
   building an owned value. Lake uses it to read published source trees.

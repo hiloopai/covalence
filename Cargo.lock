@@ -3214,6 +3214,7 @@ dependencies = [
  "covalence-lib-python",
  "covalence-lib-sqlite",
  "covalence-lib-telemetry",
+ "covalence-lib-wasm",
  "covalence-oci-build",
  "covalence-oci-spec",
  "covalence-sqlite-cas",

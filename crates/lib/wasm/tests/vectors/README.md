@@ -19,6 +19,20 @@ Expect either those exact output bytes or the stable kind in `error`.
 - `trace` requires a successful compile span and a run span with that
   outcome. Check payload and CID redaction, including on traps.
 
+## Capabilities
+
+The optional `requires` field names the capability behind the expected
+result. All native runs require the exact output or error above.
+
+- `canonical_nan` requires the canonical arithmetic NaN in `output` on
+  Wasmtime. Platform JavaScript engines may also return the quiet NaN
+  in `payload_nan`. Report the actual bytes.
+- `store_limits` and `interrupts` exercise native enforcement. JavaScript
+  must reject the request with `Unsupported` before instantiation.
+- `verified_cache` runs in Rust and Python. `native_artifacts` runs in Rust
+  alone because deserializing machine code requires trusted provenance.
+- `telemetry` checks boundary spans in each binding.
+
 Run `cargo test -p covalence-lib-wasm --features native` to replay.
 After editing a WAT source, rebuild the checked-in binaries with
 `cargo test -p covalence-lib-wasm --test fixtures regenerate -- --ignored`.

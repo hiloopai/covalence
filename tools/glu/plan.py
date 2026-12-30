@@ -114,6 +114,8 @@ AREAS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 # Packages whose tests read files of packages they do not depend on, found by
 # test_plan.py. Each reader counts as a dependent of the packages it reads.
 READS = {
+    # Node replays the same core v1 fixtures as the native bindings.
+    "covalence-js": ("covalence-lib-wasm",),
     # Its tests check the npm manifest, the JavaScript tests and the Python
     # test requirements that glu uses.
     "covalence-tools-glu": ("covalence-js", "covalence-python"),

@@ -28,6 +28,7 @@ mod telemetry;
 #[cfg(unix)]
 mod tree;
 mod vfs;
+mod wasm;
 
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
@@ -1883,6 +1884,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     checker::add(m)?;
     events::add(m)?;
     cache::register(m)?;
+    wasm::register(m)?;
     clients::register(m)?;
     exchange::register(m)?;
     files::register(m)?;

@@ -20,7 +20,9 @@ const NPM_LISTING: &str = r#"[{
     {"path": "covalence_js.js"},
     {"path": "covalence_js.d.ts"},
     {"path": "covalence_js_bg.wasm"},
-    {"path": "covalence_js_bg.wasm.d.ts"}
+    {"path": "covalence_js_bg.wasm.d.ts"},
+    {"path": "wasm.js"},
+    {"path": "wasm.d.ts"}
   ]
 }]"#;
 
@@ -795,6 +797,12 @@ fn the_js_job_tests_the_debug_and_release_packages_and_what_npm_packs() {
     let output = fixture.run_plan(&plan, &["--job", "js"]);
     assert!(output.status.success(), "{output:?}");
     let package = fixture.dir.join("target/glu/js");
+    for file in ["wasm.js", "wasm.d.ts"] {
+        assert_eq!(
+            fs::read(package.join(file)).unwrap(),
+            fs::read(root().join("crates/js/src").join(file)).unwrap()
+        );
+    }
     let package = package.display();
     let wasm = |profile: &str| {
         format!(

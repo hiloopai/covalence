@@ -55,6 +55,7 @@ covalence-lib-data.workspace = true
 covalence-lib-python = { path = "../lib/python" }
 covalence-lib-sqlite.workspace = true
 covalence-lib-telemetry.workspace = true
+covalence-lib-wasm = { workspace = true, features = ["native"] }
 covalence-sqlite-cas.workspace = true
 pep440_rs = { version = "0.7.3", default-features = false }
 tempfile = "3"

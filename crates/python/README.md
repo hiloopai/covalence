@@ -25,6 +25,33 @@ True
 
 ```
 
+## WebAssembly
+
+Run an import-free [core v1 module](https://github.com/hiloopai/covalence/blob/main/crates/lib/wasm/README.md)
+with Wasmtime. The example reads the echo fixture from this checkout.
+
+```pycon
+>>> from pathlib import Path
+>>> from covalence.wasm import Budget, Limits, WasmRuntime
+>>> source = (Path(__file__).parents[1] / "lib/wasm/tests/vectors/echo.wasm").read_bytes()
+>>> runtime = WasmRuntime(Limits(output_bytes=1024))
+>>> echo = runtime.compile(source, expected=Cid.of(source))
+>>> echo.run(b"hello", Budget(fuel=10000))
+b'hello'
+
+```
+
+- Compilation and execution release the GIL. Share compiled modules across
+  threads. Every call has fresh memory and globals.
+- The default limits allow 8 MiB of code, 64 MiB of linear memory, 65,536
+  table entries and 1 MiB each of input and output. Set `cache_bytes=0`
+  to disable compiled module retention.
+- Each call defaults to 10 million fuel. Use `cpu_ms`, `deadline_ms` or
+  `budget.cancel()` from another thread to interrupt execution. Time checks
+  can overshoot. Execution budgets exclude compilation.
+- Catch `covalence.wasm.WasmError` and inspect its `kind`, for example
+  `"ForbiddenImport"` or `"OutOfFuel"`. Treat all returned bytes as untrusted.
+
 ## Search
 
 `covalence.search` stores immutable indexes on a `Cas`. Supply words in the

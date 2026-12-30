@@ -34,6 +34,7 @@ __all__ = [
     "Blob",
     "BlobFact",
     "BlockTransfer",
+    "Budget",
     "Build",
     "BuildFailedError",
     "BuildKit",
@@ -48,6 +49,7 @@ __all__ = [
     "ChunkedFile",
     "Cid",
     "Codec",
+    "CompiledModule",
     "ConflictError",
     "DeniedError",
     "DigestAccumulator",
@@ -71,6 +73,7 @@ __all__ = [
     "LeanGraphDatabase",
     "LeanGraphView",
     "Lifecycle",
+    "Limits",
     "LtHash",
     "MemoryLruCache",
     "MemoryRefs",
@@ -127,6 +130,8 @@ __all__ = [
     "View",
     "Write",
     "WriteBatch",
+    "WasmError",
+    "WasmRuntime",
     "__version__",
     "check_format",
     "config",
@@ -3410,3 +3415,55 @@ class SegmentStore:
     def blocks(self, root: Cid) -> frozenset[Cid]:
         """List all blocks needed by this root, including its manifest."""
         ...
+
+class WasmError(Error):
+    """A WebAssembly failure with a stable string kind."""
+
+    kind: Literal[
+        "InvalidModule", "ForbiddenImport", "InvalidAbi", "MemoryLimit",
+        "OutputLimit", "OutOfBounds", "OutOfFuel", "CpuLimit", "DeadlineExceeded",
+        "Cancelled", "Trap", "Unsupported", "CompileLimit", "Host",
+    ]
+
+@final
+class Limits:
+    """Admission, linear memory, table and byte transfer limits."""
+
+    def __new__(
+        cls, *, module_bytes: int = 8_388_608, memory_bytes: int = 67_108_864,
+        table_elements: int = 65_536, input_bytes: int = 1_048_576,
+        output_bytes: int = 1_048_576,
+    ) -> Self: ...
+
+@final
+class Budget:
+    """Per-call fuel, thread CPU time and wall time, with a shared cancellation flag.
+
+    Both times are in milliseconds and start at each run.
+    """
+
+    def __new__(
+        cls, *, fuel: int = 10_000_000, cpu_ms: int | None = None,
+        deadline_ms: int | None = None,
+    ) -> Self: ...
+    def cancel(self) -> None:
+        """Stop current and future calls using this budget."""
+
+@final
+class WasmRuntime:
+    """A native WebAssembly engine with a cache weighted by compiled image bytes."""
+
+    def __new__(
+        cls, limits: Limits | None = None, *, cache_bytes: int = 8_388_608,
+    ) -> Self: ...
+    def compile(self, source: bytes, *, expected: Cid | None = None) -> CompiledModule:
+        """Compile import-free module bytes, verifying the optional raw CID before cache lookup."""
+    def cache_stats(self) -> CacheStats:
+        """Return a snapshot of compiled module cache usage and counters."""
+
+@final
+class CompiledModule:
+    """A reusable module that creates a fresh instance for every call."""
+
+    def run(self, input: bytes, budget: Budget | None = None) -> bytes:
+        """Run with the given bytes and return an owned copy of the guest answer."""

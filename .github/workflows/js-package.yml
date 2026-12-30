@@ -3,14 +3,19 @@ name: JavaScript package
 # A v<version> tag attaches the npm package to that GitHub release, next to
 # the Python wheels (python-wheels.yml) and the crates (crates.yml). Pushes to
 # main build and test the package too, and save the dependency cache that
-# pull requests changing this workflow restore. Other pull requests build,
+# pull requests packaging the adapter restore. Other pull requests build,
 # test and check the release package in ci.yml's js job when the plan runs it.
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/js-package.yml]
+    paths:
+      - .github/workflows/js-package.yml
+      - crates/js/package.json
+      - crates/js/src/wasm.*
+      - crates/js/tests/wasm.test.mjs
+      - crates/lib/wasm/tests/vectors/**
   workflow_dispatch:
     inputs:
       prerelease:
@@ -32,7 +37,7 @@ jobs:
     timeout-minutes: 75
     env:
       # Pull requests and pushes to main build only the package, which holds
-      # only the WebAssembly bindings; ci.yml tests the rest of the workspace.
+      # the bindings and the platform adapter; ci.yml tests the rest of the workspace.
       # Release tags and manual runs build every release artifact first.
       ARTIFACTS: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'js' || '' }}
     steps:
@@ -72,6 +77,12 @@ jobs:
         run: |
           mkdir dist
           nix develop --no-update-lock-file --command npm pack ./target/glu/js --pack-destination dist
+      - name: Smoke-test the packaged Wasm subpath
+        run: |
+          mkdir -p "$RUNNER_TEMP/consumer/node_modules/@hiloopai/covalence-js"
+          tar -xzf dist/*.tgz --strip-components=1 -C "$RUNNER_TEMP/consumer/node_modules/@hiloopai/covalence-js"
+          cd "$RUNNER_TEMP/consumer"
+          node --input-type=module -e 'import { WasmRuntime } from "@hiloopai/covalence-js/wasm"; new WasmRuntime()'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: js-package

@@ -27,25 +27,25 @@
 {"name":"unsigned length checked before pointer","module":"huge-output.wasm","error":"OutputLimit"}
 {"name":"output ceiling","module":"echo.wasm","output_bytes":1,"input":"1122","error":"OutputLimit"}
 {"name":"input ceiling","module":"echo.wasm","input_bytes":1,"input":"1122","error":"OutOfBounds"}
-{"name":"memory minimum","module":"echo.wasm","memory_bytes":65535,"error":"MemoryLimit"}
-{"name":"memory growth denied","module":"grow.wasm","memory_bytes":65536,"error":"MemoryLimit"}
-{"name":"table ceiling","module":"table.wasm","table_elements":9,"error":"MemoryLimit"}
+{"name":"memory minimum","module":"echo.wasm","memory_bytes":65535,"error":"MemoryLimit","requires":"store_limits"}
+{"name":"memory growth denied","module":"grow.wasm","memory_bytes":65536,"error":"MemoryLimit","requires":"store_limits"}
+{"name":"table ceiling","module":"table.wasm","table_elements":9,"error":"MemoryLimit","requires":"store_limits"}
 {"name":"guest memory trap","module":"guest-oob.wasm","error":"OutOfBounds"}
 {"name":"binary size ceiling","module":"echo.wasm","module_bytes":7,"error":"CompileLimit"}
-{"name":"spin exhausts fuel","module":"spin.wasm","fuel":1000,"error":"OutOfFuel"}
-{"name":"init-spin exhausts fuel","module":"init-spin.wasm","fuel":1000,"error":"OutOfFuel"}
-{"name":"start-spin exhausts fuel","module":"start-spin.wasm","fuel":1000,"error":"OutOfFuel"}
-{"name":"alloc-spin exhausts fuel","module":"alloc-spin.wasm","fuel":1000,"error":"OutOfFuel"}
-{"name":"thread CPU interruption","module":"spin.wasm","cpu_ms":5,"error":"CpuLimit"}
-{"name":"wall clock interruption","module":"spin.wasm","deadline_ms":5,"error":"DeadlineExceeded"}
-{"name":"cancellation during initialization","module":"init-spin.wasm","cancel_ms":5,"error":"Cancelled"}
-{"name":"cancel before start","module":"echo.wasm","cancel_ms":0,"error":"Cancelled"}
-{"name":"cache hit","module":"echo.wasm","action":"hit","output":""}
-{"name":"cache eviction","module":"echo.wasm","action":"evict","other":"initialize.wasm","output":""}
-{"name":"content mismatch on warm cache","module":"echo.wasm","action":"mismatch","other":"initialize.wasm","error":"InvalidModule"}
-{"name":"different profile","module":"echo.wasm","action":"incompatible","error":"Unsupported"}
-{"name":"artifact round trip","module":"echo.wasm","action":"artifact","input":"ab","output":"ab"}
-{"name":"successful spans","module":"echo.wasm","trace":"ok","input":"736563726574","output":"736563726574"}
-{"name":"trap spans","module":"diagnostic.wasm","trace":"error","input":"736563726574","error":"Trap"}
+{"name":"spin exhausts fuel","module":"spin.wasm","fuel":1000,"error":"OutOfFuel","requires":"interrupts"}
+{"name":"init-spin exhausts fuel","module":"init-spin.wasm","fuel":1000,"error":"OutOfFuel","requires":"interrupts"}
+{"name":"start-spin exhausts fuel","module":"start-spin.wasm","fuel":1000,"error":"OutOfFuel","requires":"interrupts"}
+{"name":"alloc-spin exhausts fuel","module":"alloc-spin.wasm","fuel":1000,"error":"OutOfFuel","requires":"interrupts"}
+{"name":"thread CPU interruption","module":"spin.wasm","cpu_ms":5,"error":"CpuLimit","requires":"interrupts"}
+{"name":"wall clock interruption","module":"spin.wasm","deadline_ms":5,"error":"DeadlineExceeded","requires":"interrupts"}
+{"name":"cancellation during initialization","module":"init-spin.wasm","cancel_ms":5,"error":"Cancelled","requires":"interrupts"}
+{"name":"cancel before start","module":"echo.wasm","cancel_ms":0,"error":"Cancelled","requires":"interrupts"}
+{"name":"cache hit","module":"echo.wasm","action":"hit","output":"","requires":"verified_cache"}
+{"name":"cache eviction","module":"echo.wasm","action":"evict","other":"initialize.wasm","output":"","requires":"verified_cache"}
+{"name":"content mismatch on warm cache","module":"echo.wasm","action":"mismatch","other":"initialize.wasm","error":"InvalidModule","requires":"verified_cache"}
+{"name":"different profile","module":"echo.wasm","action":"incompatible","error":"Unsupported","requires":"native_artifacts"}
+{"name":"artifact round trip","module":"echo.wasm","action":"artifact","input":"ab","output":"ab","requires":"native_artifacts"}
+{"name":"successful spans","module":"echo.wasm","trace":"ok","input":"736563726574","output":"736563726574","requires":"telemetry"}
+{"name":"trap spans","module":"diagnostic.wasm","trace":"error","input":"736563726574","error":"Trap","requires":"telemetry"}
 {"name":"trap after guest maximum rejects growth","module":"declared-max.wasm","error":"Trap"}
-{"name":"canonical arithmetic NaN","module":"nan.wasm","output":"0000c07f"}
+{"name":"canonical arithmetic NaN","module":"nan.wasm","output":"0000c07f","requires":"canonical_nan","payload_nan":"3412c07f"}

@@ -135,7 +135,7 @@ fn duration(ttl: Option<f64>) -> PyResult<Option<Duration>> {
 #[pyclass(frozen, eq, get_all, name = "CacheStats", module = "covalence.cache")]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 #[derive(PartialEq)]
-struct PyCacheStats {
+pub(crate) struct PyCacheStats {
     /// Number of successful reads.
     hits: u64,
     /// Number of reads with no live entry.
@@ -148,6 +148,19 @@ struct PyCacheStats {
     weight: usize,
     /// Maximum total cost.
     budget: usize,
+}
+
+impl From<covalence_lib_cache::CacheStats> for PyCacheStats {
+    fn from(s: covalence_lib_cache::CacheStats) -> Self {
+        PyCacheStats {
+            hits: s.hits,
+            misses: s.misses,
+            evictions: s.evictions,
+            entries: s.entries,
+            weight: s.weight,
+            budget: s.budget,
+        }
+    }
 }
 
 /// A thread-safe, cost-budgeted cache with least-recently-used eviction.
@@ -360,15 +373,7 @@ impl PyMemoryLruCache {
 
     /// Return a frozen snapshot of counters, usage and budget.
     fn stats(&self) -> PyCacheStats {
-        let s = self.inner.stats();
-        PyCacheStats {
-            hits: s.hits,
-            misses: s.misses,
-            evictions: s.evictions,
-            entries: s.entries,
-            weight: s.weight,
-            budget: s.budget,
-        }
+        self.inner.stats().into()
     }
 
     fn __len__(&self) -> usize {

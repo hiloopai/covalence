@@ -50,6 +50,36 @@ Objects of the `Cas`, `MemoryLruCache`, `Hasher`, `Verifier`, `DigestAccumulator
 `ProllyMap`, `ObjectIndex` and `TaskLifecycle` classes hold WebAssembly memory. Call
 `free()` when done with one.
 
+## Import-free WebAssembly
+
+The separate `/wasm` entry point uses the platform WebAssembly API.
+It needs no package initialization or native engine.
+
+```js
+import { WasmRuntime } from "@hiloopai/covalence-js/wasm";
+
+const runtime = new WasmRuntime({ outputBytes: 1024 });
+const compiled = runtime.compile(source);
+const answer = compiled.run(Uint8Array.of(0, 255));
+```
+
+- In Node, supply a `Uint8Array` with the [core v1 byte ABI](https://github.com/hiloopai/covalence/blob/main/crates/lib/wasm/README.md).
+  The default binary limit is 8 MiB. Both transfer limits default to 1 MiB.
+- With Cloudflare WorkerLoader, validate the original bytes against the
+  profile before loading. Pass the imported `WebAssembly.Module` directly.
+  The platform hides its bytes, instruction set and full signatures.
+  The adapter checks imports, export kinds, function arity and returned
+  values. Explicit binary size limits require the original bytes.
+- Every run creates a fresh instance, including its start function.
+  Execution is synchronous and can loop forever. Use external isolation
+  and resource controls for untrusted code. Requests for fuel, time,
+  cancellation, linear memory or table limits throw `Unsupported` before
+  instantiation. The platform may preserve arithmetic NaN payloads.
+- Catch `WasmError` and read `kind` for the shared failure, `code` for the
+  JavaScript category and `cause` for any original exception. Diagnostics
+  can contain guest data. An optional second constructor argument receives
+  only the operation name and bounded outcome attributes.
+
 ## Caching
 
 `cas.withCache(budget, ttl?)` returns a client over the same host with a
@@ -299,7 +329,7 @@ a `SHA256SUMS` file. Build it from a checkout with `glu build`, which writes it 
 cargo build --locked --release -p covalence-js --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir target/js \
   target/wasm32-unknown-unknown/release/covalence_js.wasm
-cp crates/js/package.json target/js/
+cp crates/js/package.json crates/js/src/wasm.js crates/js/src/wasm.d.ts target/js/
 ```
 
 The `wasm-bindgen` command-line tool must be the version of the

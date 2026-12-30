@@ -504,6 +504,10 @@ fn build_js(release: bool) -> Result<(), Error> {
         ],
         &root(),
     )?;
+    for file in ["wasm.js", "wasm.d.ts"] {
+        fs::copy(root().join("crates/js/src").join(file), package.join(file))
+            .context(FilesystemSnafu)?;
+    }
     fs::write(package.join("package.json"), text).context(FilesystemSnafu)?;
     Ok(())
 }

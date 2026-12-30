@@ -16,13 +16,19 @@
       "types": "./covalence_js.d.ts",
       "import": "./covalence_js.js"
     },
-    "./covalence_js_bg.wasm": "./covalence_js_bg.wasm"
+    "./covalence_js_bg.wasm": "./covalence_js_bg.wasm",
+    "./wasm": {
+      "types": "./wasm.d.ts",
+      "import": "./wasm.js"
+    }
   },
   "files": [
     "covalence_js.js",
     "covalence_js.d.ts",
     "covalence_js_bg.wasm",
-    "covalence_js_bg.wasm.d.ts"
+    "covalence_js_bg.wasm.d.ts",
+    "wasm.js",
+    "wasm.d.ts"
   ],
   "publishConfig": {
     "access": "public"
