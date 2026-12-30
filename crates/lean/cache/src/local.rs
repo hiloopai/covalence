@@ -19,6 +19,7 @@ use std::{
 use covalence_cas_sqlite::SqliteCas;
 use covalence_cas_trait::Cas;
 use covalence_lib_cid::{Bdasl, Cid};
+use covalence_lib_serde::Deserialize;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, open, openat, statat};
 use sha2::{Digest, Sha256};
 
@@ -50,6 +51,77 @@ impl Installed {
 pub(crate) struct Local {
     directory: PathBuf,
     nodes: Arc<dyn Cas>,
+}
+
+/// Read common Lake output records without building a JSON tree.
+///
+/// On `None`, use the general decoder for other shapes and diagnostics.
+// Accept only known fields: skipping arbitrary metadata could bypass
+// Value's UTF-8 and nesting checks. All other shapes use the full reader.
+pub(crate) fn borrowed_names(bytes: &[u8]) -> Option<mapping::Names<'_>> {
+    #[derive(Deserialize)]
+    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+    struct Record<'a, T> {
+        data: T,
+        #[serde(rename = "service")]
+        _service: Option<&'a str>,
+        #[serde(rename = "schemaVersion")]
+        _schema: Option<&'a str>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
+    struct Module<'a> {
+        c: &'a str,
+        i: &'a str,
+        #[serde(rename = "m")]
+        _module: bool,
+        #[serde(borrow)]
+        o: [&'a str; 3],
+        r: &'a str,
+        rs: &'a str,
+    }
+
+    // Derived structs also accept positional arrays, unlike record.get.
+    // A second brace is just a hint to try the module shape. Both readers
+    // must consume the entire record and validate every artifact name.
+    let rest = bytes.strip_prefix(b"{")?;
+    let mut names = mapping::Names::default();
+    if rest.contains(&b'{') {
+        let module = serde_json::from_slice::<Record<Module>>(bytes).ok()?.data;
+        let [olean, server, private] = module.o;
+        let files = [
+            module.c, module.i, olean, server, private, module.r, module.rs,
+        ];
+        for (index, file) in files.iter().enumerate() {
+            names.file(file).ok()?;
+            // Value's traversal order can depend on preserve_order.
+            // Leave the first-alias decision to that reader on any tie.
+            if files[..index].iter().any(|prev| prev[..16] == file[..16]) {
+                return None;
+            }
+        }
+    } else if rest.contains(&b'[') {
+        return None;
+    } else if rest.contains(&b'.') {
+        let file = serde_json::from_slice::<Record<&str>>(bytes).ok()?.data;
+        names.file(file).ok()?;
+    } else {
+        // A numeric hash needs an owned .art name but not a JSON tree.
+        // Extensionless filenames still go through the full reader.
+        let hash = serde_json::from_slice::<Record<serde_json::Number>>(bytes)
+            .ok()?
+            .data;
+        names.number(&hash).ok()?;
+    }
+    Some(names)
+}
+
+// Keep one filename buffer per scan or worker batch.
+fn output_name<'a>(input: &str, buffer: &'a mut String) -> &'a str {
+    input.clone_into(buffer);
+    buffer.push_str(".json");
+    buffer
 }
 
 /// Reuse the path lookup, never a directory listing or a file result.
@@ -149,6 +221,9 @@ impl Directory {
     }
 
     fn has_artifacts(&self, bytes: &[u8]) -> Result<bool> {
+        if let Some(names) = borrowed_names(bytes) {
+            return Ok(names.into_files().all(|name| self.is_file(&name)));
+        }
         let record: serde_json::Value = crate::error::json(bytes)?;
         Ok(mapping::names(&record["data"])?
             .iter()
@@ -161,9 +236,10 @@ impl Directory {
         inputs: impl Iterator<Item = &'a str>,
     ) -> Result<bool> {
         let mut bytes = Vec::new();
+        let mut buffer = String::new();
         for input in inputs {
-            let name = format!("{input}.json");
-            match self.read(&name, &mut bytes) {
+            let name = output_name(input, &mut buffer);
+            match self.read(name, &mut bytes) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(source) => {
@@ -228,8 +304,9 @@ impl Directory {
                     return Ok(Batch::SerialFrom(0));
                 }
                 let mut bytes = Vec::new();
+                let mut buffer = String::new();
                 for (j, input) in batch.iter().enumerate() {
-                    let name = format!("{input}.json");
+                    let name = output_name(input, &mut buffer);
                     if self.read_ahead(name.as_ref(), &mut bytes).is_none() {
                         stop.fetch_min(i, Ordering::Relaxed);
                         return Ok(Batch::SerialFrom(j));
@@ -360,8 +437,9 @@ impl Local {
         let count = inputs.size_hint().0;
         let outputs = Directory::new(self.directory.join("outputs").join(package), count);
         if matches!(level, Installed::Mappings) {
+            let mut buffer = String::new();
             for input in inputs {
-                if !outputs.is_file(&format!("{input}.json")) {
+                if !outputs.is_file(output_name(input, &mut buffer)) {
                     return Ok(false);
                 }
             }
@@ -517,6 +595,30 @@ mod tests {
         assert!(check().unwrap());
         fs::write(outputs.join("record"), long + "!").unwrap();
         assert!(matches!(check(), Err(Error::Json { .. })));
+    }
+
+    #[test]
+    fn eager_checks_validate_all_names_before_testing_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = Directory::new(dir.path().to_owned(), 32);
+        let check = |record: &str| artifacts.has_artifacts(record.as_bytes());
+        let module = r#"{"data":{"c":"0000000000000001.c","i":"0000000000000002.ilean",
+            "m":true,"o":["0000000000000003.olean","0000000000000004.olean.server",
+            "0000000000000005.olean.private"],"r":"0000000000000006.ir",
+            "rs":"0000000000000007.ir.sig"}}"#;
+        assert!(!check(module).unwrap());
+        // A missing first file must not mask an invalid final filename.
+        assert!(check(&module.replace("7.ir.sig", "7../bad")).is_err());
+        let record: serde_json::Value = crate::error::json(module.as_bytes()).unwrap();
+        for name in mapping::names(&record["data"]).unwrap() {
+            fs::write(dir.path().join(name), "ok").unwrap();
+        }
+        assert!(check(module).unwrap());
+        // Duplicate keys use the last value. Unlike GC, the install check
+        // treats a missing data field like null (no named artifacts).
+        assert!(check(r#"{"data":"../bad","data":"0000000000000001.c"}"#).unwrap());
+        assert!(check(r#"{"data":"0000000000000001.c","data":"../bad"}"#).is_err());
+        assert!(check("{}").unwrap());
     }
 
     #[test]

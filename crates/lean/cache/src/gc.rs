@@ -35,12 +35,12 @@ use std::{
 
 use covalence_cas_prolly::LexiconTree;
 use covalence_lib_cid::{Bdasl, Cid};
-use covalence_lib_serde::{Deserialize, Serialize};
+use covalence_lib_serde::Serialize;
 use serde_json::Value;
 
 use crate::{
     error::{Error, IoResult, Result, encode, invalid, json},
-    local::Local,
+    local::{Local, borrowed_names},
     mapping, pool,
     project::package_name,
 };
@@ -565,68 +565,6 @@ fn snapshots(directory: &Path) -> Result<Vec<Snapshot>> {
         }
     }
     Ok(snapshots)
-}
-
-// Borrow the common single-file and module records from the read buffer.
-// Accept only known fields: skipping arbitrary metadata could bypass
-// Value's UTF-8 and nesting checks. All other shapes use the full reader.
-fn borrowed_names(bytes: &[u8]) -> Option<mapping::Names<'_>> {
-    #[derive(Deserialize)]
-    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-    struct Record<'a, T> {
-        data: T,
-        #[serde(rename = "service")]
-        _service: Option<&'a str>,
-        #[serde(rename = "schemaVersion")]
-        _schema: Option<&'a str>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(crate = "covalence_lib_serde::serde", deny_unknown_fields)]
-    struct Module<'a> {
-        c: &'a str,
-        i: &'a str,
-        #[serde(rename = "m")]
-        _module: bool,
-        #[serde(borrow)]
-        o: [&'a str; 3],
-        r: &'a str,
-        rs: &'a str,
-    }
-
-    // Derived structs also accept positional arrays, unlike record.get.
-    // A second brace is just a hint to try the module shape. Both readers
-    // must consume the entire record and validate every artifact name.
-    let rest = bytes.strip_prefix(b"{")?;
-    let mut names = mapping::Names::default();
-    if rest.contains(&b'{') {
-        let module = serde_json::from_slice::<Record<Module>>(bytes).ok()?.data;
-        let [olean, server, private] = module.o;
-        let files = [
-            module.c, module.i, olean, server, private, module.r, module.rs,
-        ];
-        for (index, file) in files.iter().enumerate() {
-            names.file(file).ok()?;
-            // Value's traversal order can depend on preserve_order.
-            // Leave the first-alias decision to that reader on any tie.
-            if files[..index].iter().any(|prev| prev[..16] == file[..16]) {
-                return None;
-            }
-        }
-    } else if rest.contains(&b'[') {
-        return None;
-    } else if rest.contains(&b'.') {
-        let file = serde_json::from_slice::<Record<&str>>(bytes).ok()?.data;
-        names.file(file).ok()?;
-    } else {
-        // A numeric hash needs an owned .art name but not a JSON tree.
-        // Extensionless filenames still go through the full reader.
-        let hash = serde_json::from_slice::<Record<serde_json::Number>>(bytes)
-            .ok()?
-            .data;
-        names.number(&hash).ok()?;
-    }
-    Some(names)
 }
 
 /// The artifact names an output record names.
