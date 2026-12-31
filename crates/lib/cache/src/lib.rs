@@ -161,6 +161,25 @@ impl<K: Eq + Hash + Clone, V: Clone> MemoryLruCache<K, V> {
         Ok(value)
     }
 
+    /// Refresh recency and count a hit if present, leaving misses uncounted.
+    ///
+    /// Use this before a fallback that performs its own [`Cache::get`].
+    pub fn probe(&self, key: &K) -> Option<V> {
+        self.lookup(key, false)
+    }
+
+    fn lookup(&self, key: &K, count_miss: bool) -> Option<V> {
+        let mut removed = Vec::new();
+        let mut state = self.live(&mut removed);
+        let result = state.entries.to_back(key).map(|entry| entry.value.clone());
+        if result.is_some() {
+            state.stats.hits = state.stats.hits.saturating_add(1);
+        } else if count_miss {
+            state.stats.misses = state.stats.misses.saturating_add(1);
+        }
+        result
+    }
+
     /// Return a live entry without counting a read or refreshing recency.
     pub fn peek(&self, key: &K) -> Option<V> {
         let mut removed = Vec::new();
@@ -233,15 +252,7 @@ impl<K: Eq + Hash + Clone, V: Clone> MemoryLruCache<K, V> {
 
 impl<K: Eq + Hash + Clone, V: Clone> Cache<K, V> for MemoryLruCache<K, V> {
     fn get(&self, key: &K) -> Option<V> {
-        let mut removed = Vec::new();
-        let mut state = self.live(&mut removed);
-        let result = state.entries.to_back(key).map(|entry| entry.value.clone());
-        if result.is_some() {
-            state.stats.hits = state.stats.hits.saturating_add(1);
-        } else {
-            state.stats.misses = state.stats.misses.saturating_add(1);
-        }
-        result
+        self.lookup(key, true)
     }
 
     fn set(&self, key: K, value: V, cost: usize, ttl: Option<Duration>) {

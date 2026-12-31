@@ -168,7 +168,7 @@ impl io::Write for Log {
     }
 }
 
-fn traced(v: &Value, outcome: &str) {
+fn capture_spans(call: impl FnOnce()) -> String {
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -177,8 +177,12 @@ fn traced(v: &Value, outcome: &str) {
         .with_ansi(false)
         .without_time()
         .finish();
-    tracing::subscriber::with_default(subscriber, || check(v));
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    tracing::subscriber::with_default(subscriber, call);
+    String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+}
+
+fn traced(v: &Value, outcome: &str) {
+    let text = capture_spans(|| check(v));
     let wasm = source(&v["module"]);
     assert!(
         !text.contains("secret") && !text.contains(&wasm.claim().to_string()),
@@ -208,6 +212,91 @@ fn traced(v: &Value, outcome: &str) {
     if outcome == "error" {
         assert!(spans[1].contains("error.type=\"Trap\""));
     }
+}
+
+#[test]
+fn cached_lookup_traces_only_hits_after_compile_or_load() {
+    let wasm = source(&"diagnostic.wasm".into());
+    let cid = *wasm.claim();
+    let compiler = WasmRuntime::new(Profile::default(), 0).unwrap();
+    let artifact = compiler.precompile(&wasm).unwrap();
+    for image in [None, Some(&artifact)] {
+        let runtime = WasmRuntime::new(Profile::default(), CACHE).unwrap();
+        let text = capture_spans(|| {
+            let cold = runtime.cache_stats();
+            assert!(runtime.get_cached(cid).is_none());
+            assert_eq!(runtime.cache_stats(), cold);
+            match image {
+                None => runtime.compile(&wasm).unwrap(),
+                Some(artifact) => runtime.load(&wasm, artifact).unwrap(),
+            };
+            assert!(runtime.get_cached(cid).is_some());
+        });
+        let stats = runtime.cache_stats();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+        assert!(
+            !text.contains("secret") && !text.contains(&cid.to_string()),
+            "{text}"
+        );
+        let spans: Vec<_> = text
+            .lines()
+            .filter(|s| s.contains("covalence: close"))
+            .collect();
+        assert_eq!(spans.len(), 2, "{text}");
+        for (span, hit) in spans.iter().zip([false, true]) {
+            assert!(
+                span.contains("wasm.compile")
+                    && span.contains("covalence.provider=\"wasmtime\"")
+                    && span.contains(&format!("covalence.hit={hit}"))
+                    && span.contains(&format!("covalence.bytes={}", wasm.bytes().len()))
+                    && span.contains("covalence.outcome=\"ok\""),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cached_lookup_refreshes_recency_before_eviction() {
+    let profile = Profile::default();
+    let echo = source(&"echo.wasm".into());
+    let old = source(&"initialize.wasm".into());
+    let new = source(&"diagnostic.wasm".into());
+    // Fit echo and either other image, regardless of the platform's image sizes.
+    let measure = WasmRuntime::new(profile, CACHE).unwrap();
+    measure.compile(&echo).unwrap();
+    let first = measure.cache_stats().weight;
+    measure.compile(&old).unwrap();
+    let pair = measure.cache_stats().weight;
+    measure.compile(&new).unwrap();
+    let third = measure.cache_stats().weight - pair;
+    let runtime = WasmRuntime::new(profile, pair.max(first + third)).unwrap();
+    runtime.compile(&echo).unwrap();
+    runtime.compile(&old).unwrap();
+    assert!(runtime.get_cached(*echo.claim()).is_some());
+    runtime.compile(&new).unwrap();
+    assert!(runtime.get_cached(*old.claim()).is_none());
+    let cached = runtime.get_cached(*echo.claim()).unwrap();
+    assert_eq!(cached.run(b"warm", &Budget::default()).unwrap(), b"warm");
+    let stats = runtime.cache_stats();
+    assert_eq!((stats.hits, stats.misses, stats.evictions), (2, 3, 1));
+}
+
+#[test]
+fn cached_lookup_is_local_to_the_runtime_and_profile() {
+    let wasm = source(&"echo.wasm".into());
+    let cid = *wasm.claim();
+    let runtime = WasmRuntime::new(Profile::default(), CACHE).unwrap();
+    runtime.compile(&wasm).unwrap();
+    assert!(runtime.get_cached(cid.with_codec(Codec::Drisl)).is_none());
+    let mut restricted = Profile::default();
+    restricted.limits.output_bytes = 0;
+    for profile in [Profile::default(), restricted] {
+        let other = WasmRuntime::new(profile, CACHE).unwrap();
+        assert!(other.get_cached(cid).is_none());
+        assert_eq!(other.cache_stats().misses, 0);
+    }
+    assert!(runtime.get_cached(cid).is_some());
 }
 
 #[test]

@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+### Added
+
+- Rust callers can use `WasmRuntime::get_cached` to reuse a compiled module
+  by CID before reading a native artifact from disk.
+
 ## [0.1.0-dev.25] - 2026-12-30
 
 See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.25)

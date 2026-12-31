@@ -78,6 +78,7 @@ pub struct WasmRuntime {
 pub struct CompiledModule {
     pre: InstancePre<Limits>,
     limits: Limits,
+    source_len: usize,
 }
 
 /// Native code produced by a trusted compiler for a particular source and profile.
@@ -146,6 +147,29 @@ impl WasmRuntime {
     /// Snapshot the compiled image cache counters.
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    fn cache_key(&self, cid: Cid<Bdasl>) -> Key {
+        (cid, self.compatibility)
+    }
+
+    /// Look up a compiled module by its raw CID before reading an artifact.
+    ///
+    /// A hit refreshes recency and records a successful `wasm.compile` span.
+    /// A miss leaves counters and tracing to [`Self::load`] or [`Self::compile`].
+    /// Use [`Self::compile_verified`] if you need to verify supplied bytes.
+    pub fn get_cached(&self, cid: Cid<Bdasl>) -> Option<CompiledModule> {
+        let module = self.cache.probe(&self.cache_key(cid))?;
+        let span = operation!("wasm.compile", "wasmtime");
+        span.run(
+            || Ok(module),
+            |span, module| {
+                span.bytes(module.source_len as u64);
+                span.hit(true);
+            },
+            failure,
+        )
+        .ok()
     }
 
     /// Hash raw bytes once with BLAKE3 and compile under their raw identifier.
@@ -231,7 +255,7 @@ impl WasmRuntime {
                     return Err(Error::CompileLimit);
                 }
                 let source = authenticate().inspect_err(|_| span.hit(false))?;
-                let key = (*source.claim(), self.compatibility);
+                let key = self.cache_key(*source.claim());
                 let image = artifact
                     .map(|artifact| {
                         artifact
@@ -267,6 +291,7 @@ impl WasmRuntime {
                 let compiled = CompiledModule {
                     pre,
                     limits: self.profile.limits,
+                    source_len: len,
                 };
                 self.cache.set(key, compiled.clone(), weight, None);
                 Ok(compiled)

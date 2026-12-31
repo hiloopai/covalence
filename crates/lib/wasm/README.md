@@ -48,6 +48,9 @@ raw BLAKE3 CID. The answer remains untrusted data.
 
 - The cache retains linked templates by CID and engine/profile fingerprint.
   Its weight counts compiled image bytes. Live handles can outlast eviction.
+  Use `get_cached(*source.claim())` before reading a stored artifact. A hit
+  refreshes recency. On a miss, only the subsequent `load` or `compile`
+  counts the miss and emits a span.
 - The profile bounds binary size, linear memory, table elements and transfers.
   Wasmtime canonicalizes floating-point NaNs. The module receives no host
   functions, clocks, files or network access.
