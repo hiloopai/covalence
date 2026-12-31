@@ -32,7 +32,7 @@ wit-component = { version = "=0.258.3", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wasmtime = { version = "=49.0.1", optional = true, default-features = false, features = ["std", "runtime", "component-model", "cranelift"] }
 
-wasmtime51 = { package = "wasmtime", version = "=51.0.0", optional = true, default-features = false, features = ["std", "runtime", "cranelift", "threads"] }
+wasmtime51 = { package = "wasmtime", version = "=51.0.0", optional = true, default-features = false, features = ["std", "runtime", "cranelift", "threads", "pooling-allocator"] }
 covalence-lib-cid = { workspace = true, optional = true }
 covalence-lib-data = { workspace = true, optional = true }
 covalence-lib-cache = { workspace = true, optional = true }

@@ -34,7 +34,9 @@ fn hex(field: &Value) -> Vec<u8> {
         .collect()
 }
 
-fn compile(v: &Value) -> Result<CompiledModule, Error> {
+type RuntimeFactory = fn(Profile, usize) -> Result<WasmRuntime, Error>;
+
+fn compile(v: &Value, create: RuntimeFactory) -> Result<CompiledModule, Error> {
     let mut limits = Limits::default();
     macro_rules! ceiling {
         ($field:ident) => {
@@ -49,7 +51,7 @@ fn compile(v: &Value) -> Result<CompiledModule, Error> {
     ceiling!(input_bytes);
     ceiling!(output_bytes);
     let profile = Profile { limits };
-    let runtime = WasmRuntime::new(profile, CACHE).unwrap();
+    let runtime = create(profile, CACHE).unwrap();
     let wasm = source(&v["module"]);
     match v["action"].as_str() {
         None => runtime.compile(&wasm),
@@ -65,7 +67,7 @@ fn compile(v: &Value) -> Result<CompiledModule, Error> {
             let first = runtime.cache_stats().weight;
             runtime.compile(&other)?;
             let second = runtime.cache_stats().weight - first;
-            let small = WasmRuntime::new(profile, first.max(second))?;
+            let small = create(profile, first.max(second))?;
             let live = small.compile(&wasm)?;
             small.compile(&other)?;
             assert_eq!(small.cache_stats().evictions, 1);
@@ -83,7 +85,7 @@ fn compile(v: &Value) -> Result<CompiledModule, Error> {
         Some("incompatible") => {
             let artifact = runtime.precompile(&wasm)?;
             limits.output_bytes -= 1;
-            let different = WasmRuntime::new(Profile { limits }, CACHE)?;
+            let different = create(Profile { limits }, CACHE)?;
             different.compile(&wasm)?;
             different.load(&wasm, &artifact)
         }
@@ -96,7 +98,7 @@ fn compile(v: &Value) -> Result<CompiledModule, Error> {
             // SAFETY: These exact bytes came from precompile above.
             #[allow(unsafe_code)]
             let artifact = unsafe { Artifact::from_trusted_compiler(bytes) };
-            WasmRuntime::new(profile, CACHE)?.load(&wasm, &artifact)
+            create(profile, CACHE)?.load(&wasm, &artifact)
         }
         action => panic!("unknown action {action:?}"),
     }
@@ -137,8 +139,8 @@ fn invoke(module: &CompiledModule, v: &Value) -> Result<Vec<u8>, Error> {
     run()
 }
 
-fn check(v: &Value) {
-    let module = compile(v);
+fn check(v: &Value, create: RuntimeFactory) {
+    let module = compile(v, create);
     let result = module.as_ref().map_err(|e| *e).and_then(|m| invoke(m, v));
     if let Some(kind) = v["error"].as_str() {
         assert_eq!(
@@ -181,8 +183,8 @@ fn capture_spans(call: impl FnOnce()) -> String {
     String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
 }
 
-fn traced(v: &Value, outcome: &str) {
-    let text = capture_spans(|| check(v));
+fn traced(v: &Value, outcome: &str, create: RuntimeFactory) {
+    let text = capture_spans(|| check(v, create));
     let wasm = source(&v["module"]);
     assert!(
         !text.contains("secret") && !text.contains(&wasm.claim().to_string()),
@@ -301,13 +303,22 @@ fn cached_lookup_is_local_to_the_runtime_and_profile() {
 
 #[test]
 fn core_v1() {
+    run_vectors(WasmRuntime::new);
+}
+
+#[test]
+fn core_v1_pooled() {
+    run_vectors(|profile, cache| WasmRuntime::new_pooled(profile, cache, 8));
+}
+
+fn run_vectors(create: RuntimeFactory) {
     for line in include_str!("vectors/core-v1.jsonl").lines() {
         let v: Value = serde_json::from_str(line).unwrap();
         eprintln!("{}", v["name"]);
         if let Some(outcome) = v["trace"].as_str() {
-            traced(&v, outcome);
+            traced(&v, outcome, create);
         } else {
-            check(&v);
+            check(&v, create);
         }
     }
 }
@@ -329,8 +340,10 @@ fn reject_wrong_codec_and_artifact_source() {
 #[test]
 fn compiler_subprocess() {
     let wasm = source(&"echo.wasm".into());
-    let runtime = WasmRuntime::new(Profile::default(), CACHE).unwrap();
+    let mut profile = Profile::default();
+    profile.limits.table_elements = 10_000;
     if std::env::var_os("COVALENCE_TEST_COMPILER_CHILD").is_some() {
+        let runtime = WasmRuntime::new(profile, 0).unwrap();
         let bytes = runtime.precompile(&wasm).unwrap().into_bytes();
         let mut file = fs::File::create_new("result.cwasm").unwrap();
         io::Write::write_all(&mut file, &bytes).unwrap();
@@ -356,6 +369,12 @@ fn compiler_subprocess() {
     // this private temporary directory. No guest code ran in the worker.
     #[allow(unsafe_code)]
     let artifact = unsafe { Artifact::from_trusted_compiler(bytes) };
-    let module = runtime.load(&wasm, &artifact).unwrap();
-    assert_eq!(module.run(b"child", &Budget::default()).unwrap(), b"child");
+    for runtime in [
+        WasmRuntime::new(profile, CACHE).unwrap(),
+        WasmRuntime::new_pooled(profile, CACHE, 1).unwrap(),
+    ] {
+        let module = runtime.load(&wasm, &artifact).unwrap();
+        assert_eq!(module.run(b"child", &Budget::default()).unwrap(), b"child");
+        assert!(runtime.get_cached(*wasm.claim()).is_some());
+    }
 }

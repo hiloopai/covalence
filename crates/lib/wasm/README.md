@@ -38,6 +38,20 @@ assert_eq!(module.run(b"hello", &Budget::default())?, b"hello");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## Pooled execution
+
+`WasmRuntime::new` allocates on demand. For frequent calls, use
+`WasmRuntime::new_pooled(profile, cache_bytes, max_concurrency)`.
+All modules in the runtime share the pool. Choose 1 to 1024 slots and
+limit concurrent calls to that number. A call returns `Error::Host` if
+every slot is busy.
+
+Each slot reserves virtual address space (about 4 GiB for linear memory
+on 64-bit hosts). On Linux, Wasmtime can keep up to 128 KiB of reset linear
+memory resident per idle slot. Every invocation starts with fresh guest state.
+An on-demand compiler can supply artifacts to a pooled runtime with the
+same build, compatible CPU and matching profile.
+
 ## Identity and limits
 
 A [content identifier (CID)](https://github.com/multiformats/cid)

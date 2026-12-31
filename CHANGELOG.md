@@ -17,6 +17,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust callers can use `WasmRuntime::new_pooled` to reuse allocation slots
+  across calls while keeping guest memory and globals isolated.
 - Rust callers can use `WasmRuntime::get_cached` to reuse a compiled module
   by CID before reading a native artifact from disk.
 

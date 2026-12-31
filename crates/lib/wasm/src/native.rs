@@ -13,7 +13,8 @@ use covalence_lib_cid::{Bdasl, Blake3, Cid, Codec, Fact};
 use covalence_lib_data::Bytes;
 use covalence_lib_telemetry::{Failure, operation};
 use wasmtime51::{
-    Config, Engine, InstancePre, Linker, Module, ResourceLimiter, Store, UpdateDeadline,
+    Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
+    PoolingAllocationConfig, ResourceLimiter, Store, UpdateDeadline,
 };
 
 use crate::{
@@ -111,12 +112,54 @@ fn failure(error: &Error) -> Failure {
 }
 
 impl WasmRuntime {
-    /// Create an engine and a cache weighted by compiled image bytes.
+    /// Create an on-demand engine and a cache weighted by compiled image bytes.
     ///
     /// A zero cache budget disables retention. Live handles can outlast eviction.
     pub fn new(profile: Profile, cache_bytes: usize) -> Result<Self, Error> {
-        let engine =
-            Engine::new(engine_config().epoch_interruption(true)).map_err(|_| Error::Host)?;
+        Self::build(profile, cache_bytes, engine_config())
+    }
+
+    /// Reserve allocation slots for concurrent calls across all modules in this runtime.
+    ///
+    /// Each call still gets a fresh store and instance. On Linux, Wasmtime can
+    /// keep up to 128 KiB of reset linear memory resident per idle slot.
+    /// Cache sizing and artifact compatibility are the same as in [`Self::new`].
+    ///
+    /// - `max_concurrency` outside 1..=1024 returns [`Error::Unsupported`].
+    /// - If all slots are busy, [`CompiledModule::run`] returns [`Error::Host`]
+    ///   without waiting. Limit concurrent calls at the caller.
+    pub fn new_pooled(
+        profile: Profile,
+        cache_bytes: usize,
+        max_concurrency: usize,
+    ) -> Result<Self, Error> {
+        // Bound the virtual address reservation before narrowing to Wasmtime's u32.
+        if !(1..=1024).contains(&max_concurrency) {
+            return Err(Error::Unsupported);
+        }
+        let slots = max_concurrency as u32;
+        let limits = profile.limits;
+        let mut pool = PoolingAllocationConfig::default();
+        // Core v1 has one exported 32-bit memory and at most one table.
+        pool.total_core_instances(slots)
+            .total_memories(slots)
+            .total_tables(slots)
+            .max_memories_per_module(1)
+            .max_tables_per_module(1)
+            .max_memory_size((limits.memory_bytes as u64).min(1 << 32) as usize)
+            .table_elements(limits.table_elements as usize)
+            .linear_memory_keep_resident(128 * 1024)
+            // Wasmtime 51 checks this ceiling without reserving it per slot.
+            // Allow for the validator's million globals and million function
+            // references even when the binary itself is small.
+            .max_core_instance_size(64 << 20);
+        let mut config = engine_config();
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        Self::build(profile, cache_bytes, config)
+    }
+
+    fn build(profile: Profile, cache_bytes: usize, mut config: Config) -> Result<Self, Error> {
+        let engine = Engine::new(config.epoch_interruption(true)).map_err(|_| Error::Host)?;
         let mut hasher = DefaultHasher::new();
         "core-v1".hash(&mut hasher);
         engine.precompile_compatibility_hash().hash(&mut hasher);
@@ -402,5 +445,33 @@ impl ResourceLimiter for Limits {
             return Err(wasmtime51::Error::new(Error::MemoryLimit));
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pooled_capacity_is_shared_and_released_with_the_store() {
+        let profile = Profile::default();
+        let runtime = WasmRuntime::new_pooled(profile, 0, 1).unwrap();
+        let echo = include_bytes!("../tests/vectors/echo.wasm");
+        let table = include_bytes!("../tests/vectors/table.wasm");
+        let first = runtime.compile_bytes(echo.as_slice().into()).unwrap();
+        let second = runtime.compile_bytes(table.as_slice().into()).unwrap();
+        let mut store = Store::new(&runtime.engine, profile.limits);
+        let instance = first.pre.instantiate(&mut store).unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        memory.grow(&mut store, 2).unwrap();
+        memory.data_mut(&mut store).fill(0xff);
+        let budget = Budget::default();
+        assert_eq!(second.run(b"", &budget), Err(Error::Host));
+        drop(store);
+        let metrics = runtime.engine.pooling_allocator_metrics().unwrap();
+        assert_eq!(metrics.memories(), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(metrics.unused_memory_bytes_resident(), 128 * 1024);
+        assert_eq!(second.run(b"", &budget).unwrap(), b"");
     }
 }
