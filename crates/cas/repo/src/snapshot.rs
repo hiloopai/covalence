@@ -1,4 +1,4 @@
-use std::{ops::Bound, sync::Arc};
+use std::{collections::HashSet, ops::Bound, sync::Arc};
 
 use covalence_cas_client::{
     get_drisl,
@@ -66,6 +66,26 @@ impl RepoOp {
         if let Some(cid) = &self.cid {
             state.add(&self.path.element(cid));
         }
+    }
+}
+
+impl LtHash {
+    /// Rebuild the set hash from a snapshot of record paths and links in any order.
+    ///
+    /// Reject repeated paths with [`Error::Duplicate`]. This checks no record
+    /// bodies and needs no store. Compare [`Self::digest`] with the trusted digest.
+    pub fn from_records(
+        records: impl IntoIterator<Item = (RecordPath, Link)>,
+    ) -> Result<Self, Error> {
+        let mut paths = HashSet::new();
+        let mut state = Self::default();
+        for (path, cid) in records {
+            state.add(&path.element(&cid));
+            if let Some(path) = paths.replace(path) {
+                return Err(Error::Duplicate { path });
+            }
+        }
+        Ok(state)
     }
 }
 

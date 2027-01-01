@@ -10,12 +10,15 @@ import typing
 
 from . import Cid, IntegrityError, SchemaError, UnsupportedError, Value, _native
 from ._native import (
+    BlockRead,
     BlockTransfer,
     CachedCas,
     VerifiedCas,
     WriteBatch,
     link,
+    read_many,
     read_path,
+    verify_blocks,
     verify_closure,
     walk_blocks,
 )
@@ -23,6 +26,7 @@ from .files import ChunkedFile
 
 __all__ = [
     "AsyncCas",
+    "BlockRead",
     "BlockTransfer",
     "CachedCas",
     "CasClient",
@@ -35,7 +39,9 @@ __all__ = [
     "import_snapshot",
     "link",
     "put_typed",
+    "read_many",
     "read_path",
+    "verify_blocks",
     "verify_closure",
     "walk_blocks",
 ]
@@ -153,6 +159,7 @@ class AsyncCas:
 
     def __init__(self, client: CasClient, *, max_concurrency: int = 8) -> None:
         """Wrap a client, or raise ValueError unless max_concurrency is positive."""
+        self._source = client
         self._client = client if isinstance(client, VerifiedCas) else VerifiedCas(client)
         self._threads = concurrent.futures.ThreadPoolExecutor(
             max_concurrency, thread_name_prefix="covalence-cas"
@@ -167,6 +174,24 @@ class AsyncCas:
     ) -> list[bytes | None]:
         """Read verified blocks in order in one call, as VerifiedCas.get_many does."""
         return await self.run(self._client.get_many, cids, max_bytes=max_bytes)
+
+    async def read_many(
+        self, cids: collections.abc.Sequence[Cid], *, max_bytes: int
+    ) -> list[BlockRead]:
+        """Report verified, missing and corrupt blocks as read_many does."""
+        return await self.run(read_many, self._source, cids, max_bytes=max_bytes)
+
+    async def read_chunks(
+        self, file: ChunkedFile, *, window: int = 1
+    ) -> collections.abc.AsyncIterator[bytes]:
+        """Stream verified chunks off the event loop with ChunkedFile.iter_bytes.
+
+        Consume the full stream to check the file length and SHA-256.
+        Discard any earlier chunks if a later check fails.
+        """
+        chunks = file.iter_bytes(self._client, window=window)
+        while (chunk := await self.run(next, chunks, None)) is not None:
+            yield chunk
 
     async def read_range(self, file: ChunkedFile, start: int, end: int) -> bytes:
         """Read [start, end) without blocking, as ChunkedFile.read_range does."""

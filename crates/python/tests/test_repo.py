@@ -4,16 +4,26 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from covalence import Cas, Cid, IntegrityError, Kv, ProllyMap, StoreError, UnsupportedError
+from covalence import (
+    Cas,
+    Cid,
+    IntegrityError,
+    Kv,
+    ProllyMap,
+    StoreError,
+    UnsupportedError,
+)
 from covalence.refs import MemoryRefs, NativeRefs, SqliteRefs
 from covalence.repo import (
     LtHash,
     Repo,
     RepoConflictError,
+    RepoOp,
     Snapshot,
     Write,
     check_format,
     next_tid,
+    record_element,
 )
 
 NOTE = "com.example.note"
@@ -65,12 +75,10 @@ def test_a_reader_follows_operations_and_the_map(tmp_path: Path) -> None:
     assert last.rev > first.rev
 
     state = LtHash(first.state.state)
-    for op in last.ops_since(first):
-        element = f"{op.collection}/{op.rkey}/"
-        if op.prev is not None:
-            state = state.remove(f"{element}{op.prev}")
-        if op.cid is not None:
-            state = state.add(f"{element}{op.cid}")
+    ops = last.ops_since(first)
+    assert state.apply(ops) == LtHash.from_records(last.list(), expected_digest=last.state.digest)
+    for op in ops:
+        state = op.apply_to(state)
     assert state == last.state
     assert state.digest == last.state.digest
 
@@ -163,3 +171,54 @@ def test_formats_are_those_of_lexicon() -> None:
             check_format(format, bad)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unknown string format"):
         check_format("uuid", tid)  # type: ignore[arg-type]
+
+
+def test_record_digest_vectors() -> None:
+    # Fixed CIDs and independent BLAKE3 XOF / little-endian lane / SHA-256 vectors.
+    one = Cid("bafyr4igth62ivnnn74tjvylswkngse77at3pezrapj5i5f3pf3gvohkesi")
+    two = Cid("bafyr4ig4o4h76u7vba27rtevpya4bvltdu6c5vkeyn2usoriycn6lyexmm")
+    element = record_element(NOTE, "a:1", one)
+    assert (
+        element
+        == "com.example.note/a:1/bafyr4igth62ivnnn74tjvylswkngse77at3pezrapj5i5f3pf3gvohkesi"
+    )
+    create = RepoOp(NOTE, "a:1", cid=one)
+    add = RepoOp(NOTE, "b", cid=one)
+    replace = RepoOp(NOTE, "a:1", cid=two, prev=one)
+    delete = RepoOp(NOTE, "b", prev=one)
+    first = create.apply_to(LtHash())
+    assert first == LtHash().add(element)
+    assert first.state[:16].hex() == "5c52b1fdac0433b73de372d5a46cf105"
+    assert first.digest.hex() == "5d2aad37af5c407a3542e537342fcf58dd1e6a3285713dfd7ad925a8e7337bc1"
+    both = add.apply_to(first)
+    assert both.digest.hex() == "e3f4760dc3915d7efe8c2628eeabd9a493c1aeca0436d4329fd4c7903699f569"
+    updated = LtHash(both.state).apply([replace])
+    assert (
+        updated.digest.hex() == "c605cb231c3ce7eebeb2be9d06ce706574b590849d5c34649b535f485bc7a756"
+    )
+    records = [(NOTE, "a:1", two), (NOTE, "b", one)]
+    assert LtHash.from_records(reversed(records), expected_digest=updated.digest) == updated
+    final = first.apply([add, replace, delete])
+    assert final == delete.apply_to(updated) == LtHash.from_records(records[:1])
+    assert final.digest.hex() == "99339b278332f516d05dbf5fbd3498518eec54c22d4a072889cbaa2d98f0e4cf"
+    assert first == LtHash.from_records([(NOTE, "a:1", one)])
+    assert (
+        LtHash.from_records([]).digest.hex()
+        == "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad"
+    )
+
+
+def test_external_snapshot_validation() -> None:
+    cid = Cid.of(b"a", "sha256", "drisl")
+    assert record_element(NOTE, "a", cid) == f"{NOTE}/a/{cid}"
+    with pytest.raises(ValueError):
+        RepoOp(NOTE, "a")
+    with pytest.raises(ValueError):
+        record_element(NOTE, "a/b", cid)
+    with pytest.raises(ValueError):
+        RepoOp("invalid", "a", prev=cid)
+    with pytest.raises(ValueError):
+        LtHash.from_records([(NOTE, "a", cid), (NOTE, "a", Cid.of(b"b"))])
+    for wrong in [b"", LtHash().digest, LtHash().state]:
+        with pytest.raises(IntegrityError):
+            LtHash.from_records([(NOTE, "a", cid)], expected_digest=wrong)

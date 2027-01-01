@@ -9,6 +9,7 @@ from ._native import (
     Write,
     check_format,
     next_tid,
+    record_element,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "Write",
     "check_format",
     "next_tid",
+    "record_element",
 ]

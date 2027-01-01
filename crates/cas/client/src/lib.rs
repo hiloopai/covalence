@@ -4,6 +4,7 @@
 mod batch;
 pub mod exchange;
 pub mod file;
+mod read;
 #[cfg(feature = "records")]
 pub mod record;
 mod traced;
@@ -11,6 +12,9 @@ mod walk;
 
 pub use batch::WriteBatch;
 pub use file::ChunkedFile;
+pub use read::BlockRead;
+#[cfg(feature = "batch")]
+pub use read::verify_blocks;
 pub use traced::Traced;
 pub use walk::{BlockWalk, WalkError};
 

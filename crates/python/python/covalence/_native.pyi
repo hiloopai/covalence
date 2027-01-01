@@ -33,6 +33,7 @@ __all__ = [
     "ArchiveCodec",
     "Blob",
     "BlobFact",
+    "BlockRead",
     "BlockTransfer",
     "Budget",
     "Build",
@@ -146,11 +147,14 @@ __all__ = [
     "olean_facts",
     "pin_image",
     "put_export",
+    "read_many",
     "read_path",
+    "record_element",
     "sandbox_name",
     "store_recipe",
     "subject_key",
     "uninstrument_telemetry",
+    "verify_blocks",
     "verify_closure",
     "walk_blocks",
 ]
@@ -371,6 +375,37 @@ class WriteBatch:
         Finish writing before calling flush. A failed flush retains the pending
         blocks and does not authorize publication.
         """
+
+@final
+class BlockRead:
+    """The result for one CID in a verified batch."""
+    @property
+    def cid(self) -> Cid:
+        """The requested CID, including its codec."""
+    @property
+    def status(self) -> Literal["verified", "missing", "corrupt"]:
+        """One of "verified", "missing" or "corrupt"."""
+    @property
+    def data(self) -> bytes | None:
+        """The verified bytes, or None for a missing or corrupt block."""
+
+def verify_blocks(
+    cids: Sequence[Cid], blocks: Sequence[bytes | None], *, max_bytes: int,
+) -> list[BlockRead]:
+    """Check supplied bytes in CID order, including duplicates, without store access.
+
+    Supply None for a missing block. A wrong count raises IntegrityError.
+    Every occurrence, even corrupt data, counts toward max_bytes. Exceeding
+    it raises OverflowError and returns no partial result.
+    """
+def read_many(client: _CasClient, cids: Sequence[Cid], *, max_bytes: int) -> list[BlockRead]:
+    """Fetch blocks and report each result in request order as verify_blocks does.
+
+    Pass the source client directly. Its get_many receives all occurrences
+    and max_bytes in one call. With only get, reads run one at a time.
+    Provider errors, including failures raised by a verifying client, abort
+    the batch. Only returned bytes can be classified as corrupt.
+    """
 
 @disjoint_base
 class VerifiedCas:
@@ -1805,6 +1840,9 @@ def next_tid(after: str | None = None) -> str:
     True
     """
 
+def record_element(collection: str, rkey: str, cid: Cid) -> str:
+    """Return the collection/rkey/cid element used in a repository set hash."""
+
 @final
 class LtHash:
     """A digest of a set of strings that can add or remove one without the others.
@@ -1822,6 +1860,18 @@ class LtHash:
     True
     """
     def __new__(cls, state: bytes | None = None) -> Self: ...
+    @staticmethod
+    def from_records(
+        records: Iterable[tuple[str, str, Cid]], *, expected_digest: bytes | None = None,
+    ) -> LtHash:
+        """Rebuild a repository hash from (collection, rkey, Cid) triples in any order.
+
+        Invalid names, invalid links and repeated paths raise ValueError.
+        If supplied, the 32-byte expected_digest must match or IntegrityError
+        is raised. This checks the links without fetching record bodies.
+        """
+    def apply(self, ops: Sequence[RepoOp]) -> LtHash:
+        """Return the hash after applying all operations without checking prior membership."""
     def add(self, element: str) -> Self:
         """Return the hash of this set with one more element."""
     def remove(self, element: str) -> Self:
@@ -1865,6 +1915,11 @@ class RepoOp:
     It has the fields of an AT Protocol space repoOp. The new content is not
     included, only its Cid.
     """
+    def __new__(
+        cls, collection: str, rkey: str, *, cid: Cid | None = None, prev: Cid | None = None,
+    ) -> Self: ...
+    def apply_to(self, state: LtHash) -> LtHash:
+        """Return a new hash with prev removed and cid added, without checking membership."""
     @property
     def collection(self) -> str:
         """The record's collection."""

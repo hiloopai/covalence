@@ -33,8 +33,8 @@ pub enum Error {
         /// The CID that the write found there, if any.
         current: Option<Link>,
     },
-    /// Two writes in one call are to the same record.
-    #[snafu(display("two writes to {path}"))]
+    /// A record path appears twice in a snapshot or a batch of writes.
+    #[snafu(display("duplicate record path {path}"))]
     Duplicate {
         /// The record.
         path: RecordPath,
