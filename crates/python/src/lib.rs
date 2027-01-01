@@ -1,3 +1,4 @@
+mod appview;
 mod archive;
 mod cache;
 mod checker;
@@ -1881,6 +1882,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHash>()?;
     m.add_class::<PyCid>()?;
     m.add_class::<PyValue>()?;
+    appview::add(m)?;
     checker::add(m)?;
     events::add(m)?;
     cache::register(m)?;

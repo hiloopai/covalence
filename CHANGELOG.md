@@ -17,6 +17,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ### Added
 
+- Rust and Python callers can plan row dependencies, fold ordered events
+  and encode secondary keys in memory. Python's `covalence.appview` also
+  derives and verifies index entries.
 - Rust callers can use `WasmRuntime::new_pooled` to reuse allocation slots
   across calls while keeping guest memory and globals isolated.
 - Rust callers can use `WasmRuntime::get_cached` to reuse a compiled module

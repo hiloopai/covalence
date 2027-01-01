@@ -25,6 +25,36 @@ True
 
 ```
 
+## AppView projections
+
+Use `covalence.appview` to project an ordered log into rows in memory.
+Each event declares all the row names it can read or change. Load the
+batch's dependencies from one snapshot and supply `None` for absent rows.
+
+```pycon
+>>> from covalence.appview import Batch, ViewDefinition, ViewIndex
+>>> events = {3: b"red", 8: b"blue"}
+>>> batch = Batch((n, ["color"]) for n in events)
+>>> batch.dependencies
+('color',)
+>>> batch.fold({"color": None}, lambda n, rows: {"color": events[n]})
+[('color', None, b'blue')]
+>>> view = ViewDefinition((ViewIndex("by_color", lambda k, v: [(v, k)]),))
+>>> row, = view.entries({"color": (8, b"blue")})
+>>> view.verify_entry(row, key="color", revision=8, cid=Cid.of(b"blue", "sha256"))
+
+```
+
+Keep callbacks deterministic. A failed fold returns no changes, but it cannot
+undo side effects in a callback. The caller owns atomic writes and progress
+tracking. Verify each entry against an independently trusted key, revision
+and CID. Compare `view_digest` with a trusted replay to detect missing rows.
+
+The experimental tuple encoding orders integers before strings before bytes.
+For existing data, pass the original `encode` and `identify` functions to
+`ViewDefinition` until you have compared keys, CIDs and complete projections
+against a replay of the same input.
+
 ## WebAssembly
 
 Run an import-free [core v1 module](https://github.com/hiloopai/covalence/blob/main/crates/lib/wasm/README.md)

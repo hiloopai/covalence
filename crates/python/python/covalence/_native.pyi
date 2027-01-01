@@ -31,6 +31,7 @@ from .history import wikipedia_release as _release
 
 __all__ = [
     "ArchiveCodec",
+    "Batch",
     "Blob",
     "BlobFact",
     "BlockTransfer",
@@ -136,6 +137,7 @@ __all__ = [
     "check_format",
     "config",
     "digest_fileobj",
+    "encode_key",
     "event_key",
     "get_export",
     "instrument_telemetry",
@@ -1273,6 +1275,37 @@ class Cas:
         """What the store says about itself, for debugging: None or a dict."""
     def stats(self) -> _Native:
         """Whatever the store counts, for debugging: None or a dict."""
+
+def encode_key(key: tuple[int | str | bytes, ...]) -> bytes:
+    """Encode a tuple of signed 64-bit integers, text and bytes in lexicographic order.
+
+    Booleans and other component types raise TypeError. Out-of-range
+    integers raise OverflowError. Text uses UTF-8 without normalization.
+    """
+
+@final
+class Batch:
+    """Plan an ordered fold from pairs of event positions and row names.
+
+    Positions are strictly increasing unsigned 64-bit integers. Gaps are allowed.
+    """
+    def __new__(cls, events: Iterable[tuple[int, Sequence[str]]]) -> Self: ...
+    @property
+    def dependencies(self) -> tuple[str, ...]:
+        """All required row names, sorted and deduplicated across events."""
+    def fold(
+        self,
+        initial: dict[str, bytes | None],
+        reduce: Callable[[int, dict[str, bytes | None]], dict[str, bytes | None]],
+    ) -> list[tuple[str, bytes | None, bytes | None]]:
+        """Return changed (name, before, after) triples sorted by name.
+
+        Supply exactly one initial value per dependency, using None for absence.
+        The reducer receives each position and its declared rows, with earlier
+        writes applied. Return just the writes, using None for deletion.
+        Undeclared writes and incomplete or extra initial rows raise ValueError.
+        Callback errors propagate unchanged.
+        """
 
 def event_key(position: int) -> bytes:
     """Encode an unsigned 64-bit position as e/ and eight big-endian bytes."""
