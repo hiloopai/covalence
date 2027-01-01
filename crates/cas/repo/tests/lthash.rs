@@ -77,3 +77,53 @@ fn record_links_match_the_incremental_digest() {
         Err(Error::Duplicate { .. })
     ));
 }
+
+// Captured at 571c5a750095 with Python 3.14 and covalence 0.1.0.dev25.
+#[test]
+fn hiloop_record_digests() {
+    use covalence_cas_repo::{Link, RecordPath, RepoOp};
+
+    fn decode(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    let mut state = LtHash::default();
+    let mut records = Vec::new();
+    let vectors = include_str!("vectors/record-digests.tsv");
+    for row in vectors.lines().skip(1) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [collection, rkey, binary, element, digest] = fields.as_slice() else {
+            panic!("invalid vector {row}");
+        };
+        let path: RecordPath = format!("{collection}/{rkey}").parse().unwrap();
+        let cid = Link::from_bytes(&decode(binary)).unwrap();
+        assert_eq!(path.element(&cid).as_bytes(), decode(element));
+        records.push((path.clone(), cid));
+        RepoOp {
+            path,
+            cid: Some(cid),
+            prev: None,
+        }
+        .apply_to(&mut state);
+        assert_eq!(state.digest().as_slice(), decode(digest));
+        assert_eq!(LtHash::from_records(records.clone()).unwrap(), state);
+    }
+    assert_eq!(records.len(), 3);
+    while let Some((path, cid)) = records.pop() {
+        RepoOp {
+            path: path.clone(),
+            cid: None,
+            prev: Some(cid),
+        }
+        .apply_to(&mut state);
+        let live = records.iter().map(|(path, cid)| (path.clone(), Some(*cid)));
+        assert_eq!(
+            LtHash::from_records(live.chain([(path, None)])).unwrap(),
+            state
+        );
+    }
+    assert_eq!(state, LtHash::default());
+}

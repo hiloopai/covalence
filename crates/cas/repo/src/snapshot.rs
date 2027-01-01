@@ -72,15 +72,18 @@ impl RepoOp {
 impl LtHash {
     /// Rebuild the set hash from a snapshot of record paths and links in any order.
     ///
+    /// A link adds a live record. A tombstone (`None`) adds no element.
     /// Reject repeated paths with [`Error::Duplicate`]. This checks no record
     /// bodies and needs no store. Compare [`Self::digest`] with the trusted digest.
     pub fn from_records(
-        records: impl IntoIterator<Item = (RecordPath, Link)>,
+        records: impl IntoIterator<Item = (RecordPath, impl Into<Option<Link>>)>,
     ) -> Result<Self, Error> {
         let mut paths = HashSet::new();
         let mut state = Self::default();
         for (path, cid) in records {
-            state.add(&path.element(&cid));
+            if let Some(link) = cid.into() {
+                state.add(&path.element(&link));
+            }
             if let Some(path) = paths.replace(path) {
                 return Err(Error::Duplicate { path });
             }

@@ -1,5 +1,6 @@
 """Records written through the Python API, and what callers can rely on."""
 
+import csv
 from collections.abc import Callable
 from pathlib import Path
 
@@ -222,3 +223,29 @@ def test_external_snapshot_validation() -> None:
     for wrong in [b"", LtHash().digest, LtHash().state]:
         with pytest.raises(IntegrityError):
             LtHash.from_records([(NOTE, "a", cid)], expected_digest=wrong)
+
+
+def test_hiloop_record_digests() -> None:
+    # Captured at 571c5a750095 with Python 3.14 and covalence 0.1.0.dev25.
+    vectors = Path(__file__).resolve().parents[2] / "cas/repo/tests/vectors/record-digests.tsv"
+    records: list[tuple[str, str, Cid]] = []
+    state = LtHash()
+    with vectors.open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            collection, rkey = row["collection"], row["rkey"]
+            cid = Cid.from_bytes(bytes.fromhex(row["cid_bytes_hex"]))
+            element = record_element(collection, rkey, cid)
+            assert element.encode("utf-8") == bytes.fromhex(row["element_hex"])
+            records.append((collection, rkey, cid))
+            state = RepoOp(collection, rkey, cid=cid).apply_to(state)
+            expected = bytes.fromhex(row["digest_hex"])
+            assert state.digest == expected
+            assert LtHash.from_records(records, expected_digest=expected) == state
+    assert len(records) == 3
+    while records:
+        collection, rkey, cid = records.pop()
+        state = state.apply([RepoOp(collection, rkey, prev=cid)])
+        assert state == LtHash.from_records([*records, (collection, rkey, None)])
+    assert state == LtHash()
+    with pytest.raises(ValueError):
+        LtHash.from_records([(collection, rkey, None), (collection, rkey, cid)])

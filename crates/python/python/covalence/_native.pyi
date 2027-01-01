@@ -401,8 +401,9 @@ def verify_blocks(
 def read_many(client: _CasClient, cids: Sequence[Cid], *, max_bytes: int) -> list[BlockRead]:
     """Fetch blocks and report each result in request order as verify_blocks does.
 
-    Pass the source client directly. Its get_many receives all occurrences
-    and max_bytes in one call. With only get, reads run one at a time.
+    Fetch each distinct CID once in first-occurrence order, using get_many
+    with max_bytes when available, otherwise get. Each occurrence counts
+    toward max_bytes, including corrupt bytes. Pass the source directly.
     Provider errors, including failures raised by a verifying client, abort
     the batch. Only returned bytes can be classified as corrupt.
     """
@@ -1862,10 +1863,11 @@ class LtHash:
     def __new__(cls, state: bytes | None = None) -> Self: ...
     @staticmethod
     def from_records(
-        records: Iterable[tuple[str, str, Cid]], *, expected_digest: bytes | None = None,
+        records: Iterable[tuple[str, str, Cid | None]], *, expected_digest: bytes | None = None,
     ) -> LtHash:
-        """Rebuild a repository hash from (collection, rkey, Cid) triples in any order.
+        """Rebuild a repository hash from (collection, rkey, cid) triples in any order.
 
+        A None cid marks a tombstone and contributes no element.
         Invalid names, invalid links and repeated paths raise ValueError.
         If supplied, the 32-byte expected_digest must match or IntegrityError
         is raised. This checks the links without fetching record bodies.

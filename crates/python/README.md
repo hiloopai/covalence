@@ -423,6 +423,11 @@ already fetched. Supply the expected CIDs from a trusted source. Both
 functions preserve request order and count repeated and corrupt bytes
 toward `max_bytes`. Exceeding the limit raises `OverflowError`.
 
+- `read_many` fetches each distinct CID once in first-occurrence order.
+  `verify_blocks` checks each response separately, even for repeated CIDs.
+- Each check uses the requested hash algorithm. For a raw block provider,
+  call `cid.to_raw()` before requesting a block. This preserves the hash.
+
 ```pycon
 >>> from covalence.cas import read_many, verify_blocks
 >>> read_many(upstream, [key], max_bytes=5)[0].data
@@ -458,7 +463,11 @@ them:
 - `get`, `get_many` and `get_typed` verify every block, like their blocking
   twins, and raise the same errors.
 - `await blocks.read_many(cids, max_bytes=limit)` returns individual results.
-  Use `async for chunk in blocks.read_chunks(file, window=4)` to read a
+- `async for cid, data in blocks.read_chunks(groups, prefetch=16)` reads
+  one payload per sequence of CIDs. Batches can span payloads. A singleton
+  keeps its raw CID. Empty and multi-block payloads use the raw BLAKE3 CID
+  of the joined bytes. Limit payload sizes at the source.
+- Use `async for chunk in blocks.read_chunks(file, window=4)` to read a
   `ChunkedFile`. Consume the entire stream before accepting the file.
 - `await blocks.run(operation, ...)` runs any other blocking call, such as
   `client.put` or `verify_closure`.
@@ -970,8 +979,10 @@ True
 
 ```
 
-`LtHash.from_records` checks a listing of links. For a Covalence commit,
-`Snapshot.verify()` also checks the record map. Neither reads record bodies.
+`LtHash.from_records` checks a listing of links. A `None` link marks a
+deleted record and contributes nothing to the digest. Each path can appear
+only once. For a Covalence commit, `Snapshot.verify()` also checks the
+record map. Neither reads record bodies.
 
 The [crate's page](https://github.com/hiloopai/covalence/blob/main/crates/cas/repo/README.md)
 describes the model.

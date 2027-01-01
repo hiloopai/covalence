@@ -32,25 +32,50 @@ def test_mixed_responses_preserve_slots_and_hide_bad_bytes() -> None:
     a, b = Cid.of(b"a"), Cid.of(b"b", "sha256", "drisl")
     keys = [a, b, a, b, Cid.of(b"")]
     blocks = [b"a", None, b"bad", b"b", b""]
-    source = Batch(blocks)
+    results = verify_blocks(keys, blocks, max_bytes=5)
+    assert [r.cid for r in results] == keys
+    assert [r.status for r in results] == ["verified", "missing", "corrupt", "verified", "verified"]
+    assert [r.data for r in results] == [b"a", None, None, b"b", b""]
+    assert verify_blocks([], [], max_bytes=0) == []
+
+
+def test_read_many_fetches_distinct_keys_and_restores_all_positions() -> None:
+    a, b, c = Cid.of(b"a"), Cid.of(b"b"), Cid.of(b"c", "sha256")
+    keys = [c, b, c, a, b, a]
+    blocks = [b"c", None, b"bad"]
+    singles, batch, threaded = Source(blocks.copy()), Batch(blocks), Batch(blocks)
     for results in [
-        verify_blocks(keys, blocks, max_bytes=5),
-        read_many(source, keys, max_bytes=5),
-        read_many(Source(blocks.copy()), keys, max_bytes=5),
-        asyncio.run(AsyncCas(source).read_many(keys, max_bytes=5)),
+        read_many(singles, keys, max_bytes=8),
+        read_many(batch, keys, max_bytes=8),
+        asyncio.run(AsyncCas(threaded).read_many(keys, max_bytes=8)),
     ]:
         assert [r.cid for r in results] == keys
         assert [r.status for r in results] == [
             "verified",
             "missing",
+            "verified",
             "corrupt",
-            "verified",
-            "verified",
+            "missing",
+            "corrupt",
         ]
-        assert [r.data for r in results] == [b"a", None, None, b"b", b""]
-    assert source.calls == keys * 2
-    assert read_many(source, [], max_bytes=0) == []
-    assert verify_blocks([], [], max_bytes=0) == []
+        assert [r.data for r in results] == [b"c", None, b"c", None, None, None]
+    assert read_many(batch, [], max_bytes=0) == []
+    assert singles.calls == batch.calls == threaded.calls == [c, b, a]
+
+
+@pytest.mark.parametrize("algorithm", ["blake3", "sha1", "sha256", "sha512", "sha3-256"])
+def test_requested_hash_algorithm(algorithm: str) -> None:
+    data = b"payload"
+    key = Cid.of(data, algorithm, "drisl").to_raw()
+    assert Cid.of(data, key.hash) == key
+    for result in [
+        verify_blocks([key], [data], max_bytes=7)[0],
+        read_many(Batch([data]), [key], max_bytes=7)[0],
+        read_many(Source([data]), [key], max_bytes=7)[0],
+    ]:
+        assert (result.cid, result.status, result.data) == (key, "verified", data)
+    bad = verify_blocks([key], [b"changed"], max_bytes=7)[0]
+    assert (bad.cid, bad.status, bad.data) == (key, "corrupt", None)
 
 
 def test_no_retry_or_partial_results_on_provider_failure() -> None:
@@ -80,11 +105,11 @@ def test_limit_includes_repeats_and_rejected_bytes() -> None:
     with pytest.raises(OverflowError):
         verify_blocks(keys, blocks, max_bytes=3)
     with pytest.raises(OverflowError):
-        read_many(Batch(blocks), keys, max_bytes=3)
-    source = Source(blocks)
+        read_many(Batch([b"x"]), keys, max_bytes=3)
+    source = Source([b"a"])
     with pytest.raises(OverflowError):
         read_many(source, keys, max_bytes=3)
-    assert source.calls == keys[:3]
+    assert source.calls == [a]
     with pytest.raises(ValueError):
         read_many(source, keys, max_bytes=-1)
 
@@ -115,5 +140,56 @@ def test_async_chunks_verify_the_full_stream_and_stop_on_failure() -> None:
             with pytest.raises(error):
                 await anext(AsyncCas(source).read_chunks(file, window=2))
             assert source.calls == [a, b]
+
+    asyncio.run(check())
+
+
+def test_grouped_reads_cross_payloads_and_preserve_singleton_hashes() -> None:
+    a = Cid.of(b"a", "sha256", "drisl")
+    b = Cid.of(b"b")
+    c = Cid.of(b"", "sha512")
+    raw = a.to_raw()
+    data = {raw: b"a", b: b"b", c: b""}
+    calls: list[list[Cid]] = []
+
+    class Provider(Source):
+        def get_many(self, keys: list[Cid], *, max_bytes: int) -> list[bytes | None]:
+            calls.append(keys)
+            return [data[key] for key in keys]
+
+    async def check() -> None:
+        client = AsyncCas(Provider([]))
+        groups = [(a,), (b, raw, b, a), (), (c,)]
+        stream = client.read_chunks(iter(groups), prefetch=3)
+        assert await anext(stream) == (raw, b"a")
+        assert calls == [[raw, b]]
+        assert [item async for item in stream] == [
+            (Cid.of(b"baba"), b"baba"),
+            (Cid.of(b""), b""),
+            (c, b""),
+        ]
+        assert [key for batch in calls for key in batch] == [raw, b, b, raw, c]
+        calls.clear()
+        assert [item async for item in client.read_chunks([()] * 2)] == [(Cid.of(b""), b"")] * 2
+        assert calls == []
+        with pytest.raises(ValueError):
+            await anext(client.read_chunks(groups, prefetch=0))
+
+    asyncio.run(check())
+
+
+def test_grouped_reads_stop_before_a_missing_or_corrupt_payload() -> None:
+    a, b = Cid.of(b"a"), Cid.of(b"b", "sha256")
+
+    async def check() -> None:
+        for block, error in [(None, StoreError), (b"x", IntegrityError)]:
+            source = Batch([b"a", block])
+            stream = AsyncCas(source).read_chunks([(a,), (a, b), (a,)])
+            assert await anext(stream) == (a, b"a")
+            assert source.calls == [a, b]
+            with pytest.raises(error, match=str(b)):
+                await anext(stream)
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
 
     asyncio.run(check())

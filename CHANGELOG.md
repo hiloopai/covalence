@@ -20,8 +20,8 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 - Python callers can compute repository hash elements, apply changes to an
   `LtHash` and check a record listing against an expected digest.
 - Rust and Python callers can distinguish verified, missing and corrupt
-  blocks in an ordered batch. Python's `AsyncCas` can also stream and verify
-  a chunked file.
+  blocks in an ordered batch. Python's `read_many` fetches each distinct
+  CID once. `AsyncCas` can stream verified files or groups of blocks.
 - Rust callers can use `WasmRuntime::new_pooled` to reuse allocation slots
   across calls while keeping guest memory and globals isolated.
 - Rust callers can use `WasmRuntime::get_cached` to reuse a compiled module

@@ -24,8 +24,8 @@ fn responses_are_bound_to_positions_and_charged_even_on_mismatch() {
     use covalence_cas_trait::Error;
     use covalence_lib_cid::Sha256;
 
-    let a = Cid::from(Blake3::of(b"a"));
-    let b = Cid::from(Sha256::of(b"b"));
+    let a: Cid = Blake3::of(b"a").into();
+    let b: Cid = Sha256::of(b"b").into();
     let keys = [a, b, a, b];
     let blocks = || [Some("a".into()), None, Some("xx".into()), Some("b".into())].map(Ok);
     let reads = verify_blocks(&keys, blocks(), 4).unwrap();
@@ -50,4 +50,33 @@ fn responses_are_bound_to_positions_and_charged_even_on_mismatch() {
         verify_blocks(&keys, [Err(Error::ByteLimit)], 4),
         Err(Error::ByteLimit)
     ));
+}
+
+#[test]
+fn verifies_the_requested_hash_even_for_wide_digests() {
+    use covalence_lib_cid::{Cid64, Format, Multicodec};
+
+    for hash in [
+        Multicodec::SHA1,
+        Multicodec::SHA2_256,
+        Multicodec::SHA2_512,
+        Multicodec::SHA3_256,
+        Multicodec::BLAKE3,
+    ] {
+        let key = Cid64::new(
+            Format {
+                codec: Multicodec::RAW,
+                hash,
+            },
+            &hash.digest(b"payload").unwrap(),
+        )
+        .unwrap();
+        let read = BlockRead::verify(key, Some("payload".into())).unwrap();
+        assert_eq!(read.cid(), key);
+        assert!(matches!(read, BlockRead::Verified(_)));
+        assert_eq!(
+            BlockRead::verify(key, Some("other".into())).unwrap(),
+            BlockRead::Corrupt(key)
+        );
+    }
 }

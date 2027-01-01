@@ -149,8 +149,9 @@ impl PyLtHash {
             .map_err(fail)
     }
 
-    /// Rebuild a repository hash from (collection, rkey, Cid) triples in any order.
+    /// Rebuild a repository hash from (collection, rkey, cid) triples in any order.
     ///
+    /// A None cid marks a tombstone and contributes no element.
     /// Invalid names, invalid links and repeated paths raise ValueError.
     /// If supplied, the 32-byte expected_digest must match or IntegrityError
     /// is raised. This checks the links without fetching record bodies.
@@ -165,8 +166,9 @@ impl PyLtHash {
             .try_iter()?
             .map(|item| {
                 let item = item?;
-                let (collection, rkey, cid): (&str, &str, PyRef<'_, PyCid>) = item.extract()?;
-                Ok((path(collection, rkey)?, cid.dasl()?))
+                let (collection, rkey, cid): (&str, &str, Option<PyRef<'_, PyCid>>) =
+                    item.extract()?;
+                Ok((path(collection, rkey)?, cid.map(|c| c.dasl()).transpose()?))
             })
             .collect::<PyResult<Vec<_>>>()?;
         let state = py
