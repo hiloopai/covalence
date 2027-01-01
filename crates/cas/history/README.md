@@ -16,6 +16,7 @@ For ordered event logs, the [`events`] module indexes verified records and
 the latest link per subject under one immutable root. The caller supplies
 the event schema in a callback.
 
-Use [`appview`] to plan a batch of reads, fold events and obtain net row
-replacements in memory. Callers supply a consistent snapshot, pure event
-reducers and any persistence or synchronization.
+Use [`appview`] to define document indexes, select applicable revisions,
+plan a batch of reads and fold events into net row replacements in memory.
+Callers supply a consistent snapshot, pure event reducers and any persistence
+or synchronization.

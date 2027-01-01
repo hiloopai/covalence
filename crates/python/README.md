@@ -39,21 +39,40 @@ batch's dependencies from one snapshot and supply `None` for absent rows.
 ('color',)
 >>> batch.fold({"color": None}, lambda n, rows: {"color": events[n]})
 [('color', None, b'blue')]
->>> view = ViewDefinition((ViewIndex("by_color", lambda k, v: [(v, k)]),))
->>> row, = view.entries({"color": (8, b"blue")})
->>> view.verify_entry(row, key="color", revision=8, cid=Cid.of(b"blue", "sha256"))
+>>> view = ViewDefinition("colors", ("paint",), {"by_color": ViewIndex(("color",))})
+>>> doc = {"color": "blue"}
+>>> (index, key), = view.entries(view.project(doc))
+>>> key.hex()
+'03626c75650000'
+>>> view.verify_entry(index, key, doc)
+True
+
+```
+
+Keys concatenate nulls, signed 64-bit integers and escaped UTF-8 text,
+in that order. Booleans use the integer encoding. Index predicates can
+filter documents before expanding a list with `each`. Compare the whole
+set from `entries` to detect missing postings. The checkpoint `name`
+includes index fields but excludes predicates and expansion. Increment
+`reducer` when such changes require a fresh checkpoint.
+
+Use `fold_revisions` before planning a batch when events supersede older
+revisions. Extract one candidate per group in each round. Missing and
+already applied projections fall back to older events in that group.
+
+```pycon
+>>> from covalence.appview import Revision, fold_revisions
+>>> revisions = [Revision(n, "door", "paint", "color") for n in (3, 8)]
+>>> def extract(batch):
+...     return [None if r.position == 8 else (r.position, events[r.position]) for r in batch]
+>>> fold_revisions(revisions, {"door": 2}, lambda event: event, extract)
+[b'red']
 
 ```
 
 Keep callbacks deterministic. A failed fold returns no changes, but it cannot
 undo side effects in a callback. The caller owns atomic writes and progress
-tracking. Verify each entry against an independently trusted key, revision
-and CID. Compare `view_digest` with a trusted replay to detect missing rows.
-
-The experimental tuple encoding orders integers before strings before bytes.
-For existing data, pass the original `encode` and `identify` functions to
-`ViewDefinition` until you have compared keys, CIDs and complete projections
-against a replay of the same input.
+tracking. Compare `view_digest` with a trusted replay to detect missing rows.
 
 ## WebAssembly
 

@@ -23,45 +23,61 @@ use std::collections::{BTreeMap, BTreeSet};
 use covalence_lib_data::Bytes;
 use covalence_lib_error::{BoxError, snafu::Snafu};
 
+mod view;
+pub use view::{Document, ViewDefinition, ViewIndex};
+
 /// A component of a secondary key, in encoded type order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part<'a> {
-    /// A signed 64-bit integer.
+    /// A missing or explicitly null value.
+    Null,
+    /// A signed 64-bit integer, including zero and one for booleans.
     Integer(i64),
     /// Exact UTF-8 text, without normalization.
     Text(&'a str),
-    /// An arbitrary byte string.
-    Binary(&'a [u8]),
+}
+
+impl From<bool> for Part<'_> {
+    fn from(value: bool) -> Self {
+        Self::Integer(i64::from(value))
+    }
+}
+
+impl Part<'_> {
+    /// Append one encoded component to a key in progress.
+    pub fn append_to(self, out: &mut Vec<u8>) {
+        match self {
+            Part::Null => out.push(0),
+            Part::Integer(i) => {
+                out.push(2);
+                out.extend((i ^ i64::MIN).to_be_bytes());
+            }
+            Part::Text(text) => {
+                out.push(3);
+                for byte in text.bytes() {
+                    out.push(byte);
+                    if byte == 0 {
+                        out.push(0xff);
+                    }
+                }
+                out.extend([0, 0]);
+            }
+        }
+    }
 }
 
 /// Encode a tuple so byte order agrees with lexicographic component order.
 ///
-/// Concatenation preserves tuple boundaries. The empty tuple encodes to
-/// empty bytes and each tuple prefix encodes to a byte prefix.
+/// The empty tuple encodes to empty bytes. Each tuple prefix encodes to
+/// a byte prefix. Components use tags 0 (null), 2 (integer) and 3 (text).
+/// Tag 1 is unused. Integers flip the sign bit and use big-endian order.
+/// Text escapes zero as `00 ff` and ends in `00 00`.
 pub fn encode_key<'a>(parts: impl IntoIterator<Item = Part<'a>>) -> Vec<u8> {
     let mut out = Vec::new();
     for part in parts {
-        match part {
-            Part::Integer(i) => {
-                out.push(1);
-                out.extend((i ^ i64::MIN).to_be_bytes());
-            }
-            Part::Text(text) => variable(&mut out, 2, text.as_bytes()),
-            Part::Binary(bytes) => variable(&mut out, 3, bytes),
-        }
+        part.append_to(&mut out);
     }
     out
-}
-
-fn variable(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
-    out.push(tag);
-    for &byte in bytes {
-        out.push(byte);
-        if byte == 0 {
-            out.push(0xff);
-        }
-    }
-    out.extend([0, 0]);
 }
 
 /// A failed projection, with no changes returned.
@@ -69,6 +85,18 @@ fn variable(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
 #[snafu(crate_root(covalence_lib_error::snafu))]
 #[non_exhaustive]
 pub enum Error {
+    /// A view, key or extraction result violates its contract.
+    #[snafu(display("{message}"))]
+    Invalid {
+        /// Reason for rejection.
+        message: &'static str,
+    },
+    /// The checkpoint definition could not be encoded.
+    #[snafu(context(false), display("{source}"))]
+    Encoding {
+        /// Error from the value codec.
+        source: covalence_lib_dasl::Error,
+    },
     /// Positions must increase strictly in input order.
     #[snafu(display("out-of-order event at position {position}"))]
     Order {
@@ -92,6 +120,81 @@ pub enum Error {
         /// Original application error.
         source: BoxError,
     },
+}
+
+/// One event's position, subject checkpoint and replacement group.
+#[derive(Debug)]
+pub struct Revision<K> {
+    /// Position in the source log.
+    pub position: u64,
+    /// Last applied position for this subject, or zero.
+    pub through: u64,
+    /// The tuple of subject, topic and supersede key (position if absent).
+    pub group: K,
+}
+
+/// Extract the newest applicable projection per group, in log order.
+///
+/// The callback receives input offsets for one candidate per unresolved
+/// group in first-seen order. Return one optional (origin, projection) per
+/// offset. Missing projections and origins already applied to the subject
+/// retry with the next older candidate. Origins must be positive and cannot
+/// exceed the event position.
+pub fn fold_revisions<K: Ord, T>(
+    rows: &[Revision<K>],
+    mut extract: impl FnMut(&[usize]) -> Result<Vec<Option<(u64, T)>>, BoxError>,
+) -> Result<Vec<T>, Error> {
+    let mut groups = BTreeMap::new();
+    let mut pending: Vec<Vec<usize>> = Vec::new();
+    for (offset, row) in rows.iter().enumerate() {
+        if row.position > row.through {
+            let index = *groups.entry(&row.group).or_insert_with(|| {
+                pending.push(Vec::new());
+                pending.len() - 1
+            });
+            pending[index].push(offset);
+        }
+    }
+    for group in &mut pending {
+        group.sort_by_key(|&i| rows[i].position);
+    }
+    let mut selected = Vec::new();
+    while !pending.is_empty() {
+        let batch: Vec<_> = pending
+            .iter_mut()
+            .map(|group| group.pop().unwrap())
+            .collect();
+        let results = extract(&batch).map_err(|source| Error::Reducer { source })?;
+        if results.len() != batch.len() {
+            return Err(Error::Invalid {
+                message: "expected one result per candidate",
+            });
+        }
+        let mut retry = Vec::new();
+        for ((older, offset), result) in pending.into_iter().zip(batch).zip(results) {
+            let row = &rows[offset];
+            if let Some((origin, projection)) = result {
+                if origin == 0 || origin > row.position {
+                    return Err(Error::Invalid {
+                        message: "origin outside event history",
+                    });
+                }
+                if origin > row.through {
+                    selected.push((row.position, projection));
+                    continue;
+                }
+            }
+            if !older.is_empty() {
+                retry.push(older);
+            }
+        }
+        pending = retry;
+    }
+    selected.sort_by_key(|(position, _)| *position);
+    Ok(selected
+        .into_iter()
+        .map(|(_, projection)| projection)
+        .collect())
 }
 
 /// Rows by name, with `None` for known absence or deletion.
@@ -183,8 +286,39 @@ mod tests {
     use super::{Batch, Error, Part::*, Rows, encode_key};
 
     #[test]
+    fn golden_keys() {
+        let vectors: &[(&[super::Part<'_>], &str)] = &[
+            (&[], ""),
+            (&[Null], "00"),
+            (&[false.into()], "028000000000000000"),
+            (&[true.into()], "028000000000000001"),
+            (&[Integer(i64::MIN)], "020000000000000000"),
+            (&[Integer(-1)], "027fffffffffffffff"),
+            (&[Integer(0)], "028000000000000000"),
+            (&[Integer(1)], "028000000000000001"),
+            (&[Integer(i64::MAX)], "02ffffffffffffffff"),
+            (&[Text("")], "030000"),
+            (&[Text("a")], "03610000"),
+            (&[Text("a\0b")], "036100ff620000"),
+            (&[Text("é")], "03c3a90000"),
+            (&[Text("a"), Null], "0361000000"),
+            (
+                &[Null, Integer(-1), Text("é")],
+                "00027fffffffffffffff03c3a90000",
+            ),
+        ];
+        for &(key, hex) in vectors {
+            assert_eq!(
+                data_encoding::HEXLOWER.encode(&encode_key(key.iter().copied())),
+                hex
+            );
+        }
+    }
+
+    #[test]
     fn encoding_preserves_tuple_order_and_prefixes() {
         let atoms = [
+            Null,
             Integer(i64::MIN),
             Integer(-1),
             Integer(0),
@@ -196,9 +330,6 @@ mod tests {
             Text("a"),
             Text("a\0"),
             Text("é"),
-            Binary(b""),
-            Binary(b"\0"),
-            Binary(b"\xff"),
         ];
         let mut keys = vec![Vec::new()];
         for a in atoms {
@@ -212,6 +343,56 @@ mod tests {
         keys.sort();
         let encoded = keys.into_iter().map(encode_key).collect::<Vec<_>>();
         assert!(encoded.is_sorted_by(|a, b| a < b));
+    }
+
+    #[test]
+    fn supersession_retries_only_unresolved_groups() {
+        let rows = [
+            (2, "a", "t", Some(0)),
+            (3, "a", "t", Some(0)),
+            (4, "a", "t", Some(1)),
+            (5, "b", "t", Some(0)),
+            (6, "a", "other", Some(0)),
+            (7, "a", "t", None),
+            (8, "a", "t", None),
+            (9, "a", "t", Some(0)),
+            (10, "a", "t", Some(1)),
+            (11, "a", "t", Some(0)),
+        ]
+        .map(|(position, subject, topic, key)| super::Revision {
+            position,
+            through: if subject == "a" { 2 } else { 0 },
+            group: (subject, topic, key.unwrap_or(position)),
+        });
+        let mut rounds = Vec::new();
+        let selected = super::fold_revisions(&rows, |offsets| {
+            let positions: Vec<_> = offsets.iter().map(|&i| rows[i].position).collect();
+            let results = positions
+                .iter()
+                .map(|&p| match p {
+                    11 => None,
+                    9 | 10 => Some((2, p)),
+                    _ => Some((p, p)),
+                })
+                .collect();
+            rounds.push(positions);
+            Ok(results)
+        })
+        .unwrap();
+        assert_eq!(rounds, [vec![11, 10, 5, 6, 7, 8], vec![9, 4], vec![3]]);
+        assert_eq!(selected, [3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn revisions_reject_impossible_origins_and_incomplete_batches() {
+        let rows = [super::Revision {
+            position: 4,
+            through: 0,
+            group: "a",
+        }];
+        for results in [vec![Some((0, ()))], vec![Some((5, ()))], vec![]] {
+            assert!(super::fold_revisions(&rows, |_| Ok(results.clone())).is_err());
+        }
     }
 
     #[test]

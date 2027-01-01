@@ -1276,11 +1276,18 @@ class Cas:
     def stats(self) -> _Native:
         """Whatever the store counts, for debugging: None or a dict."""
 
-def encode_key(key: tuple[int | str | bytes, ...]) -> bytes:
-    """Encode a tuple of signed 64-bit integers, text and bytes in lexicographic order.
+def _fold_revisions(
+    rows: list[tuple[int, int, int]],
+    extract: Callable[[list[int]], Sequence[tuple[int, _Item] | None]],
+) -> list[_Item]:
+    """Select projections by batch offsets and interned group numbers."""
 
-    Booleans and other component types raise TypeError. Out-of-range
-    integers raise OverflowError. Text uses UTF-8 without normalization.
+def encode_key(key: Iterable[int | str | None]) -> bytes:
+    """Encode an iterable of nulls, signed 64-bit integers and text in key order.
+
+    None sorts first. Booleans encode as integers. Text uses UTF-8 without
+    normalization. Other components raise TypeError and integers outside
+    the signed 64-bit range raise OverflowError.
     """
 
 @final
