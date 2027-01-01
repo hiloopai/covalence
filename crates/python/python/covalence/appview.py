@@ -1,6 +1,6 @@
 """Project ordered events and verify secondary indexes without accessing a store."""
 
-from collections.abc import Callable, Iterable, Mapping
+import collections.abc as _abc
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -37,7 +37,7 @@ class ViewIndex:
     """Derive zero or more secondary keys from a row name and its exact bytes."""
 
     name: str
-    keys: Callable[[str, bytes], Iterable[Key]]
+    keys: _abc.Callable[[str, bytes], _abc.Iterable[Key]]
 
 
 def _raw_cid(value: bytes) -> Cid:
@@ -54,8 +54,8 @@ class ViewDefinition:
     """
 
     indexes: tuple[ViewIndex, ...]
-    encode: Callable[[Key], bytes] = encode_key
-    identify: Callable[[bytes], Cid] = _raw_cid
+    encode: _abc.Callable[[Key], bytes] = encode_key
+    identify: _abc.Callable[[bytes], Cid] = _raw_cid
 
     def __post_init__(self) -> None:
         names = {index.name for index in self.indexes}
@@ -70,7 +70,7 @@ class ViewDefinition:
         }
         return tuple(sorted(postings))
 
-    def entries(self, rows: Mapping[str, tuple[int, bytes]]) -> tuple[Entry, ...]:
+    def entries(self, rows: _abc.Mapping[str, tuple[int, bytes]]) -> tuple[Entry, ...]:
         """Emit rows in name order, with postings sorted by index name and key."""
         result = []
         for key in sorted(rows):
@@ -111,7 +111,7 @@ class ViewDefinition:
             raise IntegrityError("secondary index mismatch")
 
 
-def view_digest(entries: Iterable[Entry]) -> Cid:
+def view_digest(entries: _abc.Iterable[Entry]) -> Cid:
     """Hash a complete projection in row order, rejecting duplicate row names.
 
     The SHA-256 CID covers each name, revision, value, CID bytes and ordered
