@@ -62,7 +62,7 @@ fn _fold_revisions<'py>(
         .collect();
     appview::fold_revisions(&rows, |offsets| {
         let results = extract.call1((offsets,))?;
-        Ok(results.extract().map_err(|error| {
+        Ok(results.extract().map_err(|error: PyErr| {
             if error.is_instance_of::<PyOverflowError>(results.py()) {
                 fail("origin outside event history")
             } else {
