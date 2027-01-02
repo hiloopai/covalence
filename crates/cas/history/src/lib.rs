@@ -15,6 +15,7 @@ use covalence_lib_data::Bytes;
 use covalence_lib_error::snafu::Snafu;
 use covalence_lib_serde::{Deserialize, Serialize};
 
+pub mod appview;
 pub mod commoncrawl;
 mod delta;
 pub mod events;

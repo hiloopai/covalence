@@ -26,6 +26,9 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
   across calls while keeping guest memory and globals isolated.
 - Rust callers can use `WasmRuntime::get_cached` to reuse a compiled module
   by CID before reading a native artifact from disk.
+- Rust and Python callers can use `appview` to derive and verify secondary
+  index keys, select applicable revisions and fold ordered events into
+  row replacements in memory.
 
 ## [0.1.0-dev.25] - 2026-12-30
 
