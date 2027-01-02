@@ -5,17 +5,30 @@ import collections.abc
 import concurrent.futures
 import contextvars
 import functools
+import itertools
 import os
+import sys
 import typing
 
-from . import Cid, IntegrityError, SchemaError, UnsupportedError, Value, _native
+from . import (
+    Cid,
+    IntegrityError,
+    SchemaError,
+    StoreError,
+    UnsupportedError,
+    Value,
+    _native,
+)
 from ._native import (
+    BlockRead,
     BlockTransfer,
     CachedCas,
     VerifiedCas,
     WriteBatch,
     link,
+    read_many,
     read_path,
+    verify_blocks,
     verify_closure,
     walk_blocks,
 )
@@ -23,6 +36,7 @@ from .files import ChunkedFile
 
 __all__ = [
     "AsyncCas",
+    "BlockRead",
     "BlockTransfer",
     "CachedCas",
     "CasClient",
@@ -35,7 +49,9 @@ __all__ = [
     "import_snapshot",
     "link",
     "put_typed",
+    "read_many",
     "read_path",
+    "verify_blocks",
     "verify_closure",
     "walk_blocks",
 ]
@@ -136,6 +152,23 @@ def get_typed(
     return None if value is None else _validate(value, schema)
 
 
+_Groups = collections.abc.Iterable[collections.abc.Sequence[Cid]]
+
+
+def _chunks(groups: _Groups) -> collections.abc.Iterator[tuple[Cid | None, bool]]:
+    """Mark the last block of each payload, including a slot for an empty payload."""
+    for group in groups:
+        if not group:
+            yield None, True
+        for index, cid in enumerate(group):
+            yield cid.to_raw(), index + 1 == len(group)
+
+
+def _payload(parts: list[bytes]) -> tuple[Cid, bytes]:
+    data = b"".join(parts)
+    return Cid.of(data), data
+
+
 class AsyncCas:
     """Await the reads of any client without blocking the event loop.
 
@@ -153,6 +186,7 @@ class AsyncCas:
 
     def __init__(self, client: CasClient, *, max_concurrency: int = 8) -> None:
         """Wrap a client, or raise ValueError unless max_concurrency is positive."""
+        self._source = client
         self._client = client if isinstance(client, VerifiedCas) else VerifiedCas(client)
         self._threads = concurrent.futures.ThreadPoolExecutor(
             max_concurrency, thread_name_prefix="covalence-cas"
@@ -167,6 +201,67 @@ class AsyncCas:
     ) -> list[bytes | None]:
         """Read verified blocks in order in one call, as VerifiedCas.get_many does."""
         return await self.run(self._client.get_many, cids, max_bytes=max_bytes)
+
+    async def read_many(
+        self, cids: collections.abc.Sequence[Cid], *, max_bytes: int
+    ) -> list[BlockRead]:
+        """Report verified, missing and corrupt blocks as read_many does."""
+        return await self.run(read_many, self._source, cids, max_bytes=max_bytes)
+
+    @typing.overload
+    def read_chunks(
+        self, groups: ChunkedFile, *, window: int = 1
+    ) -> collections.abc.AsyncIterator[bytes]: ...
+
+    @typing.overload
+    def read_chunks(
+        self, groups: _Groups, *, prefetch: int = 16
+    ) -> collections.abc.AsyncIterator[tuple[Cid, bytes]]: ...
+
+    async def read_chunks(
+        self, groups: ChunkedFile | _Groups, *, prefetch: int = 16, window: int = 1
+    ) -> collections.abc.AsyncIterator[bytes | tuple[Cid, bytes]]:
+        """Stream verified payloads from groups of CIDs or bytes from a ChunkedFile.
+
+        For groups, yield (raw CID, bytes) per payload. A single block keeps
+        its hash algorithm. Empty and multi-block payloads use BLAKE3.
+        Each batch spans up to prefetch blocks across groups, counting an
+        empty group as one slot. Bound block sizes at the source. A missing
+        block raises StoreError and corrupt bytes raise IntegrityError.
+
+        For a ChunkedFile, window controls ChunkedFile.iter_bytes. Consume the
+        full stream to check length and SHA-256. Discard earlier bytes on error.
+        """
+        if isinstance(groups, ChunkedFile):
+            chunks = groups.iter_bytes(self._client, window=window)
+            while (chunk := await self.run(next, chunks, None)) is not None:
+                yield chunk
+            return
+
+        if prefetch < 1:
+            raise ValueError("prefetch must be positive")
+        pending = _chunks(groups)
+        parts: list[bytes] = []
+        while batch := list(itertools.islice(pending, prefetch)):
+            keys = [key for key, _ in batch if key is not None]
+            results = iter(await self.read_many(keys, max_bytes=sys.maxsize))
+            for key, last in batch:
+                if key is None:
+                    yield Cid.of(b""), b""
+                    continue
+                result = next(results)
+                if result.status == "corrupt":
+                    raise IntegrityError(f"block does not match {key}")
+                data = result.data
+                if data is None:
+                    raise StoreError(f"missing block {key}")
+                if last and not parts:
+                    yield key, data
+                    continue
+                parts.append(data)
+                if last:
+                    yield await self.run(_payload, parts)
+                    parts = []
 
     async def read_range(self, file: ChunkedFile, start: int, end: int) -> bytes:
         """Read [start, end) without blocking, as ChunkedFile.read_range does."""

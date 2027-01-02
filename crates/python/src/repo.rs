@@ -103,6 +103,13 @@ fn next_tid(after: Option<&str>) -> PyResult<String> {
     Ok(repo::next_tid(after.as_ref()).map_err(failed)?.into_inner())
 }
 
+/// Return the collection/rkey/cid element used in a repository set hash.
+#[pyfunction]
+#[pyo3(crate = "covalence_lib_python::pyo3")]
+fn record_element(collection: &str, rkey: &str, cid: &PyCid) -> PyResult<String> {
+    Ok(path(collection, rkey)?.element(&cid.dasl()?))
+}
+
 /// A digest of a set of strings that can add or remove one without the others.
 ///
 /// This is the set hash of AT Protocol permissioned data, with the same states
@@ -140,6 +147,52 @@ impl PyLtHash {
             )
             .map(Self)
             .map_err(fail)
+    }
+
+    /// Rebuild a repository hash from (collection, rkey, cid) triples in any order.
+    ///
+    /// A None cid marks a tombstone and contributes no element.
+    /// Invalid names, invalid links and repeated paths raise ValueError.
+    /// If supplied, the 32-byte expected_digest must match or IntegrityError
+    /// is raised. This checks the links without fetching record bodies.
+    #[staticmethod]
+    #[pyo3(signature = (records, *, expected_digest=None))]
+    fn from_records(
+        py: Python<'_>,
+        records: &Bound<'_, PyAny>,
+        expected_digest: Option<PyBackedBytes>,
+    ) -> PyResult<Self> {
+        let records = records
+            .try_iter()?
+            .map(|item| {
+                let item = item?;
+                let (collection, rkey, cid): (&str, &str, Option<PyRef<'_, PyCid>>) =
+                    item.extract()?;
+                Ok((path(collection, rkey)?, cid.map(|c| c.dasl()).transpose()?))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let state = py
+            .detach(|| repo::LtHash::from_records(records))
+            .map_err(failed)?;
+        if expected_digest.is_some_and(|digest| *digest != state.digest()) {
+            return Err(raise_as(
+                Class::Integrity,
+                "records do not match the expected digest",
+            ));
+        }
+        Ok(Self(state))
+    }
+
+    /// Return the hash after applying all operations without checking prior membership.
+    fn apply(&self, py: Python<'_>, ops: Vec<PyRef<'_, PyRepoOp>>) -> Self {
+        let ops: Vec<_> = ops.iter().map(|op| &op.0).collect();
+        py.detach(|| {
+            let mut state = self.0.clone();
+            for op in ops {
+                op.apply_to(&mut state);
+            }
+            Self(state)
+        })
     }
 
     /// Return the hash of this set with one more element.
@@ -244,6 +297,31 @@ struct PyRepoOp(repo::RepoOp);
 #[pymethods]
 #[pyo3(crate = "covalence_lib_python::pyo3")]
 impl PyRepoOp {
+    #[new]
+    #[pyo3(signature = (collection, rkey, *, cid=None, prev=None))]
+    fn new(
+        collection: &str,
+        rkey: &str,
+        cid: Option<&PyCid>,
+        prev: Option<&PyCid>,
+    ) -> PyResult<Self> {
+        if cid.is_none() && prev.is_none() {
+            return Err(fail("expected cid, prev or both"));
+        }
+        Ok(Self(repo::RepoOp {
+            path: path(collection, rkey)?,
+            cid: cid.map(PyCid::dasl).transpose()?,
+            prev: prev.map(PyCid::dasl).transpose()?,
+        }))
+    }
+
+    /// Return a new hash with prev removed and cid added, without checking membership.
+    fn apply_to(&self, state: &PyLtHash) -> PyLtHash {
+        let mut next = state.clone();
+        self.0.apply_to(&mut next.0);
+        next
+    }
+
     /// The record's collection.
     #[getter]
     fn collection(&self) -> &str {
@@ -475,6 +553,9 @@ pub(super) fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RepoConflictError", conflict)?;
     m.add_function(wrap_pyfunction!(check_format, m)?)?;
     m.add_function(wrap_pyfunction!(next_tid, m)?)?;
+    let element = wrap_pyfunction!(record_element, m)?;
+    element.setattr("__module__", "covalence.repo")?;
+    m.add_function(element)?;
     m.add_class::<PyLtHash>()?;
     m.add_class::<PyRepo>()?;
     m.add_class::<PyRepoOp>()?;

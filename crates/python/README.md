@@ -416,6 +416,32 @@ Redirects are disabled. A missing read returns `None`. Access failures
 (401 or 403) raise `DeniedError`, and throttling or outages raise
 `UnavailableError`.
 
+### Checking individual batch results
+
+Use `read_many` with a source client, or `verify_blocks` with bytes you
+already fetched. Supply the expected CIDs from a trusted source. Both
+functions preserve request order and count repeated and corrupt bytes
+toward `max_bytes`. Exceeding the limit raises `OverflowError`.
+
+- `read_many` fetches each distinct CID once in first-occurrence order.
+  `verify_blocks` checks each response separately, even for repeated CIDs.
+- Each check uses the requested hash algorithm. For a raw block provider,
+  call `cid.to_raw()` before requesting a block. This preserves the hash.
+
+```pycon
+>>> from covalence.cas import read_many, verify_blocks
+>>> read_many(upstream, [key], max_bytes=5)[0].data
+b'block'
+>>> results = verify_blocks([key] * 3, [b"block", None, b"wrong"], max_bytes=10)
+>>> [(r.status, r.data) for r in results]
+[('verified', b'block'), ('missing', None), ('corrupt', None)]
+
+```
+
+A provider that raises an error aborts the batch. This includes a
+`VerifiedCas` that has already detected corruption. Keep using
+`VerifiedCas.get_many` when the whole batch must pass together.
+
 ### Reading from async code
 
 Every store call blocks its thread and releases the GIL. `AsyncCas(client)`
@@ -436,6 +462,13 @@ them:
 
 - `get`, `get_many` and `get_typed` verify every block, like their blocking
   twins, and raise the same errors.
+- `await blocks.read_many(cids, max_bytes=limit)` returns individual results.
+- `async for cid, data in blocks.read_chunks(groups, prefetch=16)` reads
+  one payload per sequence of CIDs. Batches can span payloads. A singleton
+  keeps its raw CID. Empty and multi-block payloads use the raw BLAKE3 CID
+  of the joined bytes. Limit payload sizes at the source.
+- Use `async for chunk in blocks.read_chunks(file, window=4)` to read a
+  `ChunkedFile`. Consume the entire stream before accepting the file.
 - `await blocks.run(operation, ...)` runs any other blocking call, such as
   `client.put` or `verify_closure`.
 - At most `max_concurrency` calls run at once. Calls that a caller gave up on
@@ -923,12 +956,33 @@ True
 - Deleting a record leaves its block in the store. `Cas.erase` removes the
   block, here the one with the text "final". Equal records share a block, so
   first check that no other record has the same `Cid`.
-- `LtHash` is a digest of the set of records. A reader that applies each
-  `RepoOp` to it can tell that it has missed none.
+- `LtHash` represents the set of record paths and links. Comparing its digest
+  checks the resulting set. Different sequences can reach the same set.
 - Many writers of one repository take turns. Put their writes in one `apply`,
   or give each writer a repository of its own.
 - A commit is not signed, and its CIDs use BLAKE3. It is not a wire format of
   the AT Protocol, whose networks use SHA-256.
+
+You can keep your own transaction and commit format. Provide the previous
+and new CIDs for each change, omitting the previous CID on creation and the
+new CID on deletion. Check the previous link in your transaction.
+`apply` and `apply_to` trust it and leave the input hash unchanged.
+
+```pycon
+>>> from covalence.repo import LtHash, RepoOp, record_element
+>>> state = LtHash().add(record_element(note, "1", cid))
+>>> edit = RepoOp(note, "1", prev=cid, cid=final.get(note, "1"))
+>>> edit.apply_to(state) == state.apply([edit]) == final.state
+True
+>>> LtHash.from_records(final.list(), expected_digest=final.state.digest) == final.state
+True
+
+```
+
+`LtHash.from_records` checks a listing of links. A `None` link marks a
+deleted record and contributes nothing to the digest. Each path can appear
+only once. For a Covalence commit, `Snapshot.verify()` also checks the
+record map. Neither reads record bodies.
 
 The [crate's page](https://github.com/hiloopai/covalence/blob/main/crates/cas/repo/README.md)
 describes the model.

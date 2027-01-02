@@ -54,6 +54,9 @@ assert!(graph.next_block(&client)?.is_none());
   Give each upstream authority its own cache. A hit bypasses fresh
   upstream access and availability checks. Use [`StoreCache`] for
   a writable local store such as SQLite.
+- [`BlockRead::verify`] checks bytes supplied by a caller. With the `batch`
+  feature, `verify_blocks` checks a whole response in request order.
+  Missing and corrupt blocks retain only the requested CID.
 - [`Traced`] records a `tracing` span for each operation of a store.
 - [`ChunkedFile`] names an ordered list of separately stored blocks.
   Its default DRISL map has `type = "covalence.chunked-file.v1"`, a byte count
