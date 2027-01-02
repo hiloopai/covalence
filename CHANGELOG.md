@@ -15,6 +15,11 @@ listed in the [GitHub releases]. Dev.1 was an earlier Python-only preview.
 
 ## [Unreleased]
 
+## [0.1.0-dev.26] - 2027-01-02
+
+See the [GitHub release](https://github.com/hiloopai/covalence/releases/tag/python-v0.1.0-dev.26)
+for Python wheels and the source distribution.
+
 ### Added
 
 - Python callers can compute repository hash elements, apply changes to an
@@ -1115,7 +1120,8 @@ public repository. These notes are based on its published wheel.
   was published.
 
 [GitHub releases]: https://github.com/hiloopai/covalence/releases
-[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.25...HEAD
+[Unreleased]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.26...HEAD
+[0.1.0-dev.26]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.25...python-v0.1.0-dev.26
 [0.1.0-dev.25]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.24...python-v0.1.0-dev.25
 [0.1.0-dev.24]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.23...python-v0.1.0-dev.24
 [0.1.0-dev.23]: https://github.com/hiloopai/covalence/compare/python-v0.1.0-dev.22...python-v0.1.0-dev.23
